@@ -40,4 +40,6 @@ or internal refactors that don't change observable behavior. Send those as a nor
 
 ## Index
 
-_(none yet — this is an early-stage project; the first RFCs are welcome)_
+| RFC | Title | Status |
+| --- | --- | --- |
+| [0001](0001-v0-1-protocol-and-embeddable-runtime.md) | v0.1 Protocol and Embeddable Runtime | Draft |
