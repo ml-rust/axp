@@ -870,6 +870,25 @@ impl JobEngine {
         n
     }
 
+    /// Cancel all still-running jobs across all sessions.
+    ///
+    /// Intended for graceful server shutdown. Collects active job ids under a
+    /// short lock, drops the lock guard before signalling each job, and returns
+    /// the number of jobs signalled.
+    pub fn cancel_all(&self) -> usize {
+        let job_ids: Vec<JobId> = {
+            let cancels = self.cancels();
+            cancels.keys().cloned().collect()
+        };
+        let mut n = 0;
+        for id in job_ids {
+            if self.kill_job(&id).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Look up a job and verify it belongs to `session_id`.
     ///
     /// Returns [`Error::JobNotFound`] for both an unknown job AND a job owned by a
@@ -2684,6 +2703,55 @@ mod tests {
         assert_eq!(s1, JobStatus::Killed, "job 1 should be Killed");
         assert_eq!(s2, JobStatus::Killed, "job 2 should be Killed");
         assert_eq!(s3, JobStatus::Killed, "job 3 should be Killed");
+    }
+
+    #[tokio::test]
+    async fn cancel_all_kills_running_jobs_across_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let s1 = SessionId("s_all_1".into());
+        let s2 = SessionId("s_all_2".into());
+        let caps = CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]);
+        sessions
+            .open(
+                s1.clone(),
+                ws.clone(),
+                EnforcementTier::DevNone,
+                caps.clone(),
+                fresh_token(),
+            )
+            .expect("open s1");
+        sessions
+            .open(
+                s2.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                caps,
+                fresh_token(),
+            )
+            .expect("open s2");
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            std::sync::Arc::new(std::sync::RwLock::new(crate::ProviderRegistry::new())),
+        );
+
+        let j1 = engine
+            .start(&command_req(&s1, "sleep 30"))
+            .await
+            .expect("start s1 job");
+        let j2 = engine
+            .start(&command_req(&s2, "sleep 30"))
+            .await
+            .expect("start s2 job");
+
+        let cancelled = engine.cancel_all();
+        assert_eq!(cancelled, 2, "cancel_all must signal both running jobs");
+        assert_eq!(engine.cancel_all(), 0, "second cancel_all must be a no-op");
+
+        assert_eq!(poll_terminal(&engine, &j1).await, JobStatus::Killed);
+        assert_eq!(poll_terminal(&engine, &j2).await, JobStatus::Killed);
     }
 
     #[tokio::test]
