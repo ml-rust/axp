@@ -49,6 +49,7 @@ use axp_sandbox::{SandboxError, SandboxPolicy};
 use super::log::{AppendLogEvent, DEFAULT_LOG_BYTE_CAP, InMemoryJobReplayLog};
 use crate::{
     Error, Result,
+    builtins::validate_read_file_path,
     capability::{CapabilitySet, RuntimeCapability},
     job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq, resolve_cwd},
     provider::ResolvedCommand,
@@ -106,19 +107,6 @@ impl HostCapabilityCancelState {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-}
-
-/// What a job actually runs: either a user shell string or a resolved capability argv.
-///
-/// Both variants flow through one uniform command-build path in [`JobEngine::start`];
-/// the distinction is only *how* the program/args are derived. The `Argv` path is
-/// shell-injection-safe: the program and arguments are passed directly to
-/// `Command::new(program).args(args)`, never interpolated into a `sh -c` string.
-enum Runnable<'a> {
-    /// A user shell string, run via `sh -c` (from a [`JobPayload::Command`]).
-    Shell(&'a str),
-    /// A resolved capability, run as argv via `Command::new(program).args(args)`.
-    Argv(ResolvedCommand),
 }
 
 /// Runs jobs as child processes, capturing their output into each job's replay log.
@@ -219,9 +207,9 @@ impl JobEngine {
     /// # Errors
     ///
     /// - [`Error::SessionNotFound`] if the session id is unknown.
-    /// - [`Error::CapabilityDenied`] if the session lacks `proc.spawn` for a
-    ///   command payload, lacks `tool:<name>` (or `proc.spawn`) for a capability
-    ///   payload, or lacks any requested job-level capability.
+    /// - [`Error::CapabilityDenied`] if the effective job capabilities lack
+    ///   `proc.spawn` for a command payload, lack `tool:<name>` for a capability
+    ///   payload, or if the session lacks any requested job-level capability.
     /// - [`Error::InvalidCodePayload`] if a code-mode payload has an unsupported
     ///   language or invalid base64.
     /// - [`Error::CapabilityNotFound`] if a capability payload names an unknown
@@ -237,97 +225,63 @@ impl JobEngine {
             .sessions
             .get(&req.session_id)
             .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
-        let (workspace, capabilities, tier) = {
+        let (workspace, session_caps, tier) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
             (s.workspace.clone(), s.capabilities.clone(), s.tier)
         };
 
-        // 2. Determine what to run from the payload, enforcing the payload-level
-        //    capability requirement and (for capabilities) resolving via the registry.
-        let runnable = match &req.payload {
-            JobPayload::Command { command } => {
-                if !capabilities.permits(&RuntimeCapability::ProcSpawn) {
-                    return Err(Error::CapabilityDenied {
-                        required: "proc.spawn".into(),
-                    });
-                }
-                Runnable::Shell(command)
-            }
-            JobPayload::Code { code, lang } => {
-                let bytes = decode_code_payload(code, lang)?;
-
-                // Resolve cwd and job-level capability attenuation before creating
-                // a job, matching the command/capability validation ordering.
-                let cwd = resolve_cwd(req.cwd.as_deref(), &workspace)?;
-                self.validate_job_capabilities(&req.capabilities, &capabilities)?;
-
-                return self
-                    .start_code_job(req, cwd, bytes, capabilities, workspace, tier)
-                    .await;
-            }
-            JobPayload::Capability { name, params } => {
-                // A capability invocation requires the narrow `tool:<name>` grant OR
-                // the broad proc.spawn (which subsumes it).
-                let tool_grant = RuntimeCapability::Tool(name.clone());
-                if !capabilities.permits(&tool_grant)
-                    && !capabilities.permits(&RuntimeCapability::ProcSpawn)
-                {
-                    return Err(Error::CapabilityDenied {
-                        required: format!("tool:{name}"),
-                    });
-                }
-                // Resolve to an argv command. The registry read guard is dropped at
-                // the end of this block (NEVER held across the later `.await`);
-                // `resolved` is owned.
-                let resolved = {
-                    let reg = self.registry.read().unwrap_or_else(|p| p.into_inner());
-                    reg.resolve(name, params)?
-                };
-                Runnable::Argv(resolved)
-            }
-        };
+        // 2. Job-level capability attenuation: compute the effective capability set
+        //    for this job (narrowed to `req.capabilities` when non-empty).
+        let effective_caps = self.validate_job_capabilities(&req.capabilities, &session_caps)?;
 
         // 3. Resolve the working directory against the workspace.
         let cwd = resolve_cwd(req.cwd.as_deref(), &workspace)?;
 
-        // 4. Job-level capability attenuation: every requested capability must be
-        //    permitted by the session's grants.
-        self.validate_job_capabilities(&req.capabilities, &capabilities)?;
-
-        // 5. Build the command. Shell payloads run via `sh -c`; capability payloads
-        //    run as a resolved argv (no shell), which is shell-injection-safe.
-        let cmd = match &runnable {
-            Runnable::Shell(s) => {
-                let mut c = tokio::process::Command::new("sh");
-                c.arg("-c").arg(s);
-                c
+        // 4. Enforce payload-level requirements against `effective_caps` and build
+        //    the command + sandbox policy.
+        let (cmd, policy) = match &req.payload {
+            JobPayload::Command { command } => {
+                if !effective_caps.permits(&RuntimeCapability::ProcSpawn) {
+                    return Err(Error::CapabilityDenied {
+                        required: "proc.spawn".into(),
+                    });
+                }
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c").arg(command);
+                let policy = build_sandbox_policy(tier, &workspace, &effective_caps);
+                (cmd, policy)
             }
-            Runnable::Argv(r) => {
-                let mut c = tokio::process::Command::new(&r.program);
-                c.args(&r.args);
-                c
+            JobPayload::Code { code, lang } => {
+                let bytes = decode_code_payload(code, lang)?;
+                return self
+                    .start_code_job(req, cwd, bytes, effective_caps, workspace, tier)
+                    .await;
+            }
+            JobPayload::Capability { name, params } => {
+                let (resolved, policy) = prepare_capability_execution(
+                    &self.registry,
+                    &effective_caps,
+                    &workspace,
+                    tier,
+                    &cwd,
+                    name,
+                    params,
+                )?;
+                let mut cmd = tokio::process::Command::new(&resolved.program);
+                cmd.args(&resolved.args);
+                (cmd, policy)
             }
         };
 
-        // 6. Build the sandbox policy for this job's tier + capabilities.
-        let mut policy = build_sandbox_policy(tier, &workspace, &capabilities);
-        if matches!(runnable, Runnable::Argv(_)) {
-            // Running a named tool inherently spawns its one resolved program; the
-            // `tool:<name>` grant authorizes that single spawn even without the broad
-            // proc.spawn grant. (Currently advisory — proc-spawn seccomp gating is a
-            // later unit — but set correctly so enforcement stays correct when added.)
-            policy.allow_proc_spawn = true;
-        }
-
-        // 7. Configure env/stdio/process-group, apply sandbox, and spawn.
+        // 5. Configure env/stdio/process-group, apply sandbox, and spawn.
         //    Only after a successful spawn do we create a Job.
         let (mut child, pg_guard) =
             spawn_sandboxed_command(cmd, &workspace, &cwd, std::process::Stdio::piped(), &policy)?;
 
-        // 8. Create the job in the Running state and insert it.
+        // 6. Create the job in the Running state and insert it.
         let (id, handle) = self.insert_running_job(req, cwd);
 
-        // 9. Register the cancellation channel.
+        // 7. Register the cancellation channel.
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancels().insert(
             id.clone(),
@@ -338,17 +292,17 @@ impl JobEngine {
             },
         );
 
-        // 9a. Record the JobStarted audit event now that the job truly exists.
+        // 8. Record the JobStarted audit event now that the job truly exists.
         self.record_session_audit(
             &req.session_id,
             AuditEventKind::JobStarted { job_id: id.clone() },
         );
 
-        // 10. Take the child's piped stdout/stderr.
+        // 9. Take the child's piped stdout/stderr.
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        // 11. Spawn the drainer on the ambient runtime.
+        // 10. Spawn the drainer on the ambient runtime.
         let engine = self.clone();
         let task = JobTask {
             job_id: id.clone(),
@@ -361,24 +315,29 @@ impl JobEngine {
                 .await;
         });
 
-        // 12. Return the new job id.
+        // 11. Return the new job id.
         Ok(id)
     }
 
     fn validate_job_capabilities(
         &self,
         requested: &[axp_proto::Capability],
-        capabilities: &CapabilitySet,
-    ) -> Result<()> {
+        session_caps: &CapabilitySet,
+    ) -> Result<CapabilitySet> {
+        if requested.is_empty() {
+            return Ok(session_caps.clone());
+        }
+        let mut attenuated = Vec::with_capacity(requested.len());
         for wire_cap in requested {
             let rc = RuntimeCapability::parse(wire_cap)?;
-            if !capabilities.permits(&rc) {
+            if !session_caps.permits(&rc) {
                 return Err(Error::CapabilityDenied {
                     required: wire_cap.0.clone(),
                 });
             }
+            attenuated.push(rc);
         }
-        Ok(())
+        Ok(CapabilitySet::new(attenuated))
     }
 
     fn insert_running_job(
@@ -864,7 +823,7 @@ impl JobEngine {
 }
 
 /// Build a [`SandboxPolicy`](axp_sandbox::SandboxPolicy) from a job's enforcement
-/// tier, its workspace, and the session's granted capabilities.
+/// tier, its workspace, and the job's effective capabilities.
 ///
 /// The workspace root is always readable. Verbs are orthogonal: `fs.read` grants
 /// add read paths, `fs.write` grants add write paths. `proc.spawn`/`net.connect`
@@ -1096,32 +1055,85 @@ fn decode_code_payload(code: &str, lang: &Option<String>) -> Result<Vec<u8>> {
         })
 }
 
-fn invoke_code_capability(
-    context: &CodeCapabilityContext,
+fn prepare_capability_execution(
+    registry: &Arc<RwLock<ProviderRegistry>>,
+    capabilities: &CapabilitySet,
+    workspace: &Workspace,
+    tier: EnforcementTier,
+    cwd: &std::path::Path,
     name: &str,
-    params_json: &str,
-) -> Result<String> {
+    params: &serde_json::Value,
+) -> Result<(ResolvedCommand, SandboxPolicy)> {
     let tool_grant = RuntimeCapability::Tool(name.to_owned());
-    if !context.capabilities.permits(&tool_grant)
-        && !context.capabilities.permits(&RuntimeCapability::ProcSpawn)
-    {
+    if !capabilities.permits(&tool_grant) {
         return Err(Error::CapabilityDenied {
             required: format!("tool:{name}"),
         });
     }
 
+    let (is_native_read_file, mut resolved) = {
+        let reg = registry.read().unwrap_or_else(|p| p.into_inner());
+        let resolved = reg.resolve(name, params)?;
+        let (provider_id, local_name) =
+            reg.origin(name).ok_or_else(|| Error::CapabilityNotFound {
+                name: name.to_owned(),
+            })?;
+        (
+            provider_id == "native" && local_name == "read_file",
+            resolved,
+        )
+    };
+
+    if is_native_read_file {
+        let raw_path = params
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::CapabilityParse {
+                raw: "path".to_owned(),
+                reason: "missing or non-string capability param".to_owned(),
+            })?;
+        let validated = validate_read_file_path(raw_path, workspace, cwd, capabilities)?;
+        let validated_str = validated
+            .to_str()
+            .ok_or_else(|| Error::WorkspaceViolation {
+                path: std::path::PathBuf::from(raw_path),
+            })?;
+        if let Some(arg) = resolved.args.get_mut(1) {
+            *arg = validated_str.to_owned();
+        } else {
+            return Err(Error::CapabilityParse {
+                raw: name.to_owned(),
+                reason: "resolved read_file command missing path argument".to_owned(),
+            });
+        }
+    }
+
+    // Running a named tool spawns its single resolved program; `tool:<name>`
+    // authorizes that spawn even without the broad `proc.spawn` grant.
+    let mut policy = build_sandbox_policy(tier, workspace, capabilities);
+    policy.allow_proc_spawn = true;
+    Ok((resolved, policy))
+}
+
+fn invoke_code_capability(
+    context: &CodeCapabilityContext,
+    name: &str,
+    params_json: &str,
+) -> Result<String> {
     let params = serde_json::from_str(params_json).map_err(|e| Error::CapabilityParse {
         raw: params_json.to_owned(),
         reason: format!("invalid params JSON: {e}"),
     })?;
 
-    let resolved = {
-        let reg = context.registry.read().unwrap_or_else(|p| p.into_inner());
-        reg.resolve(name, &params)?
-    };
-
-    let mut policy = build_sandbox_policy(context.tier, &context.workspace, &context.capabilities);
-    policy.allow_proc_spawn = true;
+    let (resolved, policy) = prepare_capability_execution(
+        &context.registry,
+        &context.capabilities,
+        &context.workspace,
+        context.tier,
+        &context.cwd,
+        name,
+        &params,
+    )?;
 
     run_resolved_command_sync(
         resolved,
@@ -1308,13 +1320,15 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let sessions = SessionStore::new();
         let session_id = SessionId("s_test".into());
-        sessions.open(
-            session_id.clone(),
-            ws,
-            EnforcementTier::DevNone,
-            caps,
-            fresh_token(),
-        );
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                caps,
+                fresh_token(),
+            )
+            .expect("open session");
         let jobs = JobStore::new();
         let engine = JobEngine::new(
             sessions,
@@ -1366,7 +1380,21 @@ mod tests {
           (func (export "run") (canon lift (core func $i "run"))))
     "#;
 
+    fn wat_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
     fn capability_invoke_component(name: &str, params_json: &str) -> String {
+        let escaped_name = wat_escape(name);
+        let escaped_params = wat_escape(params_json);
         format!(
             r#"
         (component
@@ -1374,9 +1402,9 @@ mod tests {
             (func $invoke (param "name" string) (param "params-json" string) (result string)))
           (core module $memory
             (memory (export "memory") 1)
-            (global $next (mut i32) (i32.const 256))
-            (data (i32.const 32) "{name}")
-            (data (i32.const 64) "{params_json}")
+            (global $next (mut i32) (i32.const 512))
+            (data (i32.const 32) "{escaped_name}")
+            (data (i32.const 64) "{escaped_params}")
             (func (export "cabi_realloc")
               (param i32 i32 i32 i32)
               (result i32)
@@ -1635,13 +1663,15 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let sessions = SessionStore::new();
         let session_id = SessionId("s_cap".into());
-        sessions.open(
-            session_id.clone(),
-            ws,
-            EnforcementTier::DevNone,
-            caps,
-            fresh_token(),
-        );
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                caps,
+                fresh_token(),
+            )
+            .expect("open session");
 
         let provider = NativeProvider::new(
             "test",
@@ -1658,7 +1688,7 @@ mod tests {
         )
         .expect("native provider");
         let mut registry = crate::ProviderRegistry::new();
-        registry.register(Box::new(provider)).expect("register");
+        registry.register(Arc::new(provider)).expect("register");
 
         let engine = JobEngine::new(
             sessions,
@@ -1679,13 +1709,15 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let sessions = SessionStore::new();
         let session_id = SessionId("s_sleepy_cap".into());
-        sessions.open(
-            session_id.clone(),
-            ws,
-            EnforcementTier::DevNone,
-            caps,
-            fresh_token(),
-        );
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                caps,
+                fresh_token(),
+            )
+            .expect("open session");
 
         let provider = NativeProvider::new(
             "test",
@@ -1702,7 +1734,7 @@ mod tests {
         )
         .expect("native provider");
         let mut registry = crate::ProviderRegistry::new();
-        registry.register(Box::new(provider)).expect("register");
+        registry.register(Arc::new(provider)).expect("register");
 
         let engine = JobEngine::new(
             sessions,
@@ -1958,6 +1990,259 @@ mod tests {
             }
             other => panic!("expected CapabilityDenied for job-level cap, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn job_level_attenuation_narrows_command_and_capability_execution() {
+        let h = capability_harness(CapabilitySet::new(vec![
+            RuntimeCapability::ProcSpawn,
+            RuntimeCapability::Tool("say_hi".into()),
+        ]));
+
+        // Narrowing to only `tool:say_hi` denies `Command` (requires `proc.spawn`).
+        let mut cmd_req = command_req(&h.session_id, "echo hi");
+        cmd_req.capabilities = vec![Capability("tool:say_hi".into())];
+        assert!(matches!(
+            h.engine.start(&cmd_req).await,
+            Err(Error::CapabilityDenied { ref required }) if required == "proc.spawn"
+        ));
+
+        // Narrowing to only `proc.spawn` denies `Capability` (`say_hi` requires `tool:say_hi`).
+        let mut cap_req = capability_req(&h.session_id, "say_hi");
+        cap_req.capabilities = vec![Capability("proc.spawn".into())];
+        assert!(matches!(
+            h.engine.start(&cap_req).await,
+            Err(Error::CapabilityDenied { ref required }) if required == "tool:say_hi"
+        ));
+    }
+
+    #[tokio::test]
+    async fn job_level_attenuation_narrows_code_capability_context() {
+        let h = capability_harness(CapabilitySet::new(vec![
+            RuntimeCapability::ProcSpawn,
+            RuntimeCapability::Tool("say_hi".into()),
+        ]));
+
+        // Narrowing to `proc.spawn` strips `tool:say_hi` from `CodeCapabilityContext`.
+        let mut denied_req = capability_code_req(&h.session_id, "say_hi", "{}");
+        denied_req.capabilities = vec![Capability("proc.spawn".into())];
+        let denied_id = h.engine.start(&denied_req).await.expect("start");
+        let denied_status = poll_terminal(&h.engine, &denied_id).await;
+        assert!(
+            matches!(denied_status, JobStatus::Failed { ref reason } if reason.contains("tool:say_hi")),
+            "expected Failed(capability denied: requires `tool:say_hi`), got {denied_status:?}"
+        );
+
+        // Narrowing to `tool:say_hi` keeps the required tool grant.
+        let mut ok_req = capability_code_req(&h.session_id, "say_hi", "{}");
+        ok_req.capabilities = vec![Capability("tool:say_hi".into())];
+        let ok_id = h.engine.start(&ok_req).await.expect("start");
+        let ok_status = poll_terminal(&h.engine, &ok_id).await;
+        assert_eq!(ok_status, JobStatus::Exited { code: 0 });
+    }
+
+    #[tokio::test]
+    async fn capability_with_proc_spawn_only_is_denied_in_start_and_code_mode() {
+        let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]));
+
+        let cap_req = capability_req(&h.session_id, "say_hi");
+        assert!(matches!(
+            h.engine.start(&cap_req).await,
+            Err(Error::CapabilityDenied { ref required }) if required == "tool:say_hi"
+        ));
+
+        let code_req = capability_code_req(&h.session_id, "say_hi", "{}");
+        let id = h.engine.start(&code_req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert!(
+            matches!(status, JobStatus::Failed { ref reason } if reason.contains("tool:say_hi")),
+            "expected Failed(capability denied: requires `tool:say_hi`), got {status:?}"
+        );
+    }
+
+    #[test]
+    fn job_level_attenuation_narrows_sandbox_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let session_caps = CapabilitySet::new(vec![
+            RuntimeCapability::ProcSpawn,
+            RuntimeCapability::NetConnect("example.com".into()),
+            RuntimeCapability::FsRead(std::path::PathBuf::from("/outside/a")),
+            RuntimeCapability::FsRead(std::path::PathBuf::from("/outside/b")),
+            RuntimeCapability::Tool("read_file".into()),
+        ]);
+        let session_id = SessionId("s_attenuate".into());
+        sessions
+            .open(
+                session_id,
+                ws.clone(),
+                EnforcementTier::DevNone,
+                session_caps.clone(),
+                fresh_token(),
+            )
+            .expect("open session");
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        );
+
+        let effective = engine
+            .validate_job_capabilities(
+                &[
+                    Capability("tool:read_file".into()),
+                    Capability("fs.read(/outside/a/sub)".into()),
+                ],
+                &session_caps,
+            )
+            .expect("attenuated caps");
+        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, &ws, &effective);
+
+        assert_eq!(
+            policy.fs_read,
+            vec![
+                ws.root().to_path_buf(),
+                std::path::PathBuf::from("/outside/a/sub"),
+            ]
+        );
+        assert!(!policy.allow_proc_spawn);
+        assert!(!policy.allow_network);
+    }
+
+    fn builtin_harness(caps: CapabilitySet) -> Harness {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_builtin".into());
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                caps,
+                fresh_token(),
+            )
+            .expect("open session");
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::builtin_registry())),
+        );
+        Harness {
+            engine,
+            session_id,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_file_rejects_outside_workspace_without_fs_read_and_allows_with_grant() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top-secret").expect("write secret");
+        let secret_canon = std::fs::canonicalize(&secret).expect("canonicalize secret");
+        let outside_canon = std::fs::canonicalize(outside.path()).expect("canonicalize outside");
+
+        let h = builtin_harness(CapabilitySet::new(vec![
+            RuntimeCapability::Tool("read_file".into()),
+            RuntimeCapability::FsRead(outside_canon),
+        ]));
+
+        // Attenuate job to `tool:read_file` only -> outside path must be denied.
+        let mut denied_req = JobStartRequest {
+            session_id: h.session_id.clone(),
+            cap_token: "ct_test".into(),
+            payload: JobPayload::Capability {
+                name: "read_file".into(),
+                params: serde_json::json!({ "path": secret_canon.to_string_lossy() }),
+            },
+            cwd: None,
+            capabilities: vec![Capability("tool:read_file".into())],
+        };
+        assert!(matches!(
+            h.engine.start(&denied_req).await,
+            Err(Error::CapabilityDenied { ref required }) if required.starts_with("fs.read(")
+        ));
+
+        // Without attenuation (retaining `fs.read`), outside path is permitted.
+        denied_req.capabilities.clear();
+        let id = h.engine.start(&denied_req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Exited { code: 0 });
+        let out = collected_bytes(&h.engine, &id, LogStream::Stdout);
+        assert!(
+            out.windows(10).any(|w| w == b"top-secret"),
+            "stdout must contain `top-secret`, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_injects_double_dash_and_reads_hyphen_prefixed_filename() {
+        let h = builtin_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
+            "read_file".into(),
+        )]));
+        let hyphen_file = h._dir.path().join("-n");
+        std::fs::write(&hyphen_file, "hyphen-ok\n").expect("write -n");
+        let expected_canon = std::fs::canonicalize(&hyphen_file).expect("canonicalize -n");
+
+        let ws = Workspace::new(h._dir.path()).expect("workspace");
+        let (resolved, policy) = prepare_capability_execution(
+            &h.engine.registry,
+            &CapabilitySet::new(vec![RuntimeCapability::Tool("read_file".into())]),
+            &ws,
+            EnforcementTier::DevNone,
+            ws.root(),
+            "read_file",
+            &serde_json::json!({ "path": "-n" }),
+        )
+        .expect("prepare read_file");
+        assert_eq!(resolved.program, "cat");
+        assert_eq!(
+            resolved.args,
+            vec![
+                "--".to_owned(),
+                expected_canon.to_string_lossy().into_owned()
+            ]
+        );
+        assert!(policy.allow_proc_spawn);
+
+        let req = JobStartRequest {
+            session_id: h.session_id.clone(),
+            cap_token: "ct_test".into(),
+            payload: JobPayload::Capability {
+                name: "read_file".into(),
+                params: serde_json::json!({ "path": "-n" }),
+            },
+            cwd: None,
+            capabilities: vec![],
+        };
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Exited { code: 0 });
+        let out = collected_bytes(&h.engine, &id, LogStream::Stdout);
+        assert_eq!(String::from_utf8_lossy(&out), "hyphen-ok\n");
+    }
+
+    #[tokio::test]
+    async fn code_mode_read_file_rejects_outside_workspace_without_fs_read() {
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top-secret").expect("write secret");
+        let secret_canon = std::fs::canonicalize(&secret).expect("canonicalize secret");
+
+        let h = builtin_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
+            "read_file".into(),
+        )]));
+        let params_json = serde_json::json!({ "path": secret_canon.to_string_lossy() }).to_string();
+        let req = capability_code_req(&h.session_id, "read_file", &params_json);
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert!(
+            matches!(status, JobStatus::Failed { ref reason } if reason.contains("fs.read(")),
+            "expected Failed(capability denied: requires fs.read), got {status:?}"
+        );
     }
 
     #[tokio::test]
@@ -2249,13 +2534,15 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let sessions = SessionStore::new();
         let session_id = SessionId("s_audit".into());
-        sessions.open(
-            session_id.clone(),
-            ws,
-            EnforcementTier::DevNone,
-            CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
-            fresh_token(),
-        );
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+            )
+            .expect("open session");
         let jobs = JobStore::new();
         let engine = JobEngine::new(
             sessions.clone(),
@@ -2310,13 +2597,15 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let sessions = SessionStore::new();
         let session_id = SessionId("s_lsm".into());
-        sessions.open(
-            session_id.clone(),
-            ws,
-            EnforcementTier::KernelLsm,
-            CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
-            fresh_token(),
-        );
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::KernelLsm,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+            )
+            .expect("open session");
         let engine = JobEngine::new(
             sessions,
             JobStore::new(),
@@ -2366,13 +2655,15 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let sessions = SessionStore::new();
         let session_id = SessionId("s_lsm_nl".into());
-        sessions.open(
-            session_id.clone(),
-            ws,
-            EnforcementTier::KernelLsm,
-            CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
-            fresh_token(),
-        );
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::KernelLsm,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+            )
+            .expect("open session");
         let engine = JobEngine::new(
             sessions,
             JobStore::new(),

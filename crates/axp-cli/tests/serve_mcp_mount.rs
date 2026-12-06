@@ -27,7 +27,8 @@ async fn serve_mcp_mount_is_visible_in_runtime_discovery() {
     let client = Client::new(&base).expect("client");
     let workspace = tempfile::tempdir().expect("tempdir");
 
-    let session = open_session_when_ready(&client, &mut server.child, &workspace).await;
+    let session =
+        open_session_when_ready(&client, &mut server.child, &workspace, &["tool:search"]).await;
 
     let index = client
         .index(&IndexRequest {
@@ -113,7 +114,13 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
     let client = Client::new(&base).expect("client");
     let workspace = tempfile::tempdir().expect("tempdir");
 
-    let session = open_session_when_ready(&client, &mut server.child, &workspace).await;
+    let session = open_session_when_ready(
+        &client,
+        &mut server.child,
+        &workspace,
+        &["tool:search", "tool:lookup"],
+    )
+    .await;
 
     let index = client
         .index(&IndexRequest {
@@ -234,11 +241,15 @@ async fn open_session_when_ready(
     client: &Client,
     child: &mut Child,
     workspace: &tempfile::TempDir,
+    capabilities: &[&str],
 ) -> SessionOpenResponse {
     let request = SessionOpenRequest {
         workspace: workspace.path().to_string_lossy().into_owned(),
         sandbox_tier: EnforcementTier::DevNone,
-        capabilities: vec![Capability("proc.spawn".to_owned())],
+        capabilities: capabilities
+            .iter()
+            .map(|cap| Capability((*cap).to_owned()))
+            .collect(),
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

@@ -58,7 +58,7 @@ The response has this shape:
 | ------ | ------ | ----------------------------- |
 | `command` | `command`: shell string, run with `sh -c` | `proc.spawn` |
 | `code` | `code`: base64 WebAssembly component. `lang`: optional, must be `wasm-component` when present | None beyond the job capabilities check |
-| `capability` | `name`: registry capability name. `params`: JSON object passed to the resolver | `tool:<name>` or `proc.spawn` |
+| `capability` | `name`: registry capability name. `params`: JSON object passed to the resolver | `tool:<name>` |
 
 The `cwd` field is relative to the workspace. The `capabilities` field lists job-level grants. Each job grant must fit inside the session grants.
 
@@ -74,15 +74,15 @@ The response contains `{"job_id":"<job_id>"}` inside `result`.
 
 ## Discovery
 
-`axp.index` returns only the capabilities that the session can use. A session can use a capability when it holds `proc.spawn` or a matching `tool:<name>` grant.
+`axp.index` returns only the capabilities that the session can use. A session can use a capability when it holds a matching `tool:<name>` grant.
 
 The built-in capabilities are:
 
 | Name | Params | Runs |
 | ---- | ------ | ---- |
-| `git_diff` | None | `git diff` |
-| `git_log` | None | `git log --oneline -20` |
-| `read_file` | `path` (string) | `cat <path>` |
+| `git_diff` | None | `git -c core.pager=cat -c core.fsmonitor=false diff --no-ext-diff --no-textconv` |
+| `git_log` | None | `git -c core.pager=cat -c core.fsmonitor=false log --no-ext-diff --no-textconv --oneline -20` |
+| `read_file` | `path` (string) | `cat -- <path>` (workspace files, or outside workspace with `fs.read(<path>)`) |
 
 A capability description must:
 

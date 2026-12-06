@@ -136,7 +136,7 @@ pub(crate) async fn session_open(
     };
     state
         .sessions
-        .open(id, workspace, req.sandbox_tier, caps, cap_token);
+        .open(id, workspace, req.sandbox_tier, caps, cap_token)?;
     to_value(&resp)
 }
 
@@ -493,7 +493,8 @@ mod tests {
     async fn index_valid_session_returns_builtin_entries() {
         let state = AppState::new();
         let dir = tempfile::tempdir().expect("tempdir");
-        let (sid, token) = open_session(&state, &dir).await;
+        let (sid, token) =
+            open_session_with_capabilities(&state, &dir, &["tool:git_diff", "tool:git_log"]).await;
 
         let v = call(
             &state,
@@ -512,6 +513,39 @@ mod tests {
         assert!(
             names.contains(&"git_log"),
             "expected git_log in index: {names:?}"
+        );
+        let _dir = dir; // keep alive
+    }
+
+    #[tokio::test]
+    async fn index_proc_spawn_alone_returns_empty_entries() {
+        let state = AppState::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session(&state, &dir).await;
+
+        let v = call(
+            &state,
+            "axp.index",
+            json!({ "session_id": sid.0, "cap_token": token }),
+        )
+        .await;
+        let entries = v["result"]["entries"]
+            .as_array()
+            .expect("entries must be an array");
+        assert!(
+            entries.is_empty(),
+            "proc.spawn alone must return empty index, got: {entries:?}"
+        );
+
+        let desc = call(
+            &state,
+            "axp.describe",
+            json!({ "session_id": sid.0, "cap_token": token, "name": "git_diff" }),
+        )
+        .await;
+        assert_eq!(
+            desc["error"]["code"], NOT_FOUND,
+            "proc.spawn alone must not expose git_diff in describe: {desc}"
         );
         let _dir = dir; // keep alive
     }

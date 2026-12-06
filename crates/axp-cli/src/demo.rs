@@ -60,7 +60,10 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
             .open_session(&axp_proto::SessionOpenRequest {
                 workspace: workspace_path,
                 sandbox_tier: axp_proto::EnforcementTier::DevNone,
-                capabilities: vec![axp_proto::Capability("proc.spawn".to_owned())],
+                capabilities: vec![
+                    axp_proto::Capability("proc.spawn".to_owned()),
+                    axp_proto::Capability("tool:git_diff".to_owned()),
+                ],
             })
             .await
     })

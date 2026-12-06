@@ -150,7 +150,10 @@ async fn client_drives_session_job_and_attach_over_real_http() {
         .open_session(&SessionOpenRequest {
             workspace,
             sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![Capability("proc.spawn".to_owned())],
+            capabilities: vec![
+                Capability("proc.spawn".to_owned()),
+                Capability("tool:git_diff".to_owned()),
+            ],
         })
         .await
         .expect("open session");

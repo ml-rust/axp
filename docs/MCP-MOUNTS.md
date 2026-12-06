@@ -79,7 +79,7 @@ A `job.start` request with `kind` set to `capability` runs the bridge. AXP build
 
 The `<json>` value is the JSON object from the job's `params`. AXP passes each argument as a separate argv entry. AXP does not use a shell.
 
-The bridge runs as a job under the session sandbox. Calling a mounted tool needs the `tool:<name>` grant or `proc.spawn`, the same as a built-in capability. See [Runtime API](RUNTIME-API.md#discovery).
+The bridge runs as a job under the session sandbox. Calling a mounted tool requires the `tool:<name>` grant, the same as a built-in capability. See [Runtime API](RUNTIME-API.md#discovery).
 
 ## Name collisions
 
