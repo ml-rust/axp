@@ -1,51 +1,78 @@
-//! Linux Landlock enforcement. Builds a Landlock ruleset in the PARENT (where
-//! allocation is safe) and installs a `pre_exec` hook that calls `restrict_self`
-//! in the CHILD after fork / before exec, confining only the child (never the daemon).
+//! Linux Landlock and resource-limit enforcement.
+//!
+//! Parent setup builds the Landlock ruleset and clamps `rlimit` bounds. The
+//! child `pre_exec` hook applies `setrlimit` and `restrict_self` after fork.
 //!
 //! # Safety
-//! The `pre_exec` closure runs post-fork, pre-exec in the child, so it must be
-//! async-signal-safe. It performs ONLY the `restrict_self` syscalls (prctl +
-//! landlock_restrict_self) on a ruleset fully built before the fork, and it is
-//! allocation-free on every path: `restrict_self` returns a small `Copy` status
-//! (no heap), and the error paths return an `io::Error` built from a bare
-//! `ErrorKind` (no formatted or boxed message). It holds no locks and touches no
-//! shared state.
+//! Parent setup calls `libc::fstat` on open `O_PATH` descriptors to avoid
+//! TOCTOU races. It also calls `libc::getrlimit` to clamp child limits. The
+//! `pre_exec` hook runs only `setrlimit` and `restrict_self` syscalls on
+//! pre-fork state. It holds no locks and allocates nothing on any path.
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 
 use landlock::{
-    ABI, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-    RulesetCreated, RulesetCreatedAttr,
+    ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
+use crate::policy::ResourceLimits;
 use crate::{SandboxError, SandboxPolicy};
 
+#[cfg(any(target_env = "gnu", target_env = "uclibc"))]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(any(target_env = "gnu", target_env = "uclibc")))]
+type RlimitResource = libc::c_int;
+
 /// Baseline system paths granted read+execute so programs (shells, coreutils,
-/// shared libraries, the dynamic loader) can actually load and run inside the
-/// sandbox. Best-effort: any path that does not exist on this host is skipped.
+/// shared libraries, the dynamic loader) can load and run inside the sandbox.
+/// Best-effort: absent paths are skipped.
 const BASELINE_READ_PATHS: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
     "/lib",
     "/lib64",
-    "/etc",
-    "/dev/null",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/nsswitch.conf",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/localtime",
     "/dev/zero",
     "/dev/urandom",
-    "/proc",
+    "/proc/cpuinfo",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/sys/kernel/random",
+];
+
+/// Network config and CA paths granted read-only when `allow_network` is true.
+/// Best-effort: absent paths are skipped.
+const BASELINE_NET_READ_PATHS: &[&str] = &[
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/ssl",
+    "/etc/ca-certificates",
 ];
 
 /// Add a single `PathBeneath` rule to the ruleset.
 ///
-/// `required` controls failure mode when the path cannot be opened:
+/// `required` sets error handling when the path is invalid or cannot open:
 /// - `true` (policy-granted paths): fail closed with [`SandboxError::Apply`].
-/// - `false` (baseline best-effort paths): skip silently (systems vary).
+/// - `false` (baseline best-effort paths): skip silently when missing.
 fn add_path_rule(
     ruleset: RulesetCreated,
     path: &Path,
     rights: BitFlags<AccessFs>,
     required: bool,
 ) -> Result<RulesetCreated, SandboxError> {
+    if required && !path.is_absolute() {
+        return Err(SandboxError::Apply {
+            reason: format!("granted path must be absolute: {}", path.display()),
+        });
+    }
     let path_fd = match PathFd::new(path) {
         Ok(fd) => fd,
         Err(e) => {
@@ -61,17 +88,28 @@ fn add_path_rule(
             return Ok(ruleset);
         }
     };
-    // Landlock rejects directory-only rights (e.g. `ReadDir`) applied to a
-    // non-directory path. Mask the requested rights to those valid for THIS
-    // path's file type: a directory keeps the full set (the kernel applies the
-    // appropriate subset to each entry beneath it); a regular/special file
-    // (e.g. `/dev/null`) keeps only the file-applicable rights. This only
-    // narrows the rights granted on this path — it never widens access.
-    let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+    // Stat the opened O_PATH fd rather than re-resolving `path` to prevent TOCTOU.
+    // SAFETY: `libc::stat` is POD where zeroed bytes are valid, `path_fd` is an
+    // open descriptor, and `&mut stat` points to writable stack storage.
+    let (fstat_rc, stat) = unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        let rc = libc::fstat(path_fd.as_fd().as_raw_fd(), &mut stat);
+        (rc, stat)
+    };
+    if fstat_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(SandboxError::Apply {
+            reason: format!("fstat failed for {}: {err}", path.display()),
+        });
+    }
+    // Landlock rejects directory-only rights (e.g. `ReadDir`) on non-directory
+    // paths. Mask non-directories to file-applicable rights so rules only
+    // narrow access.
+    let is_dir = (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR;
     let effective = if is_dir {
         rights
     } else {
-        rights & (AccessFs::Execute | AccessFs::ReadFile | AccessFs::WriteFile)
+        rights & (AccessFs::Execute | AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate)
     };
     ruleset
         .add_rule(PathBeneath::new(path_fd, effective))
@@ -80,17 +118,61 @@ fn add_path_rule(
         })
 }
 
+/// Resolve and clamp resource limits in the parent before fork so `setrlimit`
+/// never fails with `EPERM` on constrained hosts.
+// `libc::rlim_t` is `u64` on 64-bit targets (where casts are no-ops) and
+// `c_ulong` on 32-bit targets.
+#[allow(clippy::unnecessary_cast)]
+fn resolve_rlimits(
+    limits: ResourceLimits,
+) -> Result<[Option<(RlimitResource, libc::rlimit)>; 5], SandboxError> {
+    let specs: [(RlimitResource, Option<u64>); 5] = [
+        (libc::RLIMIT_CPU, limits.cpu_secs),
+        (libc::RLIMIT_NOFILE, limits.nofile),
+        (libc::RLIMIT_FSIZE, limits.fsize_bytes),
+        (libc::RLIMIT_CORE, limits.core_bytes),
+        (libc::RLIMIT_DATA, limits.data_bytes),
+    ];
+    let mut resolved: [Option<(RlimitResource, libc::rlimit)>; 5] = [None; 5];
+    for (idx, (res, opt_val)) in specs.into_iter().enumerate() {
+        let Some(val) = opt_val else {
+            continue;
+        };
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `cur` points to writable stack storage for `getrlimit(2)`.
+        let rc = unsafe { libc::getrlimit(res, &mut cur) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(SandboxError::Apply {
+                reason: format!("getrlimit({res}) failed: {err}"),
+            });
+        }
+        let clamped = val.min(cur.rlim_max as u64) as libc::rlim_t;
+        resolved[idx] = Some((
+            res,
+            libc::rlimit {
+                rlim_cur: clamped,
+                rlim_max: clamped,
+            },
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Build a Landlock ruleset confining `cmd` to `policy`'s allowed paths and
-/// install it via a `pre_exec` hook that runs in the child after fork.
+/// install resource limits plus Landlock via a `pre_exec` hook.
 ///
-/// The ruleset is fully constructed in the parent (where allocation is safe);
-/// only `restrict_self` runs in the child. Returns [`SandboxError::Unavailable`]
-/// (no silent downgrade) if Landlock is not supported by the running kernel.
+/// The ruleset and clamped limits are constructed in the parent (where
+/// allocation is safe). Returns [`SandboxError::Unavailable`] if the Landlock
+/// V1 floor is unsupported by the running kernel.
 pub(crate) fn enforce(
     policy: &SandboxPolicy,
     cmd: &mut tokio::process::Command,
 ) -> Result<(), SandboxError> {
-    // Availability gate: fail loudly rather than silently no-op.
+    // Availability gate: require at least the V1 ABI floor rather than no-op.
     if !crate::landlock_available() {
         return Err(SandboxError::Unavailable {
             tier: policy.tier,
@@ -98,33 +180,42 @@ pub(crate) fn enforce(
         });
     }
 
-    // Rights at the V1 ABI floor. `from_read` covers read + execute + readdir
-    // (what is needed to read files and to load/execute programs); `from_write`
-    // covers write/create/remove. landlock 0.4.
-    let read_rights = AccessFs::from_read(ABI::V1);
-    let write_rights = AccessFs::from_write(ABI::V1);
+    // Request V6 rights and scopes under BestEffort over the V1 floor. Newer
+    // kernels enforce Truncate, IoctlDev, and Scope without breaking old ones.
+    let read_rights = AccessFs::from_read(ABI::V6);
+    let write_rights = AccessFs::from_write(ABI::V6);
 
-    // Build the ruleset in the parent. It must `handle_access` the UNION of all
-    // rights it governs. `HardRequirement` => fail rather than silently weaken.
     let mut ruleset = Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
+        .set_compatibility(CompatLevel::BestEffort)
         .handle_access(read_rights | write_rights)
         .map_err(|e| SandboxError::Apply {
             reason: format!("landlock handle_access failed: {e}"),
+        })?
+        .scope(Scope::from_all(ABI::V6))
+        .map_err(|e| SandboxError::Apply {
+            reason: format!("landlock scope failed: {e}"),
         })?
         .create()
         .map_err(|e| SandboxError::Apply {
             reason: format!("landlock ruleset create failed: {e}"),
         })?;
 
-    // Baseline system read+execute allowlist so the child can load and exec.
     for raw in BASELINE_READ_PATHS {
         ruleset = add_path_rule(ruleset, Path::new(raw), read_rights, false)?;
     }
+    if policy.allow_network {
+        for raw in BASELINE_NET_READ_PATHS {
+            ruleset = add_path_rule(ruleset, Path::new(raw), read_rights, false)?;
+        }
+    }
+    ruleset = add_path_rule(
+        ruleset,
+        Path::new("/dev/null"),
+        AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate,
+        false,
+    )?;
 
-    // Policy-granted paths are required: a granted path that cannot be opened is
-    // a loud, fail-closed error. Verbs are orthogonal — read paths get read
-    // rights, write paths get write rights only.
+    // Policy-granted paths are required: relative or unreadable paths fail closed.
     for path in &policy.fs_read {
         ruleset = add_path_rule(ruleset, path, read_rights, true)?;
     }
@@ -132,25 +223,118 @@ pub(crate) fn enforce(
         ruleset = add_path_rule(ruleset, path, write_rights, true)?;
     }
 
-    // `restrict_self` consumes the `RulesetCreated` by value, but `pre_exec`
-    // takes an `FnMut`, so move it into an `Option` and `take()` it on first run.
-    let mut ruleset = Some(ruleset);
+    let rlimits = resolve_rlimits(policy.limits)?;
 
-    // SAFETY: the closure only calls restrict_self (prctl + landlock_restrict_self)
-    // on a ruleset built in the parent before fork; it holds no locks, touches no
-    // shared state, and allocates nothing on any path — the error arms return an
-    // `io::Error` from a bare `ErrorKind` (no formatted message), so it stays
-    // async-signal-safe even when restrict_self fails.
-    unsafe {
-        cmd.pre_exec(move || match ruleset.take() {
+    // `restrict_self` consumes the `RulesetCreated` by value, so move it into
+    // an `Option` and `take()` it on first run.
+    let mut ruleset = Some(ruleset);
+    let hook = move || -> std::io::Result<()> {
+        for (res, lim) in rlimits.into_iter().flatten() {
+            // SAFETY: `lim` is stack-local `Copy` data resolved in the parent
+            // before fork, and `setrlimit(2)` is async-signal-safe.
+            if unsafe { libc::setrlimit(res, &lim) } != 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+        }
+        match ruleset.take() {
             Some(r) => match r.restrict_self() {
-                Ok(_) => Ok(()),
-                Err(_) => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                Ok(status) if status.ruleset != RulesetStatus::NotEnforced => Ok(()),
+                Ok(_) | Err(_) => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
             },
-            // Unreachable in practice (the hook runs once per spawn); fail closed
-            // without allocating or panicking (a post-fork panic is signal-unsafe).
+            // Unreachable in practice; fail closed without allocating or panicking.
             None => Err(std::io::Error::from(std::io::ErrorKind::Other)),
-        });
+        }
+    };
+
+    // SAFETY: `hook` runs post-fork, pre-exec using only pre-fork `Copy`
+    // rlimits and the pre-built ruleset; it invokes only `setrlimit` and
+    // `restrict_self`, holds no locks, and allocates nothing on any path.
+    unsafe {
+        cmd.pre_exec(hook);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EnforcementTier;
+
+    #[test]
+    fn add_path_rule_rejects_relative_required_path() {
+        let read_rights = AccessFs::from_read(ABI::V6);
+        let ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(read_rights)
+            .expect("handle_access")
+            .create()
+            .expect("create");
+        let err = add_path_rule(ruleset, Path::new("relative/dir"), read_rights, true)
+            .expect_err("relative required path must fail");
+        match err {
+            SandboxError::Apply { reason } => {
+                assert!(
+                    reason.contains("absolute"),
+                    "expected absolute-path error, got: {reason}"
+                );
+            }
+            other => panic!("expected Apply error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforce_rejects_relative_paths() {
+        if !crate::landlock_available() {
+            return;
+        }
+        for (fs_read, fs_write) in [
+            (vec![Path::new("rel/read").to_path_buf()], Vec::new()),
+            (Vec::new(), vec![Path::new("rel/write").to_path_buf()]),
+        ] {
+            let policy = SandboxPolicy::from_parts(
+                EnforcementTier::KernelLsm,
+                fs_read,
+                fs_write,
+                false,
+                false,
+            );
+            let mut cmd = tokio::process::Command::new("true");
+            let err = enforce(&policy, &mut cmd).expect_err("relative path must fail");
+            assert!(
+                matches!(err, SandboxError::Apply { .. }),
+                "expected Apply error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_rlimits_clamps_to_hard_limit_and_skips_none() {
+        let limits = ResourceLimits {
+            cpu_secs: None,
+            nofile: Some(u64::MAX),
+            fsize_bytes: Some(1024),
+            core_bytes: Some(0),
+            data_bytes: None,
+        };
+        let resolved = resolve_rlimits(limits).expect("resolve_rlimits");
+        assert!(resolved[0].is_none(), "cpu_secs None must stay None");
+        assert!(resolved[4].is_none(), "data_bytes None must stay None");
+
+        let (nofile_res, nofile_lim) = resolved[1].expect("nofile entry");
+        assert_eq!(nofile_res, libc::RLIMIT_NOFILE);
+        assert_eq!(nofile_lim.rlim_cur, nofile_lim.rlim_max);
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `cur` points to writable stack storage for `getrlimit(2)`.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) };
+        assert_eq!(rc, 0, "getrlimit(RLIMIT_NOFILE) failed");
+        assert_eq!(nofile_lim.rlim_max, cur.rlim_max);
+
+        let (core_res, core_lim) = resolved[3].expect("core_bytes entry");
+        assert_eq!(core_res, libc::RLIMIT_CORE);
+        assert_eq!(core_lim.rlim_cur, 0);
+        assert_eq!(core_lim.rlim_max, 0);
+    }
 }

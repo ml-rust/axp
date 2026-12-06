@@ -1,15 +1,17 @@
-//! AXP sandbox backends. The Linux backend enforces a [`SandboxPolicy`] via
-//! Landlock filesystem confinement plus a seccomp-bpf syscall filter applied to
-//! a child process; other platforms are no-ops or refusals.
+//! AXP sandbox backends. The Linux backend enforces [`SandboxPolicy`] via
+//! Landlock confinement, resource limits, and a seccomp-bpf filter on a child
+//! process. Other platforms are no-ops or refusals.
 //!
 //! # `unsafe` policy
-//! This is the ONE crate in the project permitted to use `unsafe`. `unsafe` is
-//! confined to:
-//! - two `pre_exec` post-fork hooks (`linux` for Landlock `restrict_self` and
-//!   `seccomp` for the seccomp-bpf filter), which run only syscalls on pre-fork
-//!   state, hold no locks, and allocate nothing;
-//! - `process::kill_process_group`, which calls `libc::kill` on a validated
-//!   negative `pid_t` (`<= -2`).
+//! This crate is the only crate in the workspace permitted to use `unsafe`.
+//! `unsafe` is confined to:
+//! - `linux` and `seccomp` `pre_exec` hooks: run `setrlimit`, Landlock
+//!   `restrict_self`, and seccomp `apply_filter` on pre-fork state without locks
+//!   or allocations.
+//! - `linux` parent setup: calls `libc::fstat` on an open `O_PATH` descriptor
+//!   and `libc::getrlimit` to clamp child limits.
+//! - `process::kill_process_group`: calls `libc::kill` on a validated negative
+//!   `pid_t` (`<= -2`).
 pub use axp_proto::EnforcementTier;
 
 mod error;
@@ -22,6 +24,6 @@ mod process;
 mod seccomp;
 
 pub use error::{Result, SandboxError};
-pub use policy::SandboxPolicy;
+pub use policy::{ResourceLimits, SandboxPolicy};
 pub use probe::landlock_available;
 pub use process::kill_process_group;

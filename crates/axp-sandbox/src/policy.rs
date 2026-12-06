@@ -2,6 +2,37 @@
 use crate::{EnforcementTier, SandboxError};
 use std::path::PathBuf;
 
+/// Per-child resource limits enforced via `setrlimit` on Linux.
+///
+/// `RLIMIT_NPROC` is omitted intentionally. Linux enforces `RLIMIT_NPROC` per
+/// real UID across all user processes. Setting it can break unrelated jobs
+/// running under the same UID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// Maximum CPU time in seconds (`RLIMIT_CPU`).
+    pub cpu_secs: Option<u64>,
+    /// Maximum open file descriptor count (`RLIMIT_NOFILE`).
+    pub nofile: Option<u64>,
+    /// Maximum file size in bytes (`RLIMIT_FSIZE`).
+    pub fsize_bytes: Option<u64>,
+    /// Maximum core dump size in bytes (`RLIMIT_CORE`).
+    pub core_bytes: Option<u64>,
+    /// Maximum data segment size in bytes (`RLIMIT_DATA`).
+    pub data_bytes: Option<u64>,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            cpu_secs: Some(300),
+            nofile: Some(1024),
+            fsize_bytes: Some(256 * 1024 * 1024),
+            core_bytes: Some(0),
+            data_bytes: Some(2 * 1024 * 1024 * 1024),
+        }
+    }
+}
+
 /// A neutral, backend-agnostic description of what a sandboxed child may do.
 ///
 /// Built by the runtime (which owns the capability model) from a session's
@@ -22,6 +53,8 @@ pub struct SandboxPolicy {
     /// Whether the child may create network sockets (coarse; domain allowlisting
     /// via the egress proxy is a later unit).
     pub allow_network: bool,
+    /// Resource limits enforced on the child process.
+    pub limits: ResourceLimits,
 }
 
 impl SandboxPolicy {
@@ -39,6 +72,7 @@ impl SandboxPolicy {
             fs_write,
             allow_proc_spawn,
             allow_network,
+            limits: ResourceLimits::default(),
         }
     }
 
@@ -50,7 +84,14 @@ impl SandboxPolicy {
             fs_write: Vec::new(),
             allow_proc_spawn: true,
             allow_network: true,
+            limits: ResourceLimits::default(),
         }
+    }
+
+    /// Return this policy with overridden child resource limits.
+    pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Apply this policy to a child command before it is spawned.
@@ -187,5 +228,48 @@ mod tests {
             policy.apply(&mut cmd),
             Err(SandboxError::Unavailable { .. })
         ));
+    }
+
+    #[test]
+    fn resource_limits_default_matches_expected_values() {
+        let limits = ResourceLimits::default();
+        assert_eq!(limits.cpu_secs, Some(300));
+        assert_eq!(limits.nofile, Some(1024));
+        assert_eq!(limits.fsize_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(limits.core_bytes, Some(0));
+        assert_eq!(limits.data_bytes, Some(2 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn from_parts_and_dev_none_use_default_limits() {
+        let policy = SandboxPolicy::from_parts(
+            EnforcementTier::KernelLsm,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+        );
+        assert_eq!(policy.limits, ResourceLimits::default());
+        assert_eq!(SandboxPolicy::dev_none().limits, ResourceLimits::default());
+    }
+
+    #[test]
+    fn with_limits_overrides_policy_limits() {
+        let custom = ResourceLimits {
+            cpu_secs: Some(60),
+            nofile: Some(128),
+            fsize_bytes: None,
+            core_bytes: Some(0),
+            data_bytes: None,
+        };
+        let policy = SandboxPolicy::from_parts(
+            EnforcementTier::KernelLsm,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+        )
+        .with_limits(custom);
+        assert_eq!(policy.limits, custom);
     }
 }
