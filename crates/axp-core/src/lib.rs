@@ -3,6 +3,8 @@
 //! This crate provides the runtime machinery that drives agent execution.
 //! It depends on `axp-proto` for protocol types and provides:
 //!
+//! - [`Artifact`] / [`ArtifactMeta`] / [`ArtifactStore`] — bounded content-addressed artifact store.
+//! - [`AxpRuntime`] — embeddable runtime owning session, job, provider, and artifact state.
 //! - [`Workspace`] — canonical, absolute workspace root.
 //! - [`CapToken`] — unforgeable sparse-capability session credential.
 //! - [`RuntimeCapability`] / [`CapabilitySet`] — structured, attenuable capability grants.
@@ -21,6 +23,7 @@
 //! only narrow (never broaden) authority, and verbs are strictly orthogonal.
 //! See [`capability`] for the full contract.
 
+mod artifact;
 mod auth;
 mod builtins;
 mod capability;
@@ -29,10 +32,12 @@ mod job;
 mod mcp;
 mod provider;
 mod registry;
+mod runtime;
 mod schema;
 mod session;
 mod workspace;
 
+pub use artifact::{Artifact, ArtifactMeta, ArtifactStore, DEFAULT_ARTIFACT_MAX_BYTES};
 pub use auth::CapToken;
 pub use builtins::builtin_registry;
 pub use capability::{CapabilitySet, RuntimeCapability};
@@ -49,6 +54,7 @@ pub use provider::{
     InvocationContext, NativeProvider, Provider, ResolvedCommand,
 };
 pub use registry::ProviderRegistry;
+pub use runtime::AxpRuntime;
 pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionOptions, SessionStore,
