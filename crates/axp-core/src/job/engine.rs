@@ -25,6 +25,7 @@
 //! no await inside, so a poisoned guard cannot expose a logically broken state.
 
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -58,6 +59,15 @@ use crate::{
 
 /// Read buffer size for draining a child's stdout/stderr pipes.
 const DRAIN_BUF_SIZE: usize = 8192;
+
+/// Grace period after cancellation to drain buffered pipe output before abandoning pipes.
+const DRAIN_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Maximum time to wait for a child process to exit after pipes finish or drain times out.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Fallback `PATH` used when the host `PATH` is unset or has no absolute entries.
+const DEFAULT_SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The per-job identity handed to the drainer task: the bits it needs to push
 /// logs, record audit events, and clean up its cancellation entry.
@@ -286,7 +296,7 @@ impl JobEngine {
 
         // 5. Build the command. Shell payloads run via `sh -c`; capability payloads
         //    run as a resolved argv (no shell), which is shell-injection-safe.
-        let mut cmd = match &runnable {
+        let cmd = match &runnable {
             Runnable::Shell(s) => {
                 let mut c = tokio::process::Command::new("sh");
                 c.arg("-c").arg(s);
@@ -298,13 +308,8 @@ impl JobEngine {
                 c
             }
         };
-        cmd.current_dir(&cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        cmd.kill_on_drop(true);
 
-        // 6. Build and apply the sandbox policy for this job's tier + capabilities.
+        // 6. Build the sandbox policy for this job's tier + capabilities.
         let mut policy = build_sandbox_policy(tier, &workspace, &capabilities);
         if matches!(runnable, Runnable::Argv(_)) {
             // Running a named tool inherently spawns its one resolved program; the
@@ -313,15 +318,11 @@ impl JobEngine {
             // later unit — but set correctly so enforcement stays correct when added.)
             policy.allow_proc_spawn = true;
         }
-        policy.apply(&mut cmd).map_err(|e| match e {
-            SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
-            _ => Error::SandboxApply { source: e },
-        })?;
 
-        // 7. Spawn. Only after a successful spawn do we create a Job.
-        let mut child = cmd.spawn().map_err(|e| Error::JobSpawn {
-            reason: e.to_string(),
-        })?;
+        // 7. Configure env/stdio/process-group, apply sandbox, and spawn.
+        //    Only after a successful spawn do we create a Job.
+        let (mut child, pg_guard) =
+            spawn_sandboxed_command(cmd, &workspace, &cwd, std::process::Stdio::piped(), &policy)?;
 
         // 8. Create the job in the Running state and insert it.
         let (id, handle) = self.insert_running_job(req, cwd);
@@ -356,7 +357,7 @@ impl JobEngine {
         };
         tokio::spawn(async move {
             engine
-                .run_to_completion(task, child, stdout, stderr, cancel_rx)
+                .run_to_completion(task, child, pg_guard, stdout, stderr, cancel_rx)
                 .await;
         });
 
@@ -545,6 +546,7 @@ impl JobEngine {
         &self,
         task: JobTask,
         mut child: tokio::process::Child,
+        mut pg_guard: ProcessGroupGuard,
         stdout: Option<tokio::process::ChildStdout>,
         stderr: Option<tokio::process::ChildStderr>,
         mut cancel_rx: oneshot::Receiver<()>,
@@ -563,6 +565,7 @@ impl JobEngine {
 
         let mut cancelled = false;
         let mut overflowed = false;
+        let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
         let mut buf_out = [0u8; DRAIN_BUF_SIZE];
         let mut buf_err = [0u8; DRAIN_BUF_SIZE];
@@ -576,7 +579,14 @@ impl JobEngine {
                     // both as a one-shot trigger and stop listening afterwards.
                     let _ = res;
                     cancelled = true;
-                    let _ = child.start_kill();
+                    kill_child_tree(&mut child, &pg_guard);
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                }
+
+                _ = sleep_or_pending(&mut drain_sleep), if drain_sleep.is_some() => {
+                    out_done = true;
+                    err_done = true;
+                    drain_sleep = None;
                 }
 
                 n = read_into(&mut stdout, &mut buf_out), if !out_done => {
@@ -592,9 +602,10 @@ impl JobEngine {
                                 .is_err()
                             {
                                 overflowed = true;
-                                let _ = child.start_kill();
+                                kill_child_tree(&mut child, &pg_guard);
                                 out_done = true;
                                 err_done = true;
+                                drain_sleep = None;
                             }
                         }
                     }
@@ -613,9 +624,10 @@ impl JobEngine {
                                 .is_err()
                             {
                                 overflowed = true;
-                                let _ = child.start_kill();
+                                kill_child_tree(&mut child, &pg_guard);
                                 out_done = true;
                                 err_done = true;
+                                drain_sleep = None;
                             }
                         }
                     }
@@ -627,8 +639,12 @@ impl JobEngine {
             }
         }
 
-        // Reap the process.
-        let status = child.wait().await;
+        // Reap the process with a bounded wait so a wedged child cannot hang the drainer.
+        let wait_result = tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await;
+        if wait_result.is_err() {
+            kill_child_tree(&mut child, &pg_guard);
+        }
+        pg_guard.disarm();
 
         // Compute the terminal status.
         let final_status = if overflowed {
@@ -638,13 +654,16 @@ impl JobEngine {
         } else if cancelled {
             JobStatus::Killed
         } else {
-            match status {
-                Ok(es) => match es.code() {
+            match wait_result {
+                Ok(Ok(es)) => match es.code() {
                     Some(c) => JobStatus::Exited { code: c },
                     None => JobStatus::Killed,
                 },
-                Err(e) => JobStatus::Failed {
+                Ok(Err(e)) => JobStatus::Failed {
                     reason: e.to_string(),
+                },
+                Err(_) => JobStatus::Failed {
+                    reason: "timed out waiting for child exit".into(),
                 },
             }
         };
@@ -946,6 +965,103 @@ impl JobLogStream {
     }
 }
 
+/// Configure environment, stdio, and process-group isolation, apply `policy`, and spawn `cmd`.
+fn spawn_sandboxed_command(
+    mut cmd: tokio::process::Command,
+    workspace: &Workspace,
+    cwd: &std::path::Path,
+    stderr: std::process::Stdio,
+    policy: &SandboxPolicy,
+) -> Result<(tokio::process::Child, ProcessGroupGuard)> {
+    sanitize_env(&mut cmd, workspace);
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(stderr);
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    policy.apply(&mut cmd).map_err(|e| match e {
+        SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
+        _ => Error::SandboxApply { source: e },
+    })?;
+
+    let child = cmd.spawn().map_err(|e| Error::JobSpawn {
+        reason: e.to_string(),
+    })?;
+    let pg_guard = ProcessGroupGuard::new(child.id());
+    Ok((child, pg_guard))
+}
+
+/// Clear the child's environment and repopulate only sanitized `PATH`, `HOME`, and `TERM`.
+fn sanitize_env(cmd: &mut tokio::process::Command, workspace: &Workspace) {
+    cmd.env_clear();
+
+    let safe_path = std::env::var_os("PATH")
+        .and_then(|raw| {
+            let abs: Vec<std::path::PathBuf> = std::env::split_paths(&raw)
+                .filter(|p| p.is_absolute())
+                .collect();
+            if abs.is_empty() {
+                None
+            } else {
+                std::env::join_paths(abs).ok()
+            }
+        })
+        .unwrap_or_else(|| std::ffi::OsString::from(DEFAULT_SAFE_PATH));
+
+    cmd.env("PATH", safe_path)
+        .env("HOME", workspace.root())
+        .env("TERM", "dumb");
+}
+
+/// Drop guard that kills a spawned child's process group unless disarmed after reaping.
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self(pgid)
+    }
+
+    fn kill_now(&self) {
+        if let Some(pgid) = self.0 {
+            let _ = axp_sandbox::kill_process_group(pgid);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Kill the child's entire process group and signal the direct child handle as a fallback.
+fn kill_child_tree(child: &mut tokio::process::Child, guard: &ProcessGroupGuard) {
+    guard.kill_now();
+    let _ = child.start_kill();
+}
+
+/// Kill the child process group, wait up to [`WAIT_TIMEOUT`] to reap it, and disarm the guard.
+async fn abort_child_tree(child: &mut tokio::process::Child, pg_guard: &mut ProcessGroupGuard) {
+    kill_child_tree(child, pg_guard);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await;
+    pg_guard.disarm();
+}
+
+/// Poll an optional pinned sleep future, or remain pending when `None`.
+async fn sleep_or_pending(sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match sleep {
+        Some(s) => s.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Read from an optional pipe into `buf`.
 ///
 /// Returns `Ok(0)` if the pipe is `None` (so the caller treats it as EOF);
@@ -1009,6 +1125,7 @@ fn invoke_code_capability(
 
     run_resolved_command_sync(
         resolved,
+        &context.workspace,
         &context.cwd,
         context.stdout_byte_cap,
         policy,
@@ -1018,6 +1135,7 @@ fn invoke_code_capability(
 
 fn run_resolved_command_sync(
     resolved: ResolvedCommand,
+    workspace: &Workspace,
     cwd: &std::path::Path,
     stdout_byte_cap: usize,
     policy: SandboxPolicy,
@@ -1033,6 +1151,7 @@ fn run_resolved_command_sync(
 
     runtime.block_on(run_resolved_command(
         resolved,
+        workspace,
         cwd,
         stdout_byte_cap,
         policy,
@@ -1042,6 +1161,7 @@ fn run_resolved_command_sync(
 
 async fn run_resolved_command(
     resolved: ResolvedCommand,
+    workspace: &Workspace,
     cwd: &std::path::Path,
     stdout_byte_cap: usize,
     policy: SandboxPolicy,
@@ -1054,50 +1174,53 @@ async fn run_resolved_command(
     }
 
     let mut cmd = tokio::process::Command::new(&resolved.program);
-    cmd.args(&resolved.args)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    cmd.kill_on_drop(true);
-
-    policy.apply(&mut cmd).map_err(|e| match e {
-        SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
-        _ => Error::SandboxApply { source: e },
-    })?;
-
-    let mut child = cmd.spawn().map_err(|e| Error::JobSpawn {
-        reason: e.to_string(),
-    })?;
-    let mut stdout = child.stdout.take().ok_or_else(|| Error::JobSpawn {
-        reason: "capability stdout pipe was not available".into(),
-    })?;
+    cmd.args(&resolved.args);
+    let (mut child, mut pg_guard) =
+        spawn_sandboxed_command(cmd, workspace, cwd, std::process::Stdio::null(), &policy)?;
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            abort_child_tree(&mut child, &mut pg_guard).await;
+            return Err(Error::JobSpawn {
+                reason: "capability stdout pipe was not available".into(),
+            });
+        }
+    };
 
     let mut bytes = Vec::new();
     let mut buf = [0u8; DRAIN_BUF_SIZE];
     let mut stdout_done = false;
     let mut killed = false;
     let mut status = None;
+    let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut poll_cancel = tokio::time::interval(Duration::from_millis(10));
 
     loop {
         tokio::select! {
+            biased;
+
             _ = poll_cancel.tick() => {
                 if !killed && cancel.is_cancelled() {
                     killed = true;
-                    let _ = child.start_kill();
+                    kill_child_tree(&mut child, &pg_guard);
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
                 }
 
                 match child.try_wait() {
                     Ok(Some(es)) => status = Some(es),
                     Ok(None) => {}
                     Err(e) => {
-                        let _ = child.start_kill();
+                        abort_child_tree(&mut child, &mut pg_guard).await;
                         return Err(Error::JobSpawn {
                             reason: e.to_string(),
                         });
                     }
                 }
+            }
+
+            _ = sleep_or_pending(&mut drain_sleep), if drain_sleep.is_some() => {
+                stdout_done = true;
+                drain_sleep = None;
             }
 
             n = stdout.read(&mut buf), if !stdout_done => {
@@ -1105,7 +1228,7 @@ async fn run_resolved_command(
                     Ok(0) => stdout_done = true,
                     Ok(n) => {
                         if bytes.len().saturating_add(n) > stdout_byte_cap {
-                            let _ = child.start_kill();
+                            abort_child_tree(&mut child, &mut pg_guard).await;
                             return Err(Error::LogBufferOverflow {
                                 cap: stdout_byte_cap,
                             });
@@ -1113,7 +1236,7 @@ async fn run_resolved_command(
                         bytes.extend_from_slice(&buf[..n]);
                     }
                     Err(e) => {
-                        let _ = child.start_kill();
+                        abort_child_tree(&mut child, &mut pg_guard).await;
                         return Err(Error::JobSpawn {
                             reason: e.to_string(),
                         });
@@ -1122,19 +1245,28 @@ async fn run_resolved_command(
             }
         }
 
-        if status.is_some() && stdout_done {
+        if (status.is_some() || killed) && stdout_done {
             break;
         }
     }
 
-    let status = status.ok_or_else(|| Error::JobSpawn {
-        reason: "capability command status was not available".into(),
-    })?;
     if killed || cancel.is_cancelled() {
+        if status.is_none() {
+            if !killed {
+                kill_child_tree(&mut child, &pg_guard);
+            }
+            let _ = tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await;
+        }
+        pg_guard.disarm();
         return Err(Error::JobSpawn {
             reason: "capability command cancelled".into(),
         });
     }
+    pg_guard.disarm();
+
+    let status = status.ok_or_else(|| Error::JobSpawn {
+        reason: "capability command status was not available".into(),
+    })?;
     if !status.success() {
         return Err(Error::JobSpawn {
             reason: format!("capability command exited with {status}"),
@@ -1751,6 +1883,55 @@ mod tests {
         assert!(resp.ok, "cancel should return ok=true for a running job");
         let status = poll_terminal(&h.engine, &id).await;
         assert_eq!(status, JobStatus::Killed);
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_grandchild_holding_stdout() {
+        let h = harness();
+        let req = command_req(&h.session_id, "sleep 30 & wait");
+        let id = h.engine.start(&req).await.expect("start");
+        // Allow the shell time to spawn the background grandchild holding stdout.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cancel_req = axp_proto::JobCancelRequest {
+            session_id: h.session_id.clone(),
+            cap_token: "ct_test".into(),
+            job_id: id.clone(),
+        };
+        let resp = h.engine.cancel(&cancel_req).expect("cancel");
+        assert!(resp.ok, "cancel should return ok=true for a running job");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Killed);
+    }
+
+    #[tokio::test]
+    async fn command_env_is_sanitized() {
+        let h = harness();
+        let req = command_req(&h.session_id, "env");
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Exited { code: 0 });
+
+        let out = collected_bytes(&h.engine, &id, LogStream::Stdout);
+        let text = String::from_utf8_lossy(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        let expected_home = format!(
+            "HOME={}",
+            std::fs::canonicalize(h._dir.path())
+                .expect("canonicalize")
+                .display()
+        );
+        assert!(
+            lines.contains(&expected_home.as_str()),
+            "expected {expected_home} in env:\n{text}"
+        );
+        assert!(
+            lines.contains(&"TERM=dumb"),
+            "expected TERM=dumb in env:\n{text}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("CARGO_MANIFEST_DIR=")),
+            "CARGO_MANIFEST_DIR leaked into job env:\n{text}"
+        );
     }
 
     #[tokio::test]
