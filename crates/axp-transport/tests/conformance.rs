@@ -1,0 +1,2786 @@
+//! Black-box conformance test matrix for [`AxpRuntime`] and `axp-transport`.
+//!
+//! Exercises the embedded runtime and HTTP/SSE/MCP/artifacts wire surface across:
+//! - zero existence oracle guarantees across auth, jobs, capabilities, and artifacts,
+//! - lossless `Last-Event-ID + 1` reconnect on legacy log and structured streams,
+//! - job-level capability attenuation and widening rejection,
+//! - `session.delegate` attenuation, TTL capping, and recursive revocation,
+//! - human-in-the-loop `AwaitingApproval` resolution (`approve` and `reject`),
+//! - `session.close` cancellation of active jobs and immediate token revocation.
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use axp_core::{
+    ArtifactMeta, AuditEventKind, AxpRuntime, CapabilitySet, Error as CoreError, InProcessOutput,
+    InProcessProvider, JobStatus, ProviderRegistry, RuntimeCapability, SessionOptions,
+};
+use axp_proto::{
+    ApprovalDecision, Capability, EnforcementTier, JobEventFrame, JobId, JobPayload,
+    JobStartRequest, JobStatusProto, LogEventFrame, SessionAuditEventKind, SessionAuditResponse,
+    SessionId,
+};
+use axp_transport::{AppState, DENIED, NOT_FOUND, UNAUTHORIZED, serve};
+use axum::body::Bytes;
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+const TERMINAL_STATUSES: [&str; 3] = ["exited", "killed", "failed"];
+
+// ── Shared helpers ─────────────────────────────────────────────────────────────
+
+async fn spawn_server_with(state: AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        let _ = serve(listener, state).await;
+    });
+    format!("http://{addr}")
+}
+
+async fn rpc(client: &Client, base: &str, method: &str, params: Value) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    client
+        .post(format!("{base}/"))
+        .json(&body)
+        .send()
+        .await
+        .expect("rpc POST")
+        .json::<Value>()
+        .await
+        .expect("rpc JSON decode")
+}
+
+async fn post_mcp(
+    client: &Client,
+    base: &str,
+    sid: &str,
+    token: &str,
+    payload: Value,
+) -> (StatusCode, Value) {
+    let resp = client
+        .post(format!("{base}/mcp"))
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-axp-session-id", sid)
+        .json(&payload)
+        .send()
+        .await
+        .expect("POST /mcp");
+    let status = resp.status();
+    let bytes = resp.bytes().await.expect("MCP response bytes");
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("MCP JSON decode")
+    };
+    (status, json)
+}
+
+async fn wait_for_terminal_http(
+    client: &Client,
+    base: &str,
+    sid: &str,
+    token: &str,
+    jid: &str,
+) -> Value {
+    for _ in 0..200 {
+        let status_resp = rpc(
+            client,
+            base,
+            "job.status",
+            json!({
+                "session_id": sid,
+                "cap_token": token,
+                "job_id": jid,
+            }),
+        )
+        .await;
+        assert!(
+            status_resp.get("error").is_none(),
+            "job.status returned error: {status_resp}"
+        );
+        let disc = status_resp["result"]["status"]["status"]
+            .as_str()
+            .unwrap_or("");
+        if TERMINAL_STATUSES.contains(&disc) {
+            return status_resp;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("job {jid} did not reach terminal state within timeout");
+}
+
+async fn wait_for_terminal_runtime(runtime: &AxpRuntime, jid: &JobId) -> JobStatus {
+    let handle = runtime.jobs().get(jid).expect("job handle exists");
+    for _ in 0..200 {
+        let status = handle
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .status
+            .clone();
+        if status.is_terminal() {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("job {jid:?} did not reach terminal state within timeout");
+}
+
+fn assert_masked_error_eq(
+    left: &Value,
+    left_needle: &str,
+    right: &Value,
+    right_needle: &str,
+    placeholder: &str,
+    context: &str,
+) {
+    let left_msg = left["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .replace(left_needle, placeholder);
+    let right_msg = right["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .replace(right_needle, placeholder);
+    assert_eq!(left_msg, right_msg, "{context}");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_http_surfaces_unauthorized(
+    client: &Client,
+    base: &str,
+    sid: &str,
+    tok: &str,
+    artifact_id: &str,
+    job_id: &str,
+    expected_body: Option<&Value>,
+    label: &str,
+) {
+    let (mcp_status, mcp_body) = post_mcp(
+        client,
+        base,
+        sid,
+        tok,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {},
+        }),
+    )
+    .await;
+    assert_eq!(mcp_status, StatusCode::UNAUTHORIZED, "{label} /mcp");
+    if let Some(expected) = expected_body {
+        assert_eq!(&mcp_body, expected, "{label} /mcp body");
+    }
+
+    let put_resp = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("x-axp-session-id", sid)
+        .body(b"probe".to_vec())
+        .send()
+        .await
+        .expect("PUT /artifacts");
+    assert_eq!(
+        put_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "{label} PUT /artifacts"
+    );
+    if let Some(expected) = expected_body {
+        let put_json: Value = put_resp.json().await.expect("PUT /artifacts error json");
+        assert_eq!(&put_json, expected, "{label} PUT /artifacts body");
+    }
+
+    let get_resp = client
+        .get(format!("{base}/artifacts/{artifact_id}"))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("x-axp-session-id", sid)
+        .send()
+        .await
+        .expect("GET /artifacts");
+    assert_eq!(
+        get_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "{label} GET /artifacts"
+    );
+    if let Some(expected) = expected_body {
+        let get_json: Value = get_resp.json().await.expect("GET /artifacts error json");
+        assert_eq!(&get_json, expected, "{label} GET /artifacts body");
+    }
+
+    let attach_resp = client
+        .get(format!(
+            "{base}/job/attach?session_id={sid}&job_id={job_id}"
+        ))
+        .header("authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .expect("GET /job/attach");
+    assert_eq!(
+        attach_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "{label} GET /job/attach"
+    );
+    if let Some(expected) = expected_body {
+        let attach_json: Value = attach_resp
+            .json()
+            .await
+            .expect("GET /job/attach error json");
+        assert_eq!(&attach_json, expected, "{label} GET /job/attach body");
+    }
+}
+
+// ── SSE parsing helpers ────────────────────────────────────────────────────────
+
+struct ParsedSseBlock {
+    id: Option<u64>,
+    data: String,
+}
+
+fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4));
+    match (lf, crlf) {
+        (Some((p1, l1)), Some((p2, l2))) => {
+            if p1 <= p2 {
+                Some((p1, l1))
+            } else {
+                Some((p2, l2))
+            }
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn parse_sse_block(block: &[u8]) -> Option<ParsedSseBlock> {
+    let text = String::from_utf8_lossy(block);
+    let mut event_id = None;
+    let mut data_lines = Vec::new();
+
+    for line in text.lines() {
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("id:") {
+            event_id = rest.trim().parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start());
+        }
+    }
+
+    if data_lines.is_empty() {
+        return None;
+    }
+
+    Some(ParsedSseBlock {
+        id: event_id,
+        data: data_lines.join("\n"),
+    })
+}
+
+async fn next_sse_block(resp: &mut reqwest::Response, buf: &mut Vec<u8>) -> Option<ParsedSseBlock> {
+    loop {
+        if let Some((pos, sep_len)) = find_sse_event_boundary(buf) {
+            let block = buf.drain(..pos + sep_len).collect::<Vec<u8>>();
+            if let Some(parsed) = parse_sse_block(&block) {
+                return Some(parsed);
+            }
+            continue;
+        }
+        match resp.chunk().await.expect("SSE chunk") {
+            Some(chunk) => buf.extend_from_slice(&chunk),
+            None => {
+                if buf.is_empty() {
+                    return None;
+                }
+                let tail = std::mem::take(buf);
+                return parse_sse_block(&tail);
+            }
+        }
+    }
+}
+
+async fn next_sse_log_frame(
+    resp: &mut reqwest::Response,
+    buf: &mut Vec<u8>,
+) -> Option<(Option<u64>, LogEventFrame)> {
+    let block = next_sse_block(resp, buf).await?;
+    let frame = serde_json::from_str::<LogEventFrame>(&block.data).expect("valid LogEventFrame");
+    Some((block.id, frame))
+}
+
+async fn next_sse_structured_frame(
+    resp: &mut reqwest::Response,
+    buf: &mut Vec<u8>,
+) -> Option<(Option<u64>, JobEventFrame)> {
+    let block = next_sse_block(resp, buf).await?;
+    let frame = serde_json::from_str::<JobEventFrame>(&block.data).expect("valid JobEventFrame");
+    Some((block.id, frame))
+}
+
+// ── Test 1: Zero existence oracle ──────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_existence_oracle_across_runtime_and_http() {
+    let provider = InProcessProvider::builder("conformance")
+        .capability(
+            "granted_tool",
+            "Execute a permitted tool invocation for conformance testing",
+            "granted_tool(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            |_params, _ctx| {
+                Box::pin(
+                    async move { Ok(InProcessOutput::default().with_result(json!({"ok": true}))) },
+                )
+            },
+        )
+        .capability(
+            "ungranted_tool",
+            "Registered tool intentionally omitted from session grants",
+            "ungranted_tool(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            |_params, _ctx| {
+                Box::pin(
+                    async move { Ok(InProcessOutput::default().with_result(json!({"ok": true}))) },
+                )
+            },
+        )
+        .build()
+        .expect("valid provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(Arc::new(provider))
+        .expect("register provider");
+
+    let runtime = AxpRuntime::with_registry(registry);
+    runtime
+        .state()
+        .set("state://existing/item", "application/json", json!({"v": 1}));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (sid_a, tok_a) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("granted_tool".into()),
+                RuntimeCapability::ProcSpawn,
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open session A");
+    let (sid_b, tok_b) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("granted_tool".into()),
+                RuntimeCapability::ProcSpawn,
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open session B");
+
+    let (closed_sid, closed_tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![RuntimeCapability::Tool("granted_tool".into())]),
+            SessionOptions::default(),
+        )
+        .expect("open session to close");
+    runtime.close_session(&closed_sid).expect("close session");
+
+    let (expired_sid, _, expired_tok) = runtime
+        .delegate_session(
+            &sid_a,
+            &[Capability("tool:granted_tool".into())],
+            Some(0),
+            None,
+        )
+        .expect("delegate ttl=0 session");
+
+    let state = AppState::with_runtime(runtime.clone());
+    let base = spawn_server_with(state).await;
+    let client = Client::new();
+
+    // Create a real job and real artifact owned by session A so auth checks are
+    // proven to precede job/artifact existence checks.
+    let start_a = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": sid_a.0,
+            "cap_token": tok_a.expose(),
+            "kind": "command",
+            "command": "echo session-a",
+        }),
+    )
+    .await;
+    assert!(start_a.get("error").is_none(), "job.start A: {start_a}");
+    let jid_a = start_a["result"]["job_id"]
+        .as_str()
+        .expect("job_id A")
+        .to_owned();
+    wait_for_terminal_http(&client, &base, &sid_a.0, tok_a.expose(), &jid_a).await;
+
+    let art_put = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {}", tok_a.expose()))
+        .header("x-axp-session-id", &sid_a.0)
+        .header("content-type", "application/octet-stream")
+        .body(b"oracle-artifact".to_vec())
+        .send()
+        .await
+        .expect("PUT /artifacts");
+    assert_eq!(art_put.status(), StatusCode::CREATED);
+    let art_meta: ArtifactMeta = art_put.json().await.expect("ArtifactMeta");
+
+    // 1A. Unknown session vs wrong token vs closed session vs expired session.
+    let auth_cases = [
+        ("unknown_session", "s_nonexistent", "ct_wrong"),
+        ("wrong_token", sid_a.as_str(), "ct_wrong"),
+        ("closed_session", closed_sid.as_str(), closed_tok.expose()),
+        (
+            "expired_session",
+            expired_sid.as_str(),
+            expired_tok.expose(),
+        ),
+    ];
+    let expected_rpc_error = json!({
+        "code": UNAUTHORIZED,
+        "message": "unauthorized",
+    });
+    let expected_http_error = json!({
+        "error": {
+            "code": UNAUTHORIZED,
+            "message": "unauthorized",
+        }
+    });
+
+    for (label, sid, tok) in auth_cases {
+        let rpc_probes = [
+            (
+                "job.start",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "kind": "command",
+                    "command": "echo nope",
+                }),
+            ),
+            (
+                "job.cancel",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "job_id": jid_a,
+                }),
+            ),
+            (
+                "job.respond",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "job_id": jid_a,
+                    "approval_id": "apr_1",
+                    "decision": "approve",
+                }),
+            ),
+            (
+                "session.delegate",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "capabilities": [],
+                }),
+            ),
+            (
+                "state.list",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                }),
+            ),
+            (
+                "state.read",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "uri": "state://existing/item",
+                }),
+            ),
+        ];
+
+        for (method, params) in rpc_probes {
+            let resp = rpc(&client, &base, method, params).await;
+            assert!(
+                resp.get("result").is_none(),
+                "{label} {method} must not return result: {resp}"
+            );
+            assert_eq!(
+                resp["error"], expected_rpc_error,
+                "{label} {method} must return identical UNAUTHORIZED error"
+            );
+        }
+
+        assert_http_surfaces_unauthorized(
+            &client,
+            &base,
+            sid,
+            tok,
+            &art_meta.id,
+            &jid_a,
+            Some(&expected_http_error),
+            label,
+        )
+        .await;
+    }
+
+    // 1B. Cross-session job_id vs nonexistent job_id.
+    let foreign_jid = JobId(jid_a.clone());
+    let missing_jid = JobId("j_nonexistent".to_owned());
+
+    // Runtime parity: both return JobNotFound.
+    assert!(matches!(
+        runtime.job_status(&sid_b, &foreign_jid),
+        Err(CoreError::JobNotFound(ref id)) if id == &foreign_jid
+    ));
+    assert!(matches!(
+        runtime.job_status(&sid_b, &missing_jid),
+        Err(CoreError::JobNotFound(ref id)) if id == &missing_jid
+    ));
+    assert!(matches!(
+        runtime.cancel_job(&sid_b, &foreign_jid),
+        Err(CoreError::JobNotFound(ref id)) if id == &foreign_jid
+    ));
+    assert!(matches!(
+        runtime.cancel_job(&sid_b, &missing_jid),
+        Err(CoreError::JobNotFound(ref id)) if id == &missing_jid
+    ));
+    assert!(matches!(
+        runtime.respond_approval(&sid_b, &foreign_jid, "apr_1", ApprovalDecision::Approve, None),
+        Err(CoreError::JobNotFound(ref id)) if id == &foreign_jid
+    ));
+    assert!(matches!(
+        runtime.respond_approval(&sid_b, &missing_jid, "apr_1", ApprovalDecision::Approve, None),
+        Err(CoreError::JobNotFound(ref id)) if id == &missing_jid
+    ));
+    assert!(matches!(
+        runtime.attach_job(&sid_b, &foreign_jid, 0),
+        Err(CoreError::JobNotFound(ref id)) if id == &foreign_jid
+    ));
+    assert!(matches!(
+        runtime.attach_job(&sid_b, &missing_jid, 0),
+        Err(CoreError::JobNotFound(ref id)) if id == &missing_jid
+    ));
+    assert!(matches!(
+        runtime.attach_job_events(&sid_b, &foreign_jid, 0),
+        Err(CoreError::JobNotFound(ref id)) if id == &foreign_jid
+    ));
+    assert!(matches!(
+        runtime.attach_job_events(&sid_b, &missing_jid, 0),
+        Err(CoreError::JobNotFound(ref id)) if id == &missing_jid
+    ));
+
+    // HTTP parity across job.status, job.cancel, job.respond, and /job/attach.
+    let job_rpc_cases = [
+        ("job.status", json!({})),
+        ("job.cancel", json!({})),
+        (
+            "job.respond",
+            json!({"approval_id": "apr_1", "decision": "approve"}),
+        ),
+    ];
+    for (method, extra) in job_rpc_cases {
+        let mut p_foreign = json!({
+            "session_id": sid_b.0,
+            "cap_token": tok_b.expose(),
+            "job_id": jid_a,
+        });
+        let mut p_missing = json!({
+            "session_id": sid_b.0,
+            "cap_token": tok_b.expose(),
+            "job_id": "j_nonexistent",
+        });
+        for dst_val in [&mut p_foreign, &mut p_missing] {
+            if let (Some(dst), Some(src)) = (dst_val.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        let r_foreign = rpc(&client, &base, method, p_foreign).await;
+        let r_missing = rpc(&client, &base, method, p_missing).await;
+        assert_eq!(r_foreign["error"]["code"], NOT_FOUND, "{method} foreign");
+        assert_eq!(r_missing["error"]["code"], NOT_FOUND, "{method} missing");
+        assert_masked_error_eq(
+            &r_foreign,
+            &jid_a,
+            &r_missing,
+            "j_nonexistent",
+            "<JOB>",
+            &format!("{method} message must not reveal cross-session job existence"),
+        );
+    }
+
+    for suffix in ["", "&format=structured"] {
+        let a_foreign = client
+            .get(format!(
+                "{base}/job/attach?session_id={}&job_id={jid_a}{suffix}",
+                sid_b.0
+            ))
+            .header("authorization", format!("Bearer {}", tok_b.expose()))
+            .send()
+            .await
+            .expect("attach foreign");
+        let a_missing = client
+            .get(format!(
+                "{base}/job/attach?session_id={}&job_id=j_nonexistent{suffix}",
+                sid_b.0
+            ))
+            .header("authorization", format!("Bearer {}", tok_b.expose()))
+            .send()
+            .await
+            .expect("attach missing");
+        assert_eq!(a_foreign.status(), StatusCode::NOT_FOUND);
+        assert_eq!(a_missing.status(), StatusCode::NOT_FOUND);
+        let j_foreign: Value = a_foreign.json().await.expect("foreign attach json");
+        let j_missing: Value = a_missing.json().await.expect("missing attach json");
+        assert_eq!(j_foreign["error"]["code"], NOT_FOUND);
+        assert_eq!(j_missing["error"]["code"], NOT_FOUND);
+        assert_masked_error_eq(
+            &j_foreign,
+            &jid_a,
+            &j_missing,
+            "j_nonexistent",
+            "<JOB>",
+            "GET /job/attach error message",
+        );
+    }
+
+    // 1C. Ungranted existing capability vs unknown capability.
+    assert!(matches!(
+        runtime.describe(&sid_a, "ungranted_tool"),
+        Err(CoreError::CapabilityNotFound { ref name }) if name == "ungranted_tool"
+    ));
+    assert!(matches!(
+        runtime.describe(&sid_a, "unknown_tool"),
+        Err(CoreError::CapabilityNotFound { ref name }) if name == "unknown_tool"
+    ));
+
+    let desc_ungranted = rpc(
+        &client,
+        &base,
+        "axp.describe",
+        json!({"session_id": sid_a.0, "cap_token": tok_a.expose(), "name": "ungranted_tool"}),
+    )
+    .await;
+    let desc_unknown = rpc(
+        &client,
+        &base,
+        "axp.describe",
+        json!({"session_id": sid_a.0, "cap_token": tok_a.expose(), "name": "unknown_tool"}),
+    )
+    .await;
+    assert_eq!(desc_ungranted["error"]["code"], NOT_FOUND);
+    assert_eq!(desc_unknown["error"]["code"], NOT_FOUND);
+    assert_masked_error_eq(
+        &desc_ungranted,
+        "ungranted_tool",
+        &desc_unknown,
+        "unknown_tool",
+        "<CAP>",
+        "axp.describe error message",
+    );
+
+    for cap_name in ["ungranted_tool", "unknown_tool"] {
+        let rt_err = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid_a.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: cap_name.to_owned(),
+                    params: json!({}),
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+            })
+            .await
+            .expect_err("ungranted/unknown tool must fail");
+        assert!(matches!(
+            rt_err,
+            CoreError::CapabilityDenied { ref required } if required == &format!("tool:{cap_name}")
+        ));
+    }
+
+    let start_ungranted = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": sid_a.0,
+            "cap_token": tok_a.expose(),
+            "kind": "capability",
+            "name": "ungranted_tool",
+            "params": {},
+        }),
+    )
+    .await;
+    let start_unknown = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": sid_a.0,
+            "cap_token": tok_a.expose(),
+            "kind": "capability",
+            "name": "unknown_tool",
+            "params": {},
+        }),
+    )
+    .await;
+    assert_eq!(start_ungranted["error"]["code"], DENIED);
+    assert_eq!(start_unknown["error"]["code"], DENIED);
+    assert_masked_error_eq(
+        &start_ungranted,
+        "ungranted_tool",
+        &start_unknown,
+        "unknown_tool",
+        "<CAP>",
+        "job.start error message",
+    );
+
+    let (mcp_ungranted_status, mcp_ungranted) = post_mcp(
+        &client,
+        &base,
+        &sid_a.0,
+        tok_a.expose(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "ungranted_tool", "arguments": {}},
+        }),
+    )
+    .await;
+    let (mcp_unknown_status, mcp_unknown) = post_mcp(
+        &client,
+        &base,
+        &sid_a.0,
+        tok_a.expose(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "unknown_tool", "arguments": {}},
+        }),
+    )
+    .await;
+    assert_eq!(mcp_ungranted_status, StatusCode::OK);
+    assert_eq!(mcp_unknown_status, StatusCode::OK);
+    assert_eq!(mcp_ungranted["error"]["code"], DENIED);
+    assert_eq!(mcp_unknown["error"]["code"], DENIED);
+    assert_masked_error_eq(
+        &mcp_ungranted,
+        "ungranted_tool",
+        &mcp_unknown,
+        "unknown_tool",
+        "<CAP>",
+        "tools/call error message",
+    );
+
+    // 1D. Unknown /artifacts/{id}: 404 when authenticated, 401 when unauthenticated.
+    let unknown_art_id = "0".repeat(64);
+    let unauth_unknown_art = client
+        .get(format!("{base}/artifacts/{unknown_art_id}"))
+        .send()
+        .await
+        .expect("unauthenticated GET unknown artifact");
+    assert_eq!(unauth_unknown_art.status(), StatusCode::UNAUTHORIZED);
+
+    let auth_unknown_art = client
+        .get(format!("{base}/artifacts/{unknown_art_id}"))
+        .header("authorization", format!("Bearer {}", tok_a.expose()))
+        .header("x-axp-session-id", &sid_a.0)
+        .send()
+        .await
+        .expect("authenticated GET unknown artifact");
+    assert_eq!(auth_unknown_art.status(), StatusCode::NOT_FOUND);
+    let auth_unknown_json: Value = auth_unknown_art
+        .json()
+        .await
+        .expect("404 artifact error json");
+    assert_eq!(auth_unknown_json["error"]["code"], NOT_FOUND);
+}
+
+// ── Test 2: Last-Event-ID + 1 lossless reconnect ──────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn last_event_id_lossless_reconnect_legacy_and_structured() {
+    let phase2_emitted = Arc::new(Notify::new());
+    let finish_gate = Arc::new(Notify::new());
+    let phase2_emitted_tx = Arc::clone(&phase2_emitted);
+    let finish_gate_rx = Arc::clone(&finish_gate);
+
+    let provider = InProcessProvider::builder("stream_sim")
+        .capability(
+            "structured_stream",
+            "Emit multi-phase structured frames with pause gate for reconnect",
+            "structured_stream(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            move |_params, ctx| {
+                let phase2_emitted_tx = Arc::clone(&phase2_emitted_tx);
+                let finish_gate_rx = Arc::clone(&finish_gate_rx);
+                Box::pin(async move {
+                    let emitter = ctx.emitter.expect("emitter wired");
+                    emitter.emit_progress(25.0, "phase-1", None);
+                    emitter
+                        .emit_artifact("text/plain", Bytes::from_static(b"part-a"))
+                        .expect("emit artifact");
+                    let approval = emitter
+                        .request_approval("Checkpoint", "Pause for reconnect verification", None)
+                        .await?;
+                    assert_eq!(approval.decision, ApprovalDecision::Approve);
+                    emitter.emit_progress(100.0, "phase-2", None);
+                    phase2_emitted_tx.notify_one();
+                    finish_gate_rx.notified().await;
+                    Ok(InProcessOutput::default()
+                        .with_result(json!({"done": true}))
+                        .with_revision("rev_reconnect"))
+                })
+            },
+        )
+        .build()
+        .expect("valid provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(Arc::new(provider))
+        .expect("register provider");
+    let runtime = AxpRuntime::with_registry(registry);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (sid, tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::ProcSpawn,
+                RuntimeCapability::Tool("structured_stream".into()),
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open session");
+
+    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let client = Client::new();
+    let token = tok.expose();
+
+    // 2A. Legacy log stream (0-based seq).
+    let start_cmd = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": sid.0,
+            "cap_token": token,
+            "kind": "command",
+            "command": "printf 'frame-zero\\n'; while [ ! -f gate1 ]; do sleep 0.01; done; printf 'frame-one\\n'; while [ ! -f gate2 ]; do sleep 0.01; done; printf 'frame-two\\n'",
+        }),
+    )
+    .await;
+    assert!(start_cmd.get("error").is_none(), "start cmd: {start_cmd}");
+    let cmd_jid = start_cmd["result"]["job_id"]
+        .as_str()
+        .expect("cmd job_id")
+        .to_owned();
+
+    let mut resp1 = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={cmd_jid}&from_offset=0",
+            sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("connect legacy SSE 1");
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    let mut buf1 = Vec::new();
+    let mut conn1_frames = Vec::new();
+    let mut conn1_bytes = Vec::new();
+    while conn1_bytes.len() < b"frame-zero\n".len() {
+        let (sse_id, frame) = tokio::time::timeout(
+            Duration::from_secs(3),
+            next_sse_log_frame(&mut resp1, &mut buf1),
+        )
+        .await
+        .expect("legacy frame-zero timeout")
+        .expect("legacy frame-zero present");
+        assert_eq!(sse_id, Some(frame.seq));
+        conn1_bytes.extend_from_slice(&frame.data);
+        conn1_frames.push(frame);
+    }
+    assert_eq!(conn1_bytes, b"frame-zero\n");
+    let last_conn1_seq = conn1_frames.last().expect("conn1 frame").seq;
+
+    // Simulate mid-stream disconnect, trigger buffered output while disconnected.
+    drop(resp1);
+    std::fs::write(dir.path().join("gate1"), b"1").expect("write gate1");
+
+    let mut buffered_while_disconnected = false;
+    for _ in 0..200 {
+        let st = rpc(
+            &client,
+            &base,
+            "job.status",
+            json!({"session_id": sid.0, "cap_token": token, "job_id": cmd_jid}),
+        )
+        .await;
+        if st["result"]["seq"].as_u64().unwrap_or(0) >= last_conn1_seq + 2 {
+            buffered_while_disconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        buffered_while_disconnected,
+        "frame-one was not buffered while disconnected"
+    );
+
+    // Reconnect with Last-Event-ID + explicit from_offset=0 (header must win).
+    let mut resp2 = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={cmd_jid}&from_offset=0",
+            sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .header("last-event-id", last_conn1_seq.to_string())
+        .send()
+        .await
+        .expect("reconnect legacy SSE 2");
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    let mut buf2 = Vec::new();
+    let mut conn2_frames = Vec::new();
+    let mut conn2_bytes = Vec::new();
+    while conn2_bytes.len() < b"frame-one\n".len() {
+        let (sse_id, frame) = tokio::time::timeout(
+            Duration::from_secs(3),
+            next_sse_log_frame(&mut resp2, &mut buf2),
+        )
+        .await
+        .expect("legacy frame-one timeout")
+        .expect("legacy frame-one present");
+        assert_eq!(sse_id, Some(frame.seq));
+        if conn2_frames.is_empty() {
+            assert_eq!(
+                frame.seq,
+                last_conn1_seq + 1,
+                "Last-Event-ID must override from_offset=0 and resume at seq + 1"
+            );
+        }
+        conn2_bytes.extend_from_slice(&frame.data);
+        conn2_frames.push(frame);
+    }
+    assert_eq!(conn2_bytes, b"frame-one\n");
+
+    // Release final output while reconnected and drain to EOF.
+    std::fs::write(dir.path().join("gate2"), b"1").expect("write gate2");
+    while let Some((sse_id, frame)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        next_sse_log_frame(&mut resp2, &mut buf2),
+    )
+    .await
+    .expect("legacy tail timeout")
+    {
+        assert_eq!(sse_id, Some(frame.seq));
+        conn2_bytes.extend_from_slice(&frame.data);
+        conn2_frames.push(frame);
+    }
+
+    let mut combined_legacy = Vec::new();
+    combined_legacy.extend(conn1_frames.iter().cloned());
+    combined_legacy.extend(conn2_frames.iter().cloned());
+
+    let mut total_legacy_bytes = Vec::new();
+    for (expected_seq, frame) in combined_legacy.iter().enumerate() {
+        assert_eq!(
+            frame.seq, expected_seq as u64,
+            "legacy seq must be 0-based contiguous without gaps or duplicates"
+        );
+        total_legacy_bytes.extend_from_slice(&frame.data);
+    }
+    assert_eq!(total_legacy_bytes, b"frame-zero\nframe-one\nframe-two\n");
+
+    // Cursor parity with AxpRuntime::attach_job.
+    let cmd_jid_proto = JobId(cmd_jid);
+    let mut rt_all_stream = runtime
+        .attach_job(&sid, &cmd_jid_proto, 0)
+        .expect("runtime attach_job(0)");
+    let mut rt_all = Vec::new();
+    while let Some(frame) = rt_all_stream.next().await {
+        rt_all.push(frame);
+    }
+    assert_eq!(rt_all, combined_legacy);
+
+    let mut rt_resume_stream = runtime
+        .attach_job(&sid, &cmd_jid_proto, last_conn1_seq + 1)
+        .expect("runtime attach_job(last + 1)");
+    let mut rt_resume = Vec::new();
+    while let Some(frame) = rt_resume_stream.next().await {
+        rt_resume.push(frame);
+    }
+    assert_eq!(rt_resume, conn2_frames);
+
+    let mut rt_past_end = runtime
+        .attach_job(&sid, &cmd_jid_proto, combined_legacy.len() as u64)
+        .expect("runtime attach_job(end)");
+    assert!(rt_past_end.next().await.is_none());
+
+    // 2B. Structured event stream (?format=structured, 1-based seq).
+    let start_struct = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": sid.0,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "structured_stream",
+            "params": {},
+        }),
+    )
+    .await;
+    assert!(
+        start_struct.get("error").is_none(),
+        "start structured_stream: {start_struct}"
+    );
+    let struct_jid = start_struct["result"]["job_id"]
+        .as_str()
+        .expect("struct job_id")
+        .to_owned();
+
+    let mut s_resp1 = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={struct_jid}&format=structured&from_offset=0",
+            sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("connect structured SSE 1");
+    assert_eq!(s_resp1.status(), StatusCode::OK);
+
+    let mut s_buf1 = Vec::new();
+    let mut s_conn1 = Vec::new();
+    for expected_seq in 1u64..=3 {
+        let (sse_id, frame) = tokio::time::timeout(
+            Duration::from_secs(3),
+            next_sse_structured_frame(&mut s_resp1, &mut s_buf1),
+        )
+        .await
+        .expect("structured frame timeout")
+        .expect("structured frame");
+        assert_eq!(sse_id, Some(expected_seq));
+        assert_eq!(frame.seq(), expected_seq);
+        s_conn1.push(frame);
+    }
+    let approval_id = match &s_conn1[2] {
+        JobEventFrame::AwaitingApproval { approval_id, .. } => approval_id.clone(),
+        other => panic!("expected AwaitingApproval at seq 3, got {other:?}"),
+    };
+
+    // Disconnect mid-stream, approve while disconnected, wait until seq 4 is buffered.
+    drop(s_resp1);
+    let respond = rpc(
+        &client,
+        &base,
+        "job.respond",
+        json!({
+            "session_id": sid.0,
+            "cap_token": token,
+            "job_id": struct_jid,
+            "approval_id": approval_id,
+            "decision": "approve",
+        }),
+    )
+    .await;
+    assert!(respond.get("error").is_none(), "job.respond: {respond}");
+    tokio::time::timeout(Duration::from_secs(3), phase2_emitted.notified())
+        .await
+        .expect("phase-2 progress emitted");
+
+    // Reconnect with Last-Event-ID: 3 and from_offset=0 (header must win).
+    let mut s_resp2 = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={struct_jid}&format=structured&from_offset=0",
+            sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .header("last-event-id", "3")
+        .send()
+        .await
+        .expect("reconnect structured SSE 2");
+    assert_eq!(s_resp2.status(), StatusCode::OK);
+
+    let mut s_buf2 = Vec::new();
+    let (id4, f4) = tokio::time::timeout(
+        Duration::from_secs(3),
+        next_sse_structured_frame(&mut s_resp2, &mut s_buf2),
+    )
+    .await
+    .expect("structured seq 4 timeout")
+    .expect("structured seq 4 frame");
+    assert_eq!(id4, Some(4));
+    assert!(matches!(
+        &f4,
+        JobEventFrame::Progress { seq: 4, message, .. } if message == "phase-2"
+    ));
+
+    // Release completion gate and drain seq 5 + seq 6 to clean EOF.
+    finish_gate.notify_one();
+    let mut s_conn2 = vec![f4];
+    while let Some((sse_id, frame)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        next_sse_structured_frame(&mut s_resp2, &mut s_buf2),
+    )
+    .await
+    .expect("structured tail timeout")
+    {
+        assert_eq!(sse_id, Some(frame.seq()));
+        s_conn2.push(frame);
+    }
+
+    let mut combined_struct = Vec::new();
+    combined_struct.extend(s_conn1.iter().cloned());
+    combined_struct.extend(s_conn2.iter().cloned());
+    assert_eq!(combined_struct.len(), 6);
+    for (idx, frame) in combined_struct.iter().enumerate() {
+        assert_eq!(
+            frame.seq(),
+            (idx + 1) as u64,
+            "structured seq must be 1-based contiguous without gaps or duplicates"
+        );
+    }
+    assert!(matches!(
+        &combined_struct[4],
+        JobEventFrame::Result { seq: 5, revision: Some(r), .. } if r == "rev_reconnect"
+    ));
+    assert!(matches!(
+        &combined_struct[5],
+        JobEventFrame::Terminal {
+            seq: 6,
+            status: JobStatusProto::Exited { code: 0 },
+            ..
+        }
+    ));
+
+    // Cursor parity with AxpRuntime::attach_job_events.
+    let struct_jid_proto = JobId(struct_jid.clone());
+    let mut rt_ev_all_stream = runtime
+        .attach_job_events(&sid, &struct_jid_proto, 0)
+        .expect("runtime attach_job_events(0)");
+    let mut rt_ev_all = Vec::new();
+    while let Some(frame) = rt_ev_all_stream.next().await {
+        rt_ev_all.push(frame);
+    }
+    assert_eq!(rt_ev_all, combined_struct);
+
+    let mut rt_ev_resume_stream = runtime
+        .attach_job_events(&sid, &struct_jid_proto, 4)
+        .expect("runtime attach_job_events(4)");
+    let mut rt_ev_resume = Vec::new();
+    while let Some(frame) = rt_ev_resume_stream.next().await {
+        rt_ev_resume.push(frame);
+    }
+    assert_eq!(rt_ev_resume, s_conn2);
+
+    let mut rt_ev_past_end = runtime
+        .attach_job_events(&sid, &struct_jid_proto, 7)
+        .expect("runtime attach_job_events(7)");
+    assert!(rt_ev_past_end.next().await.is_none());
+
+    // Verify Last-Event-ID: 0 on 1-based structured stream replays from 1 (all 6 frames).
+    let mut s_from_zero = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={struct_jid}&format=structured&from_offset=99",
+            sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .header("last-event-id", "0")
+        .send()
+        .await
+        .expect("reconnect structured Last-Event-ID: 0");
+    assert_eq!(s_from_zero.status(), StatusCode::OK);
+    let mut z_buf = Vec::new();
+    let mut z_frames = Vec::new();
+    while let Some((_, frame)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        next_sse_structured_frame(&mut s_from_zero, &mut z_buf),
+    )
+    .await
+    .expect("from_zero tail")
+    {
+        z_frames.push(frame);
+    }
+    assert_eq!(z_frames, combined_struct);
+}
+
+// ── Test 3: Job-level capability attenuation ──────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_level_capability_attenuation_runtime_and_http() {
+    let observed_caps: Arc<Mutex<Vec<CapabilitySet>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_caps_tx = Arc::clone(&observed_caps);
+
+    let provider = InProcessProvider::builder("attenuate")
+        .capability(
+            "tool_a",
+            "Inspect attenuated job capability context during execution",
+            "tool_a(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            move |_params, ctx| {
+                let observed_caps_tx = Arc::clone(&observed_caps_tx);
+                Box::pin(async move {
+                    observed_caps_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(ctx.effective_capabilities);
+                    Ok(InProcessOutput::default().with_result(json!({"tool": "a"})))
+                })
+            },
+        )
+        .capability(
+            "tool_b",
+            "Secondary capability verifying exclusion by job attenuation",
+            "tool_b(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            |_params, _ctx| {
+                Box::pin(
+                    async move { Ok(InProcessOutput::default().with_result(json!({"tool": "b"}))) },
+                )
+            },
+        )
+        .build()
+        .expect("valid provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(Arc::new(provider))
+        .expect("register provider");
+    let runtime = AxpRuntime::with_registry(registry);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace_str = dir.path().to_string_lossy().into_owned();
+
+    // S1 lacks tool:ungranted, fs.write, and proc.spawn.
+    let (s1_id, s1_tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("tool_a".into()),
+                RuntimeCapability::Tool("tool_b".into()),
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open S1");
+
+    // S2 holds tool_a, tool_b, and proc.spawn.
+    let (s2_id, s2_tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("tool_a".into()),
+                RuntimeCapability::Tool("tool_b".into()),
+                RuntimeCapability::ProcSpawn,
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open S2");
+
+    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let client = Client::new();
+
+    // 3A. Widening via AxpRuntime::start_job and HTTP job.start returns CapabilityDenied / DENIED.
+    let widen_caps = [
+        "tool:ungranted".to_owned(),
+        format!("fs.write({workspace_str})"),
+        "proc.spawn".to_owned(),
+    ];
+    for cap in &widen_caps {
+        let rt_err = runtime
+            .start_job(&JobStartRequest {
+                session_id: s1_id.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "tool_a".to_owned(),
+                    params: json!({}),
+                },
+                cwd: None,
+                capabilities: vec![Capability(cap.clone())],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+            })
+            .await
+            .expect_err("runtime widening must fail");
+        assert!(
+            matches!(rt_err, CoreError::CapabilityDenied { .. }),
+            "expected CapabilityDenied for {cap}, got {rt_err:?}"
+        );
+
+        let http_resp = rpc(
+            &client,
+            &base,
+            "job.start",
+            json!({
+                "session_id": s1_id.0,
+                "cap_token": s1_tok.expose(),
+                "kind": "capability",
+                "name": "tool_a",
+                "params": {},
+                "capabilities": [cap],
+            }),
+        )
+        .await;
+        assert_eq!(
+            http_resp["error"]["code"], DENIED,
+            "HTTP widening for {cap} must return DENIED: {http_resp}"
+        );
+    }
+
+    // 3B. Narrowing to ["tool:tool_a"] via AxpRuntime::start_job.
+    let rt_a_jid = runtime
+        .start_job(&JobStartRequest {
+            session_id: s2_id.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "tool_a".to_owned(),
+                params: json!({}),
+            },
+            cwd: None,
+            capabilities: vec![Capability("tool:tool_a".into())],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+        })
+        .await
+        .expect("runtime narrowed tool_a succeeds");
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &rt_a_jid).await,
+        JobStatus::Exited { code: 0 }
+    );
+
+    let rt_b_denied = runtime
+        .start_job(&JobStartRequest {
+            session_id: s2_id.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "tool_b".to_owned(),
+                params: json!({}),
+            },
+            cwd: None,
+            capabilities: vec![Capability("tool:tool_a".into())],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+        })
+        .await
+        .expect_err("narrowed tool_b must fail");
+    assert!(matches!(rt_b_denied, CoreError::CapabilityDenied { .. }));
+
+    let rt_cmd_denied = runtime
+        .start_job(&JobStartRequest {
+            session_id: s2_id.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Command {
+                command: "echo denied".to_owned(),
+            },
+            cwd: None,
+            capabilities: vec![Capability("tool:tool_a".into())],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+        })
+        .await
+        .expect_err("narrowed command must fail");
+    assert!(matches!(rt_cmd_denied, CoreError::CapabilityDenied { .. }));
+
+    // 3C. Narrowing to ["tool:tool_a"] via HTTP job.start.
+    let http_a = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": s2_id.0,
+            "cap_token": s2_tok.expose(),
+            "kind": "capability",
+            "name": "tool_a",
+            "params": {},
+            "capabilities": ["tool:tool_a"],
+        }),
+    )
+    .await;
+    assert!(http_a.get("error").is_none(), "HTTP tool_a: {http_a}");
+    let http_a_jid = http_a["result"]["job_id"].as_str().expect("job_id");
+    let http_a_status =
+        wait_for_terminal_http(&client, &base, &s2_id.0, s2_tok.expose(), http_a_jid).await;
+    assert_eq!(http_a_status["result"]["status"]["status"], "exited");
+
+    let http_b_denied = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": s2_id.0,
+            "cap_token": s2_tok.expose(),
+            "kind": "capability",
+            "name": "tool_b",
+            "params": {},
+            "capabilities": ["tool:tool_a"],
+        }),
+    )
+    .await;
+    assert_eq!(http_b_denied["error"]["code"], DENIED);
+
+    let http_cmd_denied = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": s2_id.0,
+            "cap_token": s2_tok.expose(),
+            "kind": "command",
+            "command": "echo denied",
+            "capabilities": ["tool:tool_a"],
+        }),
+    )
+    .await;
+    assert_eq!(http_cmd_denied["error"]["code"], DENIED);
+
+    // Verify ctx.effective_capabilities exposed ONLY tool:tool_a in both runs.
+    let captured = observed_caps
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(captured.len(), 2);
+    for caps in &captured {
+        assert_eq!(caps.grants(), &[RuntimeCapability::Tool("tool_a".into())]);
+        assert!(caps.permits(&RuntimeCapability::Tool("tool_a".into())));
+        assert!(!caps.permits(&RuntimeCapability::Tool("tool_b".into())));
+        assert!(!caps.permits(&RuntimeCapability::ProcSpawn));
+    }
+
+    // Confirm S2 still allows tool_b and command when not narrowed.
+    let full_b = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": s2_id.0,
+            "cap_token": s2_tok.expose(),
+            "kind": "capability",
+            "name": "tool_b",
+            "params": {},
+        }),
+    )
+    .await;
+    assert!(full_b.get("error").is_none());
+    let full_cmd = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": s2_id.0,
+            "cap_token": s2_tok.expose(),
+            "kind": "command",
+            "command": "echo ok",
+        }),
+    )
+    .await;
+    assert!(full_cmd.get("error").is_none());
+}
+
+// ── Test 4: session.delegate attenuation, TTL capping, and recursive revocation
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
+    let (hold_started_tx, mut hold_started_rx) = mpsc::unbounded_channel::<()>();
+
+    let provider = InProcessProvider::builder("deleg_sim")
+        .capability(
+            "tool_a",
+            "Fast capability used to verify delegated catalog visibility",
+            "tool_a(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            |_params, _ctx| {
+                Box::pin(
+                    async move { Ok(InProcessOutput::default().with_result(json!({"ok": true}))) },
+                )
+            },
+        )
+        .capability(
+            "wait_hold",
+            "Emit progress and block until cooperatively cancelled",
+            "wait_hold(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            move |_params, ctx| {
+                let hold_started_tx = hold_started_tx.clone();
+                Box::pin(async move {
+                    if let Some(emitter) = ctx.emitter {
+                        emitter.emit_progress(10.0, "holding", None);
+                    }
+                    let _ = hold_started_tx.send(());
+                    ctx.cancel_token.cancelled().await;
+                    Ok(InProcessOutput::default())
+                })
+            },
+        )
+        .build()
+        .expect("valid provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(Arc::new(provider))
+        .expect("register provider");
+    let runtime = AxpRuntime::with_registry(registry);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let (inproc_root_sid, inproc_root_tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("tool_a".into()),
+                RuntimeCapability::Tool("wait_hold".into()),
+                RuntimeCapability::ProcSpawn,
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open in-process root");
+
+    let state = AppState::with_runtime(runtime.clone());
+    let base = spawn_server_with(state).await;
+    let client = Client::new();
+
+    // 4A. Open plain session over HTTP (allow_in_process_providers = false) and check attenuation.
+    let plain_open = rpc(
+        &client,
+        &base,
+        "session.open",
+        json!({
+            "workspace": dir.path().to_string_lossy(),
+            "sandbox_tier": "dev-none",
+            "capabilities": ["tool:tool_a"],
+        }),
+    )
+    .await;
+    assert!(plain_open.get("error").is_none());
+    let plain_sid = plain_open["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plain_tok = plain_open["result"]["cap_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let widen_inproc = rpc(
+        &client,
+        &base,
+        "session.delegate",
+        json!({
+            "session_id": plain_sid,
+            "cap_token": plain_tok,
+            "capabilities": ["tool:tool_a"],
+            "allow_in_process_providers": true,
+        }),
+    )
+    .await;
+    assert_eq!(widen_inproc["error"]["code"], DENIED);
+
+    let widen_cap = rpc(
+        &client,
+        &base,
+        "session.delegate",
+        json!({
+            "session_id": plain_sid,
+            "cap_token": plain_tok,
+            "capabilities": ["proc.spawn"],
+        }),
+    )
+    .await;
+    assert_eq!(widen_cap["error"]["code"], DENIED);
+
+    // Empty capabilities yields empty axp.index and empty MCP tools/list.
+    let empty_deleg = rpc(
+        &client,
+        &base,
+        "session.delegate",
+        json!({
+            "session_id": plain_sid,
+            "cap_token": plain_tok,
+            "capabilities": [],
+        }),
+    )
+    .await;
+    assert!(empty_deleg.get("error").is_none());
+    let empty_sid = empty_deleg["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let empty_tok = empty_deleg["result"]["cap_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let empty_index = rpc(
+        &client,
+        &base,
+        "axp.index",
+        json!({"session_id": empty_sid, "cap_token": empty_tok}),
+    )
+    .await;
+    assert_eq!(empty_index["result"]["entries"], json!([]));
+
+    let (empty_mcp_status, empty_mcp_body) = post_mcp(
+        &client,
+        &base,
+        &empty_sid,
+        &empty_tok,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(empty_mcp_status, StatusCode::OK);
+    assert_eq!(empty_mcp_body["result"]["tools"], json!([]));
+
+    // 4B. ttl_secs: 0 immediately expires across POST /, /mcp, /artifacts, /job/attach.
+    let exp_deleg = rpc(
+        &client,
+        &base,
+        "session.delegate",
+        json!({
+            "session_id": inproc_root_sid.0,
+            "cap_token": inproc_root_tok.expose(),
+            "capabilities": ["tool:tool_a"],
+            "ttl_secs": 0,
+        }),
+    )
+    .await;
+    assert!(exp_deleg.get("error").is_none(), "exp_deleg: {exp_deleg}");
+    let exp_sid = exp_deleg["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let exp_tok = exp_deleg["result"]["cap_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let exp_rpc = rpc(
+        &client,
+        &base,
+        "axp.index",
+        json!({"session_id": exp_sid, "cap_token": exp_tok}),
+    )
+    .await;
+    assert_eq!(exp_rpc["error"]["code"], UNAUTHORIZED);
+
+    let (exp_mcp_status, _) = post_mcp(
+        &client,
+        &base,
+        &exp_sid,
+        &exp_tok,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .await;
+    assert_eq!(exp_mcp_status, StatusCode::UNAUTHORIZED);
+
+    let exp_art = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {exp_tok}"))
+        .header("x-axp-session-id", &exp_sid)
+        .body(b"nope".to_vec())
+        .send()
+        .await
+        .expect("expired PUT /artifacts");
+    assert_eq!(exp_art.status(), StatusCode::UNAUTHORIZED);
+
+    let exp_attach = client
+        .get(format!("{base}/job/attach?session_id={exp_sid}&job_id=j_1"))
+        .header("authorization", format!("Bearer {exp_tok}"))
+        .send()
+        .await
+        .expect("expired GET /job/attach");
+    assert_eq!(exp_attach.status(), StatusCode::UNAUTHORIZED);
+
+    // 4C. Delegate child (ttl=30) -> grandchild (ttl=3600 capped by child expires_at).
+    let child_deleg = rpc(
+        &client,
+        &base,
+        "session.delegate",
+        json!({
+            "session_id": inproc_root_sid.0,
+            "cap_token": inproc_root_tok.expose(),
+            "capabilities": ["tool:tool_a", "tool:wait_hold"],
+            "ttl_secs": 30,
+        }),
+    )
+    .await;
+    assert!(child_deleg.get("error").is_none());
+    let child_sid = child_deleg["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child_tok = child_deleg["result"]["cap_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let child_widen = rpc(
+        &client,
+        &base,
+        "session.delegate",
+        json!({
+            "session_id": child_sid,
+            "cap_token": child_tok,
+            "capabilities": ["proc.spawn"],
+        }),
+    )
+    .await;
+    assert_eq!(child_widen["error"]["code"], DENIED);
+
+    let grandchild_deleg = rpc(
+        &client,
+        &base,
+        "session.delegate",
+        json!({
+            "session_id": child_sid,
+            "cap_token": child_tok,
+            "capabilities": ["tool:wait_hold"],
+            "ttl_secs": 3600,
+            "allow_in_process_providers": true,
+        }),
+    )
+    .await;
+    assert!(
+        grandchild_deleg.get("error").is_none(),
+        "grandchild_deleg: {grandchild_deleg}"
+    );
+    let grandchild_sid = grandchild_deleg["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let grandchild_tok = grandchild_deleg["result"]["cap_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let child_exp = runtime
+        .sessions()
+        .get(&SessionId(child_sid.clone()))
+        .expect("child session")
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .expires_at
+        .expect("child expires_at");
+    let grandchild_exp = runtime
+        .sessions()
+        .get(&SessionId(grandchild_sid.clone()))
+        .expect("grandchild session")
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .expires_at
+        .expect("grandchild expires_at");
+    assert!(
+        grandchild_exp <= child_exp,
+        "grandchild expires_at ({grandchild_exp:?}) must be <= child expires_at ({child_exp:?})"
+    );
+
+    // Child uploads an artifact before closing root.
+    let child_art = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {child_tok}"))
+        .header("x-axp-session-id", &child_sid)
+        .body(b"child-data".to_vec())
+        .send()
+        .await
+        .expect("child PUT /artifacts");
+    assert_eq!(child_art.status(), StatusCode::CREATED);
+    let child_art_meta: ArtifactMeta = child_art.json().await.expect("ArtifactMeta");
+
+    // Start active wait_hold jobs in child and grandchild.
+    let start_child = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": child_sid,
+            "cap_token": child_tok,
+            "kind": "capability",
+            "name": "wait_hold",
+            "params": {},
+        }),
+    )
+    .await;
+    assert!(
+        start_child.get("error").is_none(),
+        "start child: {start_child}"
+    );
+    let child_jid = start_child["result"]["job_id"].as_str().unwrap().to_owned();
+
+    let start_grandchild = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": grandchild_sid,
+            "cap_token": grandchild_tok,
+            "kind": "capability",
+            "name": "wait_hold",
+            "params": {},
+        }),
+    )
+    .await;
+    assert!(
+        start_grandchild.get("error").is_none(),
+        "start grandchild: {start_grandchild}"
+    );
+    let grandchild_jid = start_grandchild["result"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    tokio::time::timeout(Duration::from_secs(3), hold_started_rx.recv())
+        .await
+        .expect("hold 1 timeout")
+        .expect("hold 1");
+    tokio::time::timeout(Duration::from_secs(3), hold_started_rx.recv())
+        .await
+        .expect("hold 2 timeout")
+        .expect("hold 2");
+
+    // Connect SSE to grandchild job before closing root.
+    let mut gc_sse = client
+        .get(format!(
+            "{base}/job/attach?session_id={grandchild_sid}&job_id={grandchild_jid}&format=structured"
+        ))
+        .header("authorization", format!("Bearer {grandchild_tok}"))
+        .send()
+        .await
+        .expect("attach grandchild SSE");
+    assert_eq!(gc_sse.status(), StatusCode::OK);
+    let mut gc_buf = Vec::new();
+    let (_, first_gc) = tokio::time::timeout(
+        Duration::from_secs(3),
+        next_sse_structured_frame(&mut gc_sse, &mut gc_buf),
+    )
+    .await
+    .expect("grandchild progress timeout")
+    .expect("grandchild progress");
+    assert!(matches!(first_gc, JobEventFrame::Progress { seq: 1, .. }));
+
+    // Close root parent over HTTP -> kills child + grandchild jobs and revokes all tokens.
+    let close_root = rpc(
+        &client,
+        &base,
+        "session.close",
+        json!({
+            "session_id": inproc_root_sid.0,
+            "cap_token": inproc_root_tok.expose(),
+        }),
+    )
+    .await;
+    assert_eq!(close_root["result"], json!({"ok": true}));
+
+    let mut gc_frames = Vec::new();
+    while let Some((_, frame)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        next_sse_structured_frame(&mut gc_sse, &mut gc_buf),
+    )
+    .await
+    .expect("grandchild SSE drain timeout")
+    {
+        gc_frames.push(frame);
+    }
+    assert!(matches!(
+        gc_frames.last(),
+        Some(JobEventFrame::Terminal {
+            status: JobStatusProto::Killed,
+            ..
+        })
+    ));
+
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &JobId(child_jid.clone())).await,
+        JobStatus::Killed
+    );
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &JobId(grandchild_jid.clone())).await,
+        JobStatus::Killed
+    );
+
+    let mut child_ev_stream = runtime
+        .attach_job_events(&SessionId(child_sid.clone()), &JobId(child_jid.clone()), 0)
+        .expect("attach child structured events");
+    let mut child_ev_frames = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), child_ev_stream.next())
+        .await
+        .expect("child event stream timeout")
+    {
+        child_ev_frames.push(frame);
+    }
+    assert!(matches!(
+        child_ev_frames.last(),
+        Some(JobEventFrame::Terminal {
+            status: JobStatusProto::Killed,
+            ..
+        })
+    ));
+
+    // Every session in the hierarchy is revoked across POST /, /mcp, /artifacts, and /job/attach.
+    for (sid, tok, jid) in [
+        (
+            inproc_root_sid.as_str(),
+            inproc_root_tok.expose(),
+            child_jid.as_str(),
+        ),
+        (child_sid.as_str(), child_tok.as_str(), child_jid.as_str()),
+        (
+            grandchild_sid.as_str(),
+            grandchild_tok.as_str(),
+            grandchild_jid.as_str(),
+        ),
+    ] {
+        let idx_after = rpc(
+            &client,
+            &base,
+            "axp.index",
+            json!({"session_id": sid, "cap_token": tok}),
+        )
+        .await;
+        assert_eq!(idx_after["error"]["code"], UNAUTHORIZED);
+
+        assert_http_surfaces_unauthorized(
+            &client,
+            &base,
+            sid,
+            tok,
+            &child_art_meta.id,
+            jid,
+            None,
+            "revoked",
+        )
+        .await;
+    }
+}
+
+// ── Test 5: HITL AwaitingApproval -> job.respond approve & reject ─────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
+    type ApprovalRecord = (ApprovalDecision, Option<Value>);
+    let recorded_decisions: Arc<Mutex<Vec<ApprovalRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_tx = Arc::clone(&recorded_decisions);
+
+    let provider = InProcessProvider::builder("hitl")
+        .capability(
+            "approval_gate",
+            "Pause for approval and branch on approve or reject decision",
+            "approval_gate(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            move |_params, ctx| {
+                let recorded_tx = Arc::clone(&recorded_tx);
+                Box::pin(async move {
+                    let emitter = ctx.emitter.expect("emitter wired");
+                    emitter.emit_progress(50.0, "awaiting-review", None);
+                    let response = emitter
+                        .request_approval(
+                            "Review mutation",
+                            "Applies configuration change",
+                            Some(json!({"type": "object"})),
+                        )
+                        .await?;
+                    recorded_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((response.decision, response.input.clone()));
+                    match response.decision {
+                        ApprovalDecision::Approve => Ok(InProcessOutput::default()
+                            .with_result(json!({
+                                "decision": "approve",
+                                "input": response.input,
+                            }))
+                            .with_revision("rev_approved")),
+                        ApprovalDecision::Reject => Err(CoreError::CapabilityDenied {
+                            required: "approval_rejected".to_owned(),
+                        }),
+                    }
+                })
+            },
+        )
+        .build()
+        .expect("valid provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(Arc::new(provider))
+        .expect("register provider");
+    let runtime = AxpRuntime::with_registry(registry);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let (sid, tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![RuntimeCapability::Tool("approval_gate".into())]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open session");
+    let (other_sid, other_tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![RuntimeCapability::Tool("approval_gate".into())]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open other session");
+
+    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let client = Client::new();
+
+    // 5A. AxpRuntime path for Approve and Reject.
+    for (idx, decision) in [ApprovalDecision::Approve, ApprovalDecision::Reject]
+        .into_iter()
+        .enumerate()
+    {
+        let note = json!({"case": idx, "source": "runtime"});
+        let jid = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "approval_gate".to_owned(),
+                    params: json!({}),
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+            })
+            .await
+            .expect("runtime start_job");
+
+        let mut events = runtime
+            .attach_job_events(&sid, &jid, 0)
+            .expect("attach events");
+        let f1 = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("progress timeout")
+            .expect("progress frame");
+        assert!(matches!(f1, JobEventFrame::Progress { seq: 1, .. }));
+
+        let f2 = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("awaiting timeout")
+            .expect("awaiting frame");
+        let approval_id = match f2 {
+            JobEventFrame::AwaitingApproval {
+                seq: 2,
+                approval_id,
+                ..
+            } => approval_id,
+            other => panic!("expected AwaitingApproval, got {other:?}"),
+        };
+
+        let paused = runtime.job_status(&sid, &jid).expect("job_status");
+        assert!(matches!(
+            paused.status,
+            JobStatusProto::AwaitingApproval { approval_id: ref aid, .. } if aid == &approval_id
+        ));
+
+        // Wrong-session respond returns JobNotFound.
+        assert!(matches!(
+            runtime.respond_approval(&other_sid, &jid, &approval_id, decision, None),
+            Err(CoreError::JobNotFound(ref id)) if id == &jid
+        ));
+
+        let resp = runtime
+            .respond_approval(&sid, &jid, &approval_id, decision, Some(note.clone()))
+            .expect("respond_approval");
+        assert!(resp.ok);
+
+        // Duplicate respond returns ApprovalNotFound.
+        assert!(matches!(
+            runtime.respond_approval(&sid, &jid, &approval_id, decision, None),
+            Err(CoreError::ApprovalNotFound { ref job_id, approval_id: ref aid })
+                if job_id == &jid && aid == &approval_id
+        ));
+
+        let mut terminal_frame = None;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("stream tail timeout")
+        {
+            if let JobEventFrame::Terminal { status, .. } = frame {
+                terminal_frame = Some(status);
+            }
+        }
+        let terminal_proto = terminal_frame.expect("terminal frame");
+        let final_status = runtime.job_status(&sid, &jid).expect("final job_status");
+        assert_eq!(final_status.status, terminal_proto);
+
+        match decision {
+            ApprovalDecision::Approve => {
+                assert_eq!(terminal_proto, JobStatusProto::Exited { code: 0 });
+            }
+            ApprovalDecision::Reject => {
+                assert!(
+                    matches!(&terminal_proto, JobStatusProto::Failed { reason } if reason.contains("approval_rejected")),
+                    "expected Failed(approval_rejected), got {terminal_proto:?}"
+                );
+            }
+        }
+
+        let audit = runtime.audit_events(&sid).expect("audit_events");
+        assert!(audit.iter().any(|ev| matches!(
+            &ev.kind,
+            AuditEventKind::ApprovalResponded {
+                job_id,
+                approval_id: aid,
+                decision: dec,
+            } if job_id == &jid && aid == &approval_id && *dec == decision
+        )));
+    }
+
+    // 5B. HTTP/SSE path for Approve and Reject.
+    for (idx, (decision, decision_wire)) in [
+        (ApprovalDecision::Approve, "approve"),
+        (ApprovalDecision::Reject, "reject"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let note = json!({"case": idx, "source": "http"});
+        let start = rpc(
+            &client,
+            &base,
+            "job.start",
+            json!({
+                "session_id": sid.0,
+                "cap_token": tok.expose(),
+                "kind": "capability",
+                "name": "approval_gate",
+                "params": {},
+            }),
+        )
+        .await;
+        assert!(start.get("error").is_none(), "HTTP job.start: {start}");
+        let jid = start["result"]["job_id"]
+            .as_str()
+            .expect("job_id")
+            .to_owned();
+
+        let mut sse = client
+            .get(format!(
+                "{base}/job/attach?session_id={}&job_id={jid}&format=structured",
+                sid.0
+            ))
+            .header("authorization", format!("Bearer {}", tok.expose()))
+            .send()
+            .await
+            .expect("attach structured SSE");
+        assert_eq!(sse.status(), StatusCode::OK);
+        let mut buf = Vec::new();
+
+        let (_, f1) = tokio::time::timeout(
+            Duration::from_secs(2),
+            next_sse_structured_frame(&mut sse, &mut buf),
+        )
+        .await
+        .expect("progress timeout")
+        .expect("progress frame");
+        assert!(matches!(f1, JobEventFrame::Progress { seq: 1, .. }));
+
+        let (_, f2) = tokio::time::timeout(
+            Duration::from_secs(2),
+            next_sse_structured_frame(&mut sse, &mut buf),
+        )
+        .await
+        .expect("awaiting timeout")
+        .expect("awaiting frame");
+        let approval_id = match f2 {
+            JobEventFrame::AwaitingApproval {
+                seq: 2,
+                approval_id,
+                ..
+            } => approval_id,
+            other => panic!("expected AwaitingApproval, got {other:?}"),
+        };
+
+        let status_resp = rpc(
+            &client,
+            &base,
+            "job.status",
+            json!({
+                "session_id": sid.0,
+                "cap_token": tok.expose(),
+                "job_id": jid,
+            }),
+        )
+        .await;
+        assert_eq!(
+            status_resp["result"]["status"]["status"],
+            "awaiting_approval"
+        );
+        assert_eq!(status_resp["result"]["status"]["approval_id"], approval_id);
+
+        // Wrong-session job.respond returns NOT_FOUND (-32001).
+        let wrong_sess_respond = rpc(
+            &client,
+            &base,
+            "job.respond",
+            json!({
+                "session_id": other_sid.0,
+                "cap_token": other_tok.expose(),
+                "job_id": jid,
+                "approval_id": approval_id,
+                "decision": decision_wire,
+            }),
+        )
+        .await;
+        assert_eq!(wrong_sess_respond["error"]["code"], NOT_FOUND);
+
+        let respond = rpc(
+            &client,
+            &base,
+            "job.respond",
+            json!({
+                "session_id": sid.0,
+                "cap_token": tok.expose(),
+                "job_id": jid,
+                "approval_id": approval_id,
+                "decision": decision_wire,
+                "input": note,
+            }),
+        )
+        .await;
+        assert!(respond.get("error").is_none(), "job.respond: {respond}");
+        assert_eq!(respond["result"]["ok"], true);
+
+        // Duplicate job.respond returns NOT_FOUND (-32001).
+        let dup_respond = rpc(
+            &client,
+            &base,
+            "job.respond",
+            json!({
+                "session_id": sid.0,
+                "cap_token": tok.expose(),
+                "job_id": jid,
+                "approval_id": approval_id,
+                "decision": decision_wire,
+            }),
+        )
+        .await;
+        assert_eq!(dup_respond["error"]["code"], NOT_FOUND);
+
+        let mut terminal_frame = None;
+        while let Some((_, frame)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            next_sse_structured_frame(&mut sse, &mut buf),
+        )
+        .await
+        .expect("SSE tail timeout")
+        {
+            if let JobEventFrame::Terminal { status, .. } = frame {
+                terminal_frame = Some(status);
+            }
+        }
+        let terminal_proto = terminal_frame.expect("HTTP terminal frame");
+
+        let final_status_resp =
+            wait_for_terminal_http(&client, &base, &sid.0, tok.expose(), &jid).await;
+        let wire_status: JobStatusProto =
+            serde_json::from_value(final_status_resp["result"]["status"].clone())
+                .expect("JobStatusProto");
+        assert_eq!(wire_status, terminal_proto);
+
+        match decision {
+            ApprovalDecision::Approve => {
+                assert_eq!(terminal_proto, JobStatusProto::Exited { code: 0 });
+            }
+            ApprovalDecision::Reject => {
+                assert!(
+                    matches!(&terminal_proto, JobStatusProto::Failed { reason } if reason.contains("approval_rejected")),
+                    "expected Failed(approval_rejected), got {terminal_proto:?}"
+                );
+            }
+        }
+
+        let audit_resp = rpc(
+            &client,
+            &base,
+            "session.audit",
+            json!({"session_id": sid.0, "cap_token": tok.expose()}),
+        )
+        .await;
+        assert!(audit_resp.get("error").is_none());
+        let audit_parsed: SessionAuditResponse =
+            serde_json::from_value(audit_resp["result"].clone()).expect("SessionAuditResponse");
+        assert!(audit_parsed.events.iter().any(|ev| matches!(
+            &ev.kind,
+            SessionAuditEventKind::ApprovalResponded {
+                job_id,
+                approval_id: aid,
+                decision: dec,
+            } if job_id.0 == jid && aid == &approval_id && *dec == decision
+        )));
+    }
+
+    let decisions = recorded_decisions.lock().unwrap_or_else(|p| p.into_inner());
+    assert_eq!(decisions.len(), 4);
+    assert_eq!(decisions[0].0, ApprovalDecision::Approve);
+    assert_eq!(decisions[1].0, ApprovalDecision::Reject);
+    assert_eq!(decisions[2].0, ApprovalDecision::Approve);
+    assert_eq!(decisions[3].0, ApprovalDecision::Reject);
+}
+
+// ── Test 6: session.close killing active jobs ──────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_close_kills_active_jobs_runtime_and_http() {
+    let hold_count = Arc::new(AtomicUsize::new(0));
+    let hold_count_tx = Arc::clone(&hold_count);
+
+    let provider = InProcessProvider::builder("close_sim")
+        .capability(
+            "wait_hold",
+            "Emit progress then block until cancelled by session close",
+            "wait_hold(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            move |_params, ctx| {
+                let hold_count_tx = Arc::clone(&hold_count_tx);
+                Box::pin(async move {
+                    if let Some(emitter) = ctx.emitter {
+                        emitter.emit_progress(10.0, "running", None);
+                    }
+                    hold_count_tx.fetch_add(1, Ordering::Release);
+                    ctx.cancel_token.cancelled().await;
+                    Ok(InProcessOutput::default())
+                })
+            },
+        )
+        .capability(
+            "pause_approval",
+            "Enter awaiting approval state until cancelled by session close",
+            "pause_approval(): object",
+            json!({"type": "object", "additionalProperties": false}),
+            |_params, ctx| {
+                Box::pin(async move {
+                    let emitter = ctx.emitter.expect("emitter wired");
+                    let _ = emitter
+                        .request_approval("Pending operation", "Waits until closed", None)
+                        .await?;
+                    Ok(InProcessOutput::default())
+                })
+            },
+        )
+        .build()
+        .expect("valid provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(Arc::new(provider))
+        .expect("register provider");
+    let runtime = AxpRuntime::with_registry(registry);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 6A. AxpRuntime: command + in-process + awaiting-approval jobs all killed on close.
+    let (rt_sid, _rt_tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::ProcSpawn,
+                RuntimeCapability::Tool("wait_hold".into()),
+                RuntimeCapability::Tool("pause_approval".into()),
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open runtime session");
+
+    let rt_cmd_jid = runtime
+        .start_job(&JobStartRequest {
+            session_id: rt_sid.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Command {
+                command: "sleep 30".to_owned(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+        })
+        .await
+        .expect("start runtime command job");
+
+    let rt_hold_jid = runtime
+        .start_job(&JobStartRequest {
+            session_id: rt_sid.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "wait_hold".to_owned(),
+                params: json!({}),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+        })
+        .await
+        .expect("start runtime wait_hold job");
+
+    let rt_apr_jid = runtime
+        .start_job(&JobStartRequest {
+            session_id: rt_sid.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "pause_approval".to_owned(),
+                params: json!({}),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+        })
+        .await
+        .expect("start runtime pause_approval job");
+
+    // Wait until wait_hold has entered its handler and pause_approval is AwaitingApproval.
+    for _ in 0..200 {
+        if hold_count.load(Ordering::Acquire) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(hold_count.load(Ordering::Acquire), 1);
+
+    let mut apr_events = runtime
+        .attach_job_events(&rt_sid, &rt_apr_jid, 0)
+        .expect("attach pause_approval");
+    let first_apr = tokio::time::timeout(Duration::from_secs(2), apr_events.next())
+        .await
+        .expect("awaiting timeout")
+        .expect("awaiting frame");
+    assert!(matches!(first_apr, JobEventFrame::AwaitingApproval { .. }));
+
+    let cancelled_count = runtime
+        .close_session(&rt_sid)
+        .expect("close runtime session");
+    assert_eq!(cancelled_count, 3);
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &rt_cmd_jid).await,
+        JobStatus::Killed
+    );
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &rt_hold_jid).await,
+        JobStatus::Killed
+    );
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &rt_apr_jid).await,
+        JobStatus::Killed
+    );
+
+    // 6B. HTTP session.close while SSE /job/attach streams are connected.
+    let (http_sid, http_tok) = runtime
+        .open_session(
+            dir.path(),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::ProcSpawn,
+                RuntimeCapability::Tool("wait_hold".into()),
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+            },
+        )
+        .expect("open HTTP session");
+
+    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let client = Client::new();
+    let token = http_tok.expose().to_owned();
+
+    let put_art = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-axp-session-id", &http_sid.0)
+        .body(b"before-close".to_vec())
+        .send()
+        .await
+        .expect("PUT /artifacts");
+    assert_eq!(put_art.status(), StatusCode::CREATED);
+    let art_meta: ArtifactMeta = put_art.json().await.expect("ArtifactMeta");
+
+    let start_cmd = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": http_sid.0,
+            "cap_token": token,
+            "kind": "command",
+            "command": "printf 'live-before-close\\n'; sleep 30",
+        }),
+    )
+    .await;
+    assert!(start_cmd.get("error").is_none());
+    let http_cmd_jid = start_cmd["result"]["job_id"].as_str().unwrap().to_owned();
+
+    let start_hold = rpc(
+        &client,
+        &base,
+        "job.start",
+        json!({
+            "session_id": http_sid.0,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "wait_hold",
+            "params": {},
+        }),
+    )
+    .await;
+    assert!(start_hold.get("error").is_none());
+    let http_hold_jid = start_hold["result"]["job_id"].as_str().unwrap().to_owned();
+
+    // Open both legacy and structured SSE streams and wait for initial live output.
+    let mut legacy_sse = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={http_cmd_jid}",
+            http_sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("legacy SSE");
+    assert_eq!(legacy_sse.status(), StatusCode::OK);
+    let mut legacy_buf = Vec::new();
+    let mut initial_log_bytes = Vec::new();
+    while initial_log_bytes.len() < b"live-before-close\n".len() {
+        let (_, initial_log) = tokio::time::timeout(
+            Duration::from_secs(3),
+            next_sse_log_frame(&mut legacy_sse, &mut legacy_buf),
+        )
+        .await
+        .expect("initial log timeout")
+        .expect("initial log frame");
+        initial_log_bytes.extend_from_slice(&initial_log.data);
+    }
+    assert_eq!(initial_log_bytes, b"live-before-close\n");
+
+    let mut struct_sse = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={http_hold_jid}&format=structured",
+            http_sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("structured SSE");
+    assert_eq!(struct_sse.status(), StatusCode::OK);
+    let mut struct_buf = Vec::new();
+    let (_, initial_progress) = tokio::time::timeout(
+        Duration::from_secs(3),
+        next_sse_structured_frame(&mut struct_sse, &mut struct_buf),
+    )
+    .await
+    .expect("initial progress timeout")
+    .expect("initial progress frame");
+    assert!(matches!(
+        initial_progress,
+        JobEventFrame::Progress { seq: 1, .. }
+    ));
+
+    let legacy_drain = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some((_, frame)) = next_sse_log_frame(&mut legacy_sse, &mut legacy_buf).await {
+            frames.push(frame);
+        }
+        frames
+    });
+    let struct_drain = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some((_, frame)) =
+            next_sse_structured_frame(&mut struct_sse, &mut struct_buf).await
+        {
+            frames.push(frame);
+        }
+        frames
+    });
+
+    // Ensure wait_hold is inside cancel_token.cancelled().await before closing.
+    for _ in 0..200 {
+        if hold_count.load(Ordering::Acquire) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(hold_count.load(Ordering::Acquire), 2);
+
+    let close_resp = rpc(
+        &client,
+        &base,
+        "session.close",
+        json!({"session_id": http_sid.0, "cap_token": token}),
+    )
+    .await;
+    assert_eq!(close_resp["result"], json!({"ok": true}));
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), legacy_drain)
+        .await
+        .expect("legacy SSE drain timeout")
+        .expect("legacy drain join");
+    let struct_tail = tokio::time::timeout(Duration::from_secs(5), struct_drain)
+        .await
+        .expect("structured SSE drain timeout")
+        .expect("structured drain join");
+    assert!(matches!(
+        struct_tail.last(),
+        Some(JobEventFrame::Terminal {
+            status: JobStatusProto::Killed,
+            ..
+        })
+    ));
+
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &JobId(http_cmd_jid.clone())).await,
+        JobStatus::Killed
+    );
+    assert_eq!(
+        wait_for_terminal_runtime(&runtime, &JobId(http_hold_jid.clone())).await,
+        JobStatus::Killed
+    );
+
+    // Subsequent RPCs, /mcp, /artifacts, and /job/attach all return UNAUTHORIZED / 401.
+    for (method, params) in [
+        (
+            "axp.index",
+            json!({"session_id": http_sid.0, "cap_token": token}),
+        ),
+        (
+            "axp.describe",
+            json!({"session_id": http_sid.0, "cap_token": token, "name": "wait_hold"}),
+        ),
+        (
+            "job.start",
+            json!({"session_id": http_sid.0, "cap_token": token, "kind": "command", "command": "echo no"}),
+        ),
+        (
+            "job.status",
+            json!({"session_id": http_sid.0, "cap_token": token, "job_id": http_cmd_jid}),
+        ),
+        (
+            "job.cancel",
+            json!({"session_id": http_sid.0, "cap_token": token, "job_id": http_cmd_jid}),
+        ),
+        (
+            "job.respond",
+            json!({"session_id": http_sid.0, "cap_token": token, "job_id": http_hold_jid, "approval_id": "apr_1", "decision": "approve"}),
+        ),
+        (
+            "session.delegate",
+            json!({"session_id": http_sid.0, "cap_token": token, "capabilities": []}),
+        ),
+        (
+            "session.audit",
+            json!({"session_id": http_sid.0, "cap_token": token}),
+        ),
+        (
+            "state.list",
+            json!({"session_id": http_sid.0, "cap_token": token}),
+        ),
+        (
+            "state.read",
+            json!({"session_id": http_sid.0, "cap_token": token, "uri": "state://missing"}),
+        ),
+        (
+            "session.close",
+            json!({"session_id": http_sid.0, "cap_token": token}),
+        ),
+    ] {
+        let resp = rpc(&client, &base, method, params).await;
+        assert_eq!(
+            resp["error"]["code"], UNAUTHORIZED,
+            "{method} after close must return UNAUTHORIZED"
+        );
+    }
+
+    assert_http_surfaces_unauthorized(
+        &client,
+        &base,
+        &http_sid.0,
+        &token,
+        &art_meta.id,
+        &http_cmd_jid,
+        None,
+        "after close",
+    )
+    .await;
+
+    let attach_struct_after = client
+        .get(format!(
+            "{base}/job/attach?session_id={}&job_id={http_cmd_jid}&format=structured",
+            http_sid.0
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("GET /job/attach structured after close");
+    assert_eq!(attach_struct_after.status(), StatusCode::UNAUTHORIZED);
+}
