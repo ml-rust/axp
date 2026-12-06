@@ -40,7 +40,7 @@ pub enum JobPayload {
 ///
 /// `Eq` is absent because the embedded [`JobPayload`] contains `serde_json::Value` via
 /// the `Capability` variant, which is `PartialEq` but not `Eq`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobStartRequest {
     /// The session this job runs within.
     pub session_id: SessionId,
@@ -55,6 +55,18 @@ pub struct JobStartRequest {
     /// Capability grants scoped to this job (a subset/attenuation of the session's grants).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<Capability>,
+}
+
+impl std::fmt::Debug for JobStartRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobStartRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("payload", &self.payload)
+            .field("cwd", &self.cwd)
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
 }
 
 /// `job.start` response. Streaming logs/exit follow out-of-band keyed by this id.
@@ -106,7 +118,7 @@ pub struct LogEventFrame {
 }
 
 /// `job.attach` request: reattach to a job's log stream from a given offset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobAttachRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -119,8 +131,19 @@ pub struct JobAttachRequest {
     pub from_offset: u64,
 }
 
+impl std::fmt::Debug for JobAttachRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobAttachRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("job_id", &self.job_id)
+            .field("from_offset", &self.from_offset)
+            .finish()
+    }
+}
+
 /// `job.status` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobStatusRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -128,6 +151,16 @@ pub struct JobStatusRequest {
     pub cap_token: String,
     /// The job to report on.
     pub job_id: JobId,
+}
+
+impl std::fmt::Debug for JobStatusRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobStatusRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("job_id", &self.job_id)
+            .finish()
+    }
 }
 
 /// `job.status` response.
@@ -142,7 +175,7 @@ pub struct JobStatusResponse {
 }
 
 /// `job.cancel` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobCancelRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -150,6 +183,16 @@ pub struct JobCancelRequest {
     pub cap_token: String,
     /// The job to cancel.
     pub job_id: JobId,
+}
+
+impl std::fmt::Debug for JobCancelRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobCancelRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("job_id", &self.job_id)
+            .finish()
+    }
 }
 
 /// `job.cancel` response.
@@ -428,5 +471,53 @@ mod tests {
             assert_eq!(req, req2, "round-trip must preserve cap_token and payload");
             assert_eq!(req2.cap_token, "ct_authority");
         }
+    }
+
+    fn assert_debug_redacts_token<T: std::fmt::Debug>(val: &T, raw_token: &str) {
+        let dbg = format!("{val:?}");
+        assert!(dbg.contains("[REDACTED]"), "missing [REDACTED] in: {dbg}");
+        assert!(!dbg.contains(raw_token), "raw token leaked in: {dbg}");
+    }
+
+    #[test]
+    fn job_cap_tokens_are_redacted_in_debug() {
+        let secret = "ct_secret_job_token";
+        assert_debug_redacts_token(
+            &JobStartRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                payload: JobPayload::Command {
+                    command: "echo hi".into(),
+                },
+                cwd: None,
+                capabilities: vec![],
+            },
+            secret,
+        );
+        assert_debug_redacts_token(
+            &JobAttachRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                job_id: JobId("j_1".into()),
+                from_offset: 0,
+            },
+            secret,
+        );
+        assert_debug_redacts_token(
+            &JobStatusRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                job_id: JobId("j_1".into()),
+            },
+            secret,
+        );
+        assert_debug_redacts_token(
+            &JobCancelRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                job_id: JobId("j_1".into()),
+            },
+            secret,
+        );
     }
 }
