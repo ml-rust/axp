@@ -72,6 +72,29 @@ impl CapToken {
         Ok(CapToken(token))
     }
 
+    /// Construct a [`CapToken`] from a caller-supplied raw token string.
+    ///
+    /// Rejects empty tokens and tokens containing any whitespace character.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidToken`] if `raw` is empty or contains
+    /// whitespace.
+    pub fn from_raw(raw: impl Into<String>) -> Result<Self, Error> {
+        let raw = raw.into();
+        if raw.is_empty() {
+            return Err(Error::InvalidToken {
+                reason: "token must not be empty".to_owned(),
+            });
+        }
+        if raw.chars().any(char::is_whitespace) {
+            return Err(Error::InvalidToken {
+                reason: "token must not contain whitespace".to_owned(),
+            });
+        }
+        Ok(Self(raw))
+    }
+
     /// Expose the raw token string.
     ///
     /// The deliberately-explicit name signals that the caller is handling a
@@ -184,5 +207,24 @@ mod tests {
             debug.contains("redacted"),
             "Debug output should signal redaction: {debug}"
         );
+    }
+
+    #[test]
+    fn from_raw_accepts_non_empty_token_without_whitespace() {
+        let token = CapToken::from_raw("bootstrap-secret-123").expect("valid token");
+        assert!(token.verify("bootstrap-secret-123"));
+        assert!(!token.verify("bootstrap-secret-124"));
+        assert!(!format!("{token:?}").contains("bootstrap-secret-123"));
+    }
+
+    #[test]
+    fn from_raw_rejects_empty_and_whitespace() {
+        for raw in ["", " ", "\t", "tok en", "tok\nen", " leading", "trailing "] {
+            let err = CapToken::from_raw(raw).expect_err("invalid token must fail");
+            assert!(
+                matches!(err, Error::InvalidToken { .. }),
+                "expected InvalidToken for {raw:?}, got {err:?}"
+            );
+        }
     }
 }

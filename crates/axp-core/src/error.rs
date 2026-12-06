@@ -153,6 +153,13 @@ pub enum Error {
     /// leaking host state.
     #[error("failed to gather entropy for capability token")]
     Entropy,
+
+    /// A capability token string was rejected because it is malformed.
+    #[error("invalid capability token: {reason}")]
+    InvalidToken {
+        /// Human-readable reason for the rejection.
+        reason: String,
+    },
 }
 
 /// A `Result` alias that defaults the error type to [`Error`].
