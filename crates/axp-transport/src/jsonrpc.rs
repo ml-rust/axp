@@ -32,19 +32,29 @@ pub const UNAUTHORIZED: i64 = -32004;
 
 // ── JsonRpcRequest ─────────────────────────────────────────────────────────────
 
-fn default_jsonrpc() -> String {
-    "2.0".to_owned()
+fn invalid_request(message: impl Into<String>) -> JsonRpcError {
+    JsonRpcError {
+        code: INVALID_REQUEST,
+        message: message.into(),
+        data: None,
+    }
+}
+
+pub(crate) fn is_valid_id(id: &serde_json::Value) -> bool {
+    matches!(
+        id,
+        serde_json::Value::Null | serde_json::Value::String(_) | serde_json::Value::Number(_)
+    )
 }
 
 /// An inbound JSON-RPC 2.0 request object.
 ///
-/// The `jsonrpc` and `id` fields default gracefully when absent so that
-/// malformed-but-parseable requests can still produce a well-formed error
-/// response with the correct echoed id.
+/// `id` and `params` default when absent so notifications and parameterless
+/// requests decode cleanly while [`JsonRpcRequest::from_value`] enforces strict
+/// JSON-RPC 2.0 envelope rules.
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
-    /// The JSON-RPC protocol version string. Should be `"2.0"`.
-    #[serde(default = "default_jsonrpc")]
+    /// The JSON-RPC protocol version string. Must be `"2.0"`.
     pub jsonrpc: String,
 
     /// Client-supplied correlation id. `None` when the field is absent
@@ -59,6 +69,76 @@ pub struct JsonRpcRequest {
     /// Method parameters. Defaults to JSON `null` when absent.
     #[serde(default)]
     pub params: serde_json::Value,
+}
+
+impl JsonRpcRequest {
+    /// Validate and decode a parsed JSON [`serde_json::Value`] as a JSON-RPC 2.0
+    /// request object.
+    ///
+    /// Returns `(id, JsonRpcError)` with [`INVALID_REQUEST`] when the envelope
+    /// violates JSON-RPC 2.0 rules. Echoes a valid `id` (`null`, string, or
+    /// number) or `null` when the `id` is absent or invalid.
+    pub fn from_value(value: serde_json::Value) -> Result<Self, (serde_json::Value, JsonRpcError)> {
+        let serde_json::Value::Object(mut obj) = value else {
+            return Err((
+                serde_json::Value::Null,
+                invalid_request("request must be a JSON object"),
+            ));
+        };
+
+        let id = match obj.remove("id") {
+            None => None,
+            Some(id) if is_valid_id(&id) => Some(id),
+            Some(_) => {
+                return Err((
+                    serde_json::Value::Null,
+                    invalid_request("request id must be a string, number, or null"),
+                ));
+            }
+        };
+
+        let jsonrpc = match obj.remove("jsonrpc") {
+            Some(serde_json::Value::String(version)) if version == "2.0" => version,
+            _ => {
+                return Err((
+                    id.unwrap_or(serde_json::Value::Null),
+                    invalid_request("jsonrpc must be \"2.0\""),
+                ));
+            }
+        };
+
+        let method = match obj.remove("method") {
+            Some(serde_json::Value::String(method)) => method,
+            _ => {
+                return Err((
+                    id.unwrap_or(serde_json::Value::Null),
+                    invalid_request("method must be a string"),
+                ));
+            }
+        };
+
+        let params = match obj.remove("params") {
+            None => serde_json::Value::Null,
+            Some(
+                params @ (serde_json::Value::Object(_)
+                | serde_json::Value::Array(_)
+                | serde_json::Value::Null),
+            ) => params,
+            Some(_) => {
+                return Err((
+                    id.unwrap_or(serde_json::Value::Null),
+                    invalid_request("params must be an object, array, or null"),
+                ));
+            }
+        };
+
+        Ok(Self {
+            jsonrpc,
+            id,
+            method,
+            params,
+        })
+    }
 }
 
 // ── JsonRpcError ───────────────────────────────────────────────────────────────
@@ -153,12 +233,103 @@ mod tests {
     #[test]
     fn request_defaults_applied_when_fields_absent() {
         // No `id` and no `params` — both should default gracefully.
-        let raw = r#"{"method":"ping"}"#;
+        let raw = r#"{"jsonrpc":"2.0","method":"ping"}"#;
         let req: JsonRpcRequest = serde_json::from_str(raw).unwrap();
         assert_eq!(req.jsonrpc, "2.0");
         assert_eq!(req.id, None);
         assert_eq!(req.method, "ping");
         assert_eq!(req.params, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn from_value_rejects_non_object_json() {
+        for value in [
+            json!([]),
+            json!(123),
+            json!("ping"),
+            json!(true),
+            json!(null),
+        ] {
+            let (id, err) = JsonRpcRequest::from_value(value).unwrap_err();
+            assert_eq!(id, serde_json::Value::Null);
+            assert_eq!(err.code, INVALID_REQUEST);
+        }
+    }
+
+    #[test]
+    fn from_value_rejects_missing_or_wrong_jsonrpc() {
+        for value in [
+            json!({"id": "r1", "method": "ping"}),
+            json!({"jsonrpc": "1.0", "id": "r1", "method": "ping"}),
+            json!({"jsonrpc": 2.0, "id": "r1", "method": "ping"}),
+            json!({"jsonrpc": null, "id": "r1", "method": "ping"}),
+        ] {
+            let (id, err) = JsonRpcRequest::from_value(value).unwrap_err();
+            assert_eq!(id, json!("r1"));
+            assert_eq!(err.code, INVALID_REQUEST);
+        }
+    }
+
+    #[test]
+    fn from_value_rejects_non_string_method() {
+        for value in [
+            json!({"jsonrpc": "2.0", "id": 7}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": 42}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": null}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": []}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": {}}),
+        ] {
+            let (id, err) = JsonRpcRequest::from_value(value).unwrap_err();
+            assert_eq!(id, json!(7));
+            assert_eq!(err.code, INVALID_REQUEST);
+        }
+    }
+
+    #[test]
+    fn from_value_rejects_invalid_id_types() {
+        for bad_id in [json!(true), json!(false), json!([]), json!({})] {
+            let (id, err) = JsonRpcRequest::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": bad_id,
+                "method": "ping"
+            }))
+            .unwrap_err();
+            assert_eq!(id, serde_json::Value::Null);
+            assert_eq!(err.code, INVALID_REQUEST);
+        }
+    }
+
+    #[test]
+    fn from_value_validates_params_and_defaults() {
+        for bad_params in [json!(true), json!(42), json!("bad")] {
+            let (id, err) = JsonRpcRequest::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "ping",
+                "params": bad_params
+            }))
+            .unwrap_err();
+            assert_eq!(id, json!(3));
+            assert_eq!(err.code, INVALID_REQUEST);
+        }
+
+        let req = JsonRpcRequest::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "method": "ping"
+        }))
+        .expect("null id without params");
+        assert_eq!(req.id, Some(serde_json::Value::Null));
+        assert_eq!(req.params, serde_json::Value::Null);
+
+        let arr_req = JsonRpcRequest::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": "a",
+            "method": "ping",
+            "params": [1, 2]
+        }))
+        .expect("array params");
+        assert_eq!(arr_req.params, json!([1, 2]));
     }
 
     #[test]

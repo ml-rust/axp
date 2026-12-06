@@ -179,7 +179,7 @@ fn is_allowed_host(host: &str, allowed_hosts: &[String]) -> bool {
             .any(|allowed| allowed.eq_ignore_ascii_case(host))
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let value = values.next()?;
     if values.next().is_some() {
@@ -207,8 +207,8 @@ async fn rpc_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
         Err(e) => {
             let resp = JsonRpcResponse::error(
                 serde_json::Value::Null,
@@ -220,6 +220,11 @@ async fn rpc_handler(
             );
             return Json(resp);
         }
+    };
+
+    let req = match JsonRpcRequest::from_value(value) {
+        Ok(r) => r,
+        Err((id, err)) => return Json(JsonRpcResponse::error(id, err)),
     };
 
     let bearer = extract_bearer_token(&headers);
@@ -248,7 +253,33 @@ pub(crate) async fn dispatch_with_bearer(
     req: JsonRpcRequest,
     bearer: Option<&str>,
 ) -> JsonRpcResponse {
+    if req
+        .id
+        .as_ref()
+        .is_some_and(|req_id| !crate::jsonrpc::is_valid_id(req_id))
+    {
+        return JsonRpcResponse::error(
+            serde_json::Value::Null,
+            JsonRpcError {
+                code: INVALID_REQUEST,
+                message: "request id must be a string, number, or null".into(),
+                data: None,
+            },
+        );
+    }
+
     let id = req.id.unwrap_or(serde_json::Value::Null);
+
+    if req.jsonrpc != "2.0" {
+        return JsonRpcResponse::error(
+            id,
+            JsonRpcError {
+                code: INVALID_REQUEST,
+                message: "jsonrpc must be \"2.0\"".into(),
+                data: None,
+            },
+        );
+    }
 
     let result = match req.method.as_str() {
         "session.open" => handlers::session_open(state, req.params, bearer).await,
@@ -637,5 +668,89 @@ mod tests {
             valid_json.get("result").is_some(),
             "expected session.open result, got: {valid_json}"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_returns_parse_error_on_invalid_json_and_invalid_request_on_bad_envelope() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let router = build_router(AppState::new());
+
+        let bad_json = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{not-json"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let bad_json_val: serde_json::Value = serde_json::from_slice(
+            &to_bytes(bad_json.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(bad_json_val["id"], serde_json::Value::Null);
+        assert_eq!(bad_json_val["error"]["code"], PARSE_ERROR);
+
+        let missing_version = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"id":9,"method":"axp.index","params":{}}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let missing_version_val: serde_json::Value = serde_json::from_slice(
+            &to_bytes(missing_version.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(missing_version_val["id"], json!(9));
+        assert_eq!(missing_version_val["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_wrong_jsonrpc_version_and_invalid_id() {
+        let state = AppState::new();
+
+        let wrong_version = dispatch(
+            &state,
+            JsonRpcRequest {
+                jsonrpc: "1.0".into(),
+                id: Some(json!(7)),
+                method: "axp.index".into(),
+                params: serde_json::Value::Null,
+            },
+        )
+        .await;
+        let wrong_val = serde_json::to_value(&wrong_version).expect("serialize");
+        assert_eq!(wrong_val["id"], json!(7));
+        assert_eq!(wrong_val["error"]["code"], INVALID_REQUEST);
+
+        let bad_id = dispatch(
+            &state,
+            JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(true)),
+                method: "axp.index".into(),
+                params: serde_json::Value::Null,
+            },
+        )
+        .await;
+        let bad_id_val = serde_json::to_value(&bad_id).expect("serialize");
+        assert_eq!(bad_id_val["id"], serde_json::Value::Null);
+        assert_eq!(bad_id_val["error"]["code"], INVALID_REQUEST);
     }
 }
