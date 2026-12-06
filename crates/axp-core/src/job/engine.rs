@@ -1006,6 +1006,12 @@ fn event_to_frame(job_id: &JobId, ev: &LogEvent) -> axp_proto::LogEventFrame {
     }
 }
 
+/// Maximum number of log frames staged per lock acquisition in [`JobLogStream::next`].
+const MAX_REPLAY_BATCH_FRAMES: usize = 256;
+
+/// Maximum raw payload bytes staged per lock acquisition in [`JobLogStream::next`].
+const MAX_REPLAY_BATCH_BYTES: usize = 1024 * 1024;
+
 /// A reattachable, replay-then-live view over a single job's log stream.
 ///
 /// Built by [`JobEngine::attach`]. It first replays all buffered events at or
@@ -1038,9 +1044,18 @@ impl JobLogStream {
             let terminal = {
                 let job = self.handle.read().unwrap_or_else(|p| p.into_inner());
                 let replay = job.replay_log.replay_from(self.cursor);
+                let mut batch_bytes = 0usize;
                 for ev in &replay {
+                    let next_bytes = batch_bytes.saturating_add(ev.data.len());
+                    if !self.pending.is_empty()
+                        && (self.pending.len() >= MAX_REPLAY_BATCH_FRAMES
+                            || next_bytes > MAX_REPLAY_BATCH_BYTES)
+                    {
+                        break;
+                    }
                     self.pending.push_back(event_to_frame(&self.job_id, ev));
-                    self.cursor = ev.seq + 1;
+                    self.cursor = ev.seq.saturating_add(1);
+                    batch_bytes = next_bytes;
                 }
                 job.status.is_terminal()
             }; // <-- lock dropped here, BEFORE any await
@@ -3043,5 +3058,101 @@ mod tests {
         assert!(h.engine.jobs().get(&id1).is_none());
         assert!(h.engine.jobs().get(&id2).is_some());
         assert!(h.engine.jobs().get(&id3).is_some());
+    }
+
+    fn insert_synthetic_terminal_job(h: &Harness, job_id: &str, chunks: Vec<Bytes>) -> JobId {
+        use crate::job::JobReplayLog as _;
+
+        let mut log = InMemoryJobReplayLog::with_cap(16 * 1024 * 1024);
+        for data in chunks {
+            log.append(AppendLogEvent {
+                stream: LogStream::Stdout,
+                data,
+                timestamp: SystemTime::now(),
+            })
+            .expect("append chunk");
+        }
+        let jid = JobId(job_id.to_owned());
+        let mut job = Job::new(
+            jid.clone(),
+            h.session_id.clone(),
+            JobPayload::Command {
+                command: "synthetic".into(),
+            },
+            h._dir.path().to_path_buf(),
+            Box::new(log),
+        );
+        job.status = JobStatus::Exited { code: 0 };
+        job.finished_at = Some(SystemTime::now());
+        h.engine.jobs().insert(job);
+        jid
+    }
+
+    #[tokio::test]
+    async fn attach_batches_replay_by_frame_count() {
+        let h = harness();
+        let chunks = (0..300)
+            .map(|i| Bytes::from(format!("line-{i}\n")))
+            .collect();
+        let jid = insert_synthetic_terminal_job(&h, "j_batch_frames", chunks);
+        let mut stream = h
+            .engine
+            .attach(&attach_req(&h.session_id, &jid, 0))
+            .expect("attach");
+
+        let first = stream.next().await.expect("first frame");
+        assert_eq!(first.seq, 0);
+        assert_eq!(stream.cursor, MAX_REPLAY_BATCH_FRAMES as u64);
+        assert_eq!(stream.pending.len(), MAX_REPLAY_BATCH_FRAMES - 1);
+
+        let mut seqs = vec![first.seq];
+        while let Some(frame) = stream.next().await {
+            seqs.push(frame.seq);
+        }
+        assert_eq!(seqs.len(), 300);
+        assert_eq!(seqs, (0..300).collect::<Vec<u64>>());
+    }
+
+    #[tokio::test]
+    async fn attach_batches_replay_by_byte_cap_and_advances_large_frame() {
+        let h = harness();
+        let large = Bytes::from(vec![b'x'; MAX_REPLAY_BATCH_BYTES + 128]);
+        let tail = Bytes::from_static(b"tail\n");
+        let jid_large = insert_synthetic_terminal_job(&h, "j_batch_large", vec![large, tail]);
+        let mut large_stream = h
+            .engine
+            .attach(&attach_req(&h.session_id, &jid_large, 0))
+            .expect("attach large");
+
+        let first = large_stream.next().await.expect("oversized frame");
+        assert_eq!(first.seq, 0);
+        assert_eq!(first.data.len(), MAX_REPLAY_BATCH_BYTES + 128);
+        assert_eq!(large_stream.cursor, 1);
+        assert!(large_stream.pending.is_empty());
+
+        let second = large_stream.next().await.expect("trailing frame");
+        assert_eq!(second.seq, 1);
+        assert_eq!(second.data, b"tail\n");
+        assert!(large_stream.next().await.is_none());
+
+        let medium = Bytes::from(vec![b'y'; 600 * 1024]);
+        let jid_medium = insert_synthetic_terminal_job(
+            &h,
+            "j_batch_bytes",
+            vec![medium.clone(), medium.clone(), medium],
+        );
+        let mut byte_stream = h
+            .engine
+            .attach(&attach_req(&h.session_id, &jid_medium, 0))
+            .expect("attach medium");
+
+        let m0 = byte_stream.next().await.expect("first medium frame");
+        assert_eq!(m0.seq, 0);
+        assert_eq!(byte_stream.cursor, 1);
+        assert!(byte_stream.pending.is_empty());
+        let m1 = byte_stream.next().await.expect("second medium frame");
+        let m2 = byte_stream.next().await.expect("third medium frame");
+        assert_eq!((m1.seq, m2.seq), (1, 2));
+        assert!(byte_stream.next().await.is_none());
     }
 }
