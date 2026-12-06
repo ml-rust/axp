@@ -67,7 +67,8 @@ impl TransportError {
                 CoreError::SessionNotFound(_)
                 | CoreError::JobNotFound(_)
                 | CoreError::CapabilityNotFound { .. }
-                | CoreError::ApprovalNotFound { .. } => NOT_FOUND,
+                | CoreError::ApprovalNotFound { .. }
+                | CoreError::StateNotFound { .. } => NOT_FOUND,
 
                 CoreError::RevisionConflict { .. } => CONFLICT,
 
@@ -79,7 +80,8 @@ impl TransportError {
                 | CoreError::CapabilityParse { .. }
                 | CoreError::InvalidCodePayload { .. }
                 | CoreError::WorkspaceViolation { .. }
-                | CoreError::SchemaValidation { .. } => INVALID_PARAMS,
+                | CoreError::SchemaValidation { .. }
+                | CoreError::InvalidPagination { .. } => INVALID_PARAMS,
 
                 CoreError::JobCancelled => INTERNAL_ERROR,
 
@@ -242,5 +244,15 @@ mod tests {
 
         let cancelled = TransportError::Runtime(axp_core::Error::JobCancelled);
         assert_eq!(cancelled.to_jsonrpc_error().code, INTERNAL_ERROR);
+
+        let state_missing = TransportError::Runtime(axp_core::Error::StateNotFound {
+            uri: "state://missing".into(),
+        });
+        assert_eq!(state_missing.to_jsonrpc_error().code, NOT_FOUND);
+
+        let bad_page = TransportError::Runtime(axp_core::Error::InvalidPagination {
+            reason: "limit must be positive".into(),
+        });
+        assert_eq!(bad_page.to_jsonrpc_error().code, INVALID_PARAMS);
     }
 }

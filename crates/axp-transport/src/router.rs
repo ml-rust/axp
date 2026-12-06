@@ -285,10 +285,13 @@ pub(crate) async fn dispatch_with_bearer(
 
     let result = match req.method.as_str() {
         "session.open" => handlers::session_open(state, req.params, bearer).await,
+        "session.delegate" => handlers::session_delegate(state, req.params).await,
         "session.close" => handlers::session_close(state, req.params).await,
         "session.audit" => handlers::session_audit(state, req.params).await,
         "axp.index" => handlers::index(state, req.params).await,
         "axp.describe" => handlers::describe(state, req.params).await,
+        "state.list" => handlers::state_list(state, req.params).await,
+        "state.read" => handlers::state_read(state, req.params).await,
         "job.start" => handlers::job_start(state, req.params).await,
         "job.status" => handlers::job_status(state, req.params).await,
         "job.cancel" => handlers::job_cancel(state, req.params).await,

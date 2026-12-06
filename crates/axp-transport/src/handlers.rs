@@ -15,9 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axp_core::{ArtifactMeta, AuditEvent, AuditEventKind, CapabilitySet, Workspace};
 use axp_proto::{
     DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest, JobRespondRequest,
-    JobStartRequest, JobStatusRequest, SessionAuditEvent, SessionAuditEventKind,
-    SessionAuditRequest, SessionAuditResponse, SessionCloseRequest, SessionCloseResponse,
-    SessionId, SessionOpenRequest, SessionOpenResponse,
+    JobStartRequest, JobStatusRequest, PROTOCOL_VERSION, SUPPORTED_FEATURES, SessionAuditEvent,
+    SessionAuditEventKind, SessionAuditRequest, SessionAuditResponse, SessionCloseRequest,
+    SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse, SessionId,
+    SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadRequest,
 };
 use axum::{
     body::Body,
@@ -70,12 +71,44 @@ fn authenticated_session_capabilities(
 ) -> Result<CapabilitySet, TransportError> {
     require_authorized_session(state, id, presented)?;
     let session = state.sessions.get(id).ok_or(TransportError::Unauthorized)?;
-    let capabilities = session
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .capabilities
-        .clone();
-    Ok(capabilities)
+    let guard = session.read().unwrap_or_else(|p| p.into_inner());
+    if guard.is_closing() || guard.is_expired() {
+        return Err(TransportError::Unauthorized);
+    }
+    Ok(guard.capabilities.clone())
+}
+
+fn validate_protocol_version(version: &str) -> Result<(), TransportError> {
+    let expected_major = PROTOCOL_VERSION.split('.').next().unwrap_or("0");
+    let invalid = || TransportError::InvalidParams(format!("invalid protocol_version `{version}`"));
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = version.split('.');
+    let major = parts.next().ok_or_else(invalid)?;
+    let minor = parts.next().ok_or_else(invalid)?;
+    let patch_valid = parts.next().is_none_or(is_digits);
+    if !is_digits(major) || !is_digits(minor) || !patch_valid || parts.next().is_some() {
+        return Err(invalid());
+    }
+    if major != expected_major {
+        return Err(TransportError::InvalidParams(format!(
+            "unsupported protocol_version `{version}`; expected major {expected_major}"
+        )));
+    }
+    Ok(())
+}
+
+fn negotiate_features(requested: &[String]) -> Vec<String> {
+    if requested.is_empty() {
+        return SUPPORTED_FEATURES
+            .iter()
+            .map(|feature| (*feature).to_owned())
+            .collect();
+    }
+    SUPPORTED_FEATURES
+        .iter()
+        .filter(|feature| requested.iter().any(|req| req == *feature))
+        .map(|feature| (*feature).to_owned())
+        .collect()
 }
 
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
@@ -155,6 +188,9 @@ pub(crate) async fn session_open(
     }
 
     let req = parse_params::<SessionOpenRequest>(params)?;
+    if let Some(ref version) = req.protocol_version {
+        validate_protocol_version(version)?;
+    }
     if req.sandbox_tier == EnforcementTier::DevNone && !state.policy.allow_dev_none {
         return Err(TransportError::PolicyDenied(
             "dev-none sandbox tier is disabled by server policy".into(),
@@ -176,6 +212,7 @@ pub(crate) async fn session_open(
     }
 
     let caps = CapabilitySet::from_wire(&req.capabilities)?;
+    let negotiated_features = negotiate_features(&req.features);
     let id = state.next_session_id();
     // Mint a high-entropy sparse capability; `?` maps axp_core::Error::Entropy
     // into TransportError via the `Runtime` `#[from]` conversion.
@@ -184,11 +221,33 @@ pub(crate) async fn session_open(
         cap_token: cap_token.expose().to_owned(),
         session_id: id.clone(),
         granted_tier: req.sandbox_tier,
+        protocol_version: Some(PROTOCOL_VERSION.to_owned()),
+        features: negotiated_features,
     };
     state
         .sessions
         .open(id, workspace, req.sandbox_tier, caps, cap_token)?;
     to_value(&resp)
+}
+
+/// Handle `session.delegate`: mint an attenuated child session linked to a live parent session.
+pub(crate) async fn session_delegate(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<SessionDelegateRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    let (session_id, granted_tier, cap_token) = state.runtime.delegate_session(
+        &req.session_id,
+        &req.capabilities,
+        req.ttl_secs,
+        req.allow_in_process_providers,
+    )?;
+    to_value(&SessionDelegateResponse {
+        session_id,
+        granted_tier,
+        cap_token: cap_token.expose().to_owned(),
+    })
 }
 
 /// Handle `session.close`: close a live session.
@@ -250,7 +309,36 @@ pub(crate) async fn index(
     let req = parse_params::<IndexRequest>(params)?;
     let capabilities = authenticated_session_capabilities(state, &req.session_id, &req.cap_token)?;
     let reg = state.registry.read().unwrap_or_else(|p| p.into_inner());
-    let resp = reg.index_for_capabilities(&capabilities)?;
+    let resp = reg.index_for_capabilities_filtered(
+        &capabilities,
+        req.namespace.as_deref(),
+        req.cursor.as_deref(),
+        req.limit,
+    )?;
+    to_value(&resp)
+}
+
+/// Handle `state.list`: list read-only host state summaries, optionally filtered by URI prefix.
+pub(crate) async fn state_list(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<StateListRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    let resp = state
+        .runtime
+        .list_state(&req.session_id, req.prefix.as_deref())?;
+    to_value(&resp)
+}
+
+/// Handle `state.read`: read one host state entry by URI.
+pub(crate) async fn state_read(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<StateReadRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    let resp = state.runtime.read_state(&req.session_id, &req.uri)?;
     to_value(&resp)
 }
 
@@ -1057,5 +1145,244 @@ mod tests {
             v["error"]["code"], INVALID_REQUEST,
             "expected INVALID_REQUEST for job.attach (served over GET /job/attach): {v}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_open_negotiates_version_and_features() {
+        let state = AppState::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let default_open = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": dir.path().to_string_lossy(),
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }),
+        )
+        .await;
+        assert_eq!(default_open["result"]["protocol_version"], "0.1.0");
+        assert_eq!(
+            default_open["result"]["features"],
+            json!(axp_proto::SUPPORTED_FEATURES)
+        );
+
+        let subset_open = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": dir.path().to_string_lossy(),
+                "sandbox_tier": "dev-none",
+                "capabilities": [],
+                "protocol_version": "0.1.0",
+                "features": ["state", "unknown-feature", "delegation", "state"]
+            }),
+        )
+        .await;
+        assert_eq!(subset_open["result"]["protocol_version"], "0.1.0");
+        assert_eq!(
+            subset_open["result"]["features"],
+            json!(["delegation", "state"])
+        );
+
+        let bad_major = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": dir.path().to_string_lossy(),
+                "sandbox_tier": "dev-none",
+                "capabilities": [],
+                "protocol_version": "1.0.0"
+            }),
+        )
+        .await;
+        assert_eq!(bad_major["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn index_supports_namespace_pagination_and_rejects_bad_cursor() {
+        let state = AppState::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session_with_capabilities(
+            &state,
+            &dir,
+            &["tool:git_diff", "tool:git_log", "tool:read_file"],
+        )
+        .await;
+
+        let p1 = call(
+            &state,
+            "axp.index",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "namespace": "native",
+                "limit": 2
+            }),
+        )
+        .await;
+        assert_eq!(
+            p1["result"]["entries"],
+            json!([
+                {"name": "git_diff", "desc": p1["result"]["entries"][0]["desc"]},
+                {"name": "git_log", "desc": p1["result"]["entries"][1]["desc"]},
+            ])
+        );
+        let cursor = p1["result"]["next_cursor"]
+            .as_str()
+            .expect("next_cursor")
+            .to_owned();
+
+        let p2 = call(
+            &state,
+            "axp.index",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "namespace": "native",
+                "limit": 2,
+                "cursor": cursor
+            }),
+        )
+        .await;
+        assert_eq!(p2["result"]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["result"]["entries"][0]["name"], "read_file");
+        assert!(p2["result"].get("next_cursor").is_none());
+
+        let bad_limit = call(
+            &state,
+            "axp.index",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "limit": 0
+            }),
+        )
+        .await;
+        assert_eq!(bad_limit["error"]["code"], INVALID_PARAMS);
+
+        let bad_cursor = call(
+            &state,
+            "axp.index",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "cursor": "bad"
+            }),
+        )
+        .await;
+        assert_eq!(bad_cursor["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn session_delegate_and_state_dispatch_end_to_end() {
+        let state = AppState::new();
+        state.runtime.state().set(
+            "state://project/mesh",
+            "application/json",
+            json!({"elements": 128}),
+        );
+        state.runtime.state().set(
+            "state://solver/tol",
+            "application/json",
+            json!({"tol": 1e-6}),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) =
+            open_session_with_capabilities(&state, &dir, &["tool:git_diff", "tool:git_log"]).await;
+
+        let delegated = call(
+            &state,
+            "session.delegate",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "capabilities": ["tool:git_diff"],
+                "ttl_secs": 120
+            }),
+        )
+        .await;
+        assert!(
+            delegated.get("error").is_none(),
+            "delegate error: {delegated}"
+        );
+        let child_sid = delegated["result"]["session_id"]
+            .as_str()
+            .expect("child session_id")
+            .to_owned();
+        let child_tok = delegated["result"]["cap_token"]
+            .as_str()
+            .expect("child cap_token")
+            .to_owned();
+
+        let child_idx = call(
+            &state,
+            "axp.index",
+            json!({ "session_id": child_sid, "cap_token": child_tok }),
+        )
+        .await;
+        assert_eq!(child_idx["result"]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(child_idx["result"]["entries"][0]["name"], "git_diff");
+
+        let listed = call(
+            &state,
+            "state.list",
+            json!({
+                "session_id": child_sid,
+                "cap_token": child_tok,
+                "prefix": "state://project/"
+            }),
+        )
+        .await;
+        assert_eq!(
+            listed["result"]["entries"],
+            json!([{
+                "uri": "state://project/mesh",
+                "content_type": "application/json",
+                "revision": 1
+            }])
+        );
+
+        let read = call(
+            &state,
+            "state.read",
+            json!({
+                "session_id": child_sid,
+                "cap_token": child_tok,
+                "uri": "state://project/mesh"
+            }),
+        )
+        .await;
+        assert_eq!(read["result"]["value"], json!({"elements": 128}));
+
+        let missing = call(
+            &state,
+            "state.read",
+            json!({
+                "session_id": child_sid,
+                "cap_token": child_tok,
+                "uri": "state://missing"
+            }),
+        )
+        .await;
+        assert_eq!(missing["error"]["code"], NOT_FOUND);
+
+        let closed = call(
+            &state,
+            "session.close",
+            json!({ "session_id": sid.0, "cap_token": token }),
+        )
+        .await;
+        assert_eq!(closed["result"], json!({ "ok": true }));
+
+        let after_close = call(
+            &state,
+            "state.list",
+            json!({ "session_id": child_sid, "cap_token": child_tok }),
+        )
+        .await;
+        assert_eq!(after_close["error"]["code"], UNAUTHORIZED);
     }
 }
