@@ -33,6 +33,10 @@ pub enum Error {
     #[error("session not found: {0:?}")]
     SessionNotFound(axp_proto::SessionId),
 
+    /// A session could not be opened because a session with that id already exists.
+    #[error("duplicate session: {0:?}")]
+    DuplicateSession(axp_proto::SessionId),
+
     /// A capability lookup failed because no capability with that name is registered.
     #[error("capability not found: `{name}`")]
     CapabilityNotFound {

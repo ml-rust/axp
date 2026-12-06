@@ -209,13 +209,16 @@ mod tests {
         // the `CapToken` into `open()`, so the test can present the matching token.
         let cap_token = CapToken::generate().expect("entropy");
         let token = cap_token.expose().to_owned();
-        state.sessions.open(
-            sid.clone(),
-            ws,
-            EnforcementTier::DevNone,
-            CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
-            cap_token,
-        );
+        state
+            .sessions
+            .open(
+                sid.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                cap_token,
+            )
+            .expect("open session");
         let req = JobStartRequest {
             session_id: sid.clone(),
             cap_token: token.clone(),

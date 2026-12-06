@@ -160,9 +160,9 @@ impl SessionStore {
     /// A [`SessionOpened`](AuditEventKind::SessionOpened) event is recorded on
     /// the session before it is returned.  The caller supplies both the `id`
     /// and the [`CapToken`] — the store mints neither, mirroring how identity
-    /// and credential are established at the edge.  This keeps `open`
-    /// infallible (token minting / entropy is the caller's concern).
+    /// and credential are established at the edge.
     ///
+    /// Returns [`Error::DuplicateSession`] if a session with `id` already exists.
     /// Returns an `Arc<RwLock<Session>>` handle that the caller can hold
     /// alongside (or instead of) using [`get`](Self::get) later.
     pub fn open(
@@ -172,13 +172,18 @@ impl SessionStore {
         tier: EnforcementTier,
         capabilities: CapabilitySet,
         cap_token: CapToken,
-    ) -> Arc<RwLock<Session>> {
+    ) -> Result<Arc<RwLock<Session>>> {
+        let mut map = self.write_map();
+        if map.contains_key(&id) {
+            return Err(Error::DuplicateSession(id));
+        }
+
         let mut session = Session::new(id.clone(), workspace, tier, capabilities, cap_token);
         session.record_audit(AuditEventKind::SessionOpened);
 
         let handle = Arc::new(RwLock::new(session));
-        self.write_map().insert(id, Arc::clone(&handle));
-        handle
+        map.insert(id, Arc::clone(&handle));
+        Ok(handle)
     }
 
     /// Validate a `presented` capability token against the session identified by
@@ -259,17 +264,55 @@ mod tests {
         let store = make_store();
         let id = sid("s_1");
         let ws = make_workspace();
-        store.open(
-            id.clone(),
-            ws,
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        store
+            .open(
+                id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
 
         let handle = store.get(&id).expect("session should be present");
         let session = handle.read().unwrap();
         assert_eq!(session.id, id);
+    }
+
+    #[test]
+    fn open_duplicate_session_id_returns_duplicate_session() {
+        let store = make_store();
+        let id = sid("s_dup");
+        let first_token = token();
+        let first_raw = first_token.expose().to_owned();
+        store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                first_token,
+            )
+            .expect("first open succeeds");
+
+        let second_token = token();
+        let err = store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                second_token,
+            )
+            .expect_err("duplicate open must fail");
+        assert!(
+            matches!(err, Error::DuplicateSession(ref dup) if dup == &id),
+            "expected DuplicateSession, got {err:?}"
+        );
+        assert!(
+            store.authorize(&id, &first_raw),
+            "original session must remain intact after rejected duplicate open"
+        );
     }
 
     #[test]
@@ -282,13 +325,15 @@ mod tests {
     fn close_removes_session() {
         let store = make_store();
         let id = sid("s_2");
-        store.open(
-            id.clone(),
-            make_workspace(),
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
 
         store.close(&id).expect("close should succeed");
         assert!(
@@ -313,13 +358,15 @@ mod tests {
     fn opened_session_has_session_opened_audit_event() {
         let store = make_store();
         let id = sid("s_3");
-        let handle = store.open(
-            id.clone(),
-            make_workspace(),
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        let handle = store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
 
         let session = handle.read().unwrap();
         let events = session.audit_events();
@@ -334,13 +381,15 @@ mod tests {
     fn closed_session_has_session_closed_audit_event() {
         let store = make_store();
         let id = sid("s_4");
-        let handle = store.open(
-            id.clone(),
-            make_workspace(),
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        let handle = store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
 
         store.close(&id).unwrap();
 
@@ -357,13 +406,15 @@ mod tests {
         let store1 = make_store();
         let store2 = store1.clone();
         let id = sid("s_shared");
-        store1.open(
-            id.clone(),
-            make_workspace(),
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        store1
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
 
         assert!(
             store2.get(&id).is_some(),
@@ -375,13 +426,15 @@ mod tests {
     fn session_created_at_is_set() {
         let before = SystemTime::now();
         let store = make_store();
-        let handle = store.open(
-            sid("s_time"),
-            make_workspace(),
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        let handle = store
+            .open(
+                sid("s_time"),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
         let after = SystemTime::now();
         let session = handle.read().unwrap();
         assert!(session.created_at >= before);
@@ -392,13 +445,15 @@ mod tests {
     fn authorize_accepts_correct_token() {
         let store = make_store();
         let id = sid("s_auth_ok");
-        let handle = store.open(
-            id.clone(),
-            make_workspace(),
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        let handle = store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
         // Recover the raw token via `expose` (Debug is redacted).
         let raw = handle.read().unwrap().cap_token.expose().to_owned();
         assert!(store.authorize(&id, &raw));
@@ -408,13 +463,15 @@ mod tests {
     fn authorize_rejects_wrong_token() {
         let store = make_store();
         let id = sid("s_auth_wrong");
-        store.open(
-            id.clone(),
-            make_workspace(),
-            EnforcementTier::DevNone,
-            CapabilitySet::default(),
-            token(),
-        );
+        store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
         assert!(!store.authorize(&id, "ct_not_the_real_token"));
     }
 

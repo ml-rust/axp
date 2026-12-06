@@ -72,7 +72,7 @@ impl TransportError {
 
                 // JobSpawn, LogBufferOverflow, SandboxUnavailable, SandboxApply,
                 // DuplicateProvider, DuplicateCapability, DescriptionQuality,
-                // and any future variants added under #[non_exhaustive].
+                // DuplicateSession, and any future variants added under #[non_exhaustive].
                 _ => INTERNAL_ERROR,
             },
         };
