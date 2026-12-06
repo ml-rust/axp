@@ -42,20 +42,20 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
 use axp_proto::{
-    EnforcementTier, JobCancelRequest, JobCancelResponse, JobId, JobPayload, JobStartRequest,
-    SessionId,
+    EnforcementTier, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobEventFrame, JobId,
+    JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest, JobStatusProto, SessionId,
 };
 use axp_sandbox::{SandboxError, SandboxPolicy};
 
 use super::log::{AppendLogEvent, DEFAULT_LOG_BYTE_CAP, InMemoryJobReplayLog};
 use crate::{
-    Error, Result,
+    ArtifactStore, Error, Result,
     builtins::validate_read_file_path,
     capability::{CapabilitySet, RuntimeCapability},
     job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq, resolve_cwd},
     provider::{
-        CancellationToken, ExecutionTrust, InProcessOutput, InvocationContext, Provider,
-        ResolvedCommand,
+        ApprovalResponse, CancellationToken, ExecutionTrust, InProcessOutput, InvocationContext,
+        JobEmitter, JobEmitterParts, Provider, ResolvedCommand, SharedApprovals,
     },
     registry::ProviderRegistry,
     schema::validate_schema,
@@ -190,6 +190,10 @@ pub struct JobEngine {
     code_engine: Arc<Mutex<Option<CodeModeEngine>>>,
     /// Concurrency limit for `TrustedInProcess` capability executions.
     in_process_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Shared content-addressed artifact store passed to in-process emitters.
+    artifacts: ArtifactStore,
+    /// Pending approval responders keyed by `(job_id, approval_id)`.
+    approvals: SharedApprovals,
 }
 
 impl JobEngine {
@@ -217,7 +221,20 @@ impl JobEngine {
             in_process_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_IN_PROCESS_CONCURRENCY,
             )),
+            artifacts: ArtifactStore::new(),
+            approvals: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Share a caller-supplied [`ArtifactStore`] with this engine.
+    pub fn with_artifacts(mut self, artifacts: ArtifactStore) -> Self {
+        self.artifacts = artifacts;
+        self
+    }
+
+    /// Borrow the engine's [`ArtifactStore`].
+    pub fn artifacts(&self) -> &ArtifactStore {
+        &self.artifacts
     }
 
     /// Override the per-job replay-log byte cap (default [`DEFAULT_LOG_BYTE_CAP`]).
@@ -325,7 +342,7 @@ impl JobEngine {
             .sessions
             .get(&req.session_id)
             .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
-        let (workspace, session_caps, tier, allow_in_process_providers) = {
+        let (workspace, session_caps, tier, allow_in_process_providers, current_revision) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
             if s.closing {
                 return Err(Error::SessionNotFound(req.session_id.clone()));
@@ -335,8 +352,20 @@ impl JobEngine {
                 s.capabilities.clone(),
                 s.tier,
                 s.allow_in_process_providers,
+                s.current_revision.clone(),
             )
         };
+
+        if let Some(expected) = req
+            .expected_revision
+            .as_deref()
+            .filter(|expected| current_revision.as_deref() != Some(*expected))
+        {
+            return Err(Error::RevisionConflict {
+                expected: expected.to_owned(),
+                current: current_revision,
+            });
+        }
 
         // 2. Job-level capability attenuation: compute the effective capability set
         //    for this job (narrowed to `req.capabilities` when non-empty).
@@ -354,6 +383,17 @@ impl JobEngine {
                         required: "proc.spawn".into(),
                     });
                 }
+                if req.dry_run {
+                    return self.finish_dry_run_job(
+                        req,
+                        cwd,
+                        serde_json::json!({
+                            "dry_run": true,
+                            "kind": "command",
+                            "command": command,
+                        }),
+                    );
+                }
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.arg("-c").arg(command);
                 let policy = build_sandbox_policy(tier, &workspace, &effective_caps);
@@ -361,6 +401,18 @@ impl JobEngine {
             }
             JobPayload::Code { code, lang } => {
                 let bytes = decode_code_payload(code, lang.as_deref())?;
+                if req.dry_run {
+                    return self.finish_dry_run_job(
+                        req,
+                        cwd,
+                        serde_json::json!({
+                            "dry_run": true,
+                            "kind": "code",
+                            "lang": lang,
+                            "byte_len": bytes.len(),
+                        }),
+                    );
+                }
                 return self.start_code_job(
                     req,
                     cwd,
@@ -392,6 +444,18 @@ impl JobEngine {
                             &cwd,
                             params,
                         )?;
+                        if req.dry_run {
+                            return self.finish_dry_run_job(
+                                req,
+                                cwd,
+                                serde_json::json!({
+                                    "dry_run": true,
+                                    "kind": "capability",
+                                    "name": name,
+                                    "params": params,
+                                }),
+                            );
+                        }
                         let mut cmd = tokio::process::Command::new(&resolved.program);
                         cmd.args(&resolved.args);
                         (cmd, policy)
@@ -401,6 +465,18 @@ impl JobEngine {
                             return Err(Error::CapabilityDenied {
                                 required: format!("in_process:{name}"),
                             });
+                        }
+                        if req.dry_run {
+                            return self.finish_dry_run_job(
+                                req,
+                                cwd,
+                                serde_json::json!({
+                                    "dry_run": true,
+                                    "kind": "capability",
+                                    "name": name,
+                                    "params": params,
+                                }),
+                            );
                         }
                         return self.start_in_process_job(
                             req,
@@ -619,6 +695,34 @@ impl JobEngine {
         Ok(id)
     }
 
+    fn finish_dry_run_job(
+        &self,
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        planned: serde_json::Value,
+    ) -> Result<JobId> {
+        let (task, _cancel_rx) = self.register_running_job(req, cwd, None, None, None)?;
+        let id = task.job_id.clone();
+        {
+            let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
+            job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Result {
+                job_id: job_id.clone(),
+                seq,
+                ts_millis,
+                value: planned,
+                revision: None,
+                undo_token: None,
+            });
+        }
+        self.finish_job(
+            id.clone(),
+            task.session_id,
+            task.handle,
+            JobStatus::Exited { code: 0 },
+        );
+        Ok(id)
+    }
+
     fn start_in_process_job(
         &self,
         req: &JobStartRequest,
@@ -630,6 +734,15 @@ impl JobEngine {
             self.register_running_job(req, cwd.clone(), None, None, Some(cancel_token.clone()))?;
         let id = task.job_id.clone();
         let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
+        let emitter = JobEmitter::new(JobEmitterParts {
+            job_id: id.clone(),
+            session_id: req.session_id.clone(),
+            job: Arc::clone(&task.handle),
+            artifacts: self.artifacts.clone(),
+            sessions: self.sessions.clone(),
+            approvals: Arc::clone(&self.approvals),
+            cancel_token: cancel_token.clone(),
+        });
         let ctx = InvocationContext {
             workspace: job.workspace,
             cwd,
@@ -637,6 +750,7 @@ impl JobEngine {
             cancel_token,
             byte_cap: self.log_byte_cap,
             deadline,
+            emitter: Some(emitter),
         };
         let run = InProcessJobRun {
             task,
@@ -680,13 +794,14 @@ impl JobEngine {
 
         let final_status = match outcome {
             InProcessGuardOutcome::Completed(Ok(output)) => {
-                match self.push_in_process_output(&handle, output) {
+                match self.push_in_process_output(&session_id, &handle, output, false) {
                     Ok(()) => JobStatus::Exited { code: 0 },
                     Err(err) => JobStatus::Failed {
                         reason: err.to_string(),
                     },
                 }
             }
+            InProcessGuardOutcome::Completed(Err(Error::JobCancelled)) => JobStatus::Killed,
             InProcessGuardOutcome::Completed(Err(err)) => {
                 let reason = err.to_string();
                 let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
@@ -698,13 +813,13 @@ impl JobEngine {
             }
             InProcessGuardOutcome::Cancelled(maybe_res) => {
                 if let Some(Ok(output)) = maybe_res {
-                    let _ = self.push_in_process_output(&handle, output);
+                    let _ = self.push_in_process_output(&session_id, &handle, output, false);
                 }
                 JobStatus::Killed
             }
             InProcessGuardOutcome::TimedOut(maybe_res) => {
                 if let Some(Ok(output)) = maybe_res {
-                    let _ = self.push_in_process_output(&handle, output);
+                    let _ = self.push_in_process_output(&session_id, &handle, output, false);
                 }
                 JobStatus::Failed {
                     reason: "job timed out".into(),
@@ -720,14 +835,40 @@ impl JobEngine {
 
     fn push_in_process_output(
         &self,
+        session_id: &SessionId,
         handle: &Arc<RwLock<Job>>,
         output: InProcessOutput,
+        dry_run: bool,
     ) -> Result<()> {
         if !output.stdout.is_empty() {
             self.push_log(handle, LogStream::Stdout, output.stdout)?;
         }
         if !output.stderr.is_empty() {
             self.push_log(handle, LogStream::Stderr, output.stderr)?;
+        }
+        let has_result =
+            output.result.is_some() || output.revision.is_some() || output.undo_token.is_some();
+        if has_result {
+            let value = output.result.unwrap_or(serde_json::Value::Null);
+            let revision = output.revision.clone();
+            let undo_token = output.undo_token;
+            let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+            job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Result {
+                job_id: job_id.clone(),
+                seq,
+                ts_millis,
+                value,
+                revision,
+                undo_token,
+            });
+        }
+        if let Some((new_rev, session)) = output
+            .revision
+            .filter(|_| !dry_run)
+            .and_then(|rev| self.sessions.get(session_id).map(|s| (rev, s)))
+        {
+            let mut guard = session.write().unwrap_or_else(|p| p.into_inner());
+            guard.current_revision = Some(new_rev);
         }
         Ok(())
     }
@@ -974,11 +1115,20 @@ impl JobEngine {
     /// Propagates [`Error::LogBufferOverflow`] from the underlying replay log.
     fn push_log(&self, handle: &Arc<RwLock<Job>>, stream: LogStream, data: Bytes) -> Result<()> {
         let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+        let raw_copy = data.clone();
         job.replay_log.append(AppendLogEvent {
             stream,
             data,
             timestamp: SystemTime::now(),
         })?;
+        let encoded = general_purpose::STANDARD.encode(&raw_copy);
+        job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Log {
+            job_id: job_id.clone(),
+            seq,
+            ts_millis,
+            stream: stream_to_proto(stream),
+            data: encoded,
+        });
         Ok(())
     }
 
@@ -1012,13 +1162,31 @@ impl JobEngine {
         // it AFTER the terminal status is written so any `JobLogStream` waiting
         // on a quiet-then-finished job observes the terminal state and returns
         // `None` instead of hanging forever.
-        let notify = {
+        let proto_status: JobStatusProto = final_status.clone().into();
+        let (log_notify, structured_notify) = {
             let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
-            job.status = final_status.clone();
+            job.status = final_status;
             job.finished_at = Some(SystemTime::now());
-            job.replay_log.subscribe()
+            let terminal_status = proto_status.clone();
+            job.push_structured_event(|jid, seq, ts_millis| JobEventFrame::Terminal {
+                job_id: jid.clone(),
+                seq,
+                ts_millis,
+                status: terminal_status,
+            });
+            (
+                job.replay_log.subscribe(),
+                Arc::clone(&job.structured_notify),
+            )
         };
-        notify.notify_waiters();
+        log_notify.notify_waiters();
+        structured_notify.notify_waiters();
+
+        // Clean up any pending approvals associated with this job.
+        {
+            let mut map = self.approvals.lock().unwrap_or_else(|p| p.into_inner());
+            map.retain(|(jid, _), _| jid != &job_id);
+        }
 
         // Record the JobFinished audit event. This is a synchronous call that
         // acquires and drops its lock guard internally — no .await is held.
@@ -1026,7 +1194,7 @@ impl JobEngine {
             &session_id,
             AuditEventKind::JobFinished {
                 job_id: job_id.clone(),
-                status: final_status.into(),
+                status: proto_status,
             },
         );
 
@@ -1184,6 +1352,87 @@ impl JobEngine {
             pending: VecDeque::new(),
         })
     }
+
+    /// Attach to a job's structured event stream starting at `from_offset`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::JobNotFound`] if the job is unknown or owned by another session.
+    pub fn attach_events(&self, req: &JobAttachRequest) -> Result<JobEventStream> {
+        let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
+        let notify = {
+            let j = handle.read().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(&j.structured_notify)
+        };
+        Ok(JobEventStream {
+            handle,
+            notify,
+            cursor: req.from_offset,
+            pending: VecDeque::new(),
+        })
+    }
+
+    /// Resolve a pending approval prompt for a job owned by `req.session_id`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::JobNotFound`] if the job is unknown or owned by another session.
+    /// - [`Error::ApprovalNotFound`] if no matching pending approval exists.
+    pub fn respond(&self, req: &JobRespondRequest) -> Result<JobRespondResponse> {
+        let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
+        let tx = {
+            let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+            if job.status.is_terminal() {
+                return Err(Error::ApprovalNotFound {
+                    job_id: req.job_id.clone(),
+                    approval_id: req.approval_id.clone(),
+                });
+            }
+            let tx = {
+                let mut map = self.approvals.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove(&(req.job_id.clone(), req.approval_id.clone()))
+            }
+            .ok_or_else(|| Error::ApprovalNotFound {
+                job_id: req.job_id.clone(),
+                approval_id: req.approval_id.clone(),
+            })?;
+            if tx.is_closed() {
+                return Err(Error::ApprovalNotFound {
+                    job_id: req.job_id.clone(),
+                    approval_id: req.approval_id.clone(),
+                });
+            }
+            if matches!(
+                job.status,
+                JobStatus::AwaitingApproval { ref approval_id, .. } if approval_id == &req.approval_id
+            ) {
+                job.status = JobStatus::Running;
+            }
+            tx
+        };
+
+        self.record_session_audit(
+            &req.session_id,
+            AuditEventKind::ApprovalResponded {
+                job_id: req.job_id.clone(),
+                approval_id: req.approval_id.clone(),
+                decision: req.decision,
+            },
+        );
+
+        let response = ApprovalResponse {
+            decision: req.decision,
+            input: req.input.clone(),
+        };
+        if tx.send(response).is_err() {
+            return Err(Error::ApprovalNotFound {
+                job_id: req.job_id.clone(),
+                approval_id: req.approval_id.clone(),
+            });
+        }
+
+        Ok(JobRespondResponse { ok: true })
+    }
 }
 
 /// Build a [`SandboxPolicy`](axp_sandbox::SandboxPolicy) from a job's enforcement
@@ -1299,6 +1548,51 @@ impl JobLogStream {
                 return None; // terminal AND nothing buffered → end
             }
             notified.await; // wait for the next push (or terminal-transition push)
+        }
+    }
+}
+
+/// A reattachable, replay-then-live view over a single job's structured event stream.
+pub struct JobEventStream {
+    handle: Arc<RwLock<Job>>,
+    notify: Arc<tokio::sync::Notify>,
+    cursor: u64,
+    pending: VecDeque<JobEventFrame>,
+}
+
+impl JobEventStream {
+    /// Yield the next structured frame, or `None` once the job is terminal and all
+    /// buffered frames have been delivered.
+    pub async fn next(&mut self) -> Option<JobEventFrame> {
+        loop {
+            if let Some(frame) = self.pending.pop_front() {
+                return Some(frame);
+            }
+
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let terminal = {
+                let job = self.handle.read().unwrap_or_else(|p| p.into_inner());
+                let replay = job.structured_since(self.cursor);
+                for frame in replay {
+                    if self.pending.len() >= MAX_REPLAY_BATCH_FRAMES {
+                        break;
+                    }
+                    self.pending.push_back(frame.clone());
+                    self.cursor = frame.seq().saturating_add(1);
+                }
+                job.status.is_terminal()
+            };
+
+            if !self.pending.is_empty() {
+                continue;
+            }
+            if terminal {
+                return None;
+            }
+            notified.await;
         }
     }
 }
@@ -1716,6 +2010,7 @@ fn invoke_code_capability(
                 cancel_token: context.cancel_token.clone(),
                 byte_cap: context.stdout_byte_cap,
                 deadline: context.deadline,
+                emitter: None,
             };
 
             context
@@ -1980,6 +2275,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         }
     }
 
@@ -2087,6 +2385,9 @@ mod tests {
             payload: JobPayload::Code { code, lang },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         }
     }
 
@@ -2411,6 +2712,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         }
     }
 
@@ -2814,6 +3118,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![Capability("tool:read_file".into())],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         assert!(matches!(
             h.engine.start(&denied_req).await,
@@ -2881,6 +3188,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let id = h.engine.start(&req).await.expect("start");
         let status = poll_terminal(&h.engine, &id).await;
@@ -3723,6 +4033,7 @@ mod tests {
                         Ok(InProcessOutput {
                             stdout: Bytes::from_static(b"out-ok\n"),
                             stderr: Bytes::from_static(b"err-ok\n"),
+                            ..InProcessOutput::default()
                         })
                     })
                 },
@@ -3815,6 +4126,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let err = h.engine.start(&req).await.unwrap_err();
         assert!(

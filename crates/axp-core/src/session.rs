@@ -23,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
-use axp_proto::{EnforcementTier, JobId, JobStatusProto, SessionId};
+use axp_proto::{ApprovalDecision, EnforcementTier, JobId, JobStatusProto, SessionId};
 
 use crate::{Error, Result, auth::CapToken, capability::CapabilitySet, workspace::Workspace};
 
@@ -61,6 +61,24 @@ pub enum AuditEventKind {
         /// The terminal status the job reached.
         status: JobStatusProto,
     },
+    /// A job in this session paused and requested approval.
+    ApprovalRequested {
+        /// The id of the job requesting approval.
+        job_id: JobId,
+        /// The identifier of the pending approval prompt.
+        approval_id: String,
+        /// Short summary of the pending action.
+        summary: String,
+    },
+    /// An approval prompt in this session received a response.
+    ApprovalResponded {
+        /// The id of the job that received the response.
+        job_id: JobId,
+        /// The identifier of the resolved approval prompt.
+        approval_id: String,
+        /// Decision recorded (`approve` or `reject`).
+        decision: ApprovalDecision,
+    },
 }
 
 // ── Session ───────────────────────────────────────────────────────────────────
@@ -82,6 +100,8 @@ pub struct Session {
     pub capabilities: CapabilitySet,
     /// Whether this session permits invoking `TrustedInProcess` providers.
     pub allow_in_process_providers: bool,
+    /// Current workspace/project revision updated by mutating capabilities.
+    pub current_revision: Option<String>,
     /// The unforgeable credential proving authority over this session;
     /// possession is authority.
     pub(crate) cap_token: CapToken,
@@ -111,6 +131,7 @@ impl Session {
             tier,
             capabilities,
             allow_in_process_providers: false,
+            current_revision: None,
             cap_token,
             created_at: SystemTime::now(),
             closing: false,

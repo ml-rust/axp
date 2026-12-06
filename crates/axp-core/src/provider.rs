@@ -17,11 +17,16 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use crate::{CapabilitySet, Error, Result, Workspace};
+use axp_proto::{ApprovalDecision, JobEventFrame, JobId, SessionId};
+
+use crate::{
+    ArtifactMeta, ArtifactStore, AuditEventKind, CapabilitySet, Error, Job, JobStatus, Result,
+    SessionStore, Workspace,
+};
 
 /// Trust boundary under which a provider executes its capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,6 +84,207 @@ impl CancellationToken {
     }
 }
 
+/// Response returned by [`JobEmitter::request_approval`] once resolved via `job.respond`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalResponse {
+    /// Decision recorded by the caller (`approve` or `reject`).
+    pub decision: ApprovalDecision,
+    /// Optional structured input matching the prompt's schema.
+    pub input: Option<serde_json::Value>,
+}
+
+pub(crate) type PendingApprovalMap =
+    HashMap<(JobId, String), tokio::sync::oneshot::Sender<ApprovalResponse>>;
+pub(crate) type SharedApprovals = Arc<Mutex<PendingApprovalMap>>;
+
+pub(crate) struct JobEmitterParts {
+    pub(crate) job_id: JobId,
+    pub(crate) session_id: SessionId,
+    pub(crate) job: Arc<RwLock<Job>>,
+    pub(crate) artifacts: ArtifactStore,
+    pub(crate) sessions: SessionStore,
+    pub(crate) approvals: SharedApprovals,
+    pub(crate) cancel_token: CancellationToken,
+}
+
+struct ApprovalWaitGuard<'a> {
+    approvals: &'a SharedApprovals,
+    key: (JobId, String),
+    armed: bool,
+}
+
+impl Drop for ApprovalWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut map = self.approvals.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(&self.key);
+    }
+}
+
+/// Structured progress, artifact, and approval emitter supplied to in-process handlers.
+#[derive(Debug, Clone)]
+pub struct JobEmitter {
+    job_id: JobId,
+    session_id: SessionId,
+    job: Arc<RwLock<Job>>,
+    artifacts: ArtifactStore,
+    sessions: SessionStore,
+    approvals: SharedApprovals,
+    cancel_token: CancellationToken,
+    next_approval_seq: Arc<AtomicU64>,
+}
+
+impl JobEmitter {
+    pub(crate) fn new(parts: JobEmitterParts) -> Self {
+        Self {
+            job_id: parts.job_id,
+            session_id: parts.session_id,
+            job: parts.job,
+            artifacts: parts.artifacts,
+            sessions: parts.sessions,
+            approvals: parts.approvals,
+            cancel_token: parts.cancel_token,
+            next_approval_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Emit a progress update frame bounded to `0.0..=100.0`.
+    pub fn emit_progress(
+        &self,
+        percent: f32,
+        message: impl Into<String>,
+        metrics: Option<serde_json::Value>,
+    ) {
+        let clamped = if percent.is_nan() {
+            0.0
+        } else {
+            percent.clamp(0.0, 100.0)
+        };
+        let message = message.into();
+        let mut job = self.job.write().unwrap_or_else(|p| p.into_inner());
+        job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Progress {
+            job_id: job_id.clone(),
+            seq,
+            ts_millis,
+            percent: clamped,
+            message,
+            metrics,
+        });
+    }
+
+    /// Store `data` in the shared [`ArtifactStore`] and emit an `Artifact` frame.
+    pub fn emit_artifact(
+        &self,
+        media_type: impl Into<String>,
+        data: bytes::Bytes,
+    ) -> Result<ArtifactMeta> {
+        let meta = self.artifacts.put(media_type, data)?;
+        let frame_meta = meta.clone();
+        {
+            let mut job = self.job.write().unwrap_or_else(|p| p.into_inner());
+            job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Artifact {
+                job_id: job_id.clone(),
+                seq,
+                ts_millis,
+                artifact_id: frame_meta.id,
+                media_type: frame_meta.media_type,
+                byte_len: frame_meta.byte_len,
+                inline_base64: None,
+            });
+        }
+        Ok(meta)
+    }
+
+    /// Pause execution until a caller resolves the prompt via `job.respond` or cancels the job.
+    pub async fn request_approval(
+        &self,
+        summary: impl Into<String>,
+        impact: impl Into<String>,
+        input_schema: Option<serde_json::Value>,
+    ) -> Result<ApprovalResponse> {
+        if self.cancel_token.is_cancelled() {
+            return Err(Error::JobCancelled);
+        }
+
+        let summary = summary.into();
+        let impact = impact.into();
+        let approval_num = self.next_approval_seq.fetch_add(1, Ordering::Relaxed);
+        let approval_id = format!("apr_{approval_num}");
+        let key = (self.job_id.clone(), approval_id.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let mut guard = ApprovalWaitGuard {
+            approvals: &self.approvals,
+            key: key.clone(),
+            armed: false,
+        };
+
+        let is_aborted = {
+            let mut job = self.job.write().unwrap_or_else(|p| p.into_inner());
+            if job.status.is_terminal() || self.cancel_token.is_cancelled() {
+                true
+            } else {
+                {
+                    let mut map = self.approvals.lock().unwrap_or_else(|p| p.into_inner());
+                    map.insert(key, tx);
+                }
+                guard.armed = true;
+                job.status = JobStatus::AwaitingApproval {
+                    approval_id: approval_id.clone(),
+                    summary: summary.clone(),
+                };
+                job.push_structured_event(|job_id, seq, ts_millis| {
+                    JobEventFrame::AwaitingApproval {
+                        job_id: job_id.clone(),
+                        seq,
+                        ts_millis,
+                        approval_id: approval_id.clone(),
+                        summary: summary.clone(),
+                        impact,
+                        input_schema,
+                    }
+                });
+                false
+            }
+        };
+        if is_aborted {
+            return Err(Error::JobCancelled);
+        }
+
+        if let Some(session) = self.sessions.get(&self.session_id) {
+            session
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_audit(AuditEventKind::ApprovalRequested {
+                    job_id: self.job_id.clone(),
+                    approval_id,
+                    summary,
+                });
+        }
+
+        if self.cancel_token.is_cancelled() {
+            return Err(Error::JobCancelled);
+        }
+
+        tokio::select! {
+            biased;
+            _ = self.cancel_token.cancelled() => {
+                drop(guard);
+                Err(Error::JobCancelled)
+            }
+            res = rx => {
+                guard.armed = false;
+                match res {
+                    Ok(response) => Ok(response),
+                    Err(_) => Err(Error::JobCancelled),
+                }
+            }
+        }
+    }
+}
+
 /// Runtime context supplied to [`Provider::invoke_in_process`].
 #[derive(Debug, Clone)]
 pub struct InvocationContext {
@@ -94,15 +300,23 @@ pub struct InvocationContext {
     pub byte_cap: usize,
     /// Optional absolute deadline matching the job timeout.
     pub deadline: Option<std::time::Instant>,
+    /// Optional structured progress, artifact, and approval emitter.
+    pub emitter: Option<JobEmitter>,
 }
 
 /// Output produced by an in-process capability invocation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct InProcessOutput {
     /// Standard output bytes emitted by the capability.
     pub stdout: bytes::Bytes,
     /// Standard error bytes emitted by the capability.
     pub stderr: bytes::Bytes,
+    /// Optional structured JSON result emitted as a `Result` frame.
+    pub result: Option<serde_json::Value>,
+    /// Optional post-mutation workspace/project revision identifier.
+    pub revision: Option<String>,
+    /// Optional undo handle for reversing mutations.
+    pub undo_token: Option<String>,
 }
 
 impl InProcessOutput {
@@ -110,7 +324,7 @@ impl InProcessOutput {
     pub fn stdout(stdout: impl Into<bytes::Bytes>) -> Self {
         Self {
             stdout: stdout.into(),
-            stderr: bytes::Bytes::new(),
+            ..Self::default()
         }
     }
 
@@ -118,19 +332,41 @@ impl InProcessOutput {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             stdout: bytes::Bytes::from(text.into()),
-            stderr: bytes::Bytes::new(),
+            ..Self::default()
         }
     }
 
-    /// Serialize `value` as JSON on `stdout` with empty `stderr`.
+    /// Serialize `value` as JSON on `stdout` and populate `result`.
     pub fn json<T: serde::Serialize>(value: &T) -> Result<Self> {
-        let encoded = serde_json::to_vec(value).map_err(|err| Error::JobSpawn {
+        let json_value = serde_json::to_value(value).map_err(|err| Error::JobSpawn {
+            reason: format!("failed to serialize in-process JSON output: {err}"),
+        })?;
+        let encoded = serde_json::to_vec(&json_value).map_err(|err| Error::JobSpawn {
             reason: format!("failed to serialize in-process JSON output: {err}"),
         })?;
         Ok(Self {
             stdout: bytes::Bytes::from(encoded),
-            stderr: bytes::Bytes::new(),
+            result: Some(json_value),
+            ..Self::default()
         })
+    }
+
+    /// Attach a typed JSON result payload.
+    pub fn with_result(mut self, result: serde_json::Value) -> Self {
+        self.result = Some(result);
+        self
+    }
+
+    /// Attach a post-mutation revision identifier.
+    pub fn with_revision(mut self, revision: impl Into<String>) -> Self {
+        self.revision = Some(revision.into());
+        self
+    }
+
+    /// Attach an undo token for reversing mutations.
+    pub fn with_undo_token(mut self, undo_token: impl Into<String>) -> Self {
+        self.undo_token = Some(undo_token.into());
+        self
     }
 }
 
@@ -789,6 +1025,7 @@ mod tests {
             cancel_token: CancellationToken::new(),
             byte_cap: 1024,
             deadline: None,
+            emitter: None,
         };
         let out = provider
             .invoke_in_process(

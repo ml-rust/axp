@@ -169,6 +169,28 @@ pub enum Error {
         /// Human-readable reason for the validation failure.
         message: String,
     },
+
+    /// A pending approval prompt was not found for the given job.
+    #[error("approval `{approval_id}` not found for job {job_id:?}")]
+    ApprovalNotFound {
+        /// The job identifier.
+        job_id: axp_proto::JobId,
+        /// The approval prompt identifier that was not pending.
+        approval_id: String,
+    },
+
+    /// A job start failed because the session's current revision did not match.
+    #[error("revision conflict: expected `{expected}`, current {current:?}")]
+    RevisionConflict {
+        /// Revision expected by the caller.
+        expected: String,
+        /// Current revision recorded on the session, if any.
+        current: Option<String>,
+    },
+
+    /// The job was cancelled while suspended inside the runtime.
+    #[error("job cancelled")]
+    JobCancelled,
 }
 
 impl From<crate::SchemaValidationError> for Error {

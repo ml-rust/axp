@@ -44,14 +44,16 @@ pub use capability::{CapabilitySet, RuntimeCapability};
 pub use error::{Error, Result};
 pub use job::{
     AppendLogEvent, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,
-    DEFAULT_MAX_RETAINED_JOBS_PER_SESSION, FileJobReplayLog, Job, JobEngine, JobLogStream,
-    JobReplayLog, JobStatus, JobStore, LogBuffer, LogEvent, LogStream, Seq, resolve_cwd,
+    DEFAULT_MAX_RETAINED_JOBS_PER_SESSION, FileJobReplayLog, Job, JobEngine, JobEventStream,
+    JobLogStream, JobReplayLog, JobStatus, JobStore, LogBuffer, LogEvent, LogStream, Seq,
+    resolve_cwd,
 };
 pub use mcp::{McpBridgeCommand, McpToolDescriptor, McpToolProvider};
 pub use provider::{
-    CancellationToken, CapabilityArg, CapabilityDescriptor, CapabilityListing, ExecutionSpec,
-    ExecutionTrust, InProcessFuture, InProcessOutput, InProcessProvider, InProcessProviderBuilder,
-    InvocationContext, NativeProvider, Provider, ResolvedCommand,
+    ApprovalResponse, CancellationToken, CapabilityArg, CapabilityDescriptor, CapabilityListing,
+    ExecutionSpec, ExecutionTrust, InProcessFuture, InProcessOutput, InProcessProvider,
+    InProcessProviderBuilder, InvocationContext, JobEmitter, NativeProvider, Provider,
+    ResolvedCommand,
 };
 pub use registry::ProviderRegistry;
 pub use runtime::AxpRuntime;

@@ -14,7 +14,7 @@ use crate::{Error, Result};
 pub const DEFAULT_ARTIFACT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Metadata describing a stored artifact without its payload bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArtifactMeta {
     /// Content-addressed lowercase 64-character SHA-256 hex digest.
     pub id: String,

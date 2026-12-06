@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use axp_proto::{JobId, JobPayload, SessionId};
+use axp_proto::{JobEventFrame, JobId, JobPayload, SessionId};
 
 use super::log::JobReplayLog;
 use crate::{Error, Result, job::JobStatus, workspace::Workspace};
@@ -37,6 +37,20 @@ pub struct Job {
     pub finished_at: Option<SystemTime>,
     /// Accumulated stdout/stderr log chunks owned by the job.
     pub replay_log: Box<dyn JobReplayLog>,
+    /// Ordered structured frames emitted by the job (`seq` starts at 1).
+    pub structured_events: Vec<JobEventFrame>,
+    /// Wake handle notified whenever a structured frame is appended or job stops.
+    pub structured_notify: Arc<tokio::sync::Notify>,
+    /// Next sequence number assigned to a pushed structured frame (starts at 1).
+    pub next_event_seq: u64,
+}
+
+fn system_time_to_millis(timestamp: SystemTime) -> u64 {
+    let millis = timestamp
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 impl Job {
@@ -62,7 +76,33 @@ impl Job {
             started_at: None,
             finished_at: None,
             replay_log,
+            structured_events: Vec::new(),
+            structured_notify: Arc::new(tokio::sync::Notify::new()),
+            next_event_seq: 1,
         }
+    }
+
+    /// Assign the next monotonic sequence number, construct a structured frame,
+    /// append it, and wake structured-stream subscribers.
+    pub fn push_structured_event(
+        &mut self,
+        build: impl FnOnce(&JobId, u64, u64) -> JobEventFrame,
+    ) -> u64 {
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        let ts_millis = system_time_to_millis(SystemTime::now());
+        let frame = build(&self.id, seq, ts_millis);
+        self.structured_events.push(frame);
+        self.structured_notify.notify_waiters();
+        seq
+    }
+
+    /// Return all structured frames with `seq >= from_seq` in ascending order.
+    pub fn structured_since(&self, from_seq: u64) -> &[JobEventFrame] {
+        let start = self
+            .structured_events
+            .partition_point(|frame| frame.seq() < from_seq);
+        &self.structured_events[start..]
     }
 }
 

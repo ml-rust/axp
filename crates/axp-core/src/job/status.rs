@@ -13,6 +13,13 @@ pub enum JobStatus {
     Pending,
     /// Process is running.
     Running,
+    /// Execution is paused waiting for an approval response via `job.respond`.
+    AwaitingApproval {
+        /// Identifier of the pending approval prompt.
+        approval_id: String,
+        /// Human-readable summary of the pending action.
+        summary: String,
+    },
     /// Process exited with this code.
     Exited { code: i32 },
     /// Process was killed (signal/cancel).
@@ -36,6 +43,13 @@ impl From<JobStatus> for JobStatusProto {
         match s {
             JobStatus::Pending => JobStatusProto::Pending,
             JobStatus::Running => JobStatusProto::Running,
+            JobStatus::AwaitingApproval {
+                approval_id,
+                summary,
+            } => JobStatusProto::AwaitingApproval {
+                approval_id,
+                summary,
+            },
             JobStatus::Exited { code } => JobStatusProto::Exited { code },
             JobStatus::Killed => JobStatusProto::Killed,
             JobStatus::Failed { reason } => JobStatusProto::Failed { reason },
@@ -48,6 +62,13 @@ impl From<JobStatusProto> for JobStatus {
         match p {
             JobStatusProto::Pending => JobStatus::Pending,
             JobStatusProto::Running => JobStatus::Running,
+            JobStatusProto::AwaitingApproval {
+                approval_id,
+                summary,
+            } => JobStatus::AwaitingApproval {
+                approval_id,
+                summary,
+            },
             JobStatusProto::Exited { code } => JobStatus::Exited { code },
             JobStatusProto::Killed => JobStatus::Killed,
             JobStatusProto::Failed { reason } => JobStatus::Failed { reason },
@@ -69,6 +90,17 @@ mod tests {
     #[test]
     fn running_is_not_terminal() {
         assert!(!JobStatus::Running.is_terminal());
+    }
+
+    #[test]
+    fn awaiting_approval_is_not_terminal() {
+        assert!(
+            !JobStatus::AwaitingApproval {
+                approval_id: "apr_1".into(),
+                summary: "Confirm action".into(),
+            }
+            .is_terminal()
+        );
     }
 
     #[test]
@@ -106,6 +138,15 @@ mod tests {
     #[test]
     fn running_round_trips() {
         assert_eq!(round_trip(JobStatus::Running), JobStatus::Running);
+    }
+
+    #[test]
+    fn awaiting_approval_round_trips() {
+        let orig = JobStatus::AwaitingApproval {
+            approval_id: "apr_1".into(),
+            summary: "Confirm action".into(),
+        };
+        assert_eq!(round_trip(orig.clone()), orig);
     }
 
     #[test]

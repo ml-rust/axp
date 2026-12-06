@@ -12,14 +12,16 @@ use std::sync::{
 };
 
 use axp_proto::{
-    CapabilityDetail, EnforcementTier, IndexResponse, JobAttachRequest, JobCancelRequest,
-    JobCancelResponse, JobId, JobStartRequest, JobStatusRequest, JobStatusResponse, SessionId,
+    ApprovalDecision, CapabilityDetail, EnforcementTier, IndexResponse, JobAttachRequest,
+    JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest, JobRespondResponse,
+    JobStartRequest, JobStatusRequest, JobStatusResponse, SessionId,
 };
 use tokio::sync::Notify;
 
 use crate::{
-    ArtifactStore, AuditEvent, CapToken, CapabilitySet, Error, JobEngine, JobLogStream, JobStore,
-    Provider, ProviderRegistry, Result, SessionOptions, SessionStore, Workspace, builtin_registry,
+    ArtifactStore, AuditEvent, CapToken, CapabilitySet, Error, JobEngine, JobEventStream,
+    JobLogStream, JobStore, Provider, ProviderRegistry, Result, SessionOptions, SessionStore,
+    Workspace, builtin_registry,
 };
 
 enum IdempotencyEntry {
@@ -86,13 +88,15 @@ impl AxpRuntime {
         let sessions = SessionStore::new();
         let jobs = JobStore::new();
         let registry = Arc::new(RwLock::new(registry));
-        let engine = JobEngine::new(sessions.clone(), jobs.clone(), Arc::clone(&registry));
+        let artifacts = ArtifactStore::new();
+        let engine = JobEngine::new(sessions.clone(), jobs.clone(), Arc::clone(&registry))
+            .with_artifacts(artifacts.clone());
         Self {
             sessions,
             jobs,
             engine,
             registry,
-            artifacts: ArtifactStore::new(),
+            artifacts,
             session_counter: Arc::new(AtomicU64::new(1)),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -220,7 +224,8 @@ impl AxpRuntime {
 
     /// Start a job directly without wire token authentication.
     pub async fn start_job(&self, req: &JobStartRequest) -> Result<JobId> {
-        self.engine.start(req).await
+        self.start_job_idempotent(req, req.idempotency_key.as_deref())
+            .await
     }
 
     /// Start a job with optional per-session single-flight idempotency deduplication.
@@ -348,6 +353,40 @@ impl AxpRuntime {
             cap_token: String::new(),
             job_id: job_id.clone(),
             from_offset,
+        })
+    }
+
+    /// Attach to a job's structured event stream starting from sequence `from_offset`.
+    pub fn attach_job_events(
+        &self,
+        session_id: &SessionId,
+        job_id: &JobId,
+        from_offset: u64,
+    ) -> Result<JobEventStream> {
+        self.engine.attach_events(&JobAttachRequest {
+            session_id: session_id.clone(),
+            cap_token: String::new(),
+            job_id: job_id.clone(),
+            from_offset,
+        })
+    }
+
+    /// Resolve a pending approval prompt for a job owned by `session_id`.
+    pub fn respond_approval(
+        &self,
+        session_id: &SessionId,
+        job_id: &JobId,
+        approval_id: impl Into<String>,
+        decision: ApprovalDecision,
+        input: Option<serde_json::Value>,
+    ) -> Result<JobRespondResponse> {
+        self.engine.respond(&JobRespondRequest {
+            session_id: session_id.clone(),
+            cap_token: String::new(),
+            job_id: job_id.clone(),
+            approval_id: approval_id.into(),
+            decision,
+            input,
         })
     }
 
@@ -484,6 +523,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let greet_id = runtime.start_job(&greet_req).await.expect("start greet");
 
@@ -529,6 +571,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let wait_id = runtime
             .start_job(&wait_req)
@@ -577,6 +622,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
 
         let first = runtime
@@ -680,6 +728,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let err = runtime
             .start_job_idempotent(&bad_req, Some("retry-key"))
@@ -697,6 +748,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let job_id = runtime
             .start_job_idempotent(&good_req, Some("retry-key"))
@@ -756,6 +810,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let job_id = runtime.start_job(&req).await.expect("start job");
         wait_started.await;
@@ -764,6 +821,419 @@ mod tests {
         assert_eq!(
             wait_for_terminal(&runtime, &job_id).await,
             JobStatus::Killed
+        );
+    }
+
+    #[tokio::test]
+    async fn structured_events_hitl_approval_dry_run_and_revision_conflict() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axp_proto::JobEventFrame;
+        use bytes::Bytes;
+
+        let handler_called = Arc::new(AtomicBool::new(false));
+        let handler_called_clone = Arc::clone(&handler_called);
+
+        let provider = InProcessProvider::builder("sim")
+            .capability(
+                "solve",
+                "Run solver with progress, artifact, and approval prompt",
+                "solve(steps: number): object",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "steps": { "type": "integer" } },
+                    "required": ["steps"],
+                    "additionalProperties": false
+                }),
+                move |params, ctx| {
+                    let handler_called_clone = Arc::clone(&handler_called_clone);
+                    Box::pin(async move {
+                        handler_called_clone.store(true, Ordering::Release);
+                        let emitter = ctx.emitter.expect("emitter must be wired");
+                        emitter.emit_progress(
+                            25.0,
+                            "assembling",
+                            Some(serde_json::json!({ "steps": params["steps"] })),
+                        );
+                        let art = emitter
+                            .emit_artifact(
+                                "application/octet-stream",
+                                Bytes::from_static(b"mesh-data"),
+                            )
+                            .expect("emit artifact");
+                        let approval = emitter
+                            .request_approval(
+                                "Overwrite mesh",
+                                "Updates mesh state",
+                                Some(serde_json::json!({ "type": "object" })),
+                            )
+                            .await?;
+                        assert_eq!(approval.decision, ApprovalDecision::Approve);
+                        assert_eq!(approval.input, Some(serde_json::json!({ "note": "ok" })));
+                        Ok(InProcessOutput::default()
+                            .with_result(serde_json::json!({ "artifact_id": art.id }))
+                            .with_revision("rev_2")
+                            .with_undo_token("undo_1"))
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(Arc::new(provider))
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("solve".into())]);
+        let (sid, _token) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open session");
+
+        // 1. expected_revision mismatch before any revision is set returns RevisionConflict.
+        let conflict_err = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "solve".into(),
+                    params: serde_json::json!({ "steps": 4 }),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: Some("rev_1".into()),
+            })
+            .await
+            .expect_err("stale revision must fail");
+        assert!(matches!(
+            conflict_err,
+            Error::RevisionConflict { ref expected, current: None } if expected == "rev_1"
+        ));
+
+        // 2. dry_run validates without invoking handler and emits Result + Terminal.
+        let dry_id = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "solve".into(),
+                    params: serde_json::json!({ "steps": 4 }),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: true,
+                expected_revision: None,
+            })
+            .await
+            .expect("dry_run succeeds");
+        assert!(
+            !handler_called.load(Ordering::Acquire),
+            "dry_run must not invoke in-process handler"
+        );
+        let mut dry_stream = runtime
+            .attach_job_events(&sid, &dry_id, 0)
+            .expect("attach dry events");
+        let mut dry_frames = Vec::new();
+        while let Some(frame) = dry_stream.next().await {
+            dry_frames.push(frame);
+        }
+        assert_eq!(dry_frames.len(), 2);
+        assert!(matches!(
+            &dry_frames[0],
+            JobEventFrame::Result { value, revision: None, .. } if value["dry_run"] == true
+        ));
+        assert!(matches!(
+            &dry_frames[1],
+            JobEventFrame::Terminal {
+                status: JobStatusProto::Exited { code: 0 },
+                ..
+            }
+        ));
+
+        // 3. Full run: Progress -> Artifact -> AwaitingApproval -> respond_approval -> Result -> Terminal.
+        let job_id = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "solve".into(),
+                    params: serde_json::json!({ "steps": 8 }),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+            })
+            .await
+            .expect("start solve");
+
+        let mut stream = runtime
+            .attach_job_events(&sid, &job_id, 0)
+            .expect("attach job events");
+
+        let progress = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("progress timeout")
+            .expect("progress frame");
+        assert!(matches!(
+            progress,
+            JobEventFrame::Progress {
+                seq: 1,
+                percent,
+                ..
+            } if (percent - 25.0).abs() < f32::EPSILON
+        ));
+
+        let artifact = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("artifact timeout")
+            .expect("artifact frame");
+        let artifact_id = match artifact {
+            JobEventFrame::Artifact {
+                seq: 2,
+                artifact_id,
+                byte_len: 9,
+                ..
+            } => artifact_id,
+            other => panic!("expected Artifact frame, got {other:?}"),
+        };
+        assert_eq!(
+            runtime
+                .artifacts()
+                .get(&artifact_id)
+                .expect("shared artifact stored")
+                .data
+                .as_ref(),
+            b"mesh-data"
+        );
+
+        let awaiting = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("awaiting timeout")
+            .expect("awaiting frame");
+        let approval_id = match awaiting {
+            JobEventFrame::AwaitingApproval {
+                seq: 3,
+                approval_id,
+                ..
+            } => approval_id,
+            other => panic!("expected AwaitingApproval frame, got {other:?}"),
+        };
+
+        let status = runtime.job_status(&sid, &job_id).expect("status");
+        assert_eq!(
+            status.status,
+            JobStatusProto::AwaitingApproval {
+                approval_id: approval_id.clone(),
+                summary: "Overwrite mesh".into(),
+            }
+        );
+
+        let respond = runtime
+            .respond_approval(
+                &sid,
+                &job_id,
+                &approval_id,
+                ApprovalDecision::Approve,
+                Some(serde_json::json!({ "note": "ok" })),
+            )
+            .expect("respond approval");
+        assert!(respond.ok);
+
+        let result_frame = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("result timeout")
+            .expect("result frame");
+        assert!(matches!(
+            &result_frame,
+            JobEventFrame::Result {
+                seq: 4,
+                revision: Some(rev),
+                undo_token: Some(undo),
+                ..
+            } if rev == "rev_2" && undo == "undo_1"
+        ));
+
+        let terminal_frame = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("terminal timeout")
+            .expect("terminal frame");
+        assert!(matches!(
+            terminal_frame,
+            JobEventFrame::Terminal {
+                seq: 5,
+                status: JobStatusProto::Exited { code: 0 },
+                ..
+            }
+        ));
+        assert!(stream.next().await.is_none());
+
+        // Session current_revision updated to rev_2; matching expected_revision passes, mismatch conflicts.
+        let conflict_after = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "solve".into(),
+                    params: serde_json::json!({ "steps": 1 }),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: true,
+                expected_revision: Some("rev_1".into()),
+            })
+            .await
+            .expect_err("old revision must conflict");
+        assert!(matches!(
+            conflict_after,
+            Error::RevisionConflict {
+                ref expected,
+                current: Some(ref cur)
+            } if expected == "rev_1" && cur == "rev_2"
+        ));
+
+        let matching_ok = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "solve".into(),
+                    params: serde_json::json!({ "steps": 1 }),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: true,
+                expected_revision: Some("rev_2".into()),
+            })
+            .await
+            .expect("matching revision succeeds");
+        assert_eq!(
+            wait_for_terminal(&runtime, &matching_ok).await,
+            JobStatus::Exited { code: 0 }
+        );
+
+        let audit = runtime.audit_events(&sid).expect("audit");
+        assert!(
+            audit
+                .iter()
+                .any(|e| matches!(e.kind, AuditEventKind::ApprovalRequested { .. }))
+        );
+        assert!(audit.iter().any(|e| matches!(
+            e.kind,
+            AuditEventKind::ApprovalResponded {
+                decision: ApprovalDecision::Approve,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_awaiting_approval_wakes_handler_with_job_cancelled() {
+        use axp_proto::JobEventFrame;
+
+        let got_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let got_cancelled_clone = Arc::clone(&got_cancelled);
+
+        let provider = InProcessProvider::builder("sim")
+            .capability(
+                "pause_for_approval",
+                "Wait on approval prompt until approved or cancelled",
+                "pause_for_approval(): object",
+                serde_json::json!({"type": "object"}),
+                move |_params, ctx| {
+                    let got_cancelled_clone = Arc::clone(&got_cancelled_clone);
+                    Box::pin(async move {
+                        let emitter = ctx.emitter.expect("emitter");
+                        let res = emitter
+                            .request_approval("Proceed", "Mutates state", None)
+                            .await;
+                        if matches!(res, Err(Error::JobCancelled)) {
+                            got_cancelled_clone.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        res.map(|_| InProcessOutput::default())
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(Arc::new(provider))
+            .expect("register");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, _) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::Tool("pause_for_approval".into())]),
+                SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open session");
+
+        let job_id = runtime
+            .start_job(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "pause_for_approval".into(),
+                    params: serde_json::json!({}),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+            })
+            .await
+            .expect("start job");
+
+        let mut events = runtime
+            .attach_job_events(&sid, &job_id, 0)
+            .expect("attach events");
+        let first = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("awaiting timeout")
+            .expect("awaiting frame");
+        assert!(matches!(first, JobEventFrame::AwaitingApproval { .. }));
+
+        let cancelled = runtime.cancel_job(&sid, &job_id).expect("cancel job");
+        assert!(cancelled.ok);
+        assert_eq!(
+            wait_for_terminal(&runtime, &job_id).await,
+            JobStatus::Killed
+        );
+        let terminal = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("terminal timeout")
+            .expect("terminal frame");
+        assert!(matches!(
+            terminal,
+            JobEventFrame::Terminal {
+                status: JobStatusProto::Killed,
+                ..
+            }
+        ));
+        assert!(
+            got_cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "handler must wake with Error::JobCancelled"
         );
     }
 }
