@@ -13,8 +13,129 @@
 //! - No method may panic; all return [`crate::Result`].
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use crate::{Error, Result};
+use crate::{CapabilitySet, Error, Result, Workspace};
+
+/// Trust boundary under which a provider executes its capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionTrust {
+    /// Execute a resolved command inside an OS-sandboxed subprocess.
+    #[default]
+    SandboxedSubprocess,
+    /// Execute an async Rust handler directly inside the host process.
+    TrustedInProcess,
+}
+
+#[derive(Debug, Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+/// Cooperative cancellation signal passed to in-process capability handlers.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    inner: Arc<CancelInner>,
+}
+
+impl CancellationToken {
+    /// Create a new uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Trip cancellation and wake all tasks waiting on [`Self::cancelled`].
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    /// Returns `true` if [`Self::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Wait until this token is cancelled.
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Runtime context supplied to [`Provider::invoke_in_process`].
+#[derive(Debug, Clone)]
+pub struct InvocationContext {
+    /// Canonical session workspace root.
+    pub workspace: Workspace,
+    /// Resolved working directory within `workspace`.
+    pub cwd: PathBuf,
+    /// Attenuated capability grants effective for this job.
+    pub effective_capabilities: CapabilitySet,
+    /// Cooperative cancellation token tripped on cancel or timeout.
+    pub cancel_token: CancellationToken,
+    /// Maximum replay-log byte cap enforced for the invoking job.
+    pub byte_cap: usize,
+    /// Optional absolute deadline matching the job timeout.
+    pub deadline: Option<std::time::Instant>,
+}
+
+/// Output produced by an in-process capability invocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InProcessOutput {
+    /// Standard output bytes emitted by the capability.
+    pub stdout: bytes::Bytes,
+    /// Standard error bytes emitted by the capability.
+    pub stderr: bytes::Bytes,
+}
+
+impl InProcessOutput {
+    /// Create output with raw `stdout` bytes and empty `stderr`.
+    pub fn stdout(stdout: impl Into<bytes::Bytes>) -> Self {
+        Self {
+            stdout: stdout.into(),
+            stderr: bytes::Bytes::new(),
+        }
+    }
+
+    /// Create output with UTF-8 `text` on `stdout` and empty `stderr`.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            stdout: bytes::Bytes::from(text.into()),
+            stderr: bytes::Bytes::new(),
+        }
+    }
+
+    /// Serialize `value` as JSON on `stdout` with empty `stderr`.
+    pub fn json<T: serde::Serialize>(value: &T) -> Result<Self> {
+        let encoded = serde_json::to_vec(value).map_err(|err| Error::JobSpawn {
+            reason: format!("failed to serialize in-process JSON output: {err}"),
+        })?;
+        Ok(Self {
+            stdout: bytes::Bytes::from(encoded),
+            stderr: bytes::Bytes::new(),
+        })
+    }
+}
+
+/// Boxed future returned by [`Provider::invoke_in_process`].
+pub type InProcessFuture<'a> = Pin<Box<dyn Future<Output = Result<InProcessOutput>> + Send + 'a>>;
 
 /// How a [`NativeProvider`] capability is executed: a program plus an argument template.
 ///
@@ -112,6 +233,22 @@ pub trait Provider: Send + Sync + 'static {
     /// [`Error::CapabilityParse`] if a referenced param is missing or not a string.
     /// Every referenced param is validated before `Ok` is returned — no partial binding.
     fn resolve(&self, local_name: &str, params: &serde_json::Value) -> Result<ResolvedCommand>;
+
+    /// Execution trust boundary required by this provider.
+    fn trust(&self) -> ExecutionTrust {
+        ExecutionTrust::SandboxedSubprocess
+    }
+
+    /// Execute a capability directly in-process when [`Self::trust`] is
+    /// [`ExecutionTrust::TrustedInProcess`].
+    fn invoke_in_process<'a>(
+        &'a self,
+        _local_name: &'a str,
+        _params: &'a serde_json::Value,
+        _ctx: InvocationContext,
+    ) -> InProcessFuture<'a> {
+        Box::pin(async move { Err(Error::NotImplemented("Provider::invoke_in_process")) })
+    }
 }
 
 /// A synchronous, in-memory [`Provider`] backed by a pre-built map of [`CapabilityDescriptor`]s.
@@ -208,6 +345,155 @@ impl Provider for NativeProvider {
             program: descriptor.exec.program.clone(),
             args,
         })
+    }
+}
+
+type InProcessHandler = Arc<
+    dyn for<'a> Fn(&'a serde_json::Value, InvocationContext) -> InProcessFuture<'a> + Send + Sync,
+>;
+
+struct InProcessCapability {
+    name: String,
+    desc: String,
+    signature: String,
+    schema: serde_json::Value,
+    handler: InProcessHandler,
+}
+
+/// An async in-process [`Provider`] backed by registered Rust capability handlers.
+pub struct InProcessProvider {
+    id: String,
+    capabilities: HashMap<String, InProcessCapability>,
+}
+
+impl std::fmt::Debug for InProcessProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InProcessProvider")
+            .field("id", &self.id)
+            .field("capability_count", &self.capabilities.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Fluent builder for constructing an [`InProcessProvider`].
+pub struct InProcessProviderBuilder {
+    id: String,
+    capabilities: Vec<InProcessCapability>,
+}
+
+impl std::fmt::Debug for InProcessProviderBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InProcessProviderBuilder")
+            .field("id", &self.id)
+            .field("capability_count", &self.capabilities.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InProcessProvider {
+    /// Start building a new [`InProcessProvider`] with the given provider `id`.
+    pub fn builder(id: impl Into<String>) -> InProcessProviderBuilder {
+        InProcessProviderBuilder {
+            id: id.into(),
+            capabilities: Vec::new(),
+        }
+    }
+}
+
+impl InProcessProviderBuilder {
+    /// Register an async capability handler with metadata and parameter schema.
+    pub fn capability<F>(
+        mut self,
+        name: impl Into<String>,
+        desc: impl Into<String>,
+        signature: impl Into<String>,
+        schema: serde_json::Value,
+        handler: F,
+    ) -> Self
+    where
+        F: for<'a> Fn(&'a serde_json::Value, InvocationContext) -> InProcessFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.capabilities.push(InProcessCapability {
+            name: name.into(),
+            desc: desc.into(),
+            signature: signature.into(),
+            schema,
+            handler: Arc::new(handler),
+        });
+        self
+    }
+
+    /// Build the [`InProcessProvider`], rejecting duplicate local capability names.
+    pub fn build(self) -> Result<InProcessProvider> {
+        let mut map = HashMap::with_capacity(self.capabilities.len());
+        for cap in self.capabilities {
+            if map.contains_key(&cap.name) {
+                return Err(Error::DuplicateCapability {
+                    provider: self.id,
+                    name: cap.name,
+                });
+            }
+            map.insert(cap.name.clone(), cap);
+        }
+        Ok(InProcessProvider {
+            id: self.id,
+            capabilities: map,
+        })
+    }
+}
+
+impl Provider for InProcessProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn index(&self) -> Result<Vec<CapabilityListing>> {
+        Ok(self
+            .capabilities
+            .values()
+            .map(|cap| CapabilityListing {
+                name: cap.name.clone(),
+                desc: cap.desc.clone(),
+            })
+            .collect())
+    }
+
+    fn describe(&self, local_name: &str) -> Result<axp_proto::CapabilityDetail> {
+        self.capabilities
+            .get(local_name)
+            .map(|cap| axp_proto::CapabilityDetail {
+                signature: cap.signature.clone(),
+                schema: cap.schema.clone(),
+            })
+            .ok_or_else(|| Error::CapabilityNotFound {
+                name: local_name.to_owned(),
+            })
+    }
+
+    fn resolve(&self, _local_name: &str, _params: &serde_json::Value) -> Result<ResolvedCommand> {
+        Err(Error::NotImplemented("InProcessProvider::resolve"))
+    }
+
+    fn trust(&self) -> ExecutionTrust {
+        ExecutionTrust::TrustedInProcess
+    }
+
+    fn invoke_in_process<'a>(
+        &'a self,
+        local_name: &'a str,
+        params: &'a serde_json::Value,
+        ctx: InvocationContext,
+    ) -> InProcessFuture<'a> {
+        match self.capabilities.get(local_name) {
+            Some(cap) => (cap.handler)(params, ctx),
+            None => {
+                let name = local_name.to_owned();
+                Box::pin(async move { Err(Error::CapabilityNotFound { name }) })
+            }
+        }
     }
 }
 
@@ -415,5 +701,110 @@ mod tests {
             matches!(err, crate::Error::CapabilityNotFound { ref name } if name == "nonexistent"),
             "expected CapabilityNotFound, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_cancel_already_cancelled_and_async_wait() {
+        let token = CancellationToken::new();
+        assert!(!token.is_cancelled());
+
+        let token_waiter = token.clone();
+        let waiter = tokio::spawn(async move {
+            token_waiter.cancelled().await;
+        });
+
+        tokio::task::yield_now().await;
+        token.cancel();
+        assert!(token.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must wake after cancel")
+            .expect("waiter join");
+
+        // Already-cancelled token resolves immediately.
+        tokio::time::timeout(std::time::Duration::from_millis(50), token.cancelled())
+            .await
+            .expect("already-cancelled token must resolve immediately");
+    }
+
+    #[tokio::test]
+    async fn in_process_provider_builder_rejects_duplicates_and_invokes() {
+        let dup_err = InProcessProvider::builder("sim")
+            .capability(
+                "solve",
+                "Run simulation solver in process",
+                "solve(): string",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| Box::pin(async move { Ok(InProcessOutput::text("ok")) }),
+            )
+            .capability(
+                "solve",
+                "Duplicate simulation solver in process",
+                "solve(): string",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| Box::pin(async move { Ok(InProcessOutput::text("dup")) }),
+            )
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, Error::DuplicateCapability { ref provider, ref name } if provider == "sim" && name == "solve"),
+            "unexpected error: {dup_err}"
+        );
+
+        let provider = InProcessProvider::builder("sim")
+            .capability(
+                "echo_json",
+                "Echo input value as JSON in process",
+                "echo_json(value: string): object",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "value": { "type": "string" } },
+                    "required": ["value"]
+                }),
+                |params, _ctx| {
+                    Box::pin(async move {
+                        let val = params
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        InProcessOutput::json(&serde_json::json!({ "echo": val }))
+                    })
+                },
+            )
+            .build()
+            .expect("valid builder");
+
+        assert_eq!(provider.trust(), ExecutionTrust::TrustedInProcess);
+        assert!(matches!(
+            provider.resolve("echo_json", &serde_json::json!({})),
+            Err(Error::NotImplemented("InProcessProvider::resolve"))
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let ctx = InvocationContext {
+            cwd: ws.root().to_path_buf(),
+            workspace: ws,
+            effective_capabilities: CapabilitySet::default(),
+            cancel_token: CancellationToken::new(),
+            byte_cap: 1024,
+            deadline: None,
+        };
+        let out = provider
+            .invoke_in_process(
+                "echo_json",
+                &serde_json::json!({ "value": "hi" }),
+                ctx.clone(),
+            )
+            .await
+            .expect("invoke succeeds");
+        assert_eq!(out.stdout, bytes::Bytes::from_static(br#"{"echo":"hi"}"#));
+        assert!(out.stderr.is_empty());
+
+        let missing = provider
+            .invoke_in_process("missing", &serde_json::json!({}), ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, Error::CapabilityNotFound { ref name } if name == "missing"));
     }
 }

@@ -244,10 +244,19 @@ impl ProviderRegistry {
     }
 
     /// Returns `(provider_id, local_name)` for an exposed catalog capability name.
+    #[cfg(test)]
     pub(crate) fn origin(&self, name: &str) -> Option<(&str, &str)> {
         self.catalog
             .get(name)
             .map(|entry| (entry.provider_id.as_str(), entry.local_name.as_str()))
+    }
+
+    /// Look up the owning provider and local capability name for an exposed catalog name.
+    ///
+    /// Clones both handles so callers can drop any registry lock before awaiting.
+    pub(crate) fn lookup_provider(&self, name: &str) -> Result<(Arc<dyn Provider>, String)> {
+        let (entry, provider) = self.lookup(name)?;
+        Ok((Arc::clone(provider), entry.local_name.clone()))
     }
 }
 
@@ -951,5 +960,13 @@ mod tests {
         assert_eq!(reg.origin("docs:search"), Some(("docs", "search")));
         assert_eq!(reg.origin("search"), None);
         assert_eq!(reg.origin("missing"), None);
+
+        let (p_bare, local_bare) = reg.lookup_provider("read_file").unwrap();
+        assert_eq!(p_bare.id(), "native");
+        assert_eq!(local_bare, "read_file");
+
+        let (p_docs, local_docs) = reg.lookup_provider("docs:search").unwrap();
+        assert_eq!(p_docs.id(), "docs");
+        assert_eq!(local_docs, "search");
     }
 }

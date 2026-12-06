@@ -80,6 +80,8 @@ pub struct Session {
     pub tier: EnforcementTier,
     /// The set of capability grants held by this session.
     pub capabilities: CapabilitySet,
+    /// Whether this session permits invoking `TrustedInProcess` providers.
+    pub allow_in_process_providers: bool,
     /// The unforgeable credential proving authority over this session;
     /// possession is authority.
     pub(crate) cap_token: CapToken,
@@ -108,12 +110,18 @@ impl Session {
             workspace,
             tier,
             capabilities,
+            allow_in_process_providers: false,
             cap_token,
             created_at: SystemTime::now(),
             closing: false,
             audit_events: VecDeque::new(),
             max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
         }
+    }
+
+    /// Enable or disable execution of `TrustedInProcess` providers in this session.
+    pub fn set_allow_in_process_providers(&mut self, allow: bool) {
+        self.allow_in_process_providers = allow;
     }
 
     /// Override the maximum number of retained audit events on this session,
@@ -144,6 +152,13 @@ impl Session {
     pub fn audit_events(&self) -> &VecDeque<AuditEvent> {
         &self.audit_events
     }
+}
+
+/// Optional behavioral flags applied when opening a [`Session`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionOptions {
+    /// Permit invoking [`crate::ExecutionTrust::TrustedInProcess`] providers in this session.
+    pub allow_in_process_providers: bool,
 }
 
 // ── SessionStore ──────────────────────────────────────────────────────────────
@@ -198,12 +213,38 @@ impl SessionStore {
         capabilities: CapabilitySet,
         cap_token: CapToken,
     ) -> Result<Arc<RwLock<Session>>> {
+        self.open_with_options(
+            id,
+            workspace,
+            tier,
+            capabilities,
+            cap_token,
+            SessionOptions::default(),
+        )
+    }
+
+    /// Open a new session with explicit [`SessionOptions`] and insert it into the store.
+    ///
+    /// A [`SessionOpened`](AuditEventKind::SessionOpened) event is recorded on
+    /// the session before it is returned.
+    ///
+    /// Returns [`Error::DuplicateSession`] if a session with `id` already exists.
+    pub fn open_with_options(
+        &self,
+        id: SessionId,
+        workspace: Workspace,
+        tier: EnforcementTier,
+        capabilities: CapabilitySet,
+        cap_token: CapToken,
+        options: SessionOptions,
+    ) -> Result<Arc<RwLock<Session>>> {
         let mut map = self.write_map();
         if map.contains_key(&id) {
             return Err(Error::DuplicateSession(id));
         }
 
         let mut session = Session::new(id.clone(), workspace, tier, capabilities, cap_token);
+        session.allow_in_process_providers = options.allow_in_process_providers;
         session.record_audit(AuditEventKind::SessionOpened);
 
         let handle = Arc::new(RwLock::new(session));
@@ -590,5 +631,42 @@ mod tests {
         assert!(session.audit_events().is_empty());
         session.record_audit(AuditEventKind::SessionClosed);
         assert!(session.audit_events().is_empty());
+    }
+
+    #[test]
+    fn allow_in_process_providers_defaults_false_and_respects_options_and_setter() {
+        let store = make_store();
+        let default_id = sid("s_default_inproc");
+        let default_handle = store
+            .open(
+                default_id,
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open default session");
+        assert!(!default_handle.read().unwrap().allow_in_process_providers);
+
+        default_handle
+            .write()
+            .unwrap()
+            .set_allow_in_process_providers(true);
+        assert!(default_handle.read().unwrap().allow_in_process_providers);
+
+        let opted_in_id = sid("s_opted_inproc");
+        let opted_in_handle = store
+            .open_with_options(
+                opted_in_id,
+                make_workspace(),
+                EnforcementTier::KernelLsm,
+                CapabilitySet::default(),
+                token(),
+                SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open opted-in session");
+        assert!(opted_in_handle.read().unwrap().allow_in_process_providers);
     }
 }

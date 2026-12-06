@@ -53,8 +53,12 @@ use crate::{
     builtins::validate_read_file_path,
     capability::{CapabilitySet, RuntimeCapability},
     job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq, resolve_cwd},
-    provider::ResolvedCommand,
+    provider::{
+        CancellationToken, ExecutionTrust, InProcessOutput, InvocationContext, Provider,
+        ResolvedCommand,
+    },
     registry::ProviderRegistry,
+    schema::validate_schema,
     session::{AuditEventKind, SessionStore},
     workspace::Workspace,
 };
@@ -74,6 +78,9 @@ pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default maximum number of retained jobs per session in [`JobStore`].
 pub const DEFAULT_MAX_RETAINED_JOBS_PER_SESSION: usize = 128;
 
+/// Default maximum concurrent `TrustedInProcess` capability invocations per engine.
+pub const DEFAULT_IN_PROCESS_CONCURRENCY: usize = 32;
+
 /// Fallback `PATH` used when the host `PATH` is unset or has no absolute entries.
 const DEFAULT_SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
@@ -89,11 +96,47 @@ struct CancelEntry {
     signal: oneshot::Sender<()>,
     code_interrupt: Option<CodeModeInterruptHandle>,
     host_capability_cancel: Option<Arc<HostCapabilityCancelState>>,
+    cancel_token: Option<CancellationToken>,
 }
 
 #[derive(Debug, Default)]
 struct HostCapabilityCancelState {
     cancelled: AtomicBool,
+}
+
+struct CodeJobParams {
+    bytes: Vec<u8>,
+    capabilities: CapabilitySet,
+    workspace: Workspace,
+    tier: EnforcementTier,
+    allow_in_process_providers: bool,
+}
+
+struct CodeJobRun {
+    task: JobTask,
+    runner: CodeModeRunner,
+    interrupt: CodeModeInterruptHandle,
+    host_cancel: Arc<HostCapabilityCancelState>,
+    cancel_token: CancellationToken,
+    bytes: Vec<u8>,
+    cancel_rx: oneshot::Receiver<()>,
+}
+
+struct InProcessJobParams {
+    provider: Arc<dyn Provider>,
+    local_name: String,
+    params: serde_json::Value,
+    effective_caps: CapabilitySet,
+    workspace: Workspace,
+}
+
+struct InProcessJobRun {
+    task: JobTask,
+    provider: Arc<dyn Provider>,
+    local_name: String,
+    params: serde_json::Value,
+    ctx: InvocationContext,
+    cancel_rx: oneshot::Receiver<()>,
 }
 
 struct CodeCapabilityContext {
@@ -105,6 +148,10 @@ struct CodeCapabilityContext {
     stdout_byte_cap: usize,
     cancel: Arc<HostCapabilityCancelState>,
     runtime_handle: tokio::runtime::Handle,
+    allow_in_process_providers: bool,
+    in_process_semaphore: Arc<tokio::sync::Semaphore>,
+    cancel_token: CancellationToken,
+    deadline: Option<std::time::Instant>,
 }
 
 impl HostCapabilityCancelState {
@@ -141,6 +188,8 @@ pub struct JobEngine {
     registry: Arc<RwLock<ProviderRegistry>>,
     /// Shared WebAssembly engine initialized lazily for code-mode jobs.
     code_engine: Arc<Mutex<Option<CodeModeEngine>>>,
+    /// Concurrency limit for `TrustedInProcess` capability executions.
+    in_process_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl JobEngine {
@@ -165,6 +214,9 @@ impl JobEngine {
             max_retained_jobs_per_session: DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
             registry,
             code_engine: Arc::new(Mutex::new(None)),
+            in_process_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_IN_PROCESS_CONCURRENCY,
+            )),
         }
     }
 
@@ -190,6 +242,14 @@ impl JobEngine {
     /// [`DEFAULT_MAX_RETAINED_JOBS_PER_SESSION`]).
     pub fn with_max_retained_jobs_per_session(mut self, max: usize) -> Self {
         self.max_retained_jobs_per_session = max;
+        self
+    }
+
+    /// Override the maximum concurrent `TrustedInProcess` capability invocations
+    /// permitted by this engine (default [`DEFAULT_IN_PROCESS_CONCURRENCY`];
+    /// values below `1` are clamped to `1`).
+    pub fn with_in_process_concurrency(mut self, max: usize) -> Self {
+        self.in_process_semaphore = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
         self
     }
 
@@ -256,6 +316,7 @@ impl JobEngine {
     /// - [`Error::WorkspaceViolation`] if `cwd` resolves outside the workspace.
     /// - [`Error::CapabilityParse`] if a requested capability is malformed, or a
     ///   capability payload's params fail to bind.
+    /// - [`Error::SchemaValidation`] if capability parameters violate the schema.
     /// - [`Error::JobSpawn`] if the child process fails to spawn.
     pub async fn start(&self, req: &JobStartRequest) -> Result<JobId> {
         // 1. Resolve the session and clone out the bits we need under a short read
@@ -264,12 +325,17 @@ impl JobEngine {
             .sessions
             .get(&req.session_id)
             .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
-        let (workspace, session_caps, tier) = {
+        let (workspace, session_caps, tier, allow_in_process_providers) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
             if s.closing {
                 return Err(Error::SessionNotFound(req.session_id.clone()));
             }
-            (s.workspace.clone(), s.capabilities.clone(), s.tier)
+            (
+                s.workspace.clone(),
+                s.capabilities.clone(),
+                s.tier,
+                s.allow_in_process_providers,
+            )
         };
 
         // 2. Job-level capability attenuation: compute the effective capability set
@@ -280,7 +346,7 @@ impl JobEngine {
         let cwd = resolve_cwd(req.cwd.as_deref(), &workspace)?;
 
         // 4. Enforce payload-level requirements against `effective_caps` and build
-        //    the command + sandbox policy.
+        //    the command + sandbox policy (or dispatch code/in-process jobs).
         let (cmd, policy) = match &req.payload {
             JobPayload::Command { command } => {
                 if !effective_caps.permits(&RuntimeCapability::ProcSpawn) {
@@ -295,21 +361,60 @@ impl JobEngine {
             }
             JobPayload::Code { code, lang } => {
                 let bytes = decode_code_payload(code, lang.as_deref())?;
-                return self.start_code_job(req, cwd, bytes, effective_caps, workspace, tier);
+                return self.start_code_job(
+                    req,
+                    cwd,
+                    CodeJobParams {
+                        bytes,
+                        capabilities: effective_caps,
+                        workspace,
+                        tier,
+                        allow_in_process_providers,
+                    },
+                );
             }
             JobPayload::Capability { name, params } => {
-                let (resolved, policy) = prepare_capability_execution(
-                    &self.registry,
-                    &effective_caps,
-                    &workspace,
-                    tier,
-                    &cwd,
-                    name,
-                    params,
-                )?;
-                let mut cmd = tokio::process::Command::new(&resolved.program);
-                cmd.args(&resolved.args);
-                (cmd, policy)
+                let (provider, local_name) =
+                    resolve_validated_capability(&self.registry, &effective_caps, name, params)?;
+
+                match provider.trust() {
+                    ExecutionTrust::SandboxedSubprocess => {
+                        let (resolved, policy) = prepare_subprocess_capability(
+                            &*provider,
+                            SubprocessCapMeta {
+                                provider_id: provider.id(),
+                                local_name: &local_name,
+                                exposed_name: name,
+                            },
+                            &effective_caps,
+                            &workspace,
+                            tier,
+                            &cwd,
+                            params,
+                        )?;
+                        let mut cmd = tokio::process::Command::new(&resolved.program);
+                        cmd.args(&resolved.args);
+                        (cmd, policy)
+                    }
+                    ExecutionTrust::TrustedInProcess => {
+                        if !allow_in_process_providers {
+                            return Err(Error::CapabilityDenied {
+                                required: format!("in_process:{name}"),
+                            });
+                        }
+                        return self.start_in_process_job(
+                            req,
+                            cwd,
+                            InProcessJobParams {
+                                provider,
+                                local_name,
+                                params: params.clone(),
+                                effective_caps,
+                                workspace,
+                            },
+                        );
+                    }
+                }
             }
         };
 
@@ -320,7 +425,7 @@ impl JobEngine {
 
         // 6. Register cancellation, insert the Running job, re-check session,
         //    and record the JobStarted audit event.
-        let (task, cancel_rx) = match self.register_running_job(req, cwd, None, None) {
+        let (task, cancel_rx) = match self.register_running_job(req, cwd, None, None, None) {
             Ok(registered) => registered,
             Err(err) => {
                 abort_child_tree(&mut child, &mut pg_guard).await;
@@ -351,6 +456,7 @@ impl JobEngine {
         cwd: std::path::PathBuf,
         code_interrupt: Option<CodeModeInterruptHandle>,
         host_capability_cancel: Option<Arc<HostCapabilityCancelState>>,
+        cancel_token: Option<CancellationToken>,
     ) -> Result<(JobTask, oneshot::Receiver<()>)> {
         // Allocate the job id and register the cancellation channel BEFORE
         // inserting into `self.jobs` so cancel_for_session never sees a
@@ -363,6 +469,7 @@ impl JobEngine {
                 signal: cancel_tx,
                 code_interrupt,
                 host_capability_cancel,
+                cancel_token,
             },
         );
 
@@ -448,21 +555,24 @@ impl JobEngine {
         &self,
         req: &JobStartRequest,
         cwd: std::path::PathBuf,
-        bytes: Vec<u8>,
-        capabilities: CapabilitySet,
-        workspace: Workspace,
-        tier: EnforcementTier,
+        code_job: CodeJobParams,
     ) -> Result<JobId> {
         let host_cancel = Arc::new(HostCapabilityCancelState::default());
+        let cancel_token = CancellationToken::new();
+        let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
         let capability_context = CodeCapabilityContext {
             registry: self.registry.clone(),
-            capabilities,
-            workspace,
-            tier,
+            capabilities: code_job.capabilities,
+            workspace: code_job.workspace,
+            tier: code_job.tier,
             cwd: cwd.clone(),
             stdout_byte_cap: self.log_byte_cap,
             cancel: host_cancel.clone(),
             runtime_handle: tokio::runtime::Handle::current(),
+            allow_in_process_providers: code_job.allow_in_process_providers,
+            in_process_semaphore: self.in_process_semaphore.clone(),
+            cancel_token: cancel_token.clone(),
+            deadline,
         };
         let capability_invoke: CapabilityInvokeHandler = Arc::new(move |name, params_json| {
             invoke_code_capability(&capability_context, name, params_json)
@@ -482,35 +592,156 @@ impl JobEngine {
             cwd,
             Some(interrupt.clone()),
             Some(host_cancel.clone()),
+            Some(cancel_token.clone()),
         ) {
             Ok(registered) => registered,
             Err(err) => {
-                interrupt.interrupt();
-                host_cancel.cancel();
+                cancel_code_signals(&interrupt, &host_cancel, &cancel_token);
                 return Err(err);
             }
         };
         let id = task.job_id.clone();
 
         let engine = self.clone();
+        let code_run = CodeJobRun {
+            task,
+            runner,
+            interrupt,
+            host_cancel,
+            cancel_token,
+            bytes: code_job.bytes,
+            cancel_rx,
+        };
         tokio::spawn(async move {
-            engine
-                .run_code_to_completion(task, runner, interrupt, host_cancel, bytes, cancel_rx)
-                .await;
+            engine.run_code_to_completion(code_run).await;
         });
 
         Ok(id)
     }
 
-    async fn run_code_to_completion(
+    fn start_in_process_job(
         &self,
-        task: JobTask,
-        runner: CodeModeRunner,
-        interrupt: CodeModeInterruptHandle,
-        host_cancel: Arc<HostCapabilityCancelState>,
-        bytes: Vec<u8>,
-        mut cancel_rx: oneshot::Receiver<()>,
-    ) {
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        job: InProcessJobParams,
+    ) -> Result<JobId> {
+        let cancel_token = CancellationToken::new();
+        let (task, cancel_rx) =
+            self.register_running_job(req, cwd.clone(), None, None, Some(cancel_token.clone()))?;
+        let id = task.job_id.clone();
+        let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
+        let ctx = InvocationContext {
+            workspace: job.workspace,
+            cwd,
+            effective_capabilities: job.effective_caps,
+            cancel_token,
+            byte_cap: self.log_byte_cap,
+            deadline,
+        };
+        let run = InProcessJobRun {
+            task,
+            provider: job.provider,
+            local_name: job.local_name,
+            params: job.params,
+            ctx,
+            cancel_rx,
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.run_in_process_to_completion(run).await;
+        });
+        Ok(id)
+    }
+
+    async fn run_in_process_to_completion(&self, run: InProcessJobRun) {
+        let InProcessJobRun {
+            task,
+            provider,
+            local_name,
+            params,
+            ctx,
+            cancel_rx,
+        } = run;
+        let JobTask {
+            job_id,
+            session_id,
+            handle,
+        } = task;
+
+        let outcome = execute_in_process_guarded(
+            provider,
+            local_name,
+            params,
+            ctx,
+            self.in_process_semaphore.clone(),
+            Some(cancel_rx),
+        )
+        .await;
+
+        let final_status = match outcome {
+            InProcessGuardOutcome::Completed(Ok(output)) => {
+                match self.push_in_process_output(&handle, output) {
+                    Ok(()) => JobStatus::Exited { code: 0 },
+                    Err(err) => JobStatus::Failed {
+                        reason: err.to_string(),
+                    },
+                }
+            }
+            InProcessGuardOutcome::Completed(Err(err)) => {
+                let reason = err.to_string();
+                let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
+                JobStatus::Failed { reason }
+            }
+            InProcessGuardOutcome::Panicked(reason) => {
+                let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
+                JobStatus::Failed { reason }
+            }
+            InProcessGuardOutcome::Cancelled(maybe_res) => {
+                if let Some(Ok(output)) = maybe_res {
+                    let _ = self.push_in_process_output(&handle, output);
+                }
+                JobStatus::Killed
+            }
+            InProcessGuardOutcome::TimedOut(maybe_res) => {
+                if let Some(Ok(output)) = maybe_res {
+                    let _ = self.push_in_process_output(&handle, output);
+                }
+                JobStatus::Failed {
+                    reason: "job timed out".into(),
+                }
+            }
+            InProcessGuardOutcome::SemaphoreClosed => JobStatus::Failed {
+                reason: "in-process concurrency semaphore closed".into(),
+            },
+        };
+
+        self.finish_job(job_id, session_id, handle, final_status);
+    }
+
+    fn push_in_process_output(
+        &self,
+        handle: &Arc<RwLock<Job>>,
+        output: InProcessOutput,
+    ) -> Result<()> {
+        if !output.stdout.is_empty() {
+            self.push_log(handle, LogStream::Stdout, output.stdout)?;
+        }
+        if !output.stderr.is_empty() {
+            self.push_log(handle, LogStream::Stderr, output.stderr)?;
+        }
+        Ok(())
+    }
+
+    async fn run_code_to_completion(&self, code_run: CodeJobRun) {
+        let CodeJobRun {
+            task,
+            runner,
+            interrupt,
+            host_cancel,
+            cancel_token,
+            bytes,
+            mut cancel_rx,
+        } = code_run;
         let JobTask {
             job_id,
             session_id,
@@ -531,15 +762,13 @@ impl JobEngine {
 
             res = (&mut cancel_rx) => {
                 let _ = res;
-                interrupt.interrupt();
-                host_cancel.cancel();
+                cancel_code_signals(&interrupt, &host_cancel, &cancel_token);
                 let _ = run.await;
                 JobStatus::Killed
             }
 
             _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
-                interrupt.interrupt();
-                host_cancel.cancel();
+                cancel_code_signals(&interrupt, &host_cancel, &cancel_token);
                 let _ = run.await;
                 JobStatus::Failed {
                     reason: "job timed out".into(),
@@ -825,6 +1054,9 @@ impl JobEngine {
                 }
                 if let Some(host_cancel) = entry.host_capability_cancel {
                     host_cancel.cancel();
+                }
+                if let Some(token) = entry.cancel_token {
+                    token.cancel();
                 }
                 Ok(())
             }
@@ -1223,36 +1455,54 @@ fn decode_code_payload(code: &str, lang: Option<&str>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn prepare_capability_execution(
+fn cancel_code_signals(
+    interrupt: &CodeModeInterruptHandle,
+    host_cancel: &HostCapabilityCancelState,
+    cancel_token: &CancellationToken,
+) {
+    interrupt.interrupt();
+    host_cancel.cancel();
+    cancel_token.cancel();
+}
+
+struct SubprocessCapMeta<'a> {
+    provider_id: &'a str,
+    local_name: &'a str,
+    exposed_name: &'a str,
+}
+
+fn resolve_validated_capability(
     registry: &Arc<RwLock<ProviderRegistry>>,
     capabilities: &CapabilitySet,
-    workspace: &Workspace,
-    tier: EnforcementTier,
-    cwd: &std::path::Path,
     name: &str,
     params: &serde_json::Value,
-) -> Result<(ResolvedCommand, SandboxPolicy)> {
+) -> Result<(Arc<dyn Provider>, String)> {
     let tool_grant = RuntimeCapability::Tool(name.to_owned());
     if !capabilities.permits(&tool_grant) {
         return Err(Error::CapabilityDenied {
             required: format!("tool:{name}"),
         });
     }
-
-    let (is_native_read_file, mut resolved) = {
+    let (provider, local_name) = {
         let reg = registry.read().unwrap_or_else(|p| p.into_inner());
-        let resolved = reg.resolve(name, params)?;
-        let (provider_id, local_name) =
-            reg.origin(name).ok_or_else(|| Error::CapabilityNotFound {
-                name: name.to_owned(),
-            })?;
-        (
-            provider_id == "native" && local_name == "read_file",
-            resolved,
-        )
+        reg.lookup_provider(name)?
     };
+    let detail = provider.describe(&local_name)?;
+    validate_schema(&detail.schema, params)?;
+    Ok((provider, local_name))
+}
 
-    if is_native_read_file {
+fn prepare_subprocess_capability(
+    provider: &dyn Provider,
+    meta: SubprocessCapMeta<'_>,
+    capabilities: &CapabilitySet,
+    workspace: &Workspace,
+    tier: EnforcementTier,
+    cwd: &std::path::Path,
+    params: &serde_json::Value,
+) -> Result<(ResolvedCommand, SandboxPolicy)> {
+    let mut resolved = provider.resolve(meta.local_name, params)?;
+    if meta.provider_id == "native" && meta.local_name == "read_file" {
         let raw_path = params
             .get("path")
             .and_then(serde_json::Value::as_str)
@@ -1270,7 +1520,7 @@ fn prepare_capability_execution(
             *arg = validated_str.to_owned();
         } else {
             return Err(Error::CapabilityParse {
-                raw: name.to_owned(),
+                raw: meta.exposed_name.to_owned(),
                 reason: "resolved read_file command missing path argument".to_owned(),
             });
         }
@@ -1283,35 +1533,244 @@ fn prepare_capability_execution(
     Ok((resolved, policy))
 }
 
+enum InProcessGuardOutcome {
+    Completed(Result<InProcessOutput>),
+    Panicked(String),
+    Cancelled(Option<Result<InProcessOutput>>),
+    TimedOut(Option<Result<InProcessOutput>>),
+    SemaphoreClosed,
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn join_error_to_reason(join_err: tokio::task::JoinError) -> String {
+    if join_err.is_panic() {
+        match join_err.try_into_panic() {
+            Ok(payload) => format!(
+                "in-process handler panicked: {}",
+                panic_message(payload.as_ref())
+            ),
+            Err(err) => err.to_string(),
+        }
+    } else {
+        join_err.to_string()
+    }
+}
+
+async fn wait_for_cancel(
+    cancel_rx: &mut Option<oneshot::Receiver<()>>,
+    cancel_token: &CancellationToken,
+) {
+    match cancel_rx {
+        Some(rx) => {
+            tokio::select! {
+                _ = rx => {}
+                _ = cancel_token.cancelled() => {}
+            }
+        }
+        None => cancel_token.cancelled().await,
+    }
+}
+
+async fn drain_in_process(
+    run: &mut tokio::task::JoinHandle<Result<InProcessOutput>>,
+) -> Option<Result<InProcessOutput>> {
+    match tokio::time::timeout(DRAIN_GRACE_TIMEOUT, &mut *run).await {
+        Ok(Ok(res)) => Some(res),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            run.abort();
+            let _ = run.await;
+            None
+        }
+    }
+}
+
+async fn execute_in_process_guarded(
+    provider: Arc<dyn Provider>,
+    local_name: String,
+    params: serde_json::Value,
+    ctx: InvocationContext,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    mut cancel_rx: Option<oneshot::Receiver<()>>,
+) -> InProcessGuardOutcome {
+    let cancel_token = ctx.cancel_token.clone();
+    let mut timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>> = ctx
+        .deadline
+        .map(|d| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(d))));
+
+    let permit = {
+        let permit_fut = semaphore.acquire_owned();
+        tokio::pin!(permit_fut);
+        tokio::select! {
+            biased;
+
+            _ = wait_for_cancel(&mut cancel_rx, &cancel_token) => {
+                cancel_token.cancel();
+                return InProcessGuardOutcome::Cancelled(None);
+            }
+
+            _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
+                cancel_token.cancel();
+                return InProcessGuardOutcome::TimedOut(None);
+            }
+
+            acquired = &mut permit_fut => {
+                match acquired {
+                    Ok(permit) => permit,
+                    Err(_) => return InProcessGuardOutcome::SemaphoreClosed,
+                }
+            }
+        }
+    };
+
+    let mut run =
+        tokio::spawn(async move { provider.invoke_in_process(&local_name, &params, ctx).await });
+
+    let outcome = tokio::select! {
+        biased;
+
+        _ = wait_for_cancel(&mut cancel_rx, &cancel_token) => {
+            cancel_token.cancel();
+            let drained = drain_in_process(&mut run).await;
+            InProcessGuardOutcome::Cancelled(drained)
+        }
+
+        _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
+            cancel_token.cancel();
+            let drained = drain_in_process(&mut run).await;
+            InProcessGuardOutcome::TimedOut(drained)
+        }
+
+        joined = &mut run => {
+            match joined {
+                Ok(res) => InProcessGuardOutcome::Completed(res),
+                Err(join_err) => InProcessGuardOutcome::Panicked(join_error_to_reason(join_err)),
+            }
+        }
+    };
+
+    drop(permit);
+    outcome
+}
+
 fn invoke_code_capability(
     context: &CodeCapabilityContext,
     name: &str,
     params_json: &str,
 ) -> Result<String> {
-    let params = serde_json::from_str(params_json).map_err(|e| Error::CapabilityParse {
-        raw: name.to_owned(),
-        reason: format!("invalid params JSON: {e}"),
-    })?;
+    let params: serde_json::Value =
+        serde_json::from_str(params_json).map_err(|e| Error::CapabilityParse {
+            raw: name.to_owned(),
+            reason: format!("invalid params JSON: {e}"),
+        })?;
 
-    let (resolved, policy) = prepare_capability_execution(
-        &context.registry,
-        &context.capabilities,
-        &context.workspace,
-        context.tier,
-        &context.cwd,
-        name,
-        &params,
-    )?;
+    let (provider, local_name) =
+        resolve_validated_capability(&context.registry, &context.capabilities, name, &params)?;
 
-    run_resolved_command_sync(
-        &context.runtime_handle,
-        resolved,
-        &context.workspace,
-        &context.cwd,
-        context.stdout_byte_cap,
-        policy,
-        &context.cancel,
-    )
+    match provider.trust() {
+        ExecutionTrust::SandboxedSubprocess => {
+            let (resolved, policy) = prepare_subprocess_capability(
+                &*provider,
+                SubprocessCapMeta {
+                    provider_id: provider.id(),
+                    local_name: &local_name,
+                    exposed_name: name,
+                },
+                &context.capabilities,
+                &context.workspace,
+                context.tier,
+                &context.cwd,
+                &params,
+            )?;
+
+            run_resolved_command_sync(
+                &context.runtime_handle,
+                resolved,
+                &context.workspace,
+                &context.cwd,
+                context.stdout_byte_cap,
+                policy,
+                &context.cancel,
+            )
+        }
+        ExecutionTrust::TrustedInProcess => {
+            if !context.allow_in_process_providers {
+                return Err(Error::CapabilityDenied {
+                    required: format!("in_process:{name}"),
+                });
+            }
+
+            let ctx = InvocationContext {
+                workspace: context.workspace.clone(),
+                cwd: context.cwd.clone(),
+                effective_capabilities: context.capabilities.clone(),
+                cancel_token: context.cancel_token.clone(),
+                byte_cap: context.stdout_byte_cap,
+                deadline: context.deadline,
+            };
+
+            context
+                .runtime_handle
+                .block_on(run_in_process_code_capability(
+                    provider,
+                    local_name,
+                    params,
+                    ctx,
+                    context.in_process_semaphore.clone(),
+                ))
+        }
+    }
+}
+
+async fn run_in_process_code_capability(
+    provider: Arc<dyn Provider>,
+    local_name: String,
+    params: serde_json::Value,
+    ctx: InvocationContext,
+    semaphore: Arc<tokio::sync::Semaphore>,
+) -> Result<String> {
+    let stdout_byte_cap = ctx.byte_cap;
+    let outcome =
+        execute_in_process_guarded(provider, local_name, params, ctx, semaphore, None).await;
+
+    let output = match outcome {
+        InProcessGuardOutcome::Completed(res) => res?,
+        InProcessGuardOutcome::Panicked(reason) => return Err(Error::JobSpawn { reason }),
+        InProcessGuardOutcome::Cancelled(_) => {
+            return Err(Error::JobSpawn {
+                reason: "in-process capability cancelled".into(),
+            });
+        }
+        InProcessGuardOutcome::TimedOut(_) => {
+            return Err(Error::JobSpawn {
+                reason: "in-process capability timed out".into(),
+            });
+        }
+        InProcessGuardOutcome::SemaphoreClosed => {
+            return Err(Error::JobSpawn {
+                reason: "in-process concurrency semaphore closed".into(),
+            });
+        }
+    };
+
+    if output.stdout.len() > stdout_byte_cap {
+        return Err(Error::LogBufferOverflow {
+            cap: stdout_byte_cap,
+        });
+    }
+
+    String::from_utf8(output.stdout.to_vec()).map_err(|e| Error::JobSpawn {
+        reason: format!("in-process capability stdout was not valid UTF-8: {e}"),
+    })
 }
 
 fn run_resolved_command_sync(
@@ -2384,14 +2843,23 @@ mod tests {
         let expected_canon = std::fs::canonicalize(&hyphen_file).expect("canonicalize -n");
 
         let ws = Workspace::new(h._dir.path()).expect("workspace");
-        let (resolved, policy) = prepare_capability_execution(
-            &h.engine.registry,
-            &CapabilitySet::new(vec![RuntimeCapability::Tool("read_file".into())]),
+        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("read_file".into())]);
+        let params = serde_json::json!({ "path": "-n" });
+        let (provider, local_name) =
+            resolve_validated_capability(&h.engine.registry, &caps, "read_file", &params)
+                .expect("resolve read_file");
+        let (resolved, policy) = prepare_subprocess_capability(
+            &*provider,
+            SubprocessCapMeta {
+                provider_id: provider.id(),
+                local_name: &local_name,
+                exposed_name: "read_file",
+            },
+            &caps,
             &ws,
             EnforcementTier::DevNone,
             ws.root(),
-            "read_file",
-            &serde_json::json!({ "path": "-n" }),
+            &params,
         )
         .expect("prepare read_file");
         assert_eq!(resolved.program, "cat");
@@ -3154,5 +3622,484 @@ mod tests {
         let m2 = byte_stream.next().await.expect("third medium frame");
         assert_eq!((m1.seq, m2.seq), (1, 2));
         assert!(byte_stream.next().await.is_none());
+    }
+
+    // ── in-process provider execution ────────────────────────────────────────
+
+    fn in_process_harness(
+        caps: CapabilitySet,
+        allow_in_process: bool,
+        provider: crate::InProcessProvider,
+    ) -> Harness {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_inproc".into());
+        sessions
+            .open_with_options(
+                session_id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                caps,
+                fresh_token(),
+                crate::SessionOptions {
+                    allow_in_process_providers: allow_in_process,
+                },
+            )
+            .expect("open session");
+
+        let mut registry = crate::ProviderRegistry::new();
+        registry.register(Arc::new(provider)).expect("register");
+        let engine = JobEngine::new(sessions, JobStore::new(), Arc::new(RwLock::new(registry)));
+        Harness {
+            engine,
+            session_id,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn in_process_denied_when_session_not_opted_in() {
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "solve",
+                "Run simulation solver in process",
+                "solve(): string",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| Box::pin(async move { Ok(InProcessOutput::text("ok")) }),
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("solve".into())]),
+            false,
+            provider,
+        );
+        let result = h
+            .engine
+            .start(&capability_req(&h.session_id, "solve"))
+            .await;
+        assert!(
+            matches!(result, Err(Error::CapabilityDenied { ref required }) if required == "in_process:solve"),
+            "expected CapabilityDenied for in_process:solve, got {result:?}"
+        );
+        assert!(
+            h.engine.jobs().get(&JobId("j_1".into())).is_none(),
+            "no job must be created when in-process execution is denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_succeeds_with_attenuated_context_and_streams_output() {
+        let observed = Arc::new(std::sync::Mutex::new(
+            None::<(std::path::PathBuf, std::path::PathBuf, bool, bool)>,
+        ));
+        let observed_capture = Arc::clone(&observed);
+
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "inspect",
+                "Inspect invocation context and emit stdout/stderr",
+                "inspect(): string",
+                serde_json::json!({"type": "object", "additionalProperties": false}),
+                move |_params, ctx| {
+                    let observed_capture = Arc::clone(&observed_capture);
+                    Box::pin(async move {
+                        let has_sub_read =
+                            ctx.effective_capabilities
+                                .permits(&RuntimeCapability::FsRead(std::path::PathBuf::from(
+                                    "/proj/sub",
+                                )));
+                        let has_proc_spawn = ctx
+                            .effective_capabilities
+                            .permits(&RuntimeCapability::ProcSpawn);
+                        *observed_capture.lock().unwrap_or_else(|p| p.into_inner()) = Some((
+                            ctx.workspace.root().to_path_buf(),
+                            ctx.cwd.clone(),
+                            has_sub_read,
+                            has_proc_spawn,
+                        ));
+                        Ok(InProcessOutput {
+                            stdout: Bytes::from_static(b"out-ok\n"),
+                            stderr: Bytes::from_static(b"err-ok\n"),
+                        })
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("inspect".into()),
+                RuntimeCapability::FsRead(std::path::PathBuf::from("/proj")),
+                RuntimeCapability::ProcSpawn,
+            ]),
+            true,
+            provider,
+        );
+        let sub_dir = h._dir.path().join("sub");
+        std::fs::create_dir(&sub_dir).expect("create sub dir");
+
+        let mut req = capability_req(&h.session_id, "inspect");
+        req.cwd = Some("sub".into());
+        req.capabilities = vec![
+            Capability("tool:inspect".into()),
+            Capability("fs.read(/proj/sub)".into()),
+        ];
+
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Exited { code: 0 });
+        assert_eq!(
+            collected_bytes(&h.engine, &id, LogStream::Stdout),
+            b"out-ok\n"
+        );
+        assert_eq!(
+            collected_bytes(&h.engine, &id, LogStream::Stderr),
+            b"err-ok\n"
+        );
+
+        let got = observed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .expect("handler ran");
+        assert_eq!(got.0, std::fs::canonicalize(h._dir.path()).unwrap());
+        assert_eq!(got.1, std::fs::canonicalize(&sub_dir).unwrap());
+        assert!(got.2, "attenuated fs.read(/proj/sub) should be present");
+        assert!(!got.3, "unrequested proc.spawn should be stripped");
+    }
+
+    #[tokio::test]
+    async fn capability_schema_validation_rejects_bad_params_before_spawning_job() {
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "mesh_solve",
+                "Validate nested mesh element inputs before execution",
+                "mesh_solve(mesh: object): object",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "mesh": {
+                            "type": "object",
+                            "properties": {
+                                "elements": {
+                                    "type": "array",
+                                    "items": { "type": "integer", "minimum": 1 }
+                                }
+                            },
+                            "required": ["elements"]
+                        }
+                    },
+                    "required": ["mesh"],
+                    "additionalProperties": false
+                }),
+                |_params, _ctx| Box::pin(async move { Ok(InProcessOutput::text("ok")) }),
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("mesh_solve".into())]),
+            true,
+            provider,
+        );
+        let req = JobStartRequest {
+            session_id: h.session_id.clone(),
+            cap_token: "ct_test".into(),
+            payload: JobPayload::Capability {
+                name: "mesh_solve".into(),
+                params: serde_json::json!({ "mesh": { "elements": [1, 0] } }),
+            },
+            cwd: None,
+            capabilities: vec![],
+        };
+        let err = h.engine.start(&req).await.unwrap_err();
+        assert!(
+            matches!(err, Error::SchemaValidation { ref field_path, .. } if field_path == "/mesh/elements/1"),
+            "expected SchemaValidation at /mesh/elements/1, got {err:?}"
+        );
+        assert!(
+            h.engine.jobs().get(&JobId("j_1".into())).is_none(),
+            "no job must be created when schema validation fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_panic_is_isolated_and_marks_job_failed() {
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "boom",
+                "Panic inside in-process handler for isolation testing",
+                "boom(): string",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| {
+                    Box::pin(async move {
+                        panic!("solver exploded");
+                    })
+                },
+            )
+            .capability(
+                "healthy",
+                "Healthy in-process handler that succeeds after panic",
+                "healthy(): string",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| Box::pin(async move { Ok(InProcessOutput::text("still-alive")) }),
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("boom".into()),
+                RuntimeCapability::Tool("healthy".into()),
+            ]),
+            true,
+            provider,
+        );
+
+        let boom_id = h
+            .engine
+            .start(&capability_req(&h.session_id, "boom"))
+            .await
+            .expect("boom job starts");
+        let boom_status = poll_terminal(&h.engine, &boom_id).await;
+        assert!(
+            matches!(boom_status, JobStatus::Failed { ref reason } if reason.contains("solver exploded")),
+            "expected Failed containing panic message, got {boom_status:?}"
+        );
+
+        let ok_id = h
+            .engine
+            .start(&capability_req(&h.session_id, "healthy"))
+            .await
+            .expect("healthy job starts after panic");
+        let ok_status = poll_terminal(&h.engine, &ok_id).await;
+        assert_eq!(ok_status, JobStatus::Exited { code: 0 });
+        assert_eq!(
+            collected_bytes(&h.engine, &ok_id, LogStream::Stdout),
+            b"still-alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_cooperative_cancellation_and_timeout() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let started_wait = Arc::clone(&started);
+        let saw_cancel_inner = Arc::clone(&saw_cancel);
+
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "wait_cancel",
+                "Await cooperative cancellation token in process",
+                "wait_cancel(): string",
+                serde_json::json!({"type": "object"}),
+                move |_params, ctx| {
+                    let started_wait = Arc::clone(&started_wait);
+                    let saw_cancel_inner = Arc::clone(&saw_cancel_inner);
+                    Box::pin(async move {
+                        started_wait.notify_one();
+                        ctx.cancel_token.cancelled().await;
+                        saw_cancel_inner.store(ctx.cancel_token.is_cancelled(), Ordering::Release);
+                        Ok(InProcessOutput::default())
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("wait_cancel".into())]),
+            true,
+            provider,
+        );
+
+        let id = h
+            .engine
+            .start(&capability_req(&h.session_id, "wait_cancel"))
+            .await
+            .expect("start");
+        started.notified().await;
+
+        let cancel_resp = h
+            .engine
+            .cancel(&JobCancelRequest {
+                session_id: h.session_id.clone(),
+                cap_token: "ct_test".into(),
+                job_id: id.clone(),
+            })
+            .expect("cancel");
+        assert!(cancel_resp.ok);
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Killed);
+        assert!(saw_cancel.load(Ordering::Acquire));
+
+        let timeout_provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "slow",
+                "Wait until job timeout cancels in-process handler",
+                "slow(): string",
+                serde_json::json!({"type": "object"}),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        ctx.cancel_token.cancelled().await;
+                        Ok(InProcessOutput::default())
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let mut h_timeout = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("slow".into())]),
+            true,
+            timeout_provider,
+        );
+        h_timeout.engine = h_timeout
+            .engine
+            .with_job_timeout(Some(Duration::from_millis(60)));
+        let timeout_id = h_timeout
+            .engine
+            .start(&capability_req(&h_timeout.session_id, "slow"))
+            .await
+            .expect("start slow");
+        let timeout_status = poll_terminal(&h_timeout.engine, &timeout_id).await;
+        assert_eq!(
+            timeout_status,
+            JobStatus::Failed {
+                reason: "job timed out".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_concurrency_semaphore_serializes_handlers() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let active_inner = Arc::clone(&active);
+        let max_inner = Arc::clone(&max_seen);
+
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "work",
+                "Track maximum concurrent in-process execution count",
+                "work(): string",
+                serde_json::json!({"type": "object"}),
+                move |_params, _ctx| {
+                    let active_inner = Arc::clone(&active_inner);
+                    let max_inner = Arc::clone(&max_inner);
+                    Box::pin(async move {
+                        let current = active_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_inner.fetch_max(current, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        active_inner.fetch_sub(1, Ordering::SeqCst);
+                        Ok(InProcessOutput::text("done"))
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let mut h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("work".into())]),
+            true,
+            provider,
+        );
+        h.engine = h.engine.with_in_process_concurrency(1);
+
+        let id1 = h
+            .engine
+            .start(&capability_req(&h.session_id, "work"))
+            .await
+            .expect("start 1");
+        let id2 = h
+            .engine
+            .start(&capability_req(&h.session_id, "work"))
+            .await
+            .expect("start 2");
+
+        assert_eq!(
+            poll_terminal(&h.engine, &id1).await,
+            JobStatus::Exited { code: 0 }
+        );
+        assert_eq!(
+            poll_terminal(&h.engine, &id2).await,
+            JobStatus::Exited { code: 0 }
+        );
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn code_mode_invokes_in_process_capability_when_opted_in_and_denies_otherwise() {
+        let make_provider = || {
+            crate::InProcessProvider::builder("sim")
+                .capability(
+                    "in_proc_echo",
+                    "Echo message from in-process capability for code mode",
+                    "in_proc_echo(msg: string): string",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": { "msg": { "type": "string" } },
+                        "required": ["msg"],
+                        "additionalProperties": false
+                    }),
+                    |params, _ctx| {
+                        Box::pin(async move {
+                            let msg = params
+                                .get("msg")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            Ok(InProcessOutput::text(format!("inproc:{msg}")))
+                        })
+                    },
+                )
+                .build()
+                .expect("valid provider")
+        };
+
+        let h_denied = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("in_proc_echo".into())]),
+            false,
+            make_provider(),
+        );
+        let denied_req =
+            capability_code_req(&h_denied.session_id, "in_proc_echo", r#"{"msg":"hi"}"#);
+        let denied_id = h_denied
+            .engine
+            .start(&denied_req)
+            .await
+            .expect("start denied");
+        let denied_status = poll_terminal(&h_denied.engine, &denied_id).await;
+        assert!(
+            matches!(denied_status, JobStatus::Failed { ref reason } if reason.contains("in_process:in_proc_echo")),
+            "expected Failed mentioning in_process:in_proc_echo, got {denied_status:?}"
+        );
+
+        let h_allowed = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("in_proc_echo".into())]),
+            true,
+            make_provider(),
+        );
+        let ok_req = capability_code_req(&h_allowed.session_id, "in_proc_echo", r#"{"msg":"hi"}"#);
+        let ok_id = h_allowed
+            .engine
+            .start(&ok_req)
+            .await
+            .expect("start allowed");
+        let ok_status = poll_terminal(&h_allowed.engine, &ok_id).await;
+        assert_eq!(ok_status, JobStatus::Exited { code: 0 });
+        let stdout = collected_bytes(&h_allowed.engine, &ok_id, LogStream::Stdout);
+        assert!(
+            stdout
+                .windows(b"inproc:hi".len())
+                .any(|w| w == b"inproc:hi"),
+            "expected inproc:hi in stdout, got {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
     }
 }

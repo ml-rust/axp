@@ -160,6 +160,24 @@ pub enum Error {
         /// Human-readable reason for the rejection.
         reason: String,
     },
+
+    /// Capability invocation parameters failed JSON Schema validation.
+    #[error("schema validation failed at `{field_path}`: {message}")]
+    SchemaValidation {
+        /// RFC 6901 JSON Pointer to the failing parameter value (`""` for root).
+        field_path: String,
+        /// Human-readable reason for the validation failure.
+        message: String,
+    },
+}
+
+impl From<crate::SchemaValidationError> for Error {
+    fn from(err: crate::SchemaValidationError) -> Self {
+        Self::SchemaValidation {
+            field_path: err.field_path,
+            message: err.message,
+        }
+    }
 }
 
 /// A `Result` alias that defaults the error type to [`Error`].

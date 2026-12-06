@@ -29,6 +29,7 @@ mod job;
 mod mcp;
 mod provider;
 mod registry;
+mod schema;
 mod session;
 mod workspace;
 
@@ -37,15 +38,19 @@ pub use builtins::builtin_registry;
 pub use capability::{CapabilitySet, RuntimeCapability};
 pub use error::{Error, Result};
 pub use job::{
-    AppendLogEvent, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,
+    AppendLogEvent, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,
     DEFAULT_MAX_RETAINED_JOBS_PER_SESSION, FileJobReplayLog, Job, JobEngine, JobLogStream,
     JobReplayLog, JobStatus, JobStore, LogBuffer, LogEvent, LogStream, Seq, resolve_cwd,
 };
 pub use mcp::{McpBridgeCommand, McpToolDescriptor, McpToolProvider};
 pub use provider::{
-    CapabilityArg, CapabilityDescriptor, CapabilityListing, ExecutionSpec, NativeProvider,
-    Provider, ResolvedCommand,
+    CancellationToken, CapabilityArg, CapabilityDescriptor, CapabilityListing, ExecutionSpec,
+    ExecutionTrust, InProcessFuture, InProcessOutput, InProcessProvider, InProcessProviderBuilder,
+    InvocationContext, NativeProvider, Provider, ResolvedCommand,
 };
 pub use registry::ProviderRegistry;
-pub use session::{AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionStore};
+pub use schema::{SchemaValidationError, validate_schema};
+pub use session::{
+    AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionOptions, SessionStore,
+};
 pub use workspace::Workspace;
