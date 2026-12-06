@@ -15,7 +15,7 @@ Every JSON-RPC request needs `"jsonrpc": "2.0"`, a `method`, and `params`.
 
 ## Authentication
 
-`session.open` returns a `cap_token`. Every other method requires `session_id` and `cap_token` in `params`. The `GET /job/attach` endpoint requires the same two values as query parameters.
+`session.open` returns a `cap_token`. Every other JSON-RPC method requires `session_id` and `cap_token` in `params`. `GET /job/attach` takes `session_id` as a query parameter, prefers `Authorization: Bearer <cap_token>`, and accepts `cap_token` as an optional query fallback.
 
 An unknown session and a wrong token return the same `UNAUTHORIZED` error. The error does not reveal whether a session exists.
 
@@ -25,12 +25,12 @@ An unknown session and a wrong token return the same `UNAUTHORIZED` error. The e
 | ------ | ------ | ------ |
 | `session.open` | `workspace` (absolute path), `sandbox_tier`, `capabilities` (optional string array) | `session_id`, `granted_tier`, `cap_token` |
 | `session.close` | `session_id`, `cap_token` | `ok` |
-| `session.audit` | `session_id`, `cap_token` | `events` (each with `ts_millis` and `kind`) |
+| `session.audit` | `session_id`, `cap_token` | `events` (each with `ts_millis` and `event`) |
 | `axp.index` | `session_id`, `cap_token` | `entries` (each with `name` and `desc`) |
 | `axp.describe` | `session_id`, `cap_token`, `name` | `signature`, `schema` |
 | `job.start` | `session_id`, `cap_token`, a payload (see [Job payloads](#job-payloads)), `cwd` (optional), `capabilities` (optional) | `job_id` |
 | `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status`, `seq` |
-| `job.cancel` | `session_id`, `cap_token`, `job_id` | Cancel response from `axp-proto` |
+| `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none`. See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
@@ -94,16 +94,16 @@ Registration fails with a description-quality error when a description breaks a 
 
 ## Streaming logs
 
-`GET /job/attach` takes these query parameters:
+`GET /job/attach` prefers `Authorization: Bearer <cap_token>` over the `cap_token` query parameter. It takes these query parameters:
 
 | Parameter | Required | Meaning |
 | --------- | -------- | ------- |
 | `session_id` | Yes | Session that owns the job. |
-| `cap_token` | Yes | Session token from `session.open`. |
+| `cap_token` | No | Session token fallback when `Authorization: Bearer <cap_token>` is absent. |
 | `job_id` | Yes | Job to attach to. |
 | `from_offset` | No | Sequence number to resume from. Default `0`. |
 
-When the request has a `Last-Event-ID` header that parses as a number, that value replaces `from_offset`.
+When `Last-Event-ID` parses as a `u64`, the stream resumes at `id + 1` instead of `from_offset`.
 
 Each SSE event has these fields:
 

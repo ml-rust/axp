@@ -6,12 +6,13 @@
 //!
 //! Resumption follows standard SSE semantics: each event's `id:` carries the
 //! frame's monotonic sequence number, and a reconnecting client may send a
-//! `Last-Event-ID` header (or the `from_offset` query param) to resume from a
-//! given sequence number. `Last-Event-ID` takes precedence over `from_offset`.
+//! `Last-Event-ID` header (resuming from `id + 1`) or the inclusive
+//! `from_offset` query param. `Last-Event-ID` takes precedence over
+//! `from_offset`.
 
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -40,15 +41,15 @@ const _: fn() = || {
 /// Query parameters for `GET /job/attach`.
 ///
 /// `from_offset` is the fallback resume point; the `Last-Event-ID` header, when
-/// present and parseable, overrides it.
+/// present and parseable, overrides it (resuming from `id + 1`).
 #[derive(Debug, Deserialize)]
 pub(crate) struct AttachParams {
     /// Session that owns the job (must match the job's owner).
     session_id: String,
-    /// Opaque capability token proving authority over the session (from
-    /// session.open). REQUIRED: a missing `cap_token` query param makes the
-    /// `Query` extractor reject the request with HTTP 400.
-    cap_token: String,
+    /// Optional query-param capability token fallback (from `session.open`) for
+    /// clients such as browser `EventSource` that cannot set `Authorization`.
+    #[serde(default)]
+    cap_token: Option<String>,
     /// Job to attach to.
     job_id: String,
     /// Resume from this sequence number. Defaults to `0` (from the beginning).
@@ -103,8 +104,8 @@ impl axum::response::IntoResponse for AttachError {
 /// Axum handler for `GET /job/attach`.
 ///
 /// Builds the [`axp_core::JobLogStream`] for the requested job and streams its
-/// frames as SSE. The resume offset is taken from the `Last-Event-ID` header if
-/// present and parseable, otherwise from the `from_offset` query param.
+/// frames as SSE. The resume offset is `id + 1` when `Last-Event-ID` parses as
+/// `u64`, otherwise `from_offset`.
 ///
 /// Each SSE event sets `id:` to the frame's `seq` and `data:` to the frame's
 /// JSON encoding. The stream ends naturally once the job is terminal and its log
@@ -118,26 +119,41 @@ pub(crate) async fn attach_sse(
     Query(params): Query<AttachParams>,
     headers: HeaderMap,
 ) -> Result<Response, AttachError> {
-    // Build the typed request first so `session_id` can be borrowed for the
-    // auth check and then moved into the engine call — avoids an extra clone.
+    // Prefer `Authorization: Bearer <token>`, falling back to the `cap_token`
+    // query parameter for browser `EventSource` clients.
+    let cap_token = match (
+        crate::router::extract_bearer_token(&headers),
+        params.cap_token,
+    ) {
+        (Some(bearer), _) => bearer.to_owned(),
+        (None, Some(query_token)) => query_token,
+        (None, None) if headers.contains_key(header::AUTHORIZATION) => {
+            return Err(AttachError::from(TransportError::Unauthorized));
+        }
+        (None, None) => {
+            return Err(AttachError::from(TransportError::InvalidParams(
+                "missing cap_token".into(),
+            )));
+        }
+    };
+
+    // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
     let from_offset = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
+        .map(|id| id.saturating_add(1))
         .unwrap_or(params.from_offset);
 
     let req = axp_proto::JobAttachRequest {
         session_id: axp_proto::SessionId(params.session_id),
-        cap_token: params.cap_token,
+        cap_token,
         job_id: axp_proto::JobId(params.job_id),
         from_offset,
     };
 
-    // Authenticate BEFORE touching the engine. The capability token arrives as
-    // a query param (not a header) because the browser `EventSource` API cannot
-    // set custom headers, so a query-param token is the standard auth mechanism
-    // for SSE. Unknown session and bad token are rejected identically
-    // (UNAUTHORIZED) — no existence oracle.
+    // Authenticate BEFORE touching the engine. Unknown session and bad token are
+    // rejected identically (UNAUTHORIZED) — no existence oracle.
     if !state.sessions.authorize(&req.session_id, &req.cap_token) {
         return Err(AttachError::from(TransportError::Unauthorized));
     }
@@ -166,12 +182,15 @@ pub(crate) async fn attach_sse(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
-    use axp_core::{CapToken, CapabilitySet, RuntimeCapability, Workspace};
+    use axp_core::{
+        AppendLogEvent, CapToken, CapabilitySet, Job, JobReplayLog, JobStatus, LogBuffer,
+        LogStream, RuntimeCapability, Workspace,
+    };
     use axp_proto::{EnforcementTier, JobId, JobPayload, JobStartRequest, SessionId};
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode};
+    use axum::body::{Body, Bytes, to_bytes};
+    use axum::http::{Request, StatusCode, header};
     use axum::response::Response;
     use tower::ServiceExt;
 
@@ -233,20 +252,27 @@ mod tests {
         (state, sid, token, jid, dir)
     }
 
+    fn collected_frames(body: &str) -> Vec<axp_proto::LogEventFrame> {
+        let mut frames = Vec::new();
+        for line in body.lines() {
+            if let Some(json) = line.strip_prefix("data:") {
+                if let Ok(frame) = serde_json::from_str::<axp_proto::LogEventFrame>(json.trim()) {
+                    frames.push(frame);
+                }
+            }
+        }
+        frames
+    }
+
     /// Parse an SSE response body, decode each `data:` line back into a
     /// `LogEventFrame`, and concatenate the raw log bytes. This validates the
     /// real wire contract (frame `data` is a `Vec<u8>` serialized as a JSON
     /// number array), not an incidental text substring.
     fn collected_log_bytes(body: &str) -> Vec<u8> {
-        let mut out = Vec::new();
-        for line in body.lines() {
-            if let Some(json) = line.strip_prefix("data:") {
-                if let Ok(frame) = serde_json::from_str::<axp_proto::LogEventFrame>(json.trim()) {
-                    out.extend_from_slice(&frame.data);
-                }
-            }
-        }
-        out
+        collected_frames(body)
+            .into_iter()
+            .flat_map(|frame| frame.data)
+            .collect()
     }
 
     fn assert_non_sse_response(resp: &Response) {
@@ -524,5 +550,172 @@ mod tests {
             "bad token must map to HTTP 401 Unauthorized"
         );
         assert_non_sse_response(&resp);
+    }
+
+    #[tokio::test]
+    async fn attach_last_event_id_zero_skips_seq_zero_and_replays_from_one() {
+        let state = AppState::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sid = SessionId("s_multi".into());
+        let cap_token = CapToken::generate().expect("entropy");
+        let token = cap_token.expose().to_owned();
+        state
+            .sessions
+            .open(
+                sid.clone(),
+                ws.clone(),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                cap_token,
+            )
+            .expect("open session");
+
+        let mut log = LogBuffer::new();
+        for chunk in [b"frame-zero\n".as_slice(), b"frame-one\n", b"frame-two\n"] {
+            log.append(AppendLogEvent {
+                stream: LogStream::Stdout,
+                data: Bytes::copy_from_slice(chunk),
+                timestamp: SystemTime::now(),
+            })
+            .expect("append frame");
+        }
+        let jid = JobId("j_multi".into());
+        let mut job = Job::new(
+            jid.clone(),
+            sid.clone(),
+            JobPayload::Command {
+                command: "multi-frame".into(),
+            },
+            ws.root().to_path_buf(),
+            Box::new(log),
+        );
+        job.status = JobStatus::Exited { code: 0 };
+        job.finished_at = Some(SystemTime::now());
+        state.engine.jobs().insert(job);
+
+        let router = build_router(state);
+        let uri = format!(
+            "/job/attach?session_id={}&job_id={}&from_offset=0",
+            sid.0, jid.0
+        );
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("last-event-id", "0")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let body = String::from_utf8_lossy(&bytes);
+        let frames = collected_frames(&body);
+        assert_eq!(frames.len(), 2, "expected seq 1 and 2 only: {frames:?}");
+        assert_eq!(frames[0].seq, 1);
+        assert_eq!(frames[0].data, b"frame-one\n");
+        assert_eq!(frames[1].seq, 2);
+        assert_eq!(frames[1].data, b"frame-two\n");
+    }
+
+    #[tokio::test]
+    async fn attach_bearer_only_auth_streams_sse() {
+        let (state, sid, token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+        let uri = format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ctype.contains("text/event-stream"),
+            "expected SSE content-type, got: {ctype}"
+        );
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let payload = collected_log_bytes(&String::from_utf8_lossy(&bytes));
+        assert!(payload.windows(5).any(|w| w == b"hello"));
+    }
+
+    #[tokio::test]
+    async fn attach_bearer_takes_precedence_over_query_cap_token() {
+        let (state, sid, token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+
+        let valid_bearer = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/job/attach?session_id={}&cap_token=ct_wrong&job_id={}",
+                        sid.0, jid.0
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(valid_bearer.status(), StatusCode::OK);
+
+        let wrong_bearer = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/job/attach?session_id={}&cap_token={}&job_id={}",
+                        sid.0, token, jid.0
+                    ))
+                    .header(header::AUTHORIZATION, "Bearer ct_wrong")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(wrong_bearer.status(), StatusCode::UNAUTHORIZED);
+        assert_non_sse_response(&wrong_bearer);
+    }
+
+    #[tokio::test]
+    async fn attach_wrong_bearer_token_returns_unauthorized_without_sse() {
+        let (state, sid, _token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+        let uri = format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0);
+
+        for auth_header in ["Bearer ct_wrong_token", "Basic dXNlcjpwYXNz", "Bearer "] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::AUTHORIZATION, auth_header)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "auth header {auth_header:?} must map to HTTP 401"
+            );
+            assert_non_sse_response(&resp);
+        }
     }
 }
