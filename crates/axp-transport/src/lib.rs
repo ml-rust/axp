@@ -9,6 +9,7 @@ mod attach;
 mod error;
 mod handlers;
 mod jsonrpc;
+mod mcp_edge;
 mod router;
 mod state;
 

@@ -424,7 +424,8 @@ pub(crate) async fn job_respond(
 
 // ── Artifact data plane handlers ───────────────────────────────────────────────
 
-fn artifact_error_response(status: StatusCode, code: i64, message: &str) -> Response {
+/// Build a JSON error response with an HTTP `status` and `{ error: { code, message } }` body.
+pub(crate) fn artifact_error_response(status: StatusCode, code: i64, message: &str) -> Response {
     (
         status,
         axum::Json(serde_json::json!({
@@ -434,7 +435,14 @@ fn artifact_error_response(status: StatusCode, code: i64, message: &str) -> Resp
         .into_response()
 }
 
-fn require_artifact_session(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+/// Authenticate an HTTP request using `Authorization: Bearer <token>` and `x-axp-session-id`.
+///
+/// Rejects missing, duplicate, or invalid credentials and closing/expired sessions with
+/// [`StatusCode::UNAUTHORIZED`].
+pub(crate) fn require_header_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<SessionId, StatusCode> {
     let Some(token) = crate::router::extract_bearer_token(headers) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
@@ -457,7 +465,14 @@ fn require_artifact_session(state: &AppState, headers: &HeaderMap) -> Result<(),
     if !state.sessions.authorize(&session_id, token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(())
+    let Some(session) = state.sessions.get(&session_id) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let guard = session.read().unwrap_or_else(|p| p.into_inner());
+    if guard.is_closing() || guard.is_expired() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(session_id)
 }
 
 fn parse_ascii_u64(s: &str) -> Option<u64> {
@@ -539,7 +554,7 @@ pub(crate) async fn put_artifact(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(status) = require_artifact_session(&state, &headers) {
+    if let Err(status) = require_header_session(&state, &headers) {
         return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
     }
 
@@ -572,7 +587,7 @@ pub(crate) async fn get_artifact(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(status) = require_artifact_session(&state, &headers) {
+    if let Err(status) = require_header_session(&state, &headers) {
         return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
     }
 

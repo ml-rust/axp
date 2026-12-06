@@ -1,0 +1,987 @@
+//! MCP JSON-RPC 2.0 HTTP edge adapter (`POST /mcp`).
+//!
+//! Translates authenticated MCP requests (`initialize`, `notifications/*`,
+//! `tools/list`, `tools/call`, `resources/list`, `resources/read`) onto an
+//! authorized AXP session via [`AppState::runtime`].
+
+use axp_proto::{
+    JobEventFrame, JobPayload, JobStartRequest, JobStatusProto, PROTOCOL_VERSION, SessionId,
+};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    TransportError,
+    handlers::{artifact_error_response, require_header_session},
+    jsonrpc::{
+        JsonRpcError, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND, PARSE_ERROR, UNAUTHORIZED,
+    },
+    state::AppState,
+};
+
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpToolAnnotations {
+    read_only_hint: bool,
+    destructive_hint: bool,
+    idempotent_hint: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpTool {
+    name: String,
+    description: String,
+    input_schema: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotations: Option<McpToolAnnotations>,
+}
+
+#[derive(Serialize)]
+struct McpListToolsResult {
+    tools: Vec<McpTool>,
+}
+
+#[derive(Deserialize)]
+struct CallToolParams {
+    name: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct CallToolTextContent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CallToolResult {
+    content: Vec<CallToolTextContent>,
+    is_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_content: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpResource {
+    uri: String,
+    name: String,
+    mime_type: String,
+}
+
+#[derive(Serialize)]
+struct McpListResourcesResult {
+    resources: Vec<McpResource>,
+}
+
+#[derive(Deserialize)]
+struct ReadResourceParams {
+    uri: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpResourceContent {
+    uri: String,
+    mime_type: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct McpReadResourceResult {
+    contents: Vec<McpResourceContent>,
+}
+
+/// Axum handler for `POST /mcp`.
+///
+/// Authenticates the caller via `Authorization: Bearer <token>` and
+/// `x-axp-session-id`, validates the JSON-RPC 2.0 envelope, handles MCP
+/// notifications with `202 Accepted`, and dispatches MCP methods onto AXP
+/// runtime capabilities and host state.
+pub(crate) async fn mcp_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let session_id = match require_header_session(&state, &headers) {
+        Ok(id) => id,
+        Err(status) => return artifact_error_response(status, UNAUTHORIZED, "unauthorized"),
+    };
+
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let resp = JsonRpcResponse::error(
+                serde_json::Value::Null,
+                JsonRpcError {
+                    code: PARSE_ERROR,
+                    message: format!("parse error: {e}"),
+                    data: None,
+                },
+            );
+            return axum::Json(resp).into_response();
+        }
+    };
+
+    let req = match JsonRpcRequest::from_value(value) {
+        Ok(r) => r,
+        Err((id, err)) => return axum::Json(JsonRpcResponse::error(id, err)).into_response(),
+    };
+
+    if req.method == "notifications/initialized"
+        || (req.id.is_none() && req.method.starts_with("notifications/"))
+    {
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let id = req.id.unwrap_or(serde_json::Value::Null);
+    let result = match req.method.as_str() {
+        "initialize" => Ok(handle_initialize()),
+        "tools/list" => handle_tools_list(&state, &session_id),
+        "tools/call" => handle_tools_call(&state, &session_id, req.params).await,
+        "resources/list" => handle_resources_list(&state, &session_id),
+        "resources/read" => handle_resources_read(&state, &session_id, req.params),
+        _ => {
+            return axum::Json(JsonRpcResponse::error(
+                id,
+                JsonRpcError {
+                    code: METHOD_NOT_FOUND,
+                    message: format!("method not found: {}", req.method),
+                    data: None,
+                },
+            ))
+            .into_response();
+        }
+    };
+
+    let resp = match result {
+        Ok(v) => JsonRpcResponse::success(id, v),
+        Err(te) => JsonRpcResponse::error(id, te.to_jsonrpc_error()),
+    };
+    axum::Json(resp).into_response()
+}
+
+fn handle_initialize() -> serde_json::Value {
+    serde_json::json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": {},
+            "resources": {}
+        },
+        "serverInfo": {
+            "name": "axp",
+            "version": PROTOCOL_VERSION
+        }
+    })
+}
+
+fn handle_tools_list(
+    state: &AppState,
+    session_id: &SessionId,
+) -> Result<serde_json::Value, TransportError> {
+    let index = state.runtime.index(session_id)?;
+    let mut tools = Vec::with_capacity(index.entries.len());
+    for entry in index.entries {
+        let detail = state.runtime.describe(session_id, &entry.name)?;
+        let annotations = detail.annotations.map(|ann| McpToolAnnotations {
+            read_only_hint: ann.read_only,
+            destructive_hint: ann.destructive,
+            idempotent_hint: ann.idempotent,
+        });
+        tools.push(McpTool {
+            name: entry.name,
+            description: entry.desc,
+            input_schema: detail.schema,
+            annotations,
+        });
+    }
+    to_json_value(McpListToolsResult { tools })
+}
+
+fn to_json_value(value: impl Serialize) -> Result<serde_json::Value, TransportError> {
+    serde_json::to_value(value).map_err(|e| TransportError::Internal(e.to_string()))
+}
+
+async fn handle_tools_call(
+    state: &AppState,
+    session_id: &SessionId,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let call_params: CallToolParams =
+        serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
+    let arguments = match call_params.arguments {
+        Some(serde_json::Value::Null) | None => serde_json::json!({}),
+        Some(v) => v,
+    };
+
+    let job_req = JobStartRequest {
+        session_id: session_id.clone(),
+        cap_token: String::new(),
+        payload: JobPayload::Capability {
+            name: call_params.name,
+            params: arguments,
+        },
+        cwd: None,
+        capabilities: Vec::new(),
+        idempotency_key: None,
+        dry_run: false,
+        expected_revision: None,
+    };
+
+    let job_id = state.runtime.start_job(&job_req).await?;
+    let mut stream = state.runtime.attach_job_events(session_id, &job_id, 0)?;
+
+    let mut log_bytes = Vec::new();
+    let mut structured_content = None;
+    let mut terminal_status = None;
+
+    while let Some(frame) = stream.next().await {
+        match frame {
+            JobEventFrame::Log { data, .. } => {
+                let chunk = decode_base64(&data)?;
+                log_bytes.extend_from_slice(&chunk);
+            }
+            JobEventFrame::Result { value, .. } => {
+                structured_content = Some(value);
+            }
+            JobEventFrame::Terminal { status, .. } => {
+                terminal_status = Some(status);
+                break;
+            }
+            JobEventFrame::Progress { .. }
+            | JobEventFrame::Artifact { .. }
+            | JobEventFrame::AwaitingApproval { .. } => {}
+        }
+    }
+
+    let mut text = String::from_utf8_lossy(&log_bytes).into_owned();
+    if text.is_empty() {
+        if let Some(JobStatusProto::Failed { reason }) = &terminal_status {
+            text = reason.clone();
+        } else if matches!(terminal_status, Some(JobStatusProto::Killed)) {
+            text = "job killed".to_owned();
+        }
+    }
+
+    let is_error = !matches!(terminal_status, Some(JobStatusProto::Exited { code: 0 }));
+    to_json_value(CallToolResult {
+        content: vec![CallToolTextContent { kind: "text", text }],
+        is_error,
+        structured_content,
+    })
+}
+
+fn handle_resources_list(
+    state: &AppState,
+    session_id: &SessionId,
+) -> Result<serde_json::Value, TransportError> {
+    let resp = state.runtime.list_state(session_id, None)?;
+    let resources = resp
+        .entries
+        .into_iter()
+        .map(|entry| McpResource {
+            name: entry.uri.clone(),
+            uri: entry.uri,
+            mime_type: entry.content_type,
+        })
+        .collect();
+    to_json_value(McpListResourcesResult { resources })
+}
+
+fn handle_resources_read(
+    state: &AppState,
+    session_id: &SessionId,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let read_params: ReadResourceParams =
+        serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
+    let entry = state.runtime.read_state(session_id, &read_params.uri)?;
+    let is_json = entry.content_type.eq_ignore_ascii_case("application/json");
+    let text = match entry.value {
+        serde_json::Value::String(s) if !is_json => s,
+        other => {
+            serde_json::to_string(&other).map_err(|e| TransportError::Internal(e.to_string()))?
+        }
+    };
+    to_json_value(McpReadResourceResult {
+        contents: vec![McpResourceContent {
+            uri: entry.uri,
+            mime_type: entry.content_type,
+            text,
+        }],
+    })
+}
+
+fn decode_base64_value(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, TransportError> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(TransportError::Internal(
+            "invalid base64 length in job log frame".to_owned(),
+        ));
+    }
+
+    let invalid = || TransportError::Internal("invalid base64 data in job log frame".to_owned());
+    let total_chunks = bytes.len() / 4;
+    let mut out = Vec::with_capacity(total_chunks * 3);
+
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 = decode_base64_value(chunk[0]).ok_or_else(invalid)?;
+        let v1 = decode_base64_value(chunk[1]).ok_or_else(invalid)?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(invalid());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            continue;
+        }
+
+        let v2 = decode_base64_value(chunk[2]).ok_or_else(invalid)?;
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err(invalid());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            continue;
+        }
+
+        let v3 = decode_base64_value(chunk[3]).ok_or_else(invalid)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axp_core::{
+        CapabilityListing, CapabilitySet, Error, ExecutionTrust, InProcessFuture, InProcessOutput,
+        InvocationContext, Provider, ProviderRegistry, ResolvedCommand, Result as CoreResult,
+        RuntimeCapability, SessionOptions, builtin_registry,
+    };
+    use axp_proto::{CapabilityAnnotations, CapabilityDetail, EnforcementTier, SessionId};
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode, header},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        AppState,
+        jsonrpc::{METHOD_NOT_FOUND, NOT_FOUND},
+        router::build_router,
+    };
+
+    struct TestToolProvider;
+
+    impl Provider for TestToolProvider {
+        fn id(&self) -> &str {
+            "test_mcp"
+        }
+
+        fn trust(&self) -> ExecutionTrust {
+            ExecutionTrust::TrustedInProcess
+        }
+
+        fn index(&self) -> CoreResult<Vec<CapabilityListing>> {
+            Ok(vec![
+                CapabilityListing {
+                    name: "succeed_tool".to_owned(),
+                    desc: "Return structured output from the test tool".to_owned(),
+                },
+                CapabilityListing {
+                    name: "fail_tool".to_owned(),
+                    desc: "Fail execution cleanly for error testing".to_owned(),
+                },
+                CapabilityListing {
+                    name: "hidden_tool".to_owned(),
+                    desc: "Hidden capability not granted to test session".to_owned(),
+                },
+            ])
+        }
+
+        fn describe(&self, local_name: &str) -> CoreResult<CapabilityDetail> {
+            let schema = json!({
+                "type": "object",
+                "properties": { "input": { "type": "string" } },
+                "additionalProperties": true
+            });
+            match local_name {
+                "succeed_tool" => Ok(CapabilityDetail {
+                    signature: "succeed_tool(input: object): object".to_owned(),
+                    schema,
+                    output_schema: None,
+                    annotations: Some(CapabilityAnnotations {
+                        read_only: true,
+                        destructive: false,
+                        idempotent: true,
+                        requires_approval: false,
+                    }),
+                }),
+                "fail_tool" => Ok(CapabilityDetail {
+                    signature: "fail_tool(input: object): object".to_owned(),
+                    schema,
+                    output_schema: None,
+                    annotations: Some(CapabilityAnnotations {
+                        read_only: false,
+                        destructive: true,
+                        idempotent: false,
+                        requires_approval: false,
+                    }),
+                }),
+                "hidden_tool" => Ok(CapabilityDetail {
+                    signature: "hidden_tool(input: object): string".to_owned(),
+                    schema,
+                    output_schema: None,
+                    annotations: None,
+                }),
+                _ => Err(Error::CapabilityNotFound {
+                    name: local_name.to_owned(),
+                }),
+            }
+        }
+
+        fn resolve(&self, _local_name: &str, _params: &Value) -> CoreResult<ResolvedCommand> {
+            Err(Error::NotImplemented("TestToolProvider::resolve"))
+        }
+
+        fn invoke_in_process<'a>(
+            &'a self,
+            local_name: &'a str,
+            _params: &'a Value,
+            _ctx: InvocationContext,
+        ) -> InProcessFuture<'a> {
+            match local_name {
+                "succeed_tool" => Box::pin(async move {
+                    Ok(InProcessOutput::text("hello world").with_result(json!({"answer": 42})))
+                }),
+                "fail_tool" => Box::pin(async move {
+                    Err(Error::JobSpawn {
+                        reason: "tool blew up".to_owned(),
+                    })
+                }),
+                "hidden_tool" => Box::pin(async move { Ok(InProcessOutput::text("hidden")) }),
+                _ => {
+                    let name = local_name.to_owned();
+                    Box::pin(async move { Err(Error::CapabilityNotFound { name }) })
+                }
+            }
+        }
+    }
+
+    fn test_state_and_session(
+        grants: Vec<RuntimeCapability>,
+    ) -> (AppState, SessionId, String, tempfile::TempDir) {
+        let mut registry: ProviderRegistry = builtin_registry();
+        registry
+            .register(Arc::new(TestToolProvider))
+            .expect("register test provider");
+        let state = AppState::with_registry(registry);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = state
+            .runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(grants),
+                SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open session");
+        (state, sid, token.expose().to_owned(), dir)
+    }
+
+    async fn post_mcp(
+        router: &axum::Router,
+        sid: &SessionId,
+        token: &str,
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(payload.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json response")
+        };
+        (status, body)
+    }
+
+    #[test]
+    fn base64_decoder_round_trips_and_rejects_malformed_input() {
+        assert_eq!(decode_base64("").expect("empty"), b"");
+        assert_eq!(decode_base64("YQ==").expect("1 byte"), b"a");
+        assert_eq!(decode_base64("YWI=").expect("2 bytes"), b"ab");
+        assert_eq!(decode_base64("YWJj").expect("3 bytes"), b"abc");
+        assert_eq!(decode_base64("AQID").expect("binary"), &[1, 2, 3]);
+
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("YQ=a").is_err());
+        assert!(decode_base64("YQ==AAAA").is_err());
+        assert!(decode_base64("YW!j").is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_enforces_origin_and_content_type_middleware() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![]);
+        let router = build_router(state);
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).to_string();
+
+        let origin_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "https://evil.test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(body.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+
+        let missing_ct = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(body.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let wrong_ct = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(wrong_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn mcp_requires_valid_bearer_and_session_header_returning_401() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![]);
+        let router = build_router(state.clone());
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).to_string();
+
+        let missing_auth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(body.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let missing_sid = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing_sid.status(), StatusCode::UNAUTHORIZED);
+
+        let dup_sid = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(body.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(dup_sid.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_token = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer ct_wrong")
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(bad_token.status(), StatusCode::UNAUTHORIZED);
+
+        state.runtime.close_session(&sid).expect("close session");
+        let (closed_status, _) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        )
+        .await;
+        assert_eq!(closed_status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn mcp_initialize_notifications_and_unknown_method() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![]);
+        let router = build_router(state);
+
+        let (init_status, init_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(init_status, StatusCode::OK);
+        assert_eq!(init_body["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(
+            init_body["result"]["capabilities"],
+            json!({"tools": {}, "resources": {}})
+        );
+        assert_eq!(
+            init_body["result"]["serverInfo"],
+            json!({"name": "axp", "version": PROTOCOL_VERSION})
+        );
+
+        let (notif_status, notif_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+        )
+        .await;
+        assert_eq!(notif_status, StatusCode::ACCEPTED);
+        assert_eq!(notif_body, Value::Null);
+
+        let (other_notif_status, _) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled"
+            }),
+        )
+        .await;
+        assert_eq!(other_notif_status, StatusCode::ACCEPTED);
+
+        let (unknown_status, unknown_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "prompts/list"
+            }),
+        )
+        .await;
+        assert_eq!(unknown_status, StatusCode::OK);
+        assert_eq!(unknown_body["error"]["code"], METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_list_filters_by_session_grants_and_maps_annotations() {
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::Tool("succeed_tool".into())]);
+        let router = build_router(state);
+
+        let (status, body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "succeed_tool");
+        assert_eq!(
+            tools[0]["description"],
+            "Return structured output from the test tool"
+        );
+        assert_eq!(
+            tools[0]["inputSchema"],
+            json!({
+                "type": "object",
+                "properties": { "input": { "type": "string" } },
+                "additionalProperties": true
+            })
+        );
+        assert_eq!(
+            tools[0]["annotations"],
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_returns_structured_content_and_is_error() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![
+            RuntimeCapability::Tool("succeed_tool".into()),
+            RuntimeCapability::Tool("fail_tool".into()),
+        ]);
+        let router = build_router(state);
+
+        let (ok_status, ok_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "succeed_tool"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK);
+        assert_eq!(
+            ok_body["result"],
+            json!({
+                "content": [{ "type": "text", "text": "hello world" }],
+                "isError": false,
+                "structuredContent": { "answer": 42 }
+            })
+        );
+
+        let (err_status, err_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "fail_tool",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(err_status, StatusCode::OK);
+        assert_eq!(err_body["result"]["isError"], true);
+        let text = err_body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text");
+        assert!(
+            text.contains("tool blew up"),
+            "expected failure reason in text, got: {text}"
+        );
+        assert!(err_body["result"].get("structuredContent").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_resources_list_and_read_expose_host_state() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![]);
+        state
+            .runtime
+            .state()
+            .set("state://mesh/a", "application/json", json!({"nodes": 10}));
+        state
+            .runtime
+            .state()
+            .set("state://notes/readme", "text/plain", json!("hello notes"));
+        let router = build_router(state);
+
+        let (list_status, list_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "resources/list",
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(
+            list_body["result"]["resources"],
+            json!([
+                {
+                    "uri": "state://mesh/a",
+                    "name": "state://mesh/a",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "state://notes/readme",
+                    "name": "state://notes/readme",
+                    "mimeType": "text/plain"
+                }
+            ])
+        );
+
+        let (json_status, json_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "resources/read",
+                "params": { "uri": "state://mesh/a" }
+            }),
+        )
+        .await;
+        assert_eq!(json_status, StatusCode::OK);
+        assert_eq!(
+            json_body["result"]["contents"],
+            json!([{
+                "uri": "state://mesh/a",
+                "mimeType": "application/json",
+                "text": "{\"nodes\":10}"
+            }])
+        );
+
+        let (text_status, text_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "resources/read",
+                "params": { "uri": "state://notes/readme" }
+            }),
+        )
+        .await;
+        assert_eq!(text_status, StatusCode::OK);
+        assert_eq!(
+            text_body["result"]["contents"],
+            json!([{
+                "uri": "state://notes/readme",
+                "mimeType": "text/plain",
+                "text": "hello notes"
+            }])
+        );
+
+        let (missing_status, missing_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "resources/read",
+                "params": { "uri": "state://missing" }
+            }),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::OK);
+        assert_eq!(missing_body["error"]["code"], NOT_FOUND);
+    }
+}

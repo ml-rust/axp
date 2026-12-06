@@ -69,6 +69,7 @@ where
 pub fn build_router(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/", routing::post(rpc_handler))
+        .route("/mcp", routing::post(crate::mcp_edge::mcp_handler))
         .route("/job/attach", routing::get(crate::attach::attach_sse))
         .route("/artifacts", routing::put(handlers::put_artifact))
         .route("/artifacts/{id}", routing::get(handlers::get_artifact))
@@ -105,7 +106,7 @@ async fn security_middleware(
         }
     }
 
-    if req.method() == Method::POST && req.uri().path() == "/" {
+    if req.method() == Method::POST && matches!(req.uri().path(), "/" | "/mcp") {
         let mut content_types = req.headers().get_all(header::CONTENT_TYPE).iter();
         let Some(first_ct) = content_types.next() else {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
