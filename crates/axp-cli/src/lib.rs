@@ -31,6 +31,26 @@ pub struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:7300")]
     pub addr: std::net::SocketAddr,
 
+    /// Allow binding to a non-loopback IP address.
+    #[arg(long = "allow-non-loopback")]
+    pub allow_non_loopback: bool,
+
+    /// Allow sessions to request the `dev-none` (unsandboxed) enforcement tier.
+    #[arg(long = "allow-dev-none")]
+    pub allow_dev_none: bool,
+
+    /// Restrict session workspaces to this root directory (repeatable).
+    #[arg(long = "workspace-root", value_name = "PATH")]
+    pub workspace_roots: Vec<std::path::PathBuf>,
+
+    /// Path to a file containing the bootstrap bearer token for `session.open`.
+    #[arg(long = "bootstrap-token-file", value_name = "PATH")]
+    pub bootstrap_token_file: Option<std::path::PathBuf>,
+
+    /// Additional allowed HTTP `Host` header value (repeatable).
+    #[arg(long = "allow-host", value_name = "HOST")]
+    pub allow_hosts: Vec<String>,
+
     /// Static MCP provider id to expose through the served runtime.
     #[arg(long = "mcp-provider")]
     pub mcp_provider: Option<String>,
@@ -78,47 +98,40 @@ pub fn run() -> std::process::ExitCode {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
         }
-        Some(Command::Serve(args)) => {
-            let rt = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    eprintln!("failed to start async runtime: {e}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
-            match rt.block_on(serve(args)) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("server error: {e}");
-                    std::process::ExitCode::FAILURE
-                }
-            }
+        Some(Command::Serve(args)) => run_async("server error", serve(args)),
+        Some(Command::Demo(args)) => run_async("demo error", demo::run(args)),
+    }
+}
+
+fn run_async<F, E>(err_prefix: &str, fut: F) -> std::process::ExitCode
+where
+    F: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to start async runtime: {e}");
+            return std::process::ExitCode::FAILURE;
         }
-        Some(Command::Demo(args)) => {
-            let rt = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    eprintln!("failed to start async runtime: {e}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
-            match rt.block_on(demo::run(args)) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("demo error: {e}");
-                    std::process::ExitCode::FAILURE
-                }
-            }
+    };
+    match rt.block_on(fut) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{err_prefix}: {e}");
+            std::process::ExitCode::FAILURE
         }
     }
 }
 
 /// Boot the AXP HTTP server on `args.addr` and serve until terminated.
 ///
-/// Binds the TCP listener, then delegates to [`axp_transport::serve`] which
-/// owns the `axum::serve` call so that `axum` is not a direct dep of this
+/// Binds the TCP listener, then delegates to [`axp_transport::serve_with_shutdown`]
+/// which owns the `axum::serve` call so that `axum` is not a direct dep of this
 /// crate.
 async fn serve(args: ServeArgs) -> std::io::Result<()> {
+    validate_serve_addr(args.addr, args.allow_non_loopback)?;
+    let policy = build_server_policy(&args)?;
     let addr = args.addr;
     let state = match mcp_mount(args)? {
         Some(ServeMcpMount::Tool(mount)) => axp_transport::AppState::with_mcp_tool(
@@ -136,10 +149,136 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
         )
         .map_err(std::io::Error::other)?,
         None => axp_transport::AppState::new(),
-    };
+    }
+    .with_policy(policy);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("AXP runtime listening on http://{addr}");
-    axp_transport::serve(listener, state).await
+    let local_addr = listener.local_addr()?;
+    println!("AXP runtime listening on http://{local_addr}");
+    axp_transport::serve_with_shutdown(listener, state, shutdown_signal()).await
+}
+
+const BOOTSTRAP_TOKEN_ENV: &str = "AXP_BOOTSTRAP_TOKEN";
+
+pub(crate) fn invalid_input(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+}
+
+fn validate_serve_addr(
+    addr: std::net::SocketAddr,
+    allow_non_loopback: bool,
+) -> std::io::Result<()> {
+    if !addr.ip().is_loopback() && !allow_non_loopback {
+        return Err(invalid_input(format!(
+            "refusing to bind non-loopback address {addr} without --allow-non-loopback"
+        )));
+    }
+    Ok(())
+}
+
+fn build_server_policy(args: &ServeArgs) -> std::io::Result<axp_transport::ServerPolicy> {
+    build_server_policy_with_env(args, std::env::var(BOOTSTRAP_TOKEN_ENV))
+}
+
+fn build_server_policy_with_env(
+    args: &ServeArgs,
+    env_token: std::result::Result<String, std::env::VarError>,
+) -> std::io::Result<axp_transport::ServerPolicy> {
+    for host in &args.allow_hosts {
+        let trimmed = host.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return Err(invalid_input(
+                "--allow-host must be a non-empty host without whitespace",
+            ));
+        }
+    }
+
+    let bootstrap_token = resolve_bootstrap_token(args.bootstrap_token_file.as_deref(), env_token)?;
+
+    let mut policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(args.allow_dev_none)
+        .with_workspace_roots(&args.workspace_roots)
+        .map_err(invalid_input)?
+        .with_allowed_hosts(&args.allow_hosts);
+
+    if let Some(token) = bootstrap_token {
+        policy = policy.with_bootstrap_token(&token).map_err(invalid_input)?;
+    }
+
+    Ok(policy)
+}
+
+fn resolve_bootstrap_token(
+    token_file: Option<&std::path::Path>,
+    env_token: std::result::Result<String, std::env::VarError>,
+) -> std::io::Result<Option<String>> {
+    match (token_file, env_token) {
+        (Some(_), Ok(_)) | (Some(_), Err(std::env::VarError::NotUnicode(_))) => Err(invalid_input(
+            format!("--bootstrap-token-file cannot be combined with {BOOTSTRAP_TOKEN_ENV}"),
+        )),
+        (Some(path), Err(std::env::VarError::NotPresent)) => {
+            let raw = std::fs::read_to_string(path)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(invalid_input("bootstrap token file must not be empty"));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        (None, Ok(raw)) => {
+            if raw.trim().is_empty() {
+                return Err(invalid_input(format!(
+                    "{BOOTSTRAP_TOKEN_ENV} must not be empty"
+                )));
+            }
+            Ok(Some(raw))
+        }
+        (None, Err(std::env::VarError::NotUnicode(_))) => Err(invalid_input(format!(
+            "{BOOTSTRAP_TOKEN_ENV} must be valid UTF-8"
+        ))),
+        (None, Err(std::env::VarError::NotPresent)) => Ok(None),
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                let _ = sigterm.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+fn validate_non_empty_flag(flag: &str, value: &str) -> std::io::Result<()> {
+    if value.trim().is_empty() {
+        return Err(invalid_input(format!("{flag} must not be empty")));
+    }
+    Ok(())
+}
+
+fn validate_mcp_identifier(flag: &str, value: &str) -> std::io::Result<()> {
+    validate_non_empty_flag(flag, value)?;
+    if value.contains(':') {
+        return Err(invalid_input(format!("{flag} must not contain `:`")));
+    }
+    Ok(())
 }
 
 fn mcp_mount(args: ServeArgs) -> std::io::Result<Option<ServeMcpMount>> {
@@ -148,8 +287,7 @@ fn mcp_mount(args: ServeArgs) -> std::io::Result<Option<ServeMcpMount>> {
         || args.mcp_desc.is_some()
         || args.mcp_bridge.is_some();
     if args.mcp_config.is_some() && has_static_flag {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "--mcp-config cannot be combined with --mcp-provider, --mcp-tool, --mcp-desc, or --mcp-bridge",
         ));
     }
@@ -166,6 +304,10 @@ fn mcp_mount(args: ServeArgs) -> std::io::Result<Option<ServeMcpMount>> {
     ) {
         (None, None, None, None) => Ok(None),
         (Some(provider_id), Some(tool_name), Some(desc), Some(bridge_program)) => {
+            validate_mcp_identifier("--mcp-provider", &provider_id)?;
+            validate_mcp_identifier("--mcp-tool", &tool_name)?;
+            validate_non_empty_flag("--mcp-desc", &desc)?;
+            validate_non_empty_flag("--mcp-bridge", &bridge_program)?;
             Ok(Some(ServeMcpMount::Tool(ServeMcpTool {
                 provider_id,
                 tool_name,
@@ -173,8 +315,7 @@ fn mcp_mount(args: ServeArgs) -> std::io::Result<Option<ServeMcpMount>> {
                 bridge_program,
             })))
         }
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        _ => Err(invalid_input(
             "--mcp-provider, --mcp-tool, --mcp-desc, and --mcp-bridge must be supplied together",
         )),
     }
@@ -297,6 +438,171 @@ mod tests {
                 assert!(err.to_string().contains("cannot be combined"));
             }
             other => panic!("expected Serve, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_non_loopback_addr_without_allow_flag() {
+        let cli = Cli::try_parse_from(["axp", "serve", "--addr", "0.0.0.0:7300"]).expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+        let err = serve(args)
+            .await
+            .expect_err("non-loopback without --allow-non-loopback must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--allow-non-loopback"));
+    }
+
+    #[test]
+    fn serve_parses_policy_flags() {
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--allow-non-loopback",
+            "--allow-dev-none",
+            "--workspace-root",
+            "/tmp",
+            "--workspace-root",
+            "/var",
+            "--bootstrap-token-file",
+            "token.txt",
+            "--allow-host",
+            "api.internal",
+            "--allow-host",
+            "[2001:db8::1]",
+        ])
+        .expect("parse");
+        match cli.command {
+            Some(Command::Serve(args)) => {
+                assert!(args.allow_non_loopback);
+                assert!(args.allow_dev_none);
+                assert_eq!(args.workspace_roots.len(), 2);
+                assert_eq!(
+                    args.bootstrap_token_file.as_deref(),
+                    Some(std::path::Path::new("token.txt"))
+                );
+                assert_eq!(args.allow_hosts, vec!["api.internal", "[2001:db8::1]"]);
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bootstrap_token_loading_validates_sources_and_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = dir.path().join("boot.token");
+        std::fs::write(&token_path, "  file-secret\n").expect("write token");
+
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--bootstrap-token-file",
+            token_path.to_str().expect("utf8 path"),
+        ])
+        .expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+
+        let policy = build_server_policy_with_env(&args, Err(std::env::VarError::NotPresent))
+            .expect("policy from token file");
+        assert!(
+            policy
+                .bootstrap_token
+                .as_ref()
+                .is_some_and(|token| token.verify("file-secret"))
+        );
+
+        let both_err = build_server_policy_with_env(&args, Ok("env-secret".to_owned()))
+            .expect_err("both file and env must fail");
+        assert_eq!(both_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        std::fs::write(&token_path, "   \n").expect("write empty token");
+        let empty_file_err =
+            build_server_policy_with_env(&args, Err(std::env::VarError::NotPresent))
+                .expect_err("empty file must fail");
+        assert_eq!(empty_file_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let default_cli = Cli::try_parse_from(["axp", "serve"]).expect("parse");
+        let Some(Command::Serve(default_args)) = default_cli.command else {
+            panic!("expected Serve");
+        };
+        let empty_env_err = build_server_policy_with_env(&default_args, Ok("  ".to_owned()))
+            .expect_err("empty env must fail");
+        assert_eq!(empty_env_err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn static_mcp_flags_reject_empty_values_and_colons() {
+        for argv in [
+            [
+                "axp",
+                "serve",
+                "--mcp-provider",
+                "",
+                "--mcp-tool",
+                "s",
+                "--mcp-desc",
+                "Search docs here",
+                "--mcp-bridge",
+                "b",
+            ],
+            [
+                "axp",
+                "serve",
+                "--mcp-provider",
+                "a:b",
+                "--mcp-tool",
+                "s",
+                "--mcp-desc",
+                "Search docs here",
+                "--mcp-bridge",
+                "b",
+            ],
+            [
+                "axp",
+                "serve",
+                "--mcp-provider",
+                "docs",
+                "--mcp-tool",
+                "a:b",
+                "--mcp-desc",
+                "Search docs here",
+                "--mcp-bridge",
+                "b",
+            ],
+            [
+                "axp",
+                "serve",
+                "--mcp-provider",
+                "docs",
+                "--mcp-tool",
+                "s",
+                "--mcp-desc",
+                "   ",
+                "--mcp-bridge",
+                "b",
+            ],
+            [
+                "axp",
+                "serve",
+                "--mcp-provider",
+                "docs",
+                "--mcp-tool",
+                "s",
+                "--mcp-desc",
+                "Search docs here",
+                "--mcp-bridge",
+                "",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("parse");
+            let Some(Command::Serve(args)) = cli.command else {
+                panic!("expected Serve");
+            };
+            let err = mcp_mount(args).expect_err("invalid static MCP flag must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
     }
 }

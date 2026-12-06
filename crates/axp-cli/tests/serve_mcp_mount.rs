@@ -202,6 +202,7 @@ async fn spawn_axp_serve_with_mcp_mount() -> (ServerProcess, String) {
 
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_axp"))
         .arg("serve")
+        .arg("--allow-dev-none")
         .arg("--addr")
         .arg(addr.to_string())
         .arg("--mcp-provider")
@@ -226,6 +227,7 @@ async fn spawn_axp_serve_with_mcp_config(config_path: &std::path::Path) -> (Serv
 
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_axp"))
         .arg("serve")
+        .arg("--allow-dev-none")
         .arg("--addr")
         .arg(addr.to_string())
         .arg("--mcp-config")
@@ -235,6 +237,56 @@ async fn spawn_axp_serve_with_mcp_config(config_path: &std::path::Path) -> (Serv
         .expect("spawn axp serve");
 
     (ServerProcess { child }, format!("http://{addr}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_rejects_dev_none_when_allow_dev_none_is_omitted() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+    let addr = listener.local_addr().expect("reserved addr");
+    drop(listener);
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_axp"))
+        .arg("serve")
+        .arg("--addr")
+        .arg(addr.to_string())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn axp serve");
+
+    let client = Client::new(format!("http://{addr}")).expect("client");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let request = SessionOpenRequest {
+        workspace: workspace.path().to_string_lossy().into_owned(),
+        sandbox_tier: EnforcementTier::DevNone,
+        capabilities: Vec::new(),
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match client.open_session(&request).await {
+            Ok(session) => panic!("dev-none session unexpectedly opened: {session:?}"),
+            Err(axp_client::Error::Rpc { code, message, .. }) => {
+                assert_eq!(code, axp_transport::DENIED);
+                assert!(
+                    message.contains("dev-none"),
+                    "expected dev-none policy denial message, got: {message}"
+                );
+                break;
+            }
+            Err(axp_client::Error::Http(err)) => {
+                if let Some(status) = child.try_wait().expect("poll server process") {
+                    panic!("axp serve exited before accepting sessions: {status}");
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("timed out waiting for axp serve: {err}");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(other) => panic!("unexpected error from open_session: {other:?}"),
+        }
+    }
+
+    ServerProcess { child }.shutdown().await;
 }
 
 async fn open_session_when_ready(

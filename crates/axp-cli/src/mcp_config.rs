@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
 
 use serde::Deserialize;
 
@@ -15,10 +15,9 @@ fn default_bridge_args() -> Vec<String> {
 
 fn reject_empty(field: &str, value: &str) -> std::io::Result<()> {
     if value.trim().is_empty() {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("MCP config {field} must not be empty"),
-        ))
+        Err(crate::invalid_input(format!(
+            "MCP config {field} must not be empty"
+        )))
     } else {
         Ok(())
     }
@@ -33,6 +32,7 @@ pub(crate) struct McpConfigMount {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct McpConfigFile {
     provider: String,
     bridge: BridgeConfig,
@@ -40,6 +40,7 @@ struct McpConfigFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BridgeConfig {
     program: String,
     #[serde(default = "default_bridge_args")]
@@ -47,6 +48,7 @@ struct BridgeConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ToolConfig {
     name: String,
     desc: String,
@@ -57,11 +59,15 @@ struct ToolConfig {
 impl McpConfigFile {
     fn into_mount(self) -> std::io::Result<McpConfigMount> {
         reject_empty("provider", &self.provider)?;
+        if self.provider.contains(':') {
+            return Err(crate::invalid_input(
+                "MCP config provider must not contain `:`",
+            ));
+        }
         reject_empty("bridge.program", &self.bridge.program)?;
 
         if self.tools.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(crate::invalid_input(
                 "MCP config must define at least one tool",
             ));
         }
@@ -70,26 +76,30 @@ impl McpConfigFile {
         let mut tool_names = HashMap::with_capacity(self.tools.len());
         for (index, tool) in self.tools.into_iter().enumerate() {
             if tool.name.trim().is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("MCP config tool[{index}].name must not be empty"),
-                ));
+                return Err(crate::invalid_input(format!(
+                    "MCP config tool[{index}].name must not be empty"
+                )));
+            }
+            if tool.name.contains(':') {
+                return Err(crate::invalid_input(format!(
+                    "MCP config tool[{index}].name must not contain `:`"
+                )));
             }
             if tool.desc.trim().is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("MCP config tool[{index}].desc must not be empty"),
-                ));
+                return Err(crate::invalid_input(format!(
+                    "MCP config tool[{index}].desc must not be empty"
+                )));
+            }
+            if !tool.schema.is_object() {
+                return Err(crate::invalid_input(format!(
+                    "MCP config tool[{index}].schema must be a JSON object"
+                )));
             }
             let name = tool.name;
             if let Some(first_index) = tool_names.insert(name.clone(), index) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "MCP config tool[{index}].name duplicates tool[{first_index}].name `{}`",
-                        name
-                    ),
-                ));
+                return Err(crate::invalid_input(format!(
+                    "MCP config tool[{index}].name duplicates tool[{first_index}].name `{name}`"
+                )));
             }
             tools.push((name, tool.desc, tool.schema));
         }
@@ -105,7 +115,8 @@ impl McpConfigFile {
 
 pub(crate) fn load(path: impl AsRef<Path>) -> std::io::Result<McpConfigMount> {
     let file = File::open(path)?;
-    let config: McpConfigFile = serde_json::from_reader(file).map_err(|err| {
+    let reader = BufReader::new(file);
+    let config: McpConfigFile = serde_json::from_reader(reader).map_err(|err| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid MCP config JSON: {err}"),
@@ -276,5 +287,90 @@ mod tests {
             err.to_string(),
             "MCP config tool[1].name duplicates tool[0].name `search`"
         );
+    }
+
+    #[test]
+    fn load_rejects_unknown_fields() {
+        for contents in [
+            r#"{
+                "provider": "docs",
+                "extra": 1,
+                "bridge": { "program": "axp-mcp-bridge" },
+                "tools": [
+                    { "name": "search", "desc": "Search documentation with an external MCP bridge" }
+                ]
+            }"#,
+            r#"{
+                "provider": "docs",
+                "bridge": { "program": "axp-mcp-bridge", "unknown": true },
+                "tools": [
+                    { "name": "search", "desc": "Search documentation with an external MCP bridge" }
+                ]
+            }"#,
+            r#"{
+                "provider": "docs",
+                "bridge": { "program": "axp-mcp-bridge" },
+                "tools": [
+                    {
+                        "name": "search",
+                        "desc": "Search documentation with an external MCP bridge",
+                        "unexpected": "x"
+                    }
+                ]
+            }"#,
+        ] {
+            let file = write_config(contents);
+            let err = load(file.path()).expect_err("unknown field must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("unknown field"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn load_rejects_non_object_schema() {
+        for schema_json in [r#""string""#, "[]", "42", "true", "null"] {
+            let contents = format!(
+                r#"{{
+                    "provider": "docs",
+                    "bridge": {{ "program": "axp-mcp-bridge" }},
+                    "tools": [
+                        {{
+                            "name": "search",
+                            "desc": "Search documentation with an external MCP bridge",
+                            "schema": {schema_json}
+                        }}
+                    ]
+                }}"#
+            );
+            let file = write_config(&contents);
+            let err = load(file.path()).expect_err("non-object schema must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("JSON object"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn load_rejects_colon_in_provider_or_tool_names() {
+        for contents in [
+            r#"{
+                "provider": "docs:v1",
+                "bridge": { "program": "axp-mcp-bridge" },
+                "tools": [
+                    { "name": "search", "desc": "Search documentation with an external MCP bridge" }
+                ]
+            }"#,
+            r#"{
+                "provider": "docs",
+                "bridge": { "program": "axp-mcp-bridge" },
+                "tools": [
+                    { "name": "docs:search", "desc": "Search documentation with an external MCP bridge" }
+                ]
+            }"#,
+        ] {
+            let file = write_config(contents);
+            let err = load(file.path()).expect_err("colon in name must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("`:`"), "got: {err}");
+        }
     }
 }
