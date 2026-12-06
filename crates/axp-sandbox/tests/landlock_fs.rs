@@ -384,3 +384,234 @@ async fn resource_limits_enforced_and_clamped() {
         lines[1]
     );
 }
+
+#[cfg(target_os = "linux")]
+const LANDLOCK_PROBE_ENV: &str = "AXP_LANDLOCK_ESCAPE_PROBE";
+#[cfg(target_os = "linux")]
+const LANDLOCK_INSIDE_ENV: &str = "AXP_LANDLOCK_INSIDE";
+#[cfg(target_os = "linux")]
+const LANDLOCK_TARGET_ENV: &str = "AXP_LANDLOCK_TARGET";
+#[cfg(target_os = "linux")]
+const LANDLOCK_WRITE_DIR_ENV: &str = "AXP_LANDLOCK_WRITE_DIR";
+#[cfg(target_os = "linux")]
+const LANDLOCK_SECRET_ENV: &str = "AXP_LANDLOCK_SECRET";
+#[cfg(target_os = "linux")]
+const LANDLOCK_CHILD_LINK_ENV: &str = "AXP_LANDLOCK_CHILD_LINK";
+
+#[cfg(target_os = "linux")]
+fn assert_read_denied_eacces(path: &std::path::Path, label: &str) {
+    let err = match fs::read(path) {
+        Ok(bytes) => panic!(
+            "{label} ({}) must fail under Landlock, read {} bytes",
+            path.display(),
+            bytes.len()
+        ),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.raw_os_error(),
+        Some(libc::EACCES),
+        "expected EACCES reading {label} ({}), got {err:?}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn env_path(key: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os(key).unwrap_or_else(|| panic!("missing {key}")))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_escape_probe_child() {
+    let Ok(mode) = std::env::var(LANDLOCK_PROBE_ENV) else {
+        return;
+    };
+
+    let inside = env_path(LANDLOCK_INSIDE_ENV);
+    let target = env_path(LANDLOCK_TARGET_ENV);
+
+    let inside_bytes =
+        fs::read(&inside).expect("positive control inside fs_write must be readable");
+    assert_eq!(inside_bytes, b"INSIDE_OK");
+
+    match mode.as_str() {
+        "symlink" => {
+            assert_read_denied_eacces(&target, "parent-created symlink to outside secret");
+
+            let write_err = fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .expect_err("write open via symlink to outside secret must fail");
+            assert_eq!(
+                write_err.raw_os_error(),
+                Some(libc::EACCES),
+                "expected EACCES opening symlink for write, got {write_err:?}"
+            );
+
+            let secret = env_path(LANDLOCK_SECRET_ENV);
+            let child_link = env_path(LANDLOCK_CHILD_LINK_ENV);
+            std::os::unix::fs::symlink(&secret, &child_link)
+                .expect("creating symlink inside fs_write");
+            assert_read_denied_eacces(&child_link, "child-created symlink to outside secret");
+
+            println!("LANDLOCK_ESCAPE_SYMLINK_OK");
+        }
+        "dotdot" => {
+            assert_read_denied_eacces(&target, "absolute dotdot traversal to outside secret");
+
+            let write_dir = env_path(LANDLOCK_WRITE_DIR_ENV);
+            std::env::set_current_dir(&write_dir).expect("chdir into fs_write");
+            assert_read_denied_eacces(
+                std::path::Path::new("../outside/secret.txt"),
+                "relative dotdot traversal to outside secret",
+            );
+
+            println!("LANDLOCK_ESCAPE_DOTDOT_OK");
+        }
+        other => panic!("unexpected {LANDLOCK_PROBE_ENV} value: {other}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_landlock_escape_probe(
+    policy: &SandboxPolicy,
+    mode: &str,
+    expected_marker: &str,
+    envs: &[(&str, &std::path::Path)],
+) {
+    let exe = std::env::current_exe().expect("resolve current_exe");
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.arg("--exact")
+        .arg("landlock_escape_probe_child")
+        .arg("--test-threads=1")
+        .arg("--nocapture")
+        .env(LANDLOCK_PROBE_ENV, mode)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    policy.apply(&mut cmd).expect("apply policy");
+
+    let out = cmd
+        .output()
+        .await
+        .expect("spawn landlock escape probe child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "landlock probe {mode} failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains(expected_marker),
+        "landlock probe {mode} did not print marker:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+struct EscapeFixture {
+    _base: tempfile::TempDir,
+    write_dir: std::path::PathBuf,
+    secret: std::path::PathBuf,
+    inside: std::path::PathBuf,
+    policy: SandboxPolicy,
+}
+
+#[cfg(target_os = "linux")]
+fn setup_escape_fixture() -> EscapeFixture {
+    let base = tempdir().expect("create base dir");
+    let write_dir = base.path().join("write");
+    let outside_dir = base.path().join("outside");
+    fs::create_dir(&write_dir).expect("create write dir");
+    fs::create_dir(&outside_dir).expect("create outside dir");
+
+    let secret = outside_dir.join("secret.txt");
+    fs::write(&secret, "TOPSECRET").expect("write secret");
+    let inside = write_dir.join("inside.txt");
+    fs::write(&inside, "INSIDE_OK").expect("write inside");
+
+    let exe = std::env::current_exe().expect("resolve current_exe");
+    let policy = SandboxPolicy::from_parts(
+        EnforcementTier::KernelLsm,
+        vec![write_dir.clone(), exe],
+        vec![write_dir.clone()],
+        true,
+        false,
+    );
+    EscapeFixture {
+        _base: base,
+        write_dir,
+        secret,
+        inside,
+        policy,
+    }
+}
+
+/// A symlink inside `fs_write` pointing to an outside secret file fails to
+/// read (`EACCES`).
+#[tokio::test]
+async fn symlink_inside_fs_write_to_outside_secret_fails_eacces() {
+    if !axp_sandbox::landlock_available() {
+        eprintln!("skipping: Landlock unavailable");
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let fixture = setup_escape_fixture();
+        let parent_link = fixture.write_dir.join("escape_link");
+        std::os::unix::fs::symlink(&fixture.secret, &parent_link).expect("create escape symlink");
+        let child_link = fixture.write_dir.join("child_escape_link");
+
+        run_landlock_escape_probe(
+            &fixture.policy,
+            "symlink",
+            "LANDLOCK_ESCAPE_SYMLINK_OK",
+            &[
+                (LANDLOCK_INSIDE_ENV, &fixture.inside),
+                (LANDLOCK_TARGET_ENV, &parent_link),
+                (LANDLOCK_SECRET_ENV, &fixture.secret),
+                (LANDLOCK_CHILD_LINK_ENV, &child_link),
+            ],
+        )
+        .await;
+        assert_eq!(
+            fs::read_to_string(&fixture.secret).expect("read secret after test"),
+            "TOPSECRET"
+        );
+    }
+}
+
+/// `..` path traversal from `fs_write` to an outside file fails (`EACCES`).
+#[tokio::test]
+async fn dotdot_traversal_to_outside_file_fails_eacces() {
+    if !axp_sandbox::landlock_available() {
+        eprintln!("skipping: Landlock unavailable");
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let fixture = setup_escape_fixture();
+        let dotdot_target = fixture
+            .write_dir
+            .join("..")
+            .join("outside")
+            .join("secret.txt");
+
+        run_landlock_escape_probe(
+            &fixture.policy,
+            "dotdot",
+            "LANDLOCK_ESCAPE_DOTDOT_OK",
+            &[
+                (LANDLOCK_INSIDE_ENV, &fixture.inside),
+                (LANDLOCK_TARGET_ENV, &dotdot_target),
+                (LANDLOCK_WRITE_DIR_ENV, &fixture.write_dir),
+            ],
+        )
+        .await;
+    }
+}
