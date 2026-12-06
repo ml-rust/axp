@@ -33,7 +33,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime};
 
 use axp_codemode::{
-    CapabilityInvokeHandler, CodeModeInterruptHandle, CodeModeRunner, RunnerConfig,
+    CapabilityInvokeHandler, CodeModeEngine, CodeModeInterruptHandle, CodeModeRunner,
+    DEFAULT_MAX_COMPONENT_BYTES, RunnerConfig,
 };
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
@@ -103,6 +104,7 @@ struct CodeCapabilityContext {
     cwd: std::path::PathBuf,
     stdout_byte_cap: usize,
     cancel: Arc<HostCapabilityCancelState>,
+    runtime_handle: tokio::runtime::Handle,
 }
 
 impl HostCapabilityCancelState {
@@ -137,6 +139,8 @@ pub struct JobEngine {
     /// Read under a short-lived guard to resolve a [`JobPayload::Capability`] to an
     /// argv command; the guard is never held across an `.await`.
     registry: Arc<RwLock<ProviderRegistry>>,
+    /// Shared WebAssembly engine initialized lazily for code-mode jobs.
+    code_engine: Arc<Mutex<Option<CodeModeEngine>>>,
 }
 
 impl JobEngine {
@@ -160,6 +164,7 @@ impl JobEngine {
             job_timeout: Some(DEFAULT_JOB_TIMEOUT),
             max_retained_jobs_per_session: DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
             registry,
+            code_engine: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -289,10 +294,8 @@ impl JobEngine {
                 (cmd, policy)
             }
             JobPayload::Code { code, lang } => {
-                let bytes = decode_code_payload(code, lang)?;
-                return self
-                    .start_code_job(req, cwd, bytes, effective_caps, workspace, tier)
-                    .await;
+                let bytes = decode_code_payload(code, lang.as_deref())?;
+                return self.start_code_job(req, cwd, bytes, effective_caps, workspace, tier);
             }
             JobPayload::Capability { name, params } => {
                 let (resolved, policy) = prepare_capability_execution(
@@ -429,7 +432,19 @@ impl JobEngine {
         self.jobs.insert(job)
     }
 
-    async fn start_code_job(
+    fn code_mode_engine(&self) -> Result<CodeModeEngine> {
+        let mut guard = self.code_engine.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(engine) = guard.as_ref() {
+            return Ok(engine.clone());
+        }
+        let engine = CodeModeEngine::new().map_err(|e| Error::JobSpawn {
+            reason: e.to_string(),
+        })?;
+        *guard = Some(engine.clone());
+        Ok(engine)
+    }
+
+    fn start_code_job(
         &self,
         req: &JobStartRequest,
         cwd: std::path::PathBuf,
@@ -447,18 +462,20 @@ impl JobEngine {
             cwd: cwd.clone(),
             stdout_byte_cap: self.log_byte_cap,
             cancel: host_cancel.clone(),
+            runtime_handle: tokio::runtime::Handle::current(),
         };
         let capability_invoke: CapabilityInvokeHandler = Arc::new(move |name, params_json| {
             invoke_code_capability(&capability_context, name, params_json)
                 .map_err(|e| e.to_string())
         });
-        let runner = CodeModeRunner::with_config(RunnerConfig {
-            capability_invoke: Some(capability_invoke),
-            ..RunnerConfig::default()
-        })
-        .map_err(|e| Error::JobSpawn {
-            reason: e.to_string(),
-        })?;
+        let code_engine = self.code_mode_engine()?;
+        let runner = CodeModeRunner::with_engine(
+            &code_engine,
+            RunnerConfig {
+                capability_invoke: Some(capability_invoke),
+                ..RunnerConfig::default()
+            },
+        );
         let interrupt = runner.interrupt_handle();
         let (task, cancel_rx) = match self.register_running_job(
             req,
@@ -742,11 +759,15 @@ impl JobEngine {
         stream: LogStream,
         text: &str,
     ) -> Result<()> {
-        let mut bytes = text.as_bytes().to_vec();
-        if !bytes.ends_with(b"\n") {
+        let data = if text.as_bytes().ends_with(b"\n") {
+            Bytes::copy_from_slice(text.as_bytes())
+        } else {
+            let mut bytes = Vec::with_capacity(text.len() + 1);
+            bytes.extend_from_slice(text.as_bytes());
             bytes.push(b'\n');
-        }
-        self.push_log(handle, stream, Bytes::from(bytes))
+            Bytes::from(bytes)
+        };
+        self.push_log(handle, stream, data)
     }
 
     fn finish_job(
@@ -1130,7 +1151,7 @@ where
     }
 }
 
-fn decode_code_payload(code: &str, lang: &Option<String>) -> Result<Vec<u8>> {
+fn decode_code_payload(code: &str, lang: Option<&str>) -> Result<Vec<u8>> {
     match lang {
         Some(lang) if lang != "wasm-component" => {
             return Err(Error::InvalidCodePayload {
@@ -1140,11 +1161,32 @@ fn decode_code_payload(code: &str, lang: &Option<String>) -> Result<Vec<u8>> {
         Some(_) | None => {}
     }
 
-    general_purpose::STANDARD
+    let max_encoded_len = DEFAULT_MAX_COMPONENT_BYTES.div_ceil(3) * 4;
+    if code.len() > max_encoded_len {
+        return Err(Error::InvalidCodePayload {
+            reason: format!(
+                "encoded payload size {} exceeds limit of {max_encoded_len} bytes",
+                code.len()
+            ),
+        });
+    }
+
+    let bytes = general_purpose::STANDARD
         .decode(code)
         .map_err(|e| Error::InvalidCodePayload {
             reason: format!("invalid base64: {e}"),
-        })
+        })?;
+
+    if bytes.len() > DEFAULT_MAX_COMPONENT_BYTES {
+        return Err(Error::InvalidCodePayload {
+            reason: format!(
+                "component payload size {} exceeds limit of {DEFAULT_MAX_COMPONENT_BYTES} bytes",
+                bytes.len()
+            ),
+        });
+    }
+
+    Ok(bytes)
 }
 
 fn prepare_capability_execution(
@@ -1228,6 +1270,7 @@ fn invoke_code_capability(
     )?;
 
     run_resolved_command_sync(
+        &context.runtime_handle,
         resolved,
         &context.workspace,
         &context.cwd,
@@ -1238,6 +1281,7 @@ fn invoke_code_capability(
 }
 
 fn run_resolved_command_sync(
+    runtime_handle: &tokio::runtime::Handle,
     resolved: ResolvedCommand,
     workspace: &Workspace,
     cwd: &std::path::Path,
@@ -1245,15 +1289,7 @@ fn run_resolved_command_sync(
     policy: SandboxPolicy,
     cancel: &HostCapabilityCancelState,
 ) -> Result<String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|e| Error::JobSpawn {
-            reason: format!("failed to build capability runtime: {e}"),
-        })?;
-
-    runtime.block_on(run_resolved_command(
+    runtime_handle.block_on(run_resolved_command(
         resolved,
         workspace,
         cwd,
@@ -1663,7 +1699,7 @@ mod tests {
         let h = harness_with(CapabilitySet::default());
         let req = code_req(
             &h.session_id,
-            general_purpose::STANDARD.encode(NOOP_COMPONENT),
+            general_purpose::STANDARD.encode(wat::parse_str(NOOP_COMPONENT).expect("valid wat")),
             None,
         );
         let id = h.engine.start(&req).await.expect("start");
@@ -1687,11 +1723,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn code_payload_exceeding_max_component_bytes_rejected_without_job() {
+        let h = harness_with(CapabilitySet::default());
+        let oversized = vec![0u8; DEFAULT_MAX_COMPONENT_BYTES + 1];
+        let req = code_req(
+            &h.session_id,
+            general_purpose::STANDARD.encode(oversized),
+            None,
+        );
+        let result = h.engine.start(&req).await;
+        assert!(
+            matches!(result, Err(Error::InvalidCodePayload { .. })),
+            "expected InvalidCodePayload for oversized decoded payload, got {result:?}"
+        );
+        assert!(
+            h.engine.jobs().get(&JobId("j_1".into())).is_none(),
+            "no job should exist after oversized decoded code payload"
+        );
+
+        let max_encoded_len = DEFAULT_MAX_COMPONENT_BYTES.div_ceil(3) * 4;
+        let req_encoded = code_req(&h.session_id, "A".repeat(max_encoded_len + 1), None);
+        let result_encoded = h.engine.start(&req_encoded).await;
+        assert!(
+            matches!(result_encoded, Err(Error::InvalidCodePayload { .. })),
+            "expected InvalidCodePayload for oversized base64 payload, got {result_encoded:?}"
+        );
+        assert!(
+            h.engine.jobs().get(&JobId("j_1".into())).is_none(),
+            "no job should exist after oversized base64 code payload"
+        );
+    }
+
+    #[tokio::test]
     async fn code_payload_unknown_lang_is_rejected() {
         let h = harness_with(CapabilitySet::default());
         let req = code_req(
             &h.session_id,
-            general_purpose::STANDARD.encode(NOOP_COMPONENT),
+            general_purpose::STANDARD.encode(wat::parse_str(NOOP_COMPONENT).expect("valid wat")),
             Some("python".into()),
         );
         let result = h.engine.start(&req).await;
@@ -1724,7 +1792,7 @@ mod tests {
         let h = harness_with(CapabilitySet::default());
         let req = code_req(
             &h.session_id,
-            general_purpose::STANDARD.encode(LOOP_COMPONENT),
+            general_purpose::STANDARD.encode(wat::parse_str(LOOP_COMPONENT).expect("valid wat")),
             Some("wasm-component".into()),
         );
         let id = h.engine.start(&req).await.expect("start");
@@ -1858,9 +1926,11 @@ mod tests {
         name: &str,
         params_json: &str,
     ) -> JobStartRequest {
+        let bytes =
+            wat::parse_str(capability_invoke_component(name, params_json)).expect("valid wat");
         code_req(
             session_id,
-            general_purpose::STANDARD.encode(capability_invoke_component(name, params_json)),
+            general_purpose::STANDARD.encode(bytes),
             Some("wasm-component".into()),
         )
     }
@@ -2819,7 +2889,7 @@ mod tests {
         h.engine = h.engine.with_job_timeout(Some(Duration::from_millis(1)));
         let req = code_req(
             &h.session_id,
-            general_purpose::STANDARD.encode(LOOP_COMPONENT),
+            general_purpose::STANDARD.encode(wat::parse_str(LOOP_COMPONENT).expect("valid wat")),
             Some("wasm-component".into()),
         );
         let id = h.engine.start(&req).await.expect("start");

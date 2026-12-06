@@ -21,7 +21,7 @@ tempfile = "3"
 bytes = "1"
 base64 = "0.22"
 getrandom = "0.2"
-wasmtime = { version = "34.0.2", default-features = false, features = ["runtime", "cranelift", "component-model", "wat"] }
+wasmtime = { version = "34.0.2", default-features = false, features = ["runtime", "cranelift", "component-model"] }
 landlock = "0.4"
 seccompiler = "0.5"
 libc = "0.2"

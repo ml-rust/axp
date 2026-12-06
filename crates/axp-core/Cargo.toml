@@ -20,6 +20,7 @@ getrandom = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+wat = "1"
 
 [lints]
 workspace = true

@@ -13,15 +13,23 @@ use axp_core::{
     CapabilityArg, CapabilityDescriptor, ExecutionSpec, JobEngine, JobStore, McpBridgeCommand,
     McpToolDescriptor, McpToolProvider, NativeProvider, ProviderRegistry, SessionStore,
 };
+use base64::{Engine as _, engine::general_purpose};
 
 /// Terminal `JobStatusProto` discriminant values; shared by the poll helpers.
 const TERMINAL_STATUSES: [&str; 3] = ["exited", "killed", "failed"];
 
-const NOOP_COMPONENT_BASE64: &str = "\
-    CiAgICAoY29tcG9uZW50CiAgICAgIChjb3JlIG1vZHVsZSAkbQogICAgICAgIChmdW5jIChl\
-    eHBvcnQgInJ1biIpKSkKICAgICAgKGNvcmUgaW5zdGFuY2UgJGkgKGluc3RhbnRpYXRlICRt\
-    KSkKICAgICAgKGZ1bmMgKGV4cG9ydCAicnVuIikgKGNhbm9uIGxpZnQgKGNvcmUgZnVuYyAk\
-    aSAicnVuIikpKSkK";
+const NOOP_COMPONENT_WAT: &str = r#"
+    (component
+      (core module $m
+        (func (export "run")))
+      (core instance $i (instantiate $m))
+      (func (export "run") (canon lift (core func $i "run"))))
+"#;
+
+fn noop_component_base64() -> String {
+    let bytes = wat::parse_str(NOOP_COMPONENT_WAT).expect("valid wat");
+    general_purpose::STANDARD.encode(bytes)
+}
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
 
@@ -532,7 +540,7 @@ async fn code_payload_wasm_component_runs_over_http_without_proc_spawn() {
             "cap_token": token,
             "kind": "code",
             "lang": "wasm-component",
-            "code": NOOP_COMPONENT_BASE64,
+            "code": noop_component_base64(),
         }),
     )
     .await;
