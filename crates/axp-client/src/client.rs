@@ -6,7 +6,9 @@ use axp_proto::{
     DescribeRequest, DescribeResponse, IndexRequest, IndexResponse, JobAttachRequest,
     JobCancelRequest, JobCancelResponse, JobStartRequest, JobStartResponse, JobStatusRequest,
     JobStatusResponse, LogEventFrame, SessionAuditRequest, SessionAuditResponse,
-    SessionCloseRequest, SessionCloseResponse, SessionOpenRequest, SessionOpenResponse,
+    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
+    SessionOpenRequest, SessionOpenResponse, StateListRequest, StateListResponse, StateReadRequest,
+    StateReadResponse,
 };
 
 use crate::{Error, Result, rpc};
@@ -136,6 +138,14 @@ impl Client {
         self.rpc("session.open", request).await
     }
 
+    /// Delegate an attenuated child session from a live parent session.
+    pub async fn delegate_session(
+        &self,
+        request: &SessionDelegateRequest,
+    ) -> Result<SessionDelegateResponse> {
+        self.rpc("session.delegate", request).await
+    }
+
     /// Close a live workspace session.
     pub async fn close_session(
         &self,
@@ -160,6 +170,16 @@ impl Client {
     /// Return full detail for one capability.
     pub async fn describe(&self, request: &DescribeRequest) -> Result<DescribeResponse> {
         self.rpc("axp.describe", request).await
+    }
+
+    /// List read-only host state summaries, optionally filtered by URI prefix.
+    pub async fn list_state(&self, request: &StateListRequest) -> Result<StateListResponse> {
+        self.rpc("state.list", request).await
+    }
+
+    /// Read a single host state entry by URI.
+    pub async fn read_state(&self, request: &StateReadRequest) -> Result<StateReadResponse> {
+        self.rpc("state.read", request).await
     }
 
     /// Start a job.

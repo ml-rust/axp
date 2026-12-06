@@ -6,8 +6,9 @@ use axp_client::{AttachJobOptions, Client, Error};
 use axp_proto::{
     Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest, JobId,
     JobPayload, JobStartRequest, JobStartResponse, JobStatusProto, JobStatusRequest, LogEventFrame,
-    LogStreamProto, SessionAuditRequest, SessionCloseRequest, SessionId, SessionOpenRequest,
-    SessionOpenResponse,
+    LogStreamProto, PROTOCOL_VERSION, SUPPORTED_FEATURES, SessionAuditRequest, SessionCloseRequest,
+    SessionDelegateRequest, SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest,
+    StateReadRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -106,6 +107,8 @@ async fn finished_command_job(command: &str) -> FinishedCommandJob {
             workspace,
             sandbox_tier: EnforcementTier::DevNone,
             capabilities: vec![Capability("proc.spawn".to_owned())],
+            protocol_version: None,
+            features: Vec::new(),
         })
         .await
         .expect("open session");
@@ -159,6 +162,8 @@ async fn client_drives_session_job_and_attach_over_real_http() {
                 Capability("proc.spawn".to_owned()),
                 Capability("tool:git_diff".to_owned()),
             ],
+            protocol_version: None,
+            features: Vec::new(),
         })
         .await
         .expect("open session");
@@ -167,6 +172,9 @@ async fn client_drives_session_job_and_attach_over_real_http() {
         .index(&IndexRequest {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect("index");
@@ -240,6 +248,9 @@ async fn client_drives_session_job_and_attach_over_real_http() {
         .index(&IndexRequest {
             session_id: session.session_id,
             cap_token: session.cap_token,
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect_err("closed session should not authorize");
@@ -259,6 +270,8 @@ async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
             workspace,
             sandbox_tier: EnforcementTier::DevNone,
             capabilities: vec![Capability(format!("tool:{MCP_TOOL}"))],
+            protocol_version: None,
+            features: Vec::new(),
         })
         .await
         .expect("open session");
@@ -267,6 +280,9 @@ async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
         .index(&IndexRequest {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect("index");
@@ -387,6 +403,8 @@ async fn attach_stream_next_frame_reads_live_running_job() {
             workspace,
             sandbox_tier: EnforcementTier::DevNone,
             capabilities: vec![Capability("proc.spawn".to_owned())],
+            protocol_version: None,
+            features: Vec::new(),
         })
         .await
         .expect("open session");
@@ -508,6 +526,9 @@ async fn index_returns_http_status_for_non_rpc_not_found_response() {
         .index(&IndexRequest {
             session_id: SessionId("s_dummy".to_owned()),
             cap_token: "ct_dummy".to_owned(),
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect_err("non-RPC 404 response");
@@ -523,6 +544,9 @@ async fn rpc_error_response_is_explicit() {
         .index(&IndexRequest {
             session_id: axp_proto::SessionId("s_missing".to_owned()),
             cap_token: "ct_missing".to_owned(),
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect_err("rpc error");
@@ -602,6 +626,9 @@ async fn rpc_decodes_null_id_error_over_real_http() {
         .index(&IndexRequest {
             session_id: SessionId("s_1".to_owned()),
             cap_token: "ct_1".to_owned(),
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect_err("null id JSON-RPC error");
@@ -708,4 +735,183 @@ async fn attach_sends_bearer_auth_and_omits_query_cap_token() {
         "expected Authorization: Bearer header in request:\n{raw_req}"
     );
     server.await.expect("server join");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_negotiates_version_paginates_index_delegates_and_reads_state_over_http() {
+    let state = axp_transport::AppState::new();
+    state.runtime.state().set(
+        "state://project/mesh",
+        "application/json",
+        serde_json::json!({ "elements": 64 }),
+    );
+    state.runtime.state().set(
+        "state://solver/config",
+        "application/json",
+        serde_json::json!({ "tol": 1e-5 }),
+    );
+    let base = spawn_server_with_state(state).await;
+    let client = Client::new(&base).expect("client");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().to_string_lossy().into_owned();
+
+    // 1. Version & feature negotiation (and incompatible major version rejection).
+    let bad_ver = client
+        .open_session(&SessionOpenRequest {
+            workspace: workspace.clone(),
+            sandbox_tier: EnforcementTier::DevNone,
+            capabilities: Vec::new(),
+            protocol_version: Some("1.0.0".to_owned()),
+            features: Vec::new(),
+        })
+        .await
+        .expect_err("major version 1.0.0 must be rejected");
+    assert!(matches!(bad_ver, Error::Rpc { code: -32602, .. }));
+
+    let session = client
+        .open_session(&SessionOpenRequest {
+            workspace,
+            sandbox_tier: EnforcementTier::DevNone,
+            capabilities: vec![
+                Capability("tool:git_diff".to_owned()),
+                Capability("tool:git_log".to_owned()),
+                Capability("tool:read_file".to_owned()),
+            ],
+            protocol_version: Some(PROTOCOL_VERSION.to_owned()),
+            features: vec![
+                "state".to_owned(),
+                "nonexistent".to_owned(),
+                "delegation".to_owned(),
+            ],
+        })
+        .await
+        .expect("open session");
+    assert_eq!(session.protocol_version.as_deref(), Some(PROTOCOL_VERSION));
+    assert_eq!(
+        session.features,
+        vec!["delegation".to_owned(), "state".to_owned()]
+    );
+    assert!(SUPPORTED_FEATURES.contains(&"delegation"));
+
+    // 2. Paginated and namespace-filtered axp.index.
+    let p1 = client
+        .index(&IndexRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            namespace: Some("native".to_owned()),
+            limit: Some(2),
+            cursor: None,
+        })
+        .await
+        .expect("index page 1");
+    assert_eq!(
+        p1.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["git_diff", "git_log"]
+    );
+    assert_eq!(p1.next_cursor.as_deref(), Some("2"));
+
+    let p2 = client
+        .index(&IndexRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            namespace: Some("native".to_owned()),
+            limit: Some(2),
+            cursor: p1.next_cursor,
+        })
+        .await
+        .expect("index page 2");
+    assert_eq!(
+        p2.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read_file"]
+    );
+    assert_eq!(p2.next_cursor, None);
+
+    // 3. session.delegate + attenuated index + state.list/state.read.
+    let child = client
+        .delegate_session(&SessionDelegateRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            capabilities: vec![Capability("tool:git_diff".to_owned())],
+            ttl_secs: Some(120),
+            allow_in_process_providers: None,
+        })
+        .await
+        .expect("delegate session");
+
+    let child_index = client
+        .index(&IndexRequest {
+            session_id: child.session_id.clone(),
+            cap_token: child.cap_token.clone(),
+            namespace: None,
+            limit: None,
+            cursor: None,
+        })
+        .await
+        .expect("child index");
+    assert_eq!(
+        child_index
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["git_diff"]
+    );
+
+    let states = client
+        .list_state(&StateListRequest {
+            session_id: child.session_id.clone(),
+            cap_token: child.cap_token.clone(),
+            prefix: Some("state://project/".to_owned()),
+        })
+        .await
+        .expect("list_state");
+    assert_eq!(states.entries.len(), 1);
+    assert_eq!(states.entries[0].uri, "state://project/mesh");
+    assert_eq!(states.entries[0].revision, 1);
+
+    let read = client
+        .read_state(&StateReadRequest {
+            session_id: child.session_id.clone(),
+            cap_token: child.cap_token.clone(),
+            uri: "state://project/mesh".to_owned(),
+        })
+        .await
+        .expect("read_state");
+    assert_eq!(read.value, serde_json::json!({ "elements": 64 }));
+
+    let missing = client
+        .read_state(&StateReadRequest {
+            session_id: child.session_id.clone(),
+            cap_token: child.cap_token.clone(),
+            uri: "state://missing".to_owned(),
+        })
+        .await
+        .expect_err("missing state must fail");
+    assert!(matches!(missing, Error::Rpc { code: -32001, .. }));
+
+    // 4. Closing parent revokes delegated child over HTTP.
+    let closed = client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close parent");
+    assert!(closed.ok);
+
+    let child_revoked = client
+        .list_state(&StateListRequest {
+            session_id: child.session_id,
+            cap_token: child.cap_token,
+            prefix: None,
+        })
+        .await
+        .expect_err("child must be revoked after parent close");
+    assert!(matches!(child_revoked, Error::Rpc { code: -32004, .. }));
 }
