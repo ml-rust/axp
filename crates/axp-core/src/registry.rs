@@ -12,6 +12,7 @@
 //! every occurrence is qualified as `"<provider_id>:<local_name>"` (e.g. `"a:search"`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::{
     CapabilitySet, Error, Result, RuntimeCapability,
@@ -45,7 +46,7 @@ struct CatalogEntry {
 /// the registry is left **completely unchanged** (validate-then-mutate).
 pub struct ProviderRegistry {
     /// Registered providers keyed by their id.
-    providers: HashMap<String, Box<dyn Provider>>,
+    providers: HashMap<String, Arc<dyn Provider>>,
     /// Exposed catalog: maps the canonical exposed name → [`CatalogEntry`].
     catalog: HashMap<String, CatalogEntry>,
     /// Tracks how many providers currently expose each local name (for collision detection).
@@ -65,15 +66,18 @@ impl ProviderRegistry {
     /// Registers a provider with the registry.
     ///
     /// This method:
-    /// 1. Rejects duplicate provider ids ([`Error::DuplicateProvider`]).
-    /// 2. Calls [`Provider::index`] once to snapshot the catalog.
-    /// 3. Rejects within-provider duplicate capability names ([`Error::DuplicateCapability`]).
-    /// 4. Validates every capability description ([`Error::DescriptionQuality`]).
-    /// 5. Updates the catalog with collision-correct namespacing.
+    /// 1. Validates the provider id (non-empty, no `:` or whitespace; [`Error::CapabilityParse`]).
+    /// 2. Rejects duplicate provider ids ([`Error::DuplicateProvider`]).
+    /// 3. Calls [`Provider::index`] once to snapshot the catalog.
+    /// 4. Validates every capability local name (non-empty, no `:` or whitespace; [`Error::CapabilityParse`]).
+    /// 5. Rejects within-provider duplicate capability names ([`Error::DuplicateCapability`]).
+    /// 6. Validates every capability description ([`Error::DescriptionQuality`]).
+    /// 7. Updates the catalog with collision-correct namespacing.
     ///
     /// If any step fails the registry is left **unchanged**.
-    pub fn register(&mut self, provider: Box<dyn Provider>) -> Result<()> {
+    pub fn register(&mut self, provider: Arc<dyn Provider>) -> Result<()> {
         let id = provider.id().to_owned();
+        validate_identifier("provider id", &id)?;
 
         // Step 1: reject duplicate provider id.
         if self.providers.contains_key(&id) {
@@ -83,10 +87,11 @@ impl ProviderRegistry {
         // Step 2: snapshot the catalog from the provider.
         let listings = provider.index()?;
 
-        // Step 3: within-provider duplicate name check.
+        // Step 3: validate capability names and reject within-provider duplicates.
         {
             let mut seen: HashSet<&str> = HashSet::new();
             for listing in &listings {
+                validate_identifier("capability name", &listing.name)?;
                 if !seen.insert(listing.name.as_str()) {
                     return Err(Error::DuplicateCapability {
                         provider: id,
@@ -163,9 +168,8 @@ impl ProviderRegistry {
 
     /// Returns the capability catalog visible to a session with `capabilities`.
     ///
-    /// Discovery follows the same authorization model as capability execution:
-    /// `proc.spawn` exposes every provider capability, while `tool:<name>`
-    /// exposes only the exact registry-exposed capability name.
+    /// Discovery requires an explicit `tool:<name>` grant matching the
+    /// registry-exposed capability name.
     pub fn index_for_capabilities(
         &self,
         capabilities: &CapabilitySet,
@@ -187,20 +191,7 @@ impl ProviderRegistry {
     /// The `name` must match an entry in the catalog (e.g. `"search"` when unambiguous, or
     /// `"a:search"` when qualified).  Returns [`Error::CapabilityNotFound`] if not found.
     pub fn describe(&self, name: &str) -> Result<axp_proto::CapabilityDetail> {
-        let entry = self
-            .catalog
-            .get(name)
-            .ok_or_else(|| Error::CapabilityNotFound {
-                name: name.to_owned(),
-            })?;
-
-        let provider =
-            self.providers
-                .get(&entry.provider_id)
-                .ok_or_else(|| Error::CapabilityNotFound {
-                    name: name.to_owned(),
-                })?;
-
+        let (entry, provider) = self.lookup(name)?;
         provider.describe(&entry.local_name)
     }
 
@@ -230,6 +221,11 @@ impl ProviderRegistry {
     /// [`Error::CapabilityParse`] from the provider if a required param is missing or
     /// non-string.
     pub fn resolve(&self, name: &str, params: &serde_json::Value) -> Result<ResolvedCommand> {
+        let (entry, provider) = self.lookup(name)?;
+        provider.resolve(&entry.local_name, params)
+    }
+
+    fn lookup(&self, name: &str) -> Result<(&CatalogEntry, &Arc<dyn Provider>)> {
         let entry = self
             .catalog
             .get(name)
@@ -244,16 +240,44 @@ impl ProviderRegistry {
                     name: name.to_owned(),
                 })?;
 
-        provider.resolve(&entry.local_name, params)
+        Ok((entry, provider))
+    }
+
+    /// Returns `(provider_id, local_name)` for an exposed catalog capability name.
+    pub(crate) fn origin(&self, name: &str) -> Option<(&str, &str)> {
+        self.catalog
+            .get(name)
+            .map(|entry| (entry.provider_id.as_str(), entry.local_name.as_str()))
     }
 }
 
+fn validate_identifier(kind: &str, raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Err(Error::CapabilityParse {
+            raw: raw.to_owned(),
+            reason: format!("{kind} must not be empty"),
+        });
+    }
+    if raw.contains(':') {
+        return Err(Error::CapabilityParse {
+            raw: raw.to_owned(),
+            reason: format!("{kind} must not contain `:`"),
+        });
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err(Error::CapabilityParse {
+            raw: raw.to_owned(),
+            reason: format!("{kind} must not contain whitespace"),
+        });
+    }
+    Ok(())
+}
+
 fn discovery_permitted(capabilities: &CapabilitySet, exposed_name: &str) -> bool {
-    capabilities.permits(&RuntimeCapability::ProcSpawn)
-        || capabilities
-            .grants()
-            .iter()
-            .any(|grant| matches!(grant, RuntimeCapability::Tool(name) if name == exposed_name))
+    capabilities
+        .grants()
+        .iter()
+        .any(|grant| matches!(grant, RuntimeCapability::Tool(name) if name == exposed_name))
 }
 
 impl Default for ProviderRegistry {
@@ -337,12 +361,12 @@ mod tests {
         }
     }
 
-    fn native(id: &str, caps: &[(&str, &str, &str)]) -> Box<dyn Provider> {
+    fn native(id: &str, caps: &[(&str, &str, &str)]) -> Arc<dyn Provider> {
         let descriptors = caps
             .iter()
             .map(|(n, d, s)| make_descriptor(n, d, s))
             .collect();
-        Box::new(NativeProvider::new(id, descriptors).expect("test descriptors have unique names"))
+        Arc::new(NativeProvider::new(id, descriptors).expect("test descriptors have unique names"))
     }
 
     fn sorted_names(registry: &ProviderRegistry) -> Vec<String> {
@@ -561,7 +585,7 @@ mod tests {
         // within-provider duplicate can only be surfaced by a provider that returns both
         // listings from `index()` directly — hence the custom `DuplicateNameProvider`.
         let mut reg = ProviderRegistry::new();
-        let err = reg.register(Box::new(DuplicateNameProvider)).unwrap_err();
+        let err = reg.register(Arc::new(DuplicateNameProvider)).unwrap_err();
         assert!(
             matches!(err, Error::DuplicateCapability { ref provider, ref name }
                 if provider == "dup_provider" && name == "dup_cap"),
@@ -747,7 +771,7 @@ mod tests {
 
     // ── registry resolve ──────────────────────────────────────────────────────
 
-    fn native_with_git_diff() -> Box<dyn Provider> {
+    fn native_with_git_diff() -> Arc<dyn Provider> {
         let descriptors = vec![CapabilityDescriptor {
             name: "git_diff".to_string(),
             desc: "Show uncommitted changes as a patch diff".to_string(),
@@ -758,7 +782,7 @@ mod tests {
                 args_template: vec![CapabilityArg::Literal("diff".into())],
             },
         }];
-        Box::new(NativeProvider::new("native", descriptors).expect("unique descriptor"))
+        Arc::new(NativeProvider::new("native", descriptors).expect("unique descriptor"))
     }
 
     #[test]
@@ -783,5 +807,149 @@ mod tests {
             matches!(err, Error::CapabilityNotFound { ref name } if name == "nonexistent"),
             "expected CapabilityNotFound, got: {err}"
         );
+    }
+
+    #[test]
+    fn index_for_capabilities_excludes_tools_when_only_proc_spawn_granted() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(native_with_git_diff()).unwrap();
+
+        let caps = CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]);
+        let index = reg.index_for_capabilities(&caps).unwrap();
+        assert!(
+            index.entries.is_empty(),
+            "proc.spawn alone must not expose tools in index: {:?}",
+            index.entries
+        );
+    }
+
+    #[test]
+    fn describe_for_capabilities_denies_tool_when_only_proc_spawn_granted() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(native_with_git_diff()).unwrap();
+
+        let caps = CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]);
+        let err = reg
+            .describe_for_capabilities("git_diff", &caps)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::CapabilityNotFound { ref name } if name == "git_diff"),
+            "expected CapabilityNotFound when only proc.spawn is granted, got: {err}"
+        );
+    }
+
+    #[test]
+    fn index_and_describe_for_capabilities_permit_explicit_tool_and_qualified_collision() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(native(
+            "a",
+            &[(
+                "search",
+                "Search across all indexed documents in provider A",
+                "search_a(): string",
+            )],
+        ))
+        .unwrap();
+        reg.register(native(
+            "b",
+            &[(
+                "search",
+                "Search across all indexed documents in provider B",
+                "search_b(): string",
+            )],
+        ))
+        .unwrap();
+
+        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("a:search".to_owned())]);
+        let index = reg.index_for_capabilities(&caps).unwrap();
+        let names: Vec<&str> = index.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a:search"]);
+
+        let detail = reg.describe_for_capabilities("a:search", &caps).unwrap();
+        assert_eq!(detail.signature, "search_a(): string");
+        assert!(matches!(
+            reg.describe_for_capabilities("b:search", &caps),
+            Err(Error::CapabilityNotFound { ref name }) if name == "b:search"
+        ));
+    }
+
+    #[test]
+    fn register_rejects_invalid_provider_ids() {
+        let mut reg = ProviderRegistry::new();
+        for invalid in ["", "a:b", "bad id", "tab\tid"] {
+            let err = reg
+                .register(native(
+                    invalid,
+                    &[(
+                        "git_diff",
+                        "Show uncommitted changes as a patch diff",
+                        "git_diff(): string",
+                    )],
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::CapabilityParse { .. }),
+                "expected CapabilityParse for provider id {invalid:?}, got: {err}"
+            );
+        }
+        assert!(sorted_names(&reg).is_empty());
+    }
+
+    #[test]
+    fn register_rejects_invalid_capability_names() {
+        let mut reg = ProviderRegistry::new();
+        for invalid in ["", "a:b", "bad tool", "bad\ntool"] {
+            let err = reg
+                .register(native(
+                    "p",
+                    &[(
+                        invalid,
+                        "Show uncommitted changes as a patch diff",
+                        "tool(): string",
+                    )],
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::CapabilityParse { .. }),
+                "expected CapabilityParse for capability name {invalid:?}, got: {err}"
+            );
+        }
+        assert!(sorted_names(&reg).is_empty());
+    }
+
+    #[test]
+    fn origin_returns_provider_and_local_name_for_bare_and_collided() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(native(
+            "native",
+            &[
+                (
+                    "read_file",
+                    "Read and output the contents of a file by path",
+                    "read_file(path: string): string",
+                ),
+                (
+                    "search",
+                    "Search across all indexed documents in native provider",
+                    "search(): string",
+                ),
+            ],
+        ))
+        .unwrap();
+        reg.register(native(
+            "docs",
+            &[(
+                "search",
+                "Search across all indexed documents in docs provider",
+                "search(): string",
+            )],
+        ))
+        .unwrap();
+
+        assert_eq!(reg.origin("read_file"), Some(("native", "read_file")));
+        assert_eq!(reg.origin("native:search"), Some(("native", "search")));
+        assert_eq!(reg.origin("docs:search"), Some(("docs", "search")));
+        assert_eq!(reg.origin("search"), None);
+        assert_eq!(reg.origin("missing"), None);
     }
 }

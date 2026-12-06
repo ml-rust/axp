@@ -26,7 +26,7 @@ fn static_mcp_bridge_args() -> Vec<String> {
 ///
 /// All fields are cheap to clone: `SessionStore` and `JobEngine` are
 /// `Arc`-backed; `registry` is wrapped in an `Arc<RwLock<_>>` here because
-/// `ProviderRegistry` is neither `Clone` nor `Send + Sync` on its own.
+/// `ProviderRegistry` is not `Clone`.
 ///
 /// # Important invariant
 ///
@@ -118,7 +118,7 @@ impl AppState {
             })
             .collect();
         let provider = McpToolProvider::new(provider_id.clone(), descriptors)?;
-        registry.register(Box::new(provider))?;
+        registry.register(Arc::new(provider))?;
         Ok(Self::with_registry(registry))
     }
 
@@ -193,7 +193,7 @@ mod tests {
         )
         .expect("valid MCP provider");
         registry
-            .register(Box::new(provider))
+            .register(Arc::new(provider))
             .expect("valid registry provider");
 
         let state = AppState::with_registry(registry);

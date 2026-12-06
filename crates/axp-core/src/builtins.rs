@@ -1,7 +1,11 @@
 //! Built-in capability providers wired into every runtime by default.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use crate::{
-    CapabilityDescriptor, NativeProvider, ProviderRegistry,
+    CapabilityDescriptor, CapabilitySet, Error, NativeProvider, ProviderRegistry, Result,
+    RuntimeCapability, Workspace,
     provider::{CapabilityArg, ExecutionSpec},
 };
 
@@ -13,9 +17,43 @@ use crate::{
 pub fn builtin_registry() -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry
-        .register(Box::new(native_provider()))
+        .register(Arc::new(native_provider()))
         .expect("built-in native provider must be valid");
     registry
+}
+
+/// Validate and canonicalize `raw_path` for the built-in `native:read_file` capability.
+///
+/// Relative paths are resolved against `cwd`. Returns [`Error::WorkspaceViolation`]
+/// with `raw_path` when canonicalization fails, avoiding host-path leaks. Returns
+/// [`Error::CapabilityDenied`] unless the canonical path is inside `workspace` or
+/// explicitly covered by an `fs.read(...)` grant in `capabilities`.
+pub(crate) fn validate_read_file_path(
+    raw_path: &str,
+    workspace: &Workspace,
+    cwd: &Path,
+    capabilities: &CapabilitySet,
+) -> Result<PathBuf> {
+    let requested = Path::new(raw_path);
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        cwd.join(requested)
+    };
+    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+        return Err(Error::WorkspaceViolation {
+            path: PathBuf::from(raw_path),
+        });
+    };
+    if workspace.contains(&canonical)
+        || capabilities.permits(&RuntimeCapability::FsRead(canonical.clone()))
+    {
+        Ok(canonical)
+    } else {
+        Err(Error::CapabilityDenied {
+            required: format!("fs.read({raw_path})"),
+        })
+    }
 }
 
 /// The default in-process "native" provider. Descriptors carry name/desc/signature/schema
@@ -29,7 +67,15 @@ fn native_provider() -> NativeProvider {
             schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             exec: ExecutionSpec {
                 program: "git".into(),
-                args_template: vec![CapabilityArg::Literal("diff".into())],
+                args_template: vec![
+                    CapabilityArg::Literal("-c".into()),
+                    CapabilityArg::Literal("core.pager=cat".into()),
+                    CapabilityArg::Literal("-c".into()),
+                    CapabilityArg::Literal("core.fsmonitor=false".into()),
+                    CapabilityArg::Literal("diff".into()),
+                    CapabilityArg::Literal("--no-ext-diff".into()),
+                    CapabilityArg::Literal("--no-textconv".into()),
+                ],
             },
         },
         CapabilityDescriptor {
@@ -40,7 +86,13 @@ fn native_provider() -> NativeProvider {
             exec: ExecutionSpec {
                 program: "git".into(),
                 args_template: vec![
+                    CapabilityArg::Literal("-c".into()),
+                    CapabilityArg::Literal("core.pager=cat".into()),
+                    CapabilityArg::Literal("-c".into()),
+                    CapabilityArg::Literal("core.fsmonitor=false".into()),
                     CapabilityArg::Literal("log".into()),
+                    CapabilityArg::Literal("--no-ext-diff".into()),
+                    CapabilityArg::Literal("--no-textconv".into()),
                     CapabilityArg::Literal("--oneline".into()),
                     CapabilityArg::Literal("-20".into()),
                 ],
@@ -53,7 +105,10 @@ fn native_provider() -> NativeProvider {
             schema: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}),
             exec: ExecutionSpec {
                 program: "cat".into(),
-                args_template: vec![CapabilityArg::Param("path".into())],
+                args_template: vec![
+                    CapabilityArg::Literal("--".into()),
+                    CapabilityArg::Param("path".into()),
+                ],
             },
         },
     ];
@@ -114,5 +169,129 @@ mod tests {
             matches!(err, Error::CapabilityNotFound { ref name } if name == "nonexistent"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn builtin_registry_hardens_git_and_read_file_args() {
+        let registry = builtin_registry();
+        let diff = registry
+            .resolve("git_diff", &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(diff.program, "git");
+        assert_eq!(
+            diff.args,
+            vec![
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "core.fsmonitor=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+            ]
+        );
+
+        let log = registry.resolve("git_log", &serde_json::json!({})).unwrap();
+        assert_eq!(log.program, "git");
+        assert_eq!(
+            log.args,
+            vec![
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "core.fsmonitor=false",
+                "log",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--oneline",
+                "-20",
+            ]
+        );
+
+        let read = registry
+            .resolve("read_file", &serde_json::json!({"path": "-n"}))
+            .unwrap();
+        assert_eq!(read.program, "cat");
+        assert_eq!(read.args, vec!["--", "-n"]);
+    }
+
+    #[test]
+    fn validate_read_file_path_allows_workspace_and_resolves_relative_against_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let ws = Workspace::new(dir.path()).unwrap();
+        let cwd = std::fs::canonicalize(&sub).unwrap();
+        let caps = CapabilitySet::default();
+
+        let resolved = validate_read_file_path("note.txt", &ws, &cwd, &caps).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
+    }
+
+    #[test]
+    fn validate_read_file_path_rejects_outside_without_fs_read_and_allows_with_fs_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let secret_canon = std::fs::canonicalize(&secret).unwrap();
+
+        let ws = Workspace::new(dir.path()).unwrap();
+        let cwd = ws.root().to_path_buf();
+        let raw = secret_canon.to_string_lossy().into_owned();
+
+        let denied =
+            validate_read_file_path(&raw, &ws, &cwd, &CapabilitySet::default()).unwrap_err();
+        assert!(
+            matches!(denied, Error::CapabilityDenied { ref required } if required == &format!("fs.read({raw})")),
+            "unexpected error: {denied:?}"
+        );
+
+        let with_grant = CapabilitySet::new(vec![RuntimeCapability::FsRead(
+            std::fs::canonicalize(outside.path()).unwrap(),
+        )]);
+        let allowed = validate_read_file_path(&raw, &ws, &cwd, &with_grant).unwrap();
+        assert_eq!(allowed, secret_canon);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_read_file_path_rejects_symlink_escape_without_leaking_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let secret_canon = std::fs::canonicalize(&secret).unwrap();
+
+        let link = dir.path().join("escape_link");
+        std::os::unix::fs::symlink(&secret_canon, &link).unwrap();
+
+        let ws = Workspace::new(dir.path()).unwrap();
+        let err = validate_read_file_path("escape_link", &ws, ws.root(), &CapabilitySet::default())
+            .unwrap_err();
+        match err {
+            Error::CapabilityDenied { required } => {
+                assert_eq!(required, "fs.read(escape_link)");
+                assert!(!required.contains(&secret_canon.to_string_lossy().into_owned()));
+            }
+            other => panic!("expected CapabilityDenied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_read_file_path_nonexistent_returns_workspace_violation_without_cwd_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let err = validate_read_file_path("missing.txt", &ws, ws.root(), &CapabilitySet::default())
+            .unwrap_err();
+        match err {
+            Error::WorkspaceViolation { path } => {
+                assert_eq!(path, PathBuf::from("missing.txt"));
+            }
+            other => panic!("expected WorkspaceViolation, got {other:?}"),
+        }
     }
 }

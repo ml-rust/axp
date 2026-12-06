@@ -53,7 +53,7 @@ fn cap_state(descriptor: CapabilityDescriptor) -> axp_transport::AppState {
     let provider = NativeProvider::new("test", vec![descriptor]).expect("valid descriptor");
     let mut registry = ProviderRegistry::new();
     registry
-        .register(Box::new(provider))
+        .register(Arc::new(provider))
         .expect("register test provider");
     let registry = Arc::new(RwLock::new(registry));
 
@@ -119,7 +119,7 @@ fn mcp_tool_cap_state() -> axp_transport::AppState {
     .expect("valid MCP tool provider");
     let mut registry = ProviderRegistry::new();
     registry
-        .register(Box::new(provider))
+        .register(Arc::new(provider))
         .expect("register MCP provider");
     axp_transport::AppState::with_registry(registry)
 }

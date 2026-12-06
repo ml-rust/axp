@@ -149,6 +149,8 @@ fn mcp_tool_signature(tool_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
         ProviderRegistry,
@@ -316,8 +318,8 @@ mod tests {
         .expect("native descriptor is unique");
 
         let mut registry = ProviderRegistry::new();
-        registry.register(Box::new(native)).unwrap();
-        registry.register(Box::new(provider())).unwrap();
+        registry.register(Arc::new(native)).unwrap();
+        registry.register(Arc::new(provider())).unwrap();
 
         let mut names: Vec<String> = registry
             .index()
