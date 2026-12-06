@@ -38,7 +38,11 @@ pub struct RuntimeArgs {
     pub poll_timeout_ms: u64,
 
     /// Delay between job status polls.
-    #[arg(long, default_value_t = DEFAULT_POLL_INTERVAL_MS)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_POLL_INTERVAL_MS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     pub poll_interval_ms: u64,
 }
 
@@ -185,13 +189,8 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     match result {
         Ok(measurement) => {
-            let print_result = print_measurement(&measurement, args.json);
-            let close_result = close_session(&client, &session).await;
-            if let Err(err) = print_result {
-                let _ = close_result;
-                return Err(err.into());
-            }
-            close_result?;
+            close_session(&client, &session).await?;
+            print_measurement(&measurement, args.json)?;
         }
         Err(err) => {
             let _ = close_session(&client, &session).await;
@@ -393,6 +392,13 @@ mod tests {
             }
             other => panic!("expected Demo Runtime, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn runtime_args_reject_zero_poll_interval() {
+        let err = Cli::try_parse_from(["axp", "demo", "runtime", "--poll-interval-ms", "0"])
+            .expect_err("zero poll interval must fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]
