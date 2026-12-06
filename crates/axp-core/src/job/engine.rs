@@ -67,6 +67,12 @@ const DRAIN_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum time to wait for a child process to exit after pipes finish or drain times out.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default per-job execution timeout before the engine kills the job.
+pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Default maximum number of retained jobs per session in [`JobStore`].
+pub const DEFAULT_MAX_RETAINED_JOBS_PER_SESSION: usize = 128;
+
 /// Fallback `PATH` used when the host `PATH` is unset or has no absolute entries.
 const DEFAULT_SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
@@ -123,6 +129,10 @@ pub struct JobEngine {
     /// Per-job replay-log byte cap. A job whose output exceeds this is killed and
     /// marked `Failed` (output is never silently dropped).
     log_byte_cap: usize,
+    /// Optional per-job execution timeout; `None` disables timeouts.
+    job_timeout: Option<Duration>,
+    /// Maximum number of retained jobs per session before terminal jobs are evicted.
+    max_retained_jobs_per_session: usize,
     /// Capability provider registry, shared (typically with `AppState.registry`).
     /// Read under a short-lived guard to resolve a [`JobPayload::Capability`] to an
     /// argv command; the guard is never held across an `.await`.
@@ -147,6 +157,8 @@ impl JobEngine {
             next_id: Arc::new(AtomicU64::new(1)),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             log_byte_cap: DEFAULT_LOG_BYTE_CAP,
+            job_timeout: Some(DEFAULT_JOB_TIMEOUT),
+            max_retained_jobs_per_session: DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
             registry,
         }
     }
@@ -157,6 +169,22 @@ impl JobEngine {
     /// `Failed { reason: "log buffer overflow" }`.
     pub fn with_log_byte_cap(mut self, cap: usize) -> Self {
         self.log_byte_cap = cap;
+        self
+    }
+
+    /// Override the per-job execution timeout (default `Some(DEFAULT_JOB_TIMEOUT)`).
+    ///
+    /// When `Some(duration)` elapses, the running job is terminated and marked
+    /// `Failed { reason: "job timed out" }`.
+    pub fn with_job_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.job_timeout = timeout;
+        self
+    }
+
+    /// Override the maximum retained jobs per session (default
+    /// [`DEFAULT_MAX_RETAINED_JOBS_PER_SESSION`]).
+    pub fn with_max_retained_jobs_per_session(mut self, max: usize) -> Self {
+        self.max_retained_jobs_per_session = max;
         self
     }
 
@@ -180,6 +208,12 @@ impl JobEngine {
     /// a logically broken state.
     fn cancels(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, CancelEntry>> {
         self.cancels.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn is_session_open(&self, session_id: &SessionId) -> bool {
+        self.sessions
+            .get(session_id)
+            .is_some_and(|session| !session.read().unwrap_or_else(|p| p.into_inner()).closing)
     }
 
     /// Record an audit event on the owning session, if it still exists.
@@ -227,6 +261,9 @@ impl JobEngine {
             .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
         let (workspace, session_caps, tier) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
+            if s.closing {
+                return Err(Error::SessionNotFound(req.session_id.clone()));
+            }
             (s.workspace.clone(), s.capabilities.clone(), s.tier)
         };
 
@@ -275,48 +312,81 @@ impl JobEngine {
 
         // 5. Configure env/stdio/process-group, apply sandbox, and spawn.
         //    Only after a successful spawn do we create a Job.
-        let (mut child, pg_guard) =
+        let (mut child, mut pg_guard) =
             spawn_sandboxed_command(cmd, &workspace, &cwd, std::process::Stdio::piped(), &policy)?;
 
-        // 6. Create the job in the Running state and insert it.
-        let (id, handle) = self.insert_running_job(req, cwd);
+        // 6. Register cancellation, insert the Running job, re-check session,
+        //    and record the JobStarted audit event.
+        let (task, cancel_rx) = match self.register_running_job(req, cwd, None, None) {
+            Ok(registered) => registered,
+            Err(err) => {
+                abort_child_tree(&mut child, &mut pg_guard).await;
+                return Err(err);
+            }
+        };
+        let id = task.job_id.clone();
 
-        // 7. Register the cancellation channel.
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.cancels().insert(
-            id.clone(),
-            CancelEntry {
-                signal: cancel_tx,
-                code_interrupt: None,
-                host_capability_cancel: None,
-            },
-        );
-
-        // 8. Record the JobStarted audit event now that the job truly exists.
-        self.record_session_audit(
-            &req.session_id,
-            AuditEventKind::JobStarted { job_id: id.clone() },
-        );
-
-        // 9. Take the child's piped stdout/stderr.
+        // 7. Take the child's piped stdout/stderr.
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        // 10. Spawn the drainer on the ambient runtime.
+        // 8. Spawn the drainer on the ambient runtime.
         let engine = self.clone();
-        let task = JobTask {
-            job_id: id.clone(),
-            session_id: req.session_id.clone(),
-            handle,
-        };
         tokio::spawn(async move {
             engine
                 .run_to_completion(task, child, pg_guard, stdout, stderr, cancel_rx)
                 .await;
         });
 
-        // 11. Return the new job id.
+        // 9. Return the new job id.
         Ok(id)
+    }
+
+    fn register_running_job(
+        &self,
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        code_interrupt: Option<CodeModeInterruptHandle>,
+        host_capability_cancel: Option<Arc<HostCapabilityCancelState>>,
+    ) -> Result<(JobTask, oneshot::Receiver<()>)> {
+        // Allocate the job id and register the cancellation channel BEFORE
+        // inserting into `self.jobs` so cancel_for_session never sees a
+        // job without a cancel entry.
+        let id = self.next_job_id();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.cancels().insert(
+            id.clone(),
+            CancelEntry {
+                signal: cancel_tx,
+                code_interrupt,
+                host_capability_cancel,
+            },
+        );
+
+        // Create the job in the Running state and insert it.
+        let handle = self.insert_running_job(id.clone(), req, cwd);
+
+        // Re-check that the session is still open after registration.
+        if !self.is_session_open(&req.session_id) {
+            self.cancels().remove(&id);
+            self.jobs.remove(&id);
+            return Err(Error::SessionNotFound(req.session_id.clone()));
+        }
+
+        // Record the JobStarted audit event now that the job truly exists.
+        self.record_session_audit(
+            &req.session_id,
+            AuditEventKind::JobStarted { job_id: id.clone() },
+        );
+
+        Ok((
+            JobTask {
+                job_id: id,
+                session_id: req.session_id.clone(),
+                handle,
+            },
+            cancel_rx,
+        ))
     }
 
     fn validate_job_capabilities(
@@ -342,13 +412,13 @@ impl JobEngine {
 
     fn insert_running_job(
         &self,
+        id: JobId,
         req: &JobStartRequest,
         cwd: std::path::PathBuf,
-    ) -> (JobId, Arc<RwLock<Job>>) {
-        let id = self.next_job_id();
+    ) -> Arc<RwLock<Job>> {
         let replay_log = Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap));
         let mut job = Job::new(
-            id.clone(),
+            id,
             req.session_id.clone(),
             req.payload.clone(),
             cwd,
@@ -356,8 +426,7 @@ impl JobEngine {
         );
         job.status = JobStatus::Running;
         job.started_at = Some(SystemTime::now());
-        let handle = self.jobs.insert(job);
-        (id, handle)
+        self.jobs.insert(job)
     }
 
     async fn start_code_job(
@@ -369,19 +438,15 @@ impl JobEngine {
         workspace: Workspace,
         tier: EnforcementTier,
     ) -> Result<JobId> {
-        let registry = self.registry.clone();
-        let handler_cwd = cwd.clone();
-        let stdout_byte_cap = self.log_byte_cap;
         let host_cancel = Arc::new(HostCapabilityCancelState::default());
-        let handler_cancel = host_cancel.clone();
         let capability_context = CodeCapabilityContext {
-            registry,
+            registry: self.registry.clone(),
             capabilities,
             workspace,
             tier,
-            cwd: handler_cwd,
-            stdout_byte_cap,
-            cancel: handler_cancel,
+            cwd: cwd.clone(),
+            stdout_byte_cap: self.log_byte_cap,
+            cancel: host_cancel.clone(),
         };
         let capability_invoke: CapabilityInvokeHandler = Arc::new(move |name, params_json| {
             invoke_code_capability(&capability_context, name, params_json)
@@ -395,32 +460,25 @@ impl JobEngine {
             reason: e.to_string(),
         })?;
         let interrupt = runner.interrupt_handle();
-        let (id, handle) = self.insert_running_job(req, cwd);
-
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.cancels().insert(
-            id.clone(),
-            CancelEntry {
-                signal: cancel_tx,
-                code_interrupt: Some(interrupt.clone()),
-                host_capability_cancel: Some(host_cancel),
-            },
-        );
-
-        self.record_session_audit(
-            &req.session_id,
-            AuditEventKind::JobStarted { job_id: id.clone() },
-        );
+        let (task, cancel_rx) = match self.register_running_job(
+            req,
+            cwd,
+            Some(interrupt.clone()),
+            Some(host_cancel.clone()),
+        ) {
+            Ok(registered) => registered,
+            Err(err) => {
+                interrupt.interrupt();
+                host_cancel.cancel();
+                return Err(err);
+            }
+        };
+        let id = task.job_id.clone();
 
         let engine = self.clone();
-        let task = JobTask {
-            job_id: id.clone(),
-            session_id: req.session_id.clone(),
-            handle,
-        };
         tokio::spawn(async move {
             engine
-                .run_code_to_completion(task, runner, interrupt, bytes, cancel_rx)
+                .run_code_to_completion(task, runner, interrupt, host_cancel, bytes, cancel_rx)
                 .await;
         });
 
@@ -432,6 +490,7 @@ impl JobEngine {
         task: JobTask,
         runner: CodeModeRunner,
         interrupt: CodeModeInterruptHandle,
+        host_cancel: Arc<HostCapabilityCancelState>,
         bytes: Vec<u8>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) {
@@ -447,6 +506,8 @@ impl JobEngine {
                 .run_component_with_interrupt(&bytes, &run_interrupt)
                 .map_err(|e| e.to_string())
         });
+        let mut timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>> =
+            self.job_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
 
         let final_status = tokio::select! {
             biased;
@@ -454,8 +515,18 @@ impl JobEngine {
             res = (&mut cancel_rx) => {
                 let _ = res;
                 interrupt.interrupt();
+                host_cancel.cancel();
                 let _ = run.await;
                 JobStatus::Killed
+            }
+
+            _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
+                interrupt.interrupt();
+                host_cancel.cancel();
+                let _ = run.await;
+                JobStatus::Failed {
+                    reason: "job timed out".into(),
+                }
             }
 
             joined = &mut run => {
@@ -523,8 +594,11 @@ impl JobEngine {
         let mut err_done = stderr.is_none();
 
         let mut cancelled = false;
+        let mut timed_out = false;
         let mut overflowed = false;
         let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let mut timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>> =
+            self.job_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
 
         let mut buf_out = [0u8; DRAIN_BUF_SIZE];
         let mut buf_err = [0u8; DRAIN_BUF_SIZE];
@@ -538,6 +612,14 @@ impl JobEngine {
                     // both as a one-shot trigger and stop listening afterwards.
                     let _ = res;
                     cancelled = true;
+                    timeout_sleep = None;
+                    kill_child_tree(&mut child, &pg_guard);
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                }
+
+                _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
+                    timed_out = true;
+                    timeout_sleep = None;
                     kill_child_tree(&mut child, &pg_guard);
                     drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
                 }
@@ -565,6 +647,7 @@ impl JobEngine {
                                 out_done = true;
                                 err_done = true;
                                 drain_sleep = None;
+                                timeout_sleep = None;
                             }
                         }
                     }
@@ -587,6 +670,7 @@ impl JobEngine {
                                 out_done = true;
                                 err_done = true;
                                 drain_sleep = None;
+                                timeout_sleep = None;
                             }
                         }
                     }
@@ -609,6 +693,10 @@ impl JobEngine {
         let final_status = if overflowed {
             JobStatus::Failed {
                 reason: "log buffer overflow".into(),
+            }
+        } else if timed_out {
+            JobStatus::Failed {
+                reason: "job timed out".into(),
             }
         } else if cancelled {
             JobStatus::Killed
@@ -694,6 +782,10 @@ impl JobEngine {
 
         // Drop the cancellation sender; the job is finished.
         self.cancels().remove(&job_id);
+
+        // Enforce per-session terminal job retention cap.
+        self.jobs
+            .evict_terminal_for_session(&session_id, self.max_retained_jobs_per_session);
     }
 
     /// Send the cancellation signal for a job (best-effort SIGKILL via the drainer).
@@ -1121,7 +1213,7 @@ fn invoke_code_capability(
     params_json: &str,
 ) -> Result<String> {
     let params = serde_json::from_str(params_json).map_err(|e| Error::CapabilityParse {
-        raw: params_json.to_owned(),
+        raw: name.to_owned(),
         reason: format!("invalid params JSON: {e}"),
     })?;
 
@@ -2675,5 +2767,143 @@ mod tests {
             matches!(result, Err(Error::SandboxUnavailable { .. })),
             "expected SandboxUnavailable on non-Linux, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn start_rejects_closing_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_closing".into());
+        sessions
+            .open(
+                session_id.clone(),
+                ws,
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+            )
+            .expect("open session");
+        sessions.mark_closing(&session_id).expect("mark closing");
+
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        );
+        let result = engine.start(&command_req(&session_id, "echo hi")).await;
+        assert!(
+            matches!(result, Err(Error::SessionNotFound(ref id)) if id == &session_id),
+            "expected SessionNotFound for closing session, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_job_times_out() {
+        let mut h = harness();
+        h.engine = h.engine.with_job_timeout(Some(Duration::from_millis(80)));
+        let req = command_req(&h.session_id, "sleep 30");
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(
+            status,
+            JobStatus::Failed {
+                reason: "job timed out".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn code_mode_job_times_out() {
+        let mut h = harness_with(CapabilitySet::default());
+        h.engine = h.engine.with_job_timeout(Some(Duration::from_millis(1)));
+        let req = code_req(
+            &h.session_id,
+            general_purpose::STANDARD.encode(LOOP_COMPONENT),
+            Some("wasm-component".into()),
+        );
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(
+            status,
+            JobStatus::Failed {
+                reason: "job timed out".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn code_mode_host_capability_times_out() {
+        let mut h = sleepy_capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
+            "sleepy".into(),
+        )]));
+        h.engine = h.engine.with_job_timeout(Some(Duration::from_millis(80)));
+        let req = capability_code_req(&h.session_id, "sleepy", "{}");
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(
+            status,
+            JobStatus::Failed {
+                reason: "job timed out".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn code_payload_capability_malformed_params_json_redacts_secret() {
+        let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
+            "say_hi".into(),
+        )]));
+        let secret = "SUPER_SECRET_TOKEN_XYZ";
+        let malformed = format!("{{\"token\":\"{secret}\"");
+        let req = capability_code_req(&h.session_id, "say_hi", &malformed);
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        match status {
+            JobStatus::Failed { reason } => {
+                assert!(
+                    !reason.contains(secret),
+                    "error reason leaked secret params: {reason}"
+                );
+            }
+            other => panic!("expected Failed for malformed params JSON, got {other:?}"),
+        }
+        let stderr = collected_bytes(&h.engine, &id, LogStream::Stderr);
+        let stderr_str = String::from_utf8_lossy(&stderr);
+        assert!(
+            !stderr_str.contains(secret),
+            "stderr leaked secret params: {stderr_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_job_evicts_oldest_terminal_jobs_when_over_cap() {
+        let mut h = harness();
+        h.engine = h.engine.with_max_retained_jobs_per_session(2);
+
+        let id1 = h
+            .engine
+            .start(&command_req(&h.session_id, "echo one"))
+            .await
+            .expect("start 1");
+        poll_terminal(&h.engine, &id1).await;
+
+        let id2 = h
+            .engine
+            .start(&command_req(&h.session_id, "echo two"))
+            .await
+            .expect("start 2");
+        poll_terminal(&h.engine, &id2).await;
+
+        let id3 = h
+            .engine
+            .start(&command_req(&h.session_id, "echo three"))
+            .await
+            .expect("start 3");
+        poll_terminal(&h.engine, &id3).await;
+
+        assert!(h.engine.jobs().get(&id1).is_none());
+        assert!(h.engine.jobs().get(&id2).is_some());
+        assert!(h.engine.jobs().get(&id3).is_some());
     }
 }

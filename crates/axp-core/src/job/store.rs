@@ -1,6 +1,6 @@
 //! In-memory job store and working-directory resolver.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
@@ -167,8 +167,67 @@ impl JobStore {
             .clone();
         if let Some(ids) = idx.by_session.get_mut(&session_id) {
             ids.retain(|jid| jid != id);
+            if ids.is_empty() {
+                idx.by_session.remove(&session_id);
+            }
         }
         Some(handle)
+    }
+
+    /// Evict the oldest terminal jobs for `sid` when the session's retained
+    /// job count exceeds `max_retained`.
+    ///
+    /// Preserves lock ordering (store lock first, then job read lock). Never
+    /// evicts `Pending` or `Running` jobs, and removes the `by_session` entry
+    /// if all jobs for `sid` are removed. Returns the number of evicted jobs.
+    pub fn evict_terminal_for_session(&self, sid: &SessionId, max_retained: usize) -> usize {
+        let mut idx = self.write();
+        let Some(ids) = idx.by_session.get(sid) else {
+            return 0;
+        };
+        if ids.is_empty() {
+            idx.by_session.remove(sid);
+            return 0;
+        }
+        if ids.len() <= max_retained {
+            return 0;
+        }
+
+        let to_evict = ids.len() - max_retained;
+        let mut terminal: Vec<(JobId, Option<SystemTime>, SystemTime)> = Vec::new();
+        for jid in ids {
+            if let Some(handle) = idx.jobs.get(jid) {
+                let job = handle.read().unwrap_or_else(|p| p.into_inner());
+                if job.status.is_terminal() {
+                    terminal.push((jid.clone(), job.finished_at, job.created_at));
+                }
+            }
+        }
+
+        if terminal.is_empty() {
+            return 0;
+        }
+
+        terminal.sort_by_key(|(_, finished_at, created_at)| (*finished_at, *created_at));
+        let evict_ids: HashSet<JobId> = terminal
+            .into_iter()
+            .take(to_evict)
+            .map(|(jid, _, _)| jid)
+            .collect();
+
+        let mut evicted = 0;
+        for jid in &evict_ids {
+            if idx.jobs.remove(jid).is_some() {
+                evicted += 1;
+            }
+        }
+        if let Some(ids) = idx.by_session.get_mut(sid) {
+            ids.retain(|jid| !evict_ids.contains(jid));
+            if ids.is_empty() {
+                idx.by_session.remove(sid);
+            }
+        }
+        evicted
     }
 }
 
@@ -381,5 +440,66 @@ mod tests {
         let ids = store.list_for_session(&SessionId("s_1".into()));
         assert!(!ids.contains(&JobId("j_1".into())));
         assert!(ids.contains(&JobId("j_2".into())));
+    }
+
+    #[test]
+    fn remove_deletes_empty_session_index_entry() {
+        let (_dir, ws) = make_workspace();
+        let store = JobStore::new();
+        let sid = SessionId("s_empty".into());
+        store.insert(make_job("j_1", "s_empty", &ws));
+
+        store.remove(&JobId("j_1".into()));
+        assert!(!store.read().by_session.contains_key(&sid));
+    }
+
+    #[test]
+    fn evict_terminal_for_session_evicts_oldest_and_preserves_running() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (_dir, ws) = make_workspace();
+        let store = JobStore::new();
+        let sid = SessionId("s_evict".into());
+
+        let mut running = make_job("j_run", "s_evict", &ws);
+        running.status = JobStatus::Running;
+        running.created_at = UNIX_EPOCH + Duration::from_secs(1);
+        store.insert(running);
+
+        let mut j1 = make_job("j_1", "s_evict", &ws);
+        j1.status = JobStatus::Exited { code: 0 };
+        j1.created_at = UNIX_EPOCH + Duration::from_secs(10);
+        j1.finished_at = Some(UNIX_EPOCH + Duration::from_secs(11));
+        store.insert(j1);
+
+        let mut j2 = make_job("j_2", "s_evict", &ws);
+        j2.status = JobStatus::Killed;
+        j2.created_at = UNIX_EPOCH + Duration::from_secs(20);
+        j2.finished_at = Some(UNIX_EPOCH + Duration::from_secs(21));
+        store.insert(j2);
+
+        let mut j3 = make_job("j_3", "s_evict", &ws);
+        j3.status = JobStatus::Failed {
+            reason: "boom".into(),
+        };
+        j3.created_at = UNIX_EPOCH + Duration::from_secs(30);
+        j3.finished_at = Some(UNIX_EPOCH + Duration::from_secs(31));
+        store.insert(j3);
+
+        let evicted = store.evict_terminal_for_session(&sid, 2);
+        assert_eq!(evicted, 2);
+
+        assert!(store.get(&JobId("j_run".into())).is_some());
+        assert!(store.get(&JobId("j_1".into())).is_none());
+        assert!(store.get(&JobId("j_2".into())).is_none());
+        assert!(store.get(&JobId("j_3".into())).is_some());
+
+        let remaining = store.list_for_session(&sid);
+        assert_eq!(remaining.len(), 2);
+
+        let evicted_rest = store.evict_terminal_for_session(&sid, 0);
+        assert_eq!(evicted_rest, 1);
+        assert!(store.get(&JobId("j_run".into())).is_some());
+        assert!(store.get(&JobId("j_3".into())).is_none());
     }
 }

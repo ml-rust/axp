@@ -75,11 +75,7 @@ fn system_time_to_millis(timestamp: SystemTime) -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
-    if millis > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        millis as u64
-    }
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, TransportError> {
@@ -143,15 +139,20 @@ pub(crate) async fn session_open(
 /// Handle `session.close`: close a live session.
 ///
 /// The caller is authenticated first (unknown session or invalid capability
-/// token → `UNAUTHORIZED`, indistinguishably). On success, the session is
-/// removed from the live store so subsequent authenticated calls with the same
-/// session id and token fail authorization.
+/// token → `UNAUTHORIZED`, indistinguishably). Marks the session as closing,
+/// cancels all running jobs owned by the session, and removes the session from
+/// the live store so subsequent authenticated calls fail authorization.
 pub(crate) async fn session_close(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<SessionCloseRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    state
+        .sessions
+        .mark_closing(&req.session_id)
+        .map_err(|_| TransportError::Unauthorized)?;
+    state.engine.cancel_for_session(&req.session_id);
     state
         .sessions
         .close(&req.session_id)
@@ -162,8 +163,9 @@ pub(crate) async fn session_close(
 /// Handle `session.audit`: return audit events for a live session.
 ///
 /// The caller is authenticated first (unknown session or invalid capability
-/// token → `UNAUTHORIZED`, indistinguishably). Audit events are cloned while
-/// holding the session read lock and serialized after the lock is released.
+/// token → `UNAUTHORIZED`, indistinguishably). Audit events are mapped to wire
+/// values while holding the session read lock and serialized after the lock is
+/// released.
 pub(crate) async fn session_audit(
     state: &AppState,
     params: serde_json::Value,
@@ -175,18 +177,14 @@ pub(crate) async fn session_audit(
             .sessions
             .get(&req.session_id)
             .ok_or(TransportError::Unauthorized)?;
-        session
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        let guard = session.read().unwrap_or_else(|p| p.into_inner());
+        guard
             .audit_events()
-            .to_vec()
-    };
-    let resp = SessionAuditResponse {
-        events: events
             .iter()
             .map(audit_event_to_wire)
-            .collect::<Result<Vec<_>, _>>()?,
+            .collect::<Result<Vec<_>, _>>()?
     };
+    let resp = SessionAuditResponse { events };
     to_value(&resp)
 }
 
@@ -400,6 +398,60 @@ mod tests {
         assert_eq!(
             v["error"]["code"], UNAUTHORIZED,
             "expected UNAUTHORIZED for bad token: {v}"
+        );
+        let _dir = dir;
+    }
+
+    #[tokio::test]
+    async fn session_close_cancels_running_jobs() {
+        let state = AppState::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session(&state, &dir).await;
+
+        let started = call(
+            &state,
+            "job.start",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "kind": "command",
+                "command": "sleep 30"
+            }),
+        )
+        .await;
+        let job_id = axp_proto::JobId(
+            started["result"]["job_id"]
+                .as_str()
+                .expect("job_id must be string")
+                .to_owned(),
+        );
+        let handle = state
+            .engine
+            .jobs()
+            .get(&job_id)
+            .expect("job must exist in store");
+
+        let closed = call(
+            &state,
+            "session.close",
+            json!({ "session_id": sid.0, "cap_token": token }),
+        )
+        .await;
+        assert_eq!(closed["result"], json!({ "ok": true }));
+
+        let mut final_status = None;
+        for _ in 0..200 {
+            let status = handle.read().unwrap().status.clone();
+            if status.is_terminal() {
+                final_status = Some(status);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            final_status,
+            Some(axp_core::JobStatus::Killed),
+            "running job should be killed when session closes"
         );
         let _dir = dir;
     }

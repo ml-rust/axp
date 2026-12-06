@@ -19,7 +19,7 @@
 //! bug in the Rust standard library itself rather than a broken data invariant;
 //! recovery cannot expose inconsistent state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
@@ -65,6 +65,9 @@ pub enum AuditEventKind {
 
 // ── Session ───────────────────────────────────────────────────────────────────
 
+/// Default maximum number of audit events retained per session.
+pub const DEFAULT_MAX_AUDIT_EVENTS: usize = 10_000;
+
 /// A live agent session binding an identity, workspace, enforcement tier, and
 /// capability grants into a single auditable unit.
 #[derive(Debug)]
@@ -82,8 +85,12 @@ pub struct Session {
     pub(crate) cap_token: CapToken,
     /// The wall-clock time at which this session was created.
     pub created_at: SystemTime,
-    /// Ordered audit log (append-only during the session lifetime).
-    pub(crate) audit_events: Vec<AuditEvent>,
+    /// Whether this session is in the process of closing (rejects new jobs).
+    pub(crate) closing: bool,
+    /// Bounded ordered audit log (drops oldest events when full).
+    pub(crate) audit_events: VecDeque<AuditEvent>,
+    /// Maximum number of audit events retained on this session.
+    pub(crate) max_audit_events: usize,
 }
 
 impl Session {
@@ -103,20 +110,38 @@ impl Session {
             capabilities,
             cap_token,
             created_at: SystemTime::now(),
-            audit_events: Vec::new(),
+            closing: false,
+            audit_events: VecDeque::new(),
+            max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
         }
     }
 
-    /// Append an audit event to this session's log.
+    /// Override the maximum number of retained audit events on this session,
+    /// trimming the oldest entries if the log already exceeds `max`.
+    pub fn set_max_audit_events(&mut self, max: usize) {
+        self.max_audit_events = max;
+        while self.audit_events.len() > self.max_audit_events {
+            self.audit_events.pop_front();
+        }
+    }
+
+    /// Append an audit event to this session's log, dropping the oldest entry
+    /// when the log has reached `max_audit_events`.
     pub fn record_audit(&mut self, kind: AuditEventKind) {
-        self.audit_events.push(AuditEvent {
+        if self.max_audit_events == 0 {
+            return;
+        }
+        while self.audit_events.len() >= self.max_audit_events {
+            self.audit_events.pop_front();
+        }
+        self.audit_events.push_back(AuditEvent {
             timestamp: SystemTime::now(),
             kind,
         });
     }
 
-    /// A read-only view of all audit events recorded for this session.
-    pub fn audit_events(&self) -> &[AuditEvent] {
+    /// A read-only view of all audit events retained for this session.
+    pub fn audit_events(&self) -> &VecDeque<AuditEvent> {
         &self.audit_events
     }
 }
@@ -208,6 +233,22 @@ impl SessionStore {
     /// Look up a live session by id, returning a shared handle or `None`.
     pub fn get(&self, id: &SessionId) -> Option<Arc<RwLock<Session>>> {
         self.read_map().get(id).map(Arc::clone)
+    }
+
+    /// Mark the session with `id` as closing so new jobs are rejected.
+    ///
+    /// Returns [`Error::SessionNotFound`] if the session is missing or already
+    /// closing.
+    pub fn mark_closing(&self, id: &SessionId) -> Result<()> {
+        let handle = self
+            .get(id)
+            .ok_or_else(|| Error::SessionNotFound(id.clone()))?;
+        let mut session = handle.write().unwrap_or_else(|p| p.into_inner());
+        if session.closing {
+            return Err(Error::SessionNotFound(id.clone()));
+        }
+        session.closing = true;
+        Ok(())
     }
 
     /// Remove the session with `id` from the store and record a
@@ -479,5 +520,75 @@ mod tests {
     fn authorize_rejects_unknown_session() {
         let store = make_store();
         assert!(!store.authorize(&sid("s_ghost"), "ct_anything"));
+    }
+
+    #[test]
+    fn mark_closing_sets_flag_and_rejects_second_call() {
+        let store = make_store();
+        let id = sid("s_closing");
+        let handle = store
+            .open(
+                id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
+
+        store.mark_closing(&id).expect("first mark_closing");
+        assert!(handle.read().unwrap().closing);
+
+        let err = store
+            .mark_closing(&id)
+            .expect_err("second mark_closing must fail");
+        assert!(matches!(err, Error::SessionNotFound(ref got) if got == &id));
+    }
+
+    #[test]
+    fn record_audit_caps_at_max_and_drops_oldest() {
+        let store = make_store();
+        let id = sid("s_cap_audit");
+        let handle = store
+            .open(
+                id,
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+            )
+            .expect("open session");
+
+        let mut session = handle.write().unwrap();
+        session.set_max_audit_events(3);
+        session.record_audit(AuditEventKind::JobStarted {
+            job_id: JobId("j_1".into()),
+        });
+        session.record_audit(AuditEventKind::JobStarted {
+            job_id: JobId("j_2".into()),
+        });
+        session.record_audit(AuditEventKind::JobStarted {
+            job_id: JobId("j_3".into()),
+        });
+
+        let events = session.audit_events();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[0].kind,
+            AuditEventKind::JobStarted { job_id } if job_id.0 == "j_1"
+        ));
+        assert!(matches!(
+            &events[1].kind,
+            AuditEventKind::JobStarted { job_id } if job_id.0 == "j_2"
+        ));
+        assert!(matches!(
+            &events[2].kind,
+            AuditEventKind::JobStarted { job_id } if job_id.0 == "j_3"
+        ));
+
+        session.set_max_audit_events(0);
+        assert!(session.audit_events().is_empty());
+        session.record_audit(AuditEventKind::SessionClosed);
+        assert!(session.audit_events().is_empty());
     }
 }
