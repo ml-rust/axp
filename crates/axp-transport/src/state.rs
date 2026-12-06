@@ -1,13 +1,10 @@
 //! Shared application state threaded through axum handlers.
 
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, RwLock, atomic::AtomicU64};
 
 use axp_core::{
-    CapToken, JobEngine, JobStore, McpBridgeCommand, McpToolDescriptor, McpToolProvider,
+    AxpRuntime, CapToken, JobEngine, McpBridgeCommand, McpToolDescriptor, McpToolProvider,
     ProviderRegistry, SessionStore, Workspace, builtin_registry,
 };
 use axp_proto::SessionId;
@@ -119,18 +116,20 @@ fn normalize_allowed_host(raw: &str) -> Option<String> {
 
 /// Shared state for all axum request handlers.
 ///
-/// All fields are cheap to clone: `SessionStore` and `JobEngine` are
-/// `Arc`-backed; `registry` is wrapped in an `Arc<RwLock<_>>` here because
+/// All fields are cheap to clone: `AxpRuntime`, `SessionStore`, and `JobEngine`
+/// are `Arc`-backed; `registry` is wrapped in an `Arc<RwLock<_>>` here because
 /// `ProviderRegistry` is not `Clone`.
 ///
 /// # Important invariant
 ///
-/// `sessions` MUST be the same [`SessionStore`] that `engine` was built from
-/// (i.e. `engine = JobEngine::new(sessions.clone(), ...)`).  `session.open`
-/// inserts into the store that the engine observes for authorization checks —
-/// mismatching them is a logic error.
+/// `sessions`, `engine`, `registry`, and `session_counter` are cloned from
+/// `runtime` so transport handlers and embedded runtime callers observe the
+/// exact same stores.
 #[derive(Clone)]
 pub struct AppState {
+    /// Embedded AXP runtime backing session, job, registry, and artifact state.
+    pub runtime: AxpRuntime,
+
     /// Live session store, shared with the job engine.
     pub sessions: SessionStore,
 
@@ -149,30 +148,37 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Build a fresh runtime state: a new session store, a job engine over it
-    /// (sharing the same store), a provider registry pre-populated with the
-    /// built-in capabilities, and a session-id counter starting at 1.
+    /// Build a fresh runtime state: a new [`AxpRuntime`] pre-populated with the
+    /// built-in capabilities, and default [`ServerPolicy`].
     ///
     /// This is the standard wiring used by the server and the tests.
     pub fn new() -> Self {
-        Self::with_registry(builtin_registry())
+        Self::with_runtime(AxpRuntime::new())
     }
 
     /// Build runtime state with a caller-supplied capability provider registry.
     ///
-    /// The same registry instance is shared by the job engine and the public
-    /// discovery field.
+    /// The same registry instance is shared by the embedded runtime, the job
+    /// engine, and the public discovery field.
     pub fn with_registry(registry: ProviderRegistry) -> Self {
-        let sessions = SessionStore::new();
-        // One registry, shared by the engine (for resolving capability payloads)
-        // and the `registry` field (for the discovery handlers).
-        let registry = Arc::new(RwLock::new(registry));
-        let engine = JobEngine::new(sessions.clone(), JobStore::new(), Arc::clone(&registry));
+        Self::with_runtime(AxpRuntime::with_registry(registry))
+    }
+
+    /// Build transport state backed by an existing [`AxpRuntime`].
+    ///
+    /// Clones the shared handles from `runtime` into the corresponding public
+    /// fields so direct runtime callers and HTTP handlers share state.
+    pub fn with_runtime(runtime: AxpRuntime) -> Self {
+        let sessions = runtime.sessions().clone();
+        let engine = runtime.engine().clone();
+        let registry = Arc::clone(runtime.registry());
+        let session_counter = Arc::clone(runtime.session_counter());
         Self {
+            runtime,
             sessions,
             engine,
             registry,
-            session_counter: Arc::new(AtomicU64::new(1)),
+            session_counter,
             policy: ServerPolicy::default(),
         }
     }
@@ -233,8 +239,7 @@ impl AppState {
     /// Uses `Relaxed` ordering — the returned id is unique within this process
     /// but no cross-thread synchronization of other state is implied.
     pub fn next_session_id(&self) -> SessionId {
-        let n = self.session_counter.fetch_add(1, Ordering::Relaxed);
-        SessionId(format!("s_{n}"))
+        self.runtime.next_session_id()
     }
 }
 
@@ -445,5 +450,24 @@ mod tests {
             policy.allowed_hosts,
             vec!["example.com", "[2001:db8::1]", "[::1]"]
         );
+    }
+
+    #[test]
+    fn with_runtime_shares_runtime_handles() {
+        let runtime = AxpRuntime::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, _token) = runtime
+            .open_session(
+                dir.path(),
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::default(),
+                axp_core::SessionOptions::default(),
+            )
+            .expect("open session");
+
+        let state = AppState::with_runtime(runtime);
+        assert!(state.sessions.get(&sid).is_some());
+        assert_eq!(state.next_session_id().as_str(), "s_2");
+        assert_eq!(state.runtime.next_session_id().as_str(), "s_3");
     }
 }

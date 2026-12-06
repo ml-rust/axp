@@ -180,13 +180,8 @@ pub(crate) async fn session_close(
     let req = parse_params::<SessionCloseRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     state
-        .sessions
-        .mark_closing(&req.session_id)
-        .map_err(|_| TransportError::Unauthorized)?;
-    state.engine.cancel_for_session(&req.session_id);
-    state
-        .sessions
-        .close(&req.session_id)
+        .runtime
+        .close_session(&req.session_id)
         .map_err(|_| TransportError::Unauthorized)?;
     to_value(&SessionCloseResponse { ok: true })
 }

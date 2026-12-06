@@ -6,12 +6,12 @@
 //!
 //! Only the crate's public API is used: `axp_transport::{AppState, serve}`.
 
-use std::sync::{Arc, RwLock, atomic::AtomicU64};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axp_core::{
-    CapabilityArg, CapabilityDescriptor, ExecutionSpec, JobEngine, JobStore, McpBridgeCommand,
-    McpToolDescriptor, McpToolProvider, NativeProvider, ProviderRegistry, SessionStore,
+    CapabilityArg, CapabilityDescriptor, ExecutionSpec, McpBridgeCommand, McpToolDescriptor,
+    McpToolProvider, NativeProvider, ProviderRegistry,
 };
 use base64::{Engine as _, engine::general_purpose};
 
@@ -63,17 +63,7 @@ fn cap_state(descriptor: CapabilityDescriptor) -> axp_transport::AppState {
     registry
         .register(Arc::new(provider))
         .expect("register test provider");
-    let registry = Arc::new(RwLock::new(registry));
-
-    let sessions = SessionStore::new();
-    let engine = JobEngine::new(sessions.clone(), JobStore::new(), Arc::clone(&registry));
-    axp_transport::AppState {
-        sessions,
-        engine,
-        registry,
-        session_counter: Arc::new(AtomicU64::new(1)),
-        policy: Default::default(),
-    }
+    axp_transport::AppState::with_registry(registry)
 }
 
 /// Build an AppState whose registry holds a single host-independent capability
