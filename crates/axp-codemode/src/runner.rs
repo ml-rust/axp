@@ -487,6 +487,10 @@ mod tests {
             .expect_err("handler error should trap");
 
         assert!(matches!(err, Error::Run(_)));
+        assert!(
+            err.to_string().contains("handler failed"),
+            "error display should include cause: {err}"
+        );
     }
 
     #[test]
