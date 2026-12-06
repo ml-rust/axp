@@ -1,8 +1,9 @@
 //! Real seccomp-bpf enforcement tests for `axp-sandbox`.
 //!
 //! These spawn a child self-reexec under `KernelLsm` or `DevNone` and check
-//! `PR_GET_SECCOMP` plus `SYS_io_uring_setup` (`EPERM`) via syscalls without
-//! reading `/proc`. They skip gracefully when Landlock is unavailable.
+//! `PR_GET_SECCOMP`, the expanded baseline denylist, the `x86_64` x32 ABI
+//! guard, `allow_network`, and `allow_proc_spawn` enforcement without reading
+//! `/proc`. They skip gracefully when Landlock is unavailable.
 #![allow(unsafe_code)]
 
 #[cfg(target_os = "linux")]
@@ -12,6 +13,209 @@ use tempfile::tempdir;
 
 #[cfg(target_os = "linux")]
 const PROBE_ENV: &str = "AXP_SECCOMP_PROBE";
+
+#[cfg(target_os = "linux")]
+fn assert_eperm(label: &str, rc: libc::c_long) {
+    let err = std::io::Error::last_os_error();
+    assert_eq!(rc, -1, "expected {label} to return -1, got {rc}");
+    assert_eq!(
+        err.raw_os_error(),
+        Some(libc::EPERM),
+        "expected EPERM from {label}, got {err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn probe_baseline_denylist_and_x32() {
+    // SAFETY: each syscall is intercepted by the active seccomp filter before
+    // kernel entry and returns `-1` (`EPERM`); invalid/null arguments guard
+    // against dereference even if unfiltered.
+    unsafe {
+        assert_eperm(
+            "SYS_io_uring_setup",
+            libc::syscall(
+                libc::SYS_io_uring_setup,
+                0u32,
+                std::ptr::null::<libc::c_void>(),
+            ),
+        );
+        assert_eperm(
+            "SYS_ptrace",
+            libc::syscall(libc::SYS_ptrace, libc::PTRACE_TRACEME, 0i32, 0usize, 0usize),
+        );
+        assert_eperm(
+            "SYS_bpf",
+            libc::syscall(libc::SYS_bpf, 0i32, std::ptr::null::<libc::c_void>(), 0u32),
+        );
+        assert_eperm(
+            "SYS_userfaultfd",
+            libc::syscall(libc::SYS_userfaultfd, 0i32),
+        );
+        assert_eperm("SYS_unshare", libc::syscall(libc::SYS_unshare, 0i32));
+        assert_eperm("SYS_setns", libc::syscall(libc::SYS_setns, -1i32, 0i32));
+        assert_eperm(
+            "SYS_mount",
+            libc::syscall(
+                libc::SYS_mount,
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<libc::c_char>(),
+                0usize,
+                std::ptr::null::<libc::c_void>(),
+            ),
+        );
+        assert_eperm(
+            "SYS_open_by_handle_at",
+            libc::syscall(
+                libc::SYS_open_by_handle_at,
+                -1i32,
+                std::ptr::null::<libc::c_void>(),
+                0i32,
+            ),
+        );
+        assert_eperm(
+            "SYS_keyctl",
+            libc::syscall(libc::SYS_keyctl, 0i32, 0usize, 0usize, 0usize, 0usize),
+        );
+        assert_eperm(
+            "SYS_pidfd_getfd",
+            libc::syscall(libc::SYS_pidfd_getfd, -1i32, 0i32, 0u32),
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        assert_eperm(
+            "x32 SYS_getpid",
+            libc::syscall(0x4000_0000 | libc::SYS_getpid),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_network_denied() {
+    for (label, domain, ty) in [
+        ("socket(AF_INET)", libc::AF_INET, libc::SOCK_STREAM),
+        ("socket(AF_INET6)", libc::AF_INET6, libc::SOCK_STREAM),
+        ("socket(AF_NETLINK)", libc::AF_NETLINK, libc::SOCK_DGRAM),
+        ("socket(AF_PACKET)", libc::AF_PACKET, libc::SOCK_DGRAM),
+        ("socket(AF_VSOCK)", libc::AF_VSOCK, libc::SOCK_STREAM),
+    ] {
+        // SAFETY: `socket` creates no state on denial; unexpected fds are closed.
+        let fd = unsafe { libc::socket(domain, ty, 0) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a valid descriptor returned by `socket`.
+            unsafe { libc::close(fd) };
+        }
+        assert_eperm(label, libc::c_long::from(fd));
+    }
+
+    let mut blocked_sv = [-1i32; 2];
+    // SAFETY: `blocked_sv` points to writable 2-element stack storage.
+    let rc =
+        unsafe { libc::socketpair(libc::AF_INET, libc::SOCK_STREAM, 0, blocked_sv.as_mut_ptr()) };
+    assert_eperm("socketpair(AF_INET)", libc::c_long::from(rc));
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        // SAFETY: passes a 64-bit domain with bit 32 set; Dword matching checks
+        // only the low 32 bits and denies with EPERM.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_socket,
+                (1u64 << 32) | (libc::AF_INET as u64),
+                libc::SOCK_STREAM,
+                0i32,
+            )
+        };
+        if rc >= 0 {
+            // SAFETY: unexpected success returned a valid fd; close before failing.
+            unsafe { libc::close(rc as libc::c_int) };
+        }
+        assert_eperm("socket((1u64<<32)|AF_INET)", rc);
+    }
+
+    let mut unix_sv = [-1i32; 2];
+    // SAFETY: `unix_sv` points to writable 2-element stack storage for AF_UNIX pair.
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, unix_sv.as_mut_ptr()) };
+    let err = std::io::Error::last_os_error();
+    assert_eq!(rc, 0, "expected AF_UNIX socketpair to succeed, got {err:?}");
+    // SAFETY: `socketpair` succeeded and populated both file descriptors.
+    unsafe {
+        libc::close(unix_sv[0]);
+        libc::close(unix_sv[1]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_network_allowed() {
+    // SAFETY: creates an unbound AF_INET socket when `allow_network = true`.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    let err = std::io::Error::last_os_error();
+    assert!(
+        fd >= 0,
+        "expected AF_INET socket to succeed when allow_network=true, got {err:?}"
+    );
+    // SAFETY: `fd` is a valid open descriptor returned by `socket`.
+    unsafe { libc::close(fd) };
+}
+
+#[cfg(target_os = "linux")]
+fn probe_proc_spawn_denied() {
+    let spawn_err = std::process::Command::new("true")
+        .spawn()
+        .expect_err("Command::spawn must fail when allow_proc_spawn=false");
+    assert_eq!(
+        spawn_err.raw_os_error(),
+        Some(libc::EPERM),
+        "expected EPERM from Command::spawn, got {spawn_err:?}"
+    );
+
+    // SAFETY: `SYS_clone3` is intercepted by the secondary filter with ENOSYS
+    // before reading `cl_args`.
+    let c3_rc =
+        unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize) };
+    let c3_err = std::io::Error::last_os_error();
+    assert_eq!(c3_rc, -1, "expected SYS_clone3 to return -1");
+    assert_eq!(
+        c3_err.raw_os_error(),
+        Some(libc::ENOSYS),
+        "expected ENOSYS from SYS_clone3, got {c3_err:?}"
+    );
+
+    let sigchld_flags = usize::try_from(libc::SIGCHLD).expect("SIGCHLD non-negative");
+    // SAFETY: `SYS_clone` without `CLONE_THREAD` is intercepted by seccomp with
+    // EPERM before kernel task creation; null pointers are never dereferenced.
+    let clone_rc = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            sigchld_flags,
+            0usize,
+            std::ptr::null::<libc::c_void>(),
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+        )
+    };
+    if clone_rc == 0 {
+        // SAFETY: only reachable if seccomp failed to block `SYS_clone`; abort child.
+        unsafe { libc::_exit(1) };
+    }
+    assert_eperm("SYS_clone(SIGCHLD)", clone_rc);
+
+    let joined = std::thread::spawn(|| 42)
+        .join()
+        .expect("std::thread::spawn must succeed when allow_proc_spawn=false");
+    assert_eq!(joined, 42);
+}
+
+#[cfg(target_os = "linux")]
+fn probe_proc_spawn_allowed() {
+    let status = std::process::Command::new("true")
+        .status()
+        .expect("Command::status must succeed when allow_proc_spawn=true");
+    assert!(
+        status.success(),
+        "expected `true` to exit 0 when allow_proc_spawn=true, got {status:?}"
+    );
+}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -27,23 +231,28 @@ fn seccomp_probe_child() {
     match mode_expected.as_str() {
         "active" => {
             assert_eq!(mode, 2, "expected seccomp mode 2 (filter active)");
-            // SAFETY: `SYS_io_uring_setup` with null parameters is denied by
-            // the seccomp filter before kernel pointer dereference.
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_io_uring_setup,
-                    0,
-                    std::ptr::null::<libc::c_void>(),
-                )
-            };
-            let err = std::io::Error::last_os_error();
-            assert_eq!(rc, -1, "expected SYS_io_uring_setup to return -1");
-            assert_eq!(
-                err.raw_os_error(),
-                Some(libc::EPERM),
-                "expected EPERM from SYS_io_uring_setup, got {err:?}"
-            );
+            probe_baseline_denylist_and_x32();
             println!("SECCOMP_PROBE_ACTIVE_OK");
+        }
+        "net_deny" => {
+            assert_eq!(mode, 2, "expected seccomp mode 2 (filter active)");
+            probe_network_denied();
+            println!("SECCOMP_PROBE_NET_DENY_OK");
+        }
+        "net_allow" => {
+            assert_eq!(mode, 2, "expected seccomp mode 2 (filter active)");
+            probe_network_allowed();
+            println!("SECCOMP_PROBE_NET_ALLOW_OK");
+        }
+        "proc_deny" => {
+            assert_eq!(mode, 2, "expected seccomp mode 2 (filter active)");
+            probe_proc_spawn_denied();
+            println!("SECCOMP_PROBE_PROC_DENY_OK");
+        }
+        "proc_allow" => {
+            assert_eq!(mode, 2, "expected seccomp mode 2 (filter active)");
+            probe_proc_spawn_allowed();
+            println!("SECCOMP_PROBE_PROC_ALLOW_OK");
         }
         "none" => {
             assert_eq!(mode, 0, "expected seccomp mode 0 (disabled) under DevNone");
@@ -80,8 +289,27 @@ async fn run_seccomp_probe(policy: &SandboxPolicy, mode: &str, expected_marker: 
     );
 }
 
-/// A child spawned under `KernelLsm` must observe seccomp mode 2 and `EPERM`
-/// on `io_uring_setup`.
+#[cfg(target_os = "linux")]
+async fn run_kernel_lsm_probe(
+    allow_proc_spawn: bool,
+    allow_network: bool,
+    mode: &str,
+    expected_marker: &str,
+) {
+    let exe = std::env::current_exe().expect("resolve current_exe");
+    let work = tempdir().expect("create work dir");
+    let policy = SandboxPolicy::from_parts(
+        EnforcementTier::KernelLsm,
+        vec![work.path().to_path_buf(), exe],
+        vec![],
+        allow_proc_spawn,
+        allow_network,
+    );
+    run_seccomp_probe(&policy, mode, expected_marker).await;
+}
+
+/// A child spawned under `KernelLsm` observes seccomp mode 2, `EPERM` on all
+/// baseline denied syscalls, and `EPERM` on x32-tagged syscalls on `x86_64`.
 #[tokio::test]
 async fn seccomp_filter_active_under_kernel_lsm() {
     if !axp_sandbox::landlock_available() {
@@ -91,17 +319,66 @@ async fn seccomp_filter_active_under_kernel_lsm() {
 
     #[cfg(target_os = "linux")]
     {
-        let exe = std::env::current_exe().expect("resolve current_exe");
-        let work = tempdir().expect("create work dir");
-        let policy = SandboxPolicy::from_parts(
-            EnforcementTier::KernelLsm,
-            vec![work.path().to_path_buf(), exe],
-            vec![],
-            true,
-            false,
-        );
+        run_kernel_lsm_probe(true, false, "active", "SECCOMP_PROBE_ACTIVE_OK").await;
+    }
+}
 
-        run_seccomp_probe(&policy, "active", "SECCOMP_PROBE_ACTIVE_OK").await;
+/// `allow_network == false` denies `AF_INET`, `AF_INET6`, `AF_NETLINK`,
+/// `AF_PACKET`, `AF_VSOCK`, `socketpair(AF_INET)`, and upper-32-bit bypasses
+/// with `EPERM`, while keeping `AF_UNIX` `socketpair` allowed.
+#[tokio::test]
+async fn seccomp_denies_network_when_disallowed() {
+    if !axp_sandbox::landlock_available() {
+        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_kernel_lsm_probe(true, false, "net_deny", "SECCOMP_PROBE_NET_DENY_OK").await;
+    }
+}
+
+/// `allow_network == true` permits `socket(AF_INET, SOCK_STREAM, 0)`.
+#[tokio::test]
+async fn seccomp_allows_network_when_enabled() {
+    if !axp_sandbox::landlock_available() {
+        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_kernel_lsm_probe(true, true, "net_allow", "SECCOMP_PROBE_NET_ALLOW_OK").await;
+    }
+}
+
+/// `allow_proc_spawn == false` denies `Command::spawn` (`EPERM`), returns
+/// `ENOSYS` for `clone3` and `EPERM` for `clone(SIGCHLD)`, and allows threads.
+#[tokio::test]
+async fn seccomp_denies_proc_spawn_but_allows_threads() {
+    if !axp_sandbox::landlock_available() {
+        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_kernel_lsm_probe(false, false, "proc_deny", "SECCOMP_PROBE_PROC_DENY_OK").await;
+    }
+}
+
+/// `allow_proc_spawn == true` permits spawning child commands.
+#[tokio::test]
+async fn seccomp_allows_proc_spawn_when_enabled() {
+    if !axp_sandbox::landlock_available() {
+        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_kernel_lsm_probe(true, false, "proc_allow", "SECCOMP_PROBE_PROC_ALLOW_OK").await;
     }
 }
 

@@ -113,7 +113,7 @@ impl SandboxPolicy {
                     // Landlock hook first, seccomp hook second. Both are
                     // permissive toward the other's syscalls, so order is safe.
                     crate::linux::enforce(self, cmd)?;
-                    crate::seccomp::apply(cmd)?;
+                    crate::seccomp::apply(self, cmd)?;
                     Ok(())
                 }
                 #[cfg(not(target_os = "linux"))]
