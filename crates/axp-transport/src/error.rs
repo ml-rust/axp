@@ -74,6 +74,7 @@ impl TransportError {
 
                 CoreError::InvalidWorkspace { .. }
                 | CoreError::CapabilityParse { .. }
+                | CoreError::InvalidCodePayload { .. }
                 | CoreError::WorkspaceViolation { .. } => INVALID_PARAMS,
 
                 // JobSpawn, LogBufferOverflow, SandboxUnavailable, SandboxApply,
@@ -155,6 +156,14 @@ mod tests {
         let err = TransportError::Runtime(axp_core::Error::InvalidWorkspace {
             path: "/bad".into(),
             reason: "not a dir".into(),
+        });
+        assert_eq!(err.to_jsonrpc_error().code, INVALID_PARAMS);
+    }
+
+    #[test]
+    fn invalid_code_payload_maps_to_invalid_params() {
+        let err = TransportError::Runtime(axp_core::Error::InvalidCodePayload {
+            reason: "unsupported language".into(),
         });
         assert_eq!(err.to_jsonrpc_error().code, INVALID_PARAMS);
     }
