@@ -11,6 +11,7 @@
 //! - [`Session`] / [`SessionStore`] — runtime session lifecycle and in-memory store.
 //! - [`Provider`] / [`NativeProvider`] — runtime capability provider trait and in-memory impl.
 //! - [`McpToolProvider`] — static MCP tool adapter for the provider layer.
+//! - [`McpStdioClientProvider`] — live MCP stdio client adapter for the provider layer.
 //! - [`ProviderRegistry`] — aggregates providers and serves the unified discovery catalog.
 //! - [`builtin_registry`] — constructs the default registry pre-populated with built-in providers.
 //! - [`Job`] / [`JobStore`] — runtime job model, log buffering, and in-memory job store.
@@ -30,6 +31,7 @@ mod capability;
 mod error;
 mod job;
 mod mcp;
+mod mcp_client;
 mod provider;
 mod registry;
 mod runtime;
@@ -50,6 +52,7 @@ pub use job::{
     resolve_cwd,
 };
 pub use mcp::{McpBridgeCommand, McpToolDescriptor, McpToolProvider};
+pub use mcp_client::McpStdioClientProvider;
 pub use provider::{
     ApprovalResponse, CancellationToken, CapabilityArg, CapabilityDescriptor, CapabilityListing,
     ExecutionSpec, ExecutionTrust, InProcessFuture, InProcessOutput, InProcessProvider,
