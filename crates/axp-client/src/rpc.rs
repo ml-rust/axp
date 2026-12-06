@@ -6,6 +6,9 @@ use serde_json::json;
 
 use crate::{Error, Result, RpcError};
 
+const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const SSE_PUSH_SLICE_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Serialize)]
 struct RpcRequest<'a, T: ?Sized> {
     jsonrpc: &'static str,
@@ -43,7 +46,12 @@ where
         method,
         params,
     };
-    let response = http.post(base_url).json(&body).send().await?;
+    let response = http
+        .post(base_url)
+        .timeout(std::time::Duration::from_secs(30))
+        .json(&body)
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(Error::HttpStatus(response.status().as_u16()));
     }
@@ -83,7 +91,9 @@ fn decode_rpc_response<T>(response: RpcResponse<T>) -> Result<T> {
             response.jsonrpc
         )));
     }
-    if response.id != json!(1) {
+    let valid_id = response.id == json!(1)
+        || (response.id.is_null() && response.error.is_some() && response.result.is_none());
+    if !valid_id {
         return Err(Error::InvalidRpcResponse(format!(
             "unexpected response id {}",
             response.id
@@ -124,58 +134,111 @@ pub(crate) struct SseFrameDecoder {
 impl SseFrameDecoder {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<LogEventFrame>> {
         let mut frames = Vec::new();
-        self.pending.extend_from_slice(bytes);
-
-        while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.pending.drain(..=newline).collect::<Vec<u8>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        for slice in bytes.chunks(SSE_PUSH_SLICE_BYTES) {
+            if self.pending.len().saturating_add(slice.len()) > MAX_SSE_BUFFER_BYTES {
+                self.pending.clear();
+                self.current.clear();
+                return Err(Error::InvalidRpcResponse(format!(
+                    "SSE pending buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
+                )));
             }
-
-            if line.is_empty() {
-                if !self.current.is_empty() {
-                    decode_sse_event(&self.current, &mut frames)?;
-                    self.current.clear();
-                }
-                continue;
-            }
-
-            self.current.extend_from_slice(&line);
-            self.current.push(b'\n');
+            self.pending.extend_from_slice(slice);
+            self.drain_lines(false, &mut frames)?;
         }
-
         Ok(frames)
     }
 
     pub(crate) fn finish(mut self) -> Result<Vec<LogEventFrame>> {
         let mut frames = Vec::new();
+        self.drain_lines(true, &mut frames)?;
         if !self.pending.is_empty() {
+            if self.current.len().saturating_add(self.pending.len()) > MAX_SSE_BUFFER_BYTES {
+                return Err(Error::InvalidRpcResponse(format!(
+                    "SSE event buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
+                )));
+            }
             self.current.extend_from_slice(&self.pending);
+            self.pending.clear();
         }
         if !self.current.is_empty() {
-            decode_sse_event(&self.current, &mut frames)?;
+            let event = std::mem::take(&mut self.current);
+            decode_sse_event(&event, &mut frames)?;
         }
         Ok(frames)
+    }
+
+    fn drain_lines(
+        &mut self,
+        flush_trailing_cr: bool,
+        frames: &mut Vec<LogEventFrame>,
+    ) -> Result<()> {
+        let mut cursor = 0usize;
+        let res = loop {
+            let rest = &self.pending[cursor..];
+            let Some(rel_pos) = rest
+                .iter()
+                .position(|byte| *byte == b'\n' || *byte == b'\r')
+            else {
+                break Ok(());
+            };
+            let consume_len = if rest[rel_pos] == b'\n' {
+                rel_pos + 1
+            } else if rel_pos + 1 < rest.len() {
+                if rest[rel_pos + 1] == b'\n' {
+                    rel_pos + 2
+                } else {
+                    rel_pos + 1
+                }
+            } else if flush_trailing_cr {
+                rel_pos + 1
+            } else {
+                break Ok(());
+            };
+
+            if rel_pos == 0 {
+                cursor += consume_len;
+                if !self.current.is_empty() {
+                    let event = std::mem::take(&mut self.current);
+                    if let Err(err) = decode_sse_event(&event, frames) {
+                        break Err(err);
+                    }
+                }
+                continue;
+            }
+
+            let needed = rel_pos.saturating_add(1);
+            if self.current.len().saturating_add(needed) > MAX_SSE_BUFFER_BYTES {
+                self.current.clear();
+                break Err(Error::InvalidRpcResponse(format!(
+                    "SSE event buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
+                )));
+            }
+            self.current.extend_from_slice(&rest[..rel_pos]);
+            self.current.push(b'\n');
+            cursor += consume_len;
+        };
+        if cursor > 0 {
+            self.pending.drain(..cursor);
+        }
+        res
     }
 }
 
 fn decode_sse_event(event: &[u8], frames: &mut Vec<LogEventFrame>) -> Result<()> {
-    let mut data = Vec::with_capacity(event.len());
+    let mut data = Vec::new();
     let mut saw_data = false;
 
     for line in event.split(|byte| *byte == b'\n') {
-        let line = if line.ends_with(b"\r") {
-            &line[..line.len() - 1]
-        } else {
-            line
-        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
 
         if let Some(line_data) = line.strip_prefix(b"data:") {
+            let line_data = line_data.strip_prefix(b" ").unwrap_or(line_data);
             if saw_data {
                 data.push(b'\n');
+            } else {
+                data.reserve(event.len());
+                saw_data = true;
             }
-            saw_data = true;
             data.extend_from_slice(line_data);
         }
     }
@@ -220,6 +283,22 @@ mod tests {
         };
         let err = decode_rpc_response(response).expect_err("rpc error");
         assert!(matches!(err, Error::Rpc { code: -32601, .. }));
+    }
+
+    #[test]
+    fn error_response_with_null_id_decodes_rpc_error() {
+        let response: RpcResponse<serde_json::Value> = RpcResponse {
+            jsonrpc: "2.0".to_owned(),
+            id: serde_json::Value::Null,
+            result: None,
+            error: Some(RpcError {
+                code: -32700,
+                message: "parse error".to_owned(),
+                data: None,
+            }),
+        };
+        let err = decode_rpc_response(response).expect_err("rpc error");
+        assert!(matches!(err, Error::Rpc { code: -32700, .. }));
     }
 
     fn rpc_response(
@@ -268,6 +347,15 @@ mod tests {
             (
                 rpc_response("2.0", json!(1), None, None),
                 "response contained neither result nor error",
+            ),
+            (
+                rpc_response(
+                    "2.0",
+                    serde_json::Value::Null,
+                    Some(json!({"ok": true})),
+                    None,
+                ),
+                "unexpected response id null",
             ),
         ] {
             assert_invalid_rpc_response(response, expected);
@@ -334,5 +422,163 @@ mod tests {
         frames.extend(decoder.finish().expect("finish"));
 
         assert_eq!(frames, vec![frame]);
+    }
+
+    #[test]
+    fn sse_data_strips_single_optional_leading_space() {
+        let frame = LogEventFrame {
+            job_id: JobId("j_space".to_owned()),
+            seq: 4,
+            stream: LogStreamProto::Stdout,
+            data: b"ok\n".to_vec(),
+            ts_millis: 21,
+        };
+        let json = serde_json::to_string(&frame).expect("json");
+        let split = json.find(',').expect("comma") + 1;
+        let body = format!(
+            "id: 4\ndata: {}\ndata:  {}\n\n",
+            &json[..split],
+            &json[split..]
+        );
+        let frames = parse_sse_frames(body.as_bytes()).expect("frames");
+        assert_eq!(frames, vec![frame]);
+    }
+
+    #[test]
+    fn sse_decoder_handles_bare_cr_and_split_cr_lf() {
+        let frame0 = LogEventFrame {
+            job_id: JobId("j_cr".to_owned()),
+            seq: 0,
+            stream: LogStreamProto::Stdout,
+            data: b"zero\n".to_vec(),
+            ts_millis: 1,
+        };
+        let frame1 = LogEventFrame {
+            job_id: JobId("j_cr".to_owned()),
+            seq: 1,
+            stream: LogStreamProto::Stdout,
+            data: b"one\n".to_vec(),
+            ts_millis: 2,
+        };
+        let frame2 = LogEventFrame {
+            job_id: JobId("j_cr".to_owned()),
+            seq: 2,
+            stream: LogStreamProto::Stderr,
+            data: b"two\n".to_vec(),
+            ts_millis: 3,
+        };
+
+        let bare_cr = format!(
+            "id:0\rdata:{}\r\rid:1\rdata:{}\r\r",
+            serde_json::to_string(&frame0).expect("json"),
+            serde_json::to_string(&frame1).expect("json"),
+        );
+        let mut bare_decoder = SseFrameDecoder::default();
+        let mut bare_frames = bare_decoder.push(bare_cr.as_bytes()).expect("push bare cr");
+        bare_frames.extend(bare_decoder.finish().expect("finish bare cr"));
+        assert_eq!(bare_frames, vec![frame0.clone(), frame1.clone()]);
+
+        let mut split_decoder = SseFrameDecoder::default();
+        let mut split_frames = Vec::new();
+        split_frames.extend(
+            split_decoder
+                .push(
+                    format!(
+                        "id:0\rdata:{}\r",
+                        serde_json::to_string(&frame0).expect("json")
+                    )
+                    .as_bytes(),
+                )
+                .expect("chunk 1"),
+        );
+        split_frames.extend(split_decoder.push(b"\n\r").expect("chunk 2"));
+        split_frames.extend(
+            split_decoder
+                .push(
+                    format!(
+                        "\nid:1\rdata:{}\r",
+                        serde_json::to_string(&frame1).expect("json")
+                    )
+                    .as_bytes(),
+                )
+                .expect("chunk 3"),
+        );
+        split_frames.extend(
+            split_decoder
+                .push(
+                    format!(
+                        "\rid:2\rdata:{}\r",
+                        serde_json::to_string(&frame2).expect("json")
+                    )
+                    .as_bytes(),
+                )
+                .expect("chunk 4"),
+        );
+        split_frames.extend(split_decoder.finish().expect("finish split"));
+        assert_eq!(split_frames, vec![frame0, frame1, frame2]);
+    }
+
+    #[test]
+    fn sse_decoder_rejects_pending_and_current_buffer_overflow() {
+        let mut pending_decoder = SseFrameDecoder::default();
+        let chunk = vec![b'a'; 1024 * 1024];
+        let mut pending_err = None;
+        for _ in 0..17 {
+            if let Err(err) = pending_decoder.push(&chunk) {
+                pending_err = Some(err);
+                break;
+            }
+        }
+        assert!(matches!(pending_err, Some(Error::InvalidRpcResponse(_))));
+
+        let mut current_decoder = SseFrameDecoder::default();
+        let mut line = Vec::with_capacity(64 * 1024);
+        line.extend_from_slice(b"data:");
+        line.resize(64 * 1024 - 1, b'b');
+        line.push(b'\n');
+        let mut current_err = None;
+        for _ in 0..260 {
+            if let Err(err) = current_decoder.push(&line) {
+                current_err = Some(err);
+                break;
+            }
+        }
+        assert!(matches!(current_err, Some(Error::InvalidRpcResponse(_))));
+    }
+
+    #[test]
+    fn sse_decoder_recovers_after_decode_error() {
+        let valid = LogEventFrame {
+            job_id: JobId("j_recover".to_owned()),
+            seq: 1,
+            stream: LogStreamProto::Stdout,
+            data: b"ok\n".to_vec(),
+            ts_millis: 9,
+        };
+        let valid_sse = format!(
+            "id:1\ndata: {}\n\n",
+            serde_json::to_string(&valid).expect("json")
+        );
+
+        let mut decoder = SseFrameDecoder::default();
+        let err = decoder
+            .push(b"id:0\ndata: {not-json\n\n")
+            .expect_err("corrupt frame must error");
+        assert!(matches!(err, Error::Json(_)));
+
+        let mut recovered = decoder
+            .push(valid_sse.as_bytes())
+            .expect("next valid chunk");
+        recovered.extend(decoder.finish().expect("finish"));
+        assert_eq!(recovered, vec![valid.clone()]);
+
+        let combined = format!("id:0\ndata: {{bad\n\n{valid_sse}");
+        let mut combined_decoder = SseFrameDecoder::default();
+        let err2 = combined_decoder
+            .push(combined.as_bytes())
+            .expect_err("first event errors");
+        assert!(matches!(err2, Error::Json(_)));
+        let remaining = combined_decoder.finish().expect("remaining valid event");
+        assert_eq!(remaining, vec![valid]);
     }
 }

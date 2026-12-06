@@ -5,9 +5,11 @@ use std::time::Duration;
 use axp_client::{AttachJobOptions, Client, Error};
 use axp_proto::{
     Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest, JobId,
-    JobPayload, JobStartRequest, JobStartResponse, JobStatusProto, JobStatusRequest,
-    SessionAuditRequest, SessionCloseRequest, SessionId, SessionOpenRequest, SessionOpenResponse,
+    JobPayload, JobStartRequest, JobStartResponse, JobStatusProto, JobStatusRequest, LogEventFrame,
+    LogStreamProto, SessionAuditRequest, SessionCloseRequest, SessionId, SessionOpenRequest,
+    SessionOpenResponse,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MCP_PROVIDER: &str = "mcp_docs";
 const MCP_BRIDGE: &str = "axp-mcp-bridge";
@@ -516,4 +518,185 @@ async fn rpc_error_response_is_explicit() {
         .await
         .expect_err("rpc error");
     assert!(matches!(err, Error::Rpc { code: -32004, .. }));
+}
+
+async fn spawn_one_shot_http_server(
+    response: Vec<u8>,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await.expect("read request");
+            if n == 0 {
+                break;
+            }
+            req_buf.extend_from_slice(&chunk[..n]);
+            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&req_buf).into_owned());
+        stream.write_all(&response).await.expect("write response");
+        stream.flush().await.expect("flush response");
+        let _ = stream.shutdown().await;
+    });
+    (format!("http://{addr}"), rx, handle)
+}
+
+#[test]
+fn client_rejects_bad_base_urls_for_query_fragment_and_credentials() {
+    for bad in [
+        "http://127.0.0.1:7300?cap_token=secret",
+        "http://127.0.0.1:7300#section",
+        "http://alice@127.0.0.1:7300",
+        "http://alice:secret@127.0.0.1:7300",
+    ] {
+        assert!(
+            matches!(Client::new(bad), Err(Error::InvalidBaseUrl(_))),
+            "Client::new must reject {bad}"
+        );
+        assert!(
+            matches!(
+                Client::with_http_client(bad, reqwest::Client::new()),
+                Err(Error::InvalidBaseUrl(_))
+            ),
+            "Client::with_http_client must reject {bad}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_decodes_null_id_error_over_real_http() {
+    let body =
+        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut raw = response.into_bytes();
+    raw.extend_from_slice(body);
+
+    let (base, _req_rx, server) = spawn_one_shot_http_server(raw).await;
+    let client = Client::new(&base).expect("client");
+    let err = client
+        .index(&IndexRequest {
+            session_id: SessionId("s_1".to_owned()),
+            cap_token: "ct_1".to_owned(),
+        })
+        .await
+        .expect_err("null id JSON-RPC error");
+    assert!(
+        matches!(err, Error::Rpc { code: -32600, ref message, .. } if message == "invalid request"),
+        "expected Error::Rpc(-32600), got {err:?}"
+    );
+    server.await.expect("server join");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_rejects_non_sse_content_type_on_200_ok() {
+    for (content_type, body) in [
+        ("application/json", b"{}".as_slice()),
+        ("text/plain", b"not sse".as_slice()),
+    ] {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut raw = header.into_bytes();
+        raw.extend_from_slice(body);
+
+        let (base, _req_rx, server) = spawn_one_shot_http_server(raw).await;
+        let client = Client::new(&base).expect("client");
+        let req = JobAttachRequest {
+            session_id: SessionId("s_1".to_owned()),
+            cap_token: "ct_1".to_owned(),
+            job_id: JobId("j_1".to_owned()),
+            from_offset: 0,
+        };
+        let err = if content_type == "application/json" {
+            client
+                .attach_job(&req)
+                .await
+                .expect_err("non-SSE attach_job must fail")
+        } else {
+            client
+                .attach_job_stream(&req)
+                .await
+                .expect_err("non-SSE attach_job_stream must fail")
+        };
+        assert!(
+            matches!(err, Error::InvalidRpcResponse(_)),
+            "expected InvalidRpcResponse for {content_type}, got {err:?}"
+        );
+        server.await.expect("server join");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_sends_bearer_auth_and_omits_query_cap_token() {
+    let frame = LogEventFrame {
+        job_id: JobId("j_bearer".to_owned()),
+        seq: 0,
+        stream: LogStreamProto::Stdout,
+        data: b"bearer-ok\n".to_vec(),
+        ts_millis: 42,
+    };
+    let sse_body = format!(
+        "id: 0\ndata: {}\n\n",
+        serde_json::to_string(&frame).expect("json")
+    );
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        sse_body.len()
+    );
+    let mut raw = header.into_bytes();
+    raw.extend_from_slice(sse_body.as_bytes());
+
+    let (base, req_rx, server) = spawn_one_shot_http_server(raw).await;
+    let client = Client::new(&base).expect("client");
+    let frames = client
+        .attach_job(&JobAttachRequest {
+            session_id: SessionId("s_bearer".to_owned()),
+            cap_token: "ct_bearer_secret".to_owned(),
+            job_id: JobId("j_bearer".to_owned()),
+            from_offset: 0,
+        })
+        .await
+        .expect("bearer attach");
+    assert_eq!(frames, vec![frame]);
+
+    let raw_req = tokio::time::timeout(Duration::from_secs(2), req_rx)
+        .await
+        .expect("captured request timeout")
+        .expect("captured request");
+    let request_line = raw_req.lines().next().unwrap_or("");
+    assert!(
+        request_line.starts_with("GET /job/attach?"),
+        "unexpected request line: {request_line}"
+    );
+    assert!(
+        !request_line.contains("cap_token"),
+        "cap_token must not appear in attach query string: {request_line}"
+    );
+    assert!(
+        raw_req.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization")
+                    && value.trim() == "Bearer ct_bearer_secret"
+            })
+        }),
+        "expected Authorization: Bearer header in request:\n{raw_req}"
+    );
+    server.await.expect("server join");
 }

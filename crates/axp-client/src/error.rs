@@ -28,7 +28,7 @@ pub enum Error {
     Url(String),
     /// HTTP request or response handling failed.
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     /// The server returned a non-success HTTP status without a JSON-RPC body.
     #[error("http status {0}")]
     HttpStatus(u16),
@@ -48,6 +48,12 @@ pub enum Error {
     /// The server response did not match the JSON-RPC 2.0 response contract.
     #[error("invalid JSON-RPC response: {0}")]
     InvalidRpcResponse(String),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url())
+    }
 }
 
 impl From<RpcError> for Error {
