@@ -72,6 +72,7 @@ fn cap_state(descriptor: CapabilityDescriptor) -> axp_transport::AppState {
         engine,
         registry,
         session_counter: Arc::new(AtomicU64::new(1)),
+        policy: Default::default(),
     }
 }
 
@@ -1307,5 +1308,285 @@ async fn attach_with_wrong_cap_token_does_not_stream() {
     assert!(
         !ctype.contains("text/event-stream"),
         "wrong token must not open an SSE stream, got content-type: {ctype}"
+    );
+}
+
+// ── Security: HTTP middleware, ServerPolicy gates, and graceful shutdown ───────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn origin_header_is_rejected_with_403() {
+    let (base, _dir) = spawn_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{base}/"))
+        .header("origin", "https://evil.test")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "axp.index",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("POST with origin");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disallowed_host_header_is_rejected_with_403() {
+    let (base, _dir) = spawn_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{base}/"))
+        .header("host", "evil.test")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "axp.index",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("POST with evil host");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_or_wrong_content_type_is_rejected_with_415() {
+    let (base, _dir) = spawn_server().await;
+    let client = reqwest::Client::new();
+    let raw_body = br#"{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{}}"#.to_vec();
+
+    let missing = client
+        .post(format!("{base}/"))
+        .body(raw_body.clone())
+        .send()
+        .await
+        .expect("POST without content-type");
+    assert_eq!(missing.status(), 415);
+
+    let wrong = client
+        .post(format!("{base}/"))
+        .header("content-type", "text/plain")
+        .body(raw_body)
+        .send()
+        .await
+        .expect("POST with text/plain");
+    assert_eq!(wrong.status(), 415);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dev_none_is_rejected_when_disallowed_by_server_policy() {
+    let policy = axp_transport::ServerPolicy::default().with_allow_dev_none(false);
+    let base = spawn_server_with(axp_transport::AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let resp = rpc(
+        &client,
+        &base,
+        "session.open",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy(),
+            "sandbox_tier": "dev-none",
+            "capabilities": [],
+        }),
+    )
+    .await;
+    assert!(resp.get("result").is_none(), "expected error: {resp}");
+    assert_eq!(resp["error"]["code"], axp_transport::DENIED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allowed_workspace_roots_rejects_outside_and_allows_inside() {
+    let root_dir = tempfile::tempdir().expect("root tempdir");
+    let inside_dir = tempfile::tempdir_in(root_dir.path()).expect("inside tempdir");
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_workspace_roots([root_dir.path()])
+        .expect("valid workspace root");
+    let base = spawn_server_with(axp_transport::AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    let rejected = rpc(
+        &client,
+        &base,
+        "session.open",
+        serde_json::json!({
+            "workspace": outside_dir.path().to_string_lossy(),
+            "sandbox_tier": "dev-none",
+            "capabilities": [],
+        }),
+    )
+    .await;
+    assert!(
+        rejected.get("result").is_none(),
+        "outside workspace must fail: {rejected}"
+    );
+    assert_eq!(rejected["error"]["code"], axp_transport::INVALID_PARAMS);
+
+    let accepted = rpc(
+        &client,
+        &base,
+        "session.open",
+        serde_json::json!({
+            "workspace": inside_dir.path().to_string_lossy(),
+            "sandbox_tier": "dev-none",
+            "capabilities": [],
+        }),
+    )
+    .await;
+    assert!(
+        accepted.get("error").is_none(),
+        "inside workspace must succeed: {accepted}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_token_gates_session_open() {
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token("top-secret-bootstrap")
+        .expect("valid token");
+    let base = spawn_server_with(axp_transport::AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let params = serde_json::json!({
+        "workspace": dir.path().to_string_lossy(),
+        "sandbox_tier": "dev-none",
+        "capabilities": [],
+    });
+
+    let missing = rpc(&client, &base, "session.open", params.clone()).await;
+    assert_unauthorized_without_result(&missing, "session.open without bearer");
+
+    let wrong: serde_json::Value = client
+        .post(format!("{base}/"))
+        .header("authorization", "Bearer wrong-token")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": params,
+        }))
+        .send()
+        .await
+        .expect("POST wrong bearer")
+        .json()
+        .await
+        .expect("decode json");
+    assert_unauthorized_without_result(&wrong, "session.open with wrong bearer");
+
+    let valid: serde_json::Value = client
+        .post(format!("{base}/"))
+        .header("authorization", "Bearer top-secret-bootstrap")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": params,
+        }))
+        .send()
+        .await
+        .expect("POST valid bearer")
+        .json()
+        .await
+        .expect("decode json");
+    assert!(
+        valid.get("error").is_none(),
+        "valid bearer must open session: {valid}"
+    );
+    assert!(valid["result"]["session_id"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_with_shutdown_cancels_active_jobs_and_drains_sse() {
+    let state = axp_transport::AppState::new();
+    let state_view = state.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("local_addr"));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        axp_transport::serve_with_shutdown(listener, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let client = reqwest::Client::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().to_str().expect("workspace utf-8");
+    let (sid, token) = open_session(&client, &base, workspace).await;
+
+    let start = rpc(
+        &client,
+        &base,
+        "job.start",
+        serde_json::json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "command",
+            "command": "sleep 30",
+        }),
+    )
+    .await;
+    assert!(start.get("error").is_none(), "job.start failed: {start}");
+    let jid = start["result"]["job_id"]
+        .as_str()
+        .expect("job_id string")
+        .to_owned();
+
+    let attach_resp = client
+        .get(format!(
+            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}"
+        ))
+        .send()
+        .await
+        .expect("GET /job/attach");
+    assert_eq!(attach_resp.status(), 200);
+    let attach_task = tokio::spawn(async move { attach_resp.text().await });
+
+    let _ = shutdown_tx.send(());
+
+    let _sse_body = tokio::time::timeout(Duration::from_secs(5), attach_task)
+        .await
+        .expect("SSE drain timeout")
+        .expect("attach task join")
+        .expect("SSE response body");
+
+    let server_res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server shutdown timeout")
+        .expect("server task join");
+    assert!(server_res.is_ok(), "server returned error: {server_res:?}");
+
+    let handle = state_view
+        .engine
+        .jobs()
+        .get(&axp_proto::JobId(jid))
+        .expect("job handle must exist");
+    let mut final_status = None;
+    for _ in 0..200 {
+        let status = handle
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .status
+            .clone();
+        if status.is_terminal() {
+            final_status = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        final_status,
+        Some(axp_core::JobStatus::Killed),
+        "active job must be killed on shutdown"
     );
 }

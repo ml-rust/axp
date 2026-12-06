@@ -1,13 +1,14 @@
 //! Shared application state threaded through axum handlers.
 
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicU64, Ordering},
 };
 
 use axp_core::{
-    JobEngine, JobStore, McpBridgeCommand, McpToolDescriptor, McpToolProvider, ProviderRegistry,
-    SessionStore, builtin_registry,
+    CapToken, JobEngine, JobStore, McpBridgeCommand, McpToolDescriptor, McpToolProvider,
+    ProviderRegistry, SessionStore, Workspace, builtin_registry,
 };
 use axp_proto::SessionId;
 
@@ -20,6 +21,100 @@ fn static_mcp_schema() -> serde_json::Value {
 
 fn static_mcp_bridge_args() -> Vec<String> {
     vec!["call".to_owned()]
+}
+
+/// Server-level security policy enforced by the transport layer.
+#[derive(Debug, Clone)]
+pub struct ServerPolicy {
+    /// Whether `session.open` allows the unsandboxed `dev-none` tier.
+    pub allow_dev_none: bool,
+
+    /// Canonical directory roots permitted for session workspaces.
+    ///
+    /// Empty means unrestricted.
+    pub allowed_workspace_roots: Vec<PathBuf>,
+
+    /// Optional bearer token required on `session.open`.
+    pub bootstrap_token: Option<CapToken>,
+
+    /// Additional normalized HTTP `Host` values allowed beyond loopback
+    /// (`localhost`, `127.0.0.1`, `[::1]`).
+    pub allowed_hosts: Vec<String>,
+}
+
+impl Default for ServerPolicy {
+    fn default() -> Self {
+        Self {
+            allow_dev_none: true,
+            allowed_workspace_roots: Vec::new(),
+            bootstrap_token: None,
+            allowed_hosts: Vec::new(),
+        }
+    }
+}
+
+impl ServerPolicy {
+    /// Set whether `dev-none` sessions are allowed.
+    pub fn with_allow_dev_none(mut self, allow: bool) -> Self {
+        self.allow_dev_none = allow;
+        self
+    }
+
+    /// Canonicalize and restrict session workspaces to `roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`axp_core::Error::InvalidWorkspace`] if any root does not exist
+    /// or is not a directory.
+    pub fn with_workspace_roots<I, P>(mut self, roots: I) -> axp_core::Result<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut canonical = Vec::new();
+        for root in roots {
+            let ws = Workspace::new(root)?;
+            canonical.push(ws.root().to_path_buf());
+        }
+        self.allowed_workspace_roots = canonical;
+        Ok(self)
+    }
+
+    /// Require `Authorization: Bearer <token>` matching `raw` on `session.open`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`axp_core::Error::InvalidToken`] if `raw` is empty or contains
+    /// whitespace.
+    pub fn with_bootstrap_token(mut self, raw: &str) -> axp_core::Result<Self> {
+        self.bootstrap_token = Some(CapToken::from_raw(raw)?);
+        Ok(self)
+    }
+
+    /// Normalize and configure additional allowed HTTP `Host` values.
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.allowed_hosts = hosts
+            .into_iter()
+            .filter_map(|host| normalize_allowed_host(host.as_ref()))
+            .collect();
+        self
+    }
+}
+
+fn normalize_allowed_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(format!("[{lower}]"));
+    }
+    Some(lower)
 }
 
 /// Shared state for all axum request handlers.
@@ -48,6 +143,9 @@ pub struct AppState {
 
     /// Monotonically-increasing counter used to mint unique session ids.
     pub session_counter: Arc<AtomicU64>,
+
+    /// Server security policy enforced by middleware and `session.open`.
+    pub policy: ServerPolicy,
 }
 
 impl AppState {
@@ -75,7 +173,14 @@ impl AppState {
             engine,
             registry,
             session_counter: Arc::new(AtomicU64::new(1)),
+            policy: ServerPolicy::default(),
         }
+    }
+
+    /// Attach a [`ServerPolicy`] to this application state.
+    pub fn with_policy(mut self, policy: ServerPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Build runtime state with the built-in providers plus one static MCP tool
@@ -117,7 +222,7 @@ impl AppState {
                 bridge: bridge.clone(),
             })
             .collect();
-        let provider = McpToolProvider::new(provider_id.clone(), descriptors)?;
+        let provider = McpToolProvider::new(provider_id, descriptors)?;
         registry.register(Arc::new(provider))?;
         Ok(Self::with_registry(registry))
     }
@@ -304,6 +409,41 @@ mod tests {
                 "--params".to_owned(),
                 payload.to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn server_policy_default_allows_dev_none_and_has_no_restrictions() {
+        let policy = ServerPolicy::default();
+        assert!(policy.allow_dev_none);
+        assert!(policy.allowed_workspace_roots.is_empty());
+        assert!(policy.bootstrap_token.is_none());
+        assert!(policy.allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn server_policy_builders_normalize_and_validate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expected_root = std::fs::canonicalize(dir.path()).expect("canonical root");
+        let policy = ServerPolicy::default()
+            .with_allow_dev_none(false)
+            .with_workspace_roots([dir.path()])
+            .expect("valid workspace root")
+            .with_bootstrap_token("boot-secret")
+            .expect("valid bootstrap token")
+            .with_allowed_hosts(["Example.COM", "2001:DB8::1", "[::1]", ""]);
+
+        assert!(!policy.allow_dev_none);
+        assert_eq!(policy.allowed_workspace_roots, vec![expected_root]);
+        assert!(
+            policy
+                .bootstrap_token
+                .as_ref()
+                .is_some_and(|token| token.verify("boot-secret"))
+        );
+        assert_eq!(
+            policy.allowed_hosts,
+            vec!["example.com", "[2001:db8::1]", "[::1]"]
         );
     }
 }

@@ -9,13 +9,15 @@
 //! handler to decode incoming parameters and encode outgoing results; do not
 //! duplicate their logic inline.
 
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_core::{AuditEvent, AuditEventKind, CapabilitySet, Workspace};
 use axp_proto::{
-    DescribeRequest, IndexRequest, JobCancelRequest, JobStartRequest, JobStatusRequest,
-    SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest, SessionAuditResponse,
-    SessionCloseRequest, SessionCloseResponse, SessionId, SessionOpenRequest, SessionOpenResponse,
+    DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest, JobStartRequest,
+    JobStatusRequest, SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest,
+    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionId, SessionOpenRequest,
+    SessionOpenResponse,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -117,9 +119,38 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
 pub(crate) async fn session_open(
     state: &AppState,
     params: serde_json::Value,
+    bearer: Option<&str>,
 ) -> Result<serde_json::Value, TransportError> {
+    if state
+        .policy
+        .bootstrap_token
+        .as_ref()
+        .is_some_and(|expected| !bearer.is_some_and(|token| expected.verify(token)))
+    {
+        return Err(TransportError::Unauthorized);
+    }
+
     let req = parse_params::<SessionOpenRequest>(params)?;
+    if req.sandbox_tier == EnforcementTier::DevNone && !state.policy.allow_dev_none {
+        return Err(TransportError::PolicyDenied(
+            "dev-none sandbox tier is disabled by server policy".into(),
+        ));
+    }
+
     let workspace = Workspace::new(&req.workspace)?;
+    if !state.policy.allowed_workspace_roots.is_empty()
+        && !state
+            .policy
+            .allowed_workspace_roots
+            .iter()
+            .any(|root| workspace.root().starts_with(root))
+    {
+        return Err(axp_core::Error::WorkspaceViolation {
+            path: PathBuf::from(req.workspace),
+        }
+        .into());
+    }
+
     let caps = CapabilitySet::from_wire(&req.capabilities)?;
     let id = state.next_session_id();
     // Mint a high-entropy sparse capability; `?` maps axp_core::Error::Entropy

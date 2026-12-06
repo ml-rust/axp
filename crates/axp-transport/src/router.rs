@@ -5,7 +5,17 @@
 //! `dispatch` function routes each JSON-RPC method to its handler in
 //! [`crate::handlers`].
 
-use axum::{Json, extract::State, response::IntoResponse, routing};
+use std::future::Future;
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, Method, Request, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing,
+};
 
 use crate::{
     handlers,
@@ -16,6 +26,9 @@ use crate::{
     state::AppState,
 };
 
+/// Maximum JSON-RPC request body size accepted by the router (8 MiB).
+const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// Bind `listener` and serve the AXP router until the process is terminated.
 ///
 /// This is the single place that calls `axum::serve`, keeping `axum` an
@@ -25,7 +38,30 @@ pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::i
     axum::serve(listener, build_router(state)).await
 }
 
-/// Build the axum [`Router`] for the AXP endpoints.
+/// Bind `listener` and serve the AXP router until `shutdown` resolves.
+///
+/// When `shutdown` completes, all active jobs are cancelled via
+/// [`JobEngine::cancel_all`](axp_core::JobEngine::cancel_all) so attached SSE
+/// streams drain and exit cleanly.
+pub async fn serve_with_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let router = build_router(state.clone());
+    let signal = async move {
+        shutdown.await;
+        state.engine.cancel_all();
+    };
+    axum::serve(listener, router)
+        .with_graceful_shutdown(signal)
+        .await
+}
+
+/// Build the axum [`Router`](axum::Router) for the AXP endpoints.
 ///
 /// Registers `POST /` for JSON-RPC 2.0 and `GET /job/attach` for the resumable
 /// SSE log stream.  The `state` is cloned into the router; all handlers share it
@@ -34,15 +70,143 @@ pub fn build_router(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/", routing::post(rpc_handler))
         .route("/job/attach", routing::get(crate::attach::attach_sse))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
         .with_state(state)
+}
+
+async fn security_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    if let Some(first_host) = hosts.next() {
+        if hosts.next().is_some() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let Ok(raw_host) = first_host.to_str() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let Some(host) = normalize_host_header(raw_host) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if !is_allowed_host(&host, &state.policy.allowed_hosts) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
+    if req.method() == Method::POST && req.uri().path() == "/" {
+        let mut content_types = req.headers().get_all(header::CONTENT_TYPE).iter();
+        let Some(first_ct) = content_types.next() else {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        };
+        if content_types.next().is_some() {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        let Ok(raw_ct) = first_ct.to_str() else {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        };
+        let media_type = raw_ct.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("application/json") {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+fn normalize_host_header(raw: &str) -> Option<String> {
+    if raw.is_empty() || !raw.is_ascii() {
+        return None;
+    }
+
+    if raw.starts_with('[') {
+        let close = raw.find(']')?;
+        let bracketed = &raw[..=close];
+        let inner = &raw[1..close];
+        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let rest = &raw[close + 1..];
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return Some(bracketed.to_ascii_lowercase());
+    }
+
+    if raw.contains('[') || raw.contains(']') {
+        return None;
+    }
+
+    let host = match raw.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            host
+        }
+        None => raw,
+    };
+
+    if host.is_empty()
+        || host.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+        })
+    {
+        return None;
+    }
+
+    Some(host.to_ascii_lowercase())
+}
+
+fn is_allowed_host(host: &str, allowed_hosts: &[String]) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = value.to_str().ok()?.trim();
+    let (scheme, rest) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(token)
 }
 
 /// Axum handler for `POST /`.
 ///
 /// Parses the raw request bytes as a JSON-RPC 2.0 request and delegates to
-/// [`dispatch`].  Parse failures return a JSON-RPC PARSE_ERROR with id `null`
-/// (HTTP 200 — protocol errors are in-body per JSON-RPC spec).
-async fn rpc_handler(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+/// [`dispatch_with_bearer`].  Parse failures return a JSON-RPC PARSE_ERROR with
+/// id `null` (HTTP 200 — protocol errors are in-body per JSON-RPC spec).
+async fn rpc_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -58,7 +222,8 @@ async fn rpc_handler(State(state): State<AppState>, body: axum::body::Bytes) -> 
         }
     };
 
-    let resp = dispatch(&state, req).await;
+    let bearer = extract_bearer_token(&headers);
+    let resp = dispatch_with_bearer(&state, req, bearer).await;
     Json(resp)
 }
 
@@ -74,10 +239,19 @@ async fn rpc_handler(State(state): State<AppState>, body: axum::body::Bytes) -> 
 ///
 /// The response id always echoes the request id (`null` when absent).
 pub async fn dispatch(state: &AppState, req: JsonRpcRequest) -> JsonRpcResponse {
+    dispatch_with_bearer(state, req, None).await
+}
+
+/// Dispatch a parsed JSON-RPC request with an optional HTTP bearer token.
+pub(crate) async fn dispatch_with_bearer(
+    state: &AppState,
+    req: JsonRpcRequest,
+    bearer: Option<&str>,
+) -> JsonRpcResponse {
     let id = req.id.unwrap_or(serde_json::Value::Null);
 
     let result = match req.method.as_str() {
-        "session.open" => handlers::session_open(state, req.params).await,
+        "session.open" => handlers::session_open(state, req.params, bearer).await,
         "session.close" => handlers::session_close(state, req.params).await,
         "session.audit" => handlers::session_audit(state, req.params).await,
         "axp.index" => handlers::index(state, req.params).await,
@@ -190,6 +364,278 @@ mod tests {
         assert!(
             !s.contains(&METHOD_NOT_FOUND.to_string()),
             "job.attach must not be METHOD_NOT_FOUND: {s}"
+        );
+    }
+
+    #[tokio::test]
+    async fn middleware_rejects_origin_header_with_403() {
+        use axum::http::HeaderValue;
+        use tower::ServiceExt;
+
+        let router = build_router(AppState::new());
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost:7300")
+                    .header(
+                        header::ORIGIN,
+                        HeaderValue::from_static("https://evil.test"),
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{}}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn middleware_rejects_bad_malformed_duplicate_and_non_ascii_host_headers() {
+        use axum::http::HeaderValue;
+        use tower::ServiceExt;
+
+        let router = build_router(AppState::new());
+        let body_str = r#"{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{}}"#;
+
+        for host in [
+            "evil.test",
+            "evil.test:7300",
+            "localhost:",
+            "localhost:abc",
+            "[::1]:",
+            "[::1]:abc",
+            "::1",
+            "[::1",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/")
+                        .header(header::HOST, host)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "host={host}");
+        }
+
+        let dup = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(dup.status(), StatusCode::FORBIDDEN);
+
+        let non_ascii = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(
+                        header::HOST,
+                        HeaderValue::from_bytes(b"local\x80host").expect("header bytes"),
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(non_ascii.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn middleware_allows_loopback_and_configured_hosts() {
+        use tower::ServiceExt;
+
+        let policy =
+            crate::ServerPolicy::default().with_allowed_hosts(["API.INTERNAL", "2001:DB8::1"]);
+        let router = build_router(AppState::new().with_policy(policy));
+        let body_str = r#"{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{"session_id":"s_1","cap_token":"ct_x"}}"#;
+
+        for host in [
+            "localhost",
+            "LOCALHOST:7300",
+            "127.0.0.1:7300",
+            "[::1]",
+            "[::1]:7300",
+            "api.internal:8080",
+            "[2001:db8::1]:9000",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/")
+                        .header(header::HOST, host)
+                        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                        .body(Body::from(body_str))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::OK, "host={host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn middleware_enforces_json_content_type_on_post_root() {
+        use tower::ServiceExt;
+
+        let router = build_router(AppState::new());
+        let body_str = r#"{"jsonrpc":"2.0","id":1,"method":"no.such","params":{}}"#;
+
+        let missing = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let wrong = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(wrong.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let valid = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "Application/JSON ; charset=utf-8")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(valid.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_extracts_case_insensitive_bearer_for_session_open() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = crate::ServerPolicy::default()
+            .with_bootstrap_token("boot-secret")
+            .expect("token");
+        let router = build_router(AppState::new().with_policy(policy));
+        let body_str = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "workspace": dir.path().to_string_lossy(),
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        })
+        .to_string();
+
+        let missing_auth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let missing_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(missing_auth.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(missing_json["error"]["code"], crate::jsonrpc::UNAUTHORIZED);
+
+        let empty_bearer = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer ")
+                    .body(Body::from(body_str.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let empty_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(empty_bearer.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(empty_json["error"]["code"], crate::jsonrpc::UNAUTHORIZED);
+
+        let valid_auth = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "bearer boot-secret")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let valid_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(valid_auth.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert!(
+            valid_json.get("result").is_some(),
+            "expected session.open result, got: {valid_json}"
         );
     }
 }

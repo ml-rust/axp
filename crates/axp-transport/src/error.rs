@@ -33,6 +33,10 @@ pub enum TransportError {
     #[error("unauthorized")]
     Unauthorized,
 
+    /// The request violates the server's runtime security policy.
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
+
     /// An unexpected internal error occurred in the transport layer.
     #[error("internal error: {0}")]
     Internal(String),
@@ -54,6 +58,8 @@ impl TransportError {
             TransportError::InvalidParams(_) => INVALID_PARAMS,
 
             TransportError::Unauthorized => UNAUTHORIZED,
+
+            TransportError::PolicyDenied(_) => DENIED,
 
             TransportError::Internal(_) => INTERNAL_ERROR,
 
@@ -164,6 +170,12 @@ mod tests {
         // Must not reveal whether the session exists or the token was wrong.
         let err = TransportError::Unauthorized;
         assert_eq!(err.to_jsonrpc_error().message, "unauthorized");
+    }
+
+    #[test]
+    fn policy_denied_maps_to_denied_code() {
+        let err = TransportError::PolicyDenied("dev-none disabled".into());
+        assert_eq!(err.to_jsonrpc_error().code, DENIED);
     }
 
     #[test]

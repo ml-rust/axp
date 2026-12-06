@@ -17,5 +17,5 @@ pub use jsonrpc::{
     DENIED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcRequest,
     JsonRpcResponse, METHOD_NOT_FOUND, NOT_FOUND, NOT_IMPLEMENTED, PARSE_ERROR, UNAUTHORIZED,
 };
-pub use router::{build_router, dispatch, serve};
-pub use state::AppState;
+pub use router::{build_router, dispatch, serve, serve_with_shutdown};
+pub use state::{AppState, ServerPolicy};
