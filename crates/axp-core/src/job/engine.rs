@@ -293,9 +293,10 @@ impl JobEngine {
     }
 
     fn is_session_open(&self, session_id: &SessionId) -> bool {
-        self.sessions
-            .get(session_id)
-            .is_some_and(|session| !session.read().unwrap_or_else(|p| p.into_inner()).closing)
+        self.sessions.get(session_id).is_some_and(|session| {
+            let s = session.read().unwrap_or_else(|p| p.into_inner());
+            !s.closing && !s.is_expired()
+        })
     }
 
     /// Record an audit event on the owning session, if it still exists.
@@ -344,7 +345,7 @@ impl JobEngine {
             .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
         let (workspace, session_caps, tier, allow_in_process_providers, current_revision) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
-            if s.closing {
+            if s.closing || s.is_expired() {
                 return Err(Error::SessionNotFound(req.session_id.clone()));
             }
             (
@@ -3726,6 +3727,47 @@ mod tests {
         assert!(
             matches!(result, Err(Error::SessionNotFound(ref id)) if id == &session_id),
             "expected SessionNotFound for closing session, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_rejects_expired_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let parent_id = SessionId("s_parent".into());
+        sessions
+            .open(
+                parent_id.clone(),
+                ws.clone(),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+            )
+            .expect("open parent");
+        let child_id = SessionId("s_expired".into());
+        sessions
+            .open_delegated(
+                child_id.clone(),
+                parent_id,
+                ws,
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+                crate::SessionOptions::default(),
+                Some(SystemTime::now() - Duration::from_secs(1)),
+            )
+            .expect("open expired child");
+
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        );
+        let result = engine.start(&command_req(&child_id, "echo hi")).await;
+        assert!(
+            matches!(result, Err(Error::SessionNotFound(ref id)) if id == &child_id),
+            "expected SessionNotFound for expired session, got {result:?}"
         );
     }
 

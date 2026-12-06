@@ -35,6 +35,7 @@ mod registry;
 mod runtime;
 mod schema;
 mod session;
+mod state_store;
 mod workspace;
 
 pub use artifact::{Artifact, ArtifactMeta, ArtifactStore, DEFAULT_ARTIFACT_MAX_BYTES};
@@ -61,4 +62,5 @@ pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionOptions, SessionStore,
 };
+pub use state_store::HostStateStore;
 pub use workspace::Workspace;

@@ -155,7 +155,7 @@ impl ProviderRegistry {
     ///
     /// Served entirely from the in-memory cache — no providers are called.
     pub fn index(&self) -> Result<axp_proto::IndexResponse> {
-        let entries = self
+        let mut entries: Vec<axp_proto::IndexEntry> = self
             .catalog
             .iter()
             .map(|(exposed_name, entry)| axp_proto::IndexEntry {
@@ -163,7 +163,11 @@ impl ProviderRegistry {
                 desc: entry.desc.clone(),
             })
             .collect();
-        Ok(axp_proto::IndexResponse { entries })
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(axp_proto::IndexResponse {
+            entries,
+            next_cursor: None,
+        })
     }
 
     /// Returns the capability catalog visible to a session with `capabilities`.
@@ -174,16 +178,55 @@ impl ProviderRegistry {
         &self,
         capabilities: &CapabilitySet,
     ) -> Result<axp_proto::IndexResponse> {
-        let entries = self
+        self.index_for_capabilities_filtered(capabilities, None, None, None)
+    }
+
+    /// Returns a deterministically sorted, optionally namespace-filtered and
+    /// cursor-paginated capability catalog visible to a session with `capabilities`.
+    pub fn index_for_capabilities_filtered(
+        &self,
+        capabilities: &CapabilitySet,
+        namespace: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<axp_proto::IndexResponse> {
+        if limit == Some(0) {
+            return Err(Error::InvalidPagination {
+                reason: "limit must be greater than zero".to_owned(),
+            });
+        }
+
+        let mut matched: Vec<(&String, &CatalogEntry)> = self
             .catalog
             .iter()
-            .filter(|(exposed_name, _)| discovery_permitted(capabilities, exposed_name))
+            .filter(|(exposed_name, entry)| {
+                discovery_permitted(capabilities, exposed_name)
+                    && namespace.is_none_or(|ns| entry.provider_id == ns)
+            })
+            .collect();
+        matched.sort_by_key(|(a, _)| *a);
+
+        let total = matched.len();
+        let start = parse_pagination_cursor(cursor, total)?;
+        let end = match limit {
+            Some(limit) => start.saturating_add(limit).min(total),
+            None => total,
+        };
+        let next_cursor = (end < total).then(|| end.to_string());
+        let entries = matched
+            .into_iter()
+            .skip(start)
+            .take(end.saturating_sub(start))
             .map(|(exposed_name, entry)| axp_proto::IndexEntry {
                 name: exposed_name.clone(),
                 desc: entry.desc.clone(),
             })
             .collect();
-        Ok(axp_proto::IndexResponse { entries })
+
+        Ok(axp_proto::IndexResponse {
+            entries,
+            next_cursor,
+        })
     }
 
     /// Returns full detail for the capability identified by its **exposed** catalog name.
@@ -287,6 +330,26 @@ fn discovery_permitted(capabilities: &CapabilitySet, exposed_name: &str) -> bool
         .grants()
         .iter()
         .any(|grant| matches!(grant, RuntimeCapability::Tool(name) if name == exposed_name))
+}
+
+fn parse_pagination_cursor(cursor: Option<&str>, total: usize) -> Result<usize> {
+    let Some(raw) = cursor else {
+        return Ok(0);
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidPagination {
+            reason: format!("invalid pagination cursor `{raw}`"),
+        });
+    }
+    let offset = raw.parse::<usize>().map_err(|_| Error::InvalidPagination {
+        reason: format!("pagination cursor `{raw}` out of range"),
+    })?;
+    if offset > total {
+        return Err(Error::InvalidPagination {
+            reason: format!("pagination cursor {offset} exceeds result count {total}"),
+        });
+    }
+    Ok(offset)
 }
 
 impl Default for ProviderRegistry {
@@ -968,5 +1031,111 @@ mod tests {
         let (p_docs, local_docs) = reg.lookup_provider("docs:search").unwrap();
         assert_eq!(p_docs.id(), "docs");
         assert_eq!(local_docs, "search");
+    }
+
+    #[test]
+    fn index_for_capabilities_filtered_supports_namespace_pagination_and_rejects_invalid() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(native(
+            "alpha",
+            &[
+                ("zeta", "Run zeta tool in alpha provider", "zeta(): string"),
+                (
+                    "shared",
+                    "Run shared tool in alpha provider",
+                    "shared(): string",
+                ),
+                ("beta", "Run beta tool in alpha provider", "beta(): string"),
+            ],
+        ))
+        .unwrap();
+        reg.register(native(
+            "gamma",
+            &[
+                (
+                    "shared",
+                    "Run shared tool in gamma provider",
+                    "shared(): string",
+                ),
+                (
+                    "delta",
+                    "Run delta tool in gamma provider",
+                    "delta(): string",
+                ),
+            ],
+        ))
+        .unwrap();
+
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("zeta".into()),
+            RuntimeCapability::Tool("beta".into()),
+            RuntimeCapability::Tool("alpha:shared".into()),
+            RuntimeCapability::Tool("gamma:shared".into()),
+            RuntimeCapability::Tool("delta".into()),
+        ]);
+
+        // Unfiltered: sorted deterministically across both providers.
+        let p1 = reg
+            .index_for_capabilities_filtered(&caps, None, None, Some(2))
+            .unwrap();
+        let names1: Vec<&str> = p1.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names1, vec!["alpha:shared", "beta"]);
+        assert_eq!(p1.next_cursor.as_deref(), Some("2"));
+
+        let p2 = reg
+            .index_for_capabilities_filtered(&caps, None, p1.next_cursor.as_deref(), Some(2))
+            .unwrap();
+        let names2: Vec<&str> = p2.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names2, vec!["delta", "gamma:shared"]);
+        assert_eq!(p2.next_cursor.as_deref(), Some("4"));
+
+        let p3 = reg
+            .index_for_capabilities_filtered(&caps, None, p2.next_cursor.as_deref(), Some(2))
+            .unwrap();
+        let names3: Vec<&str> = p3.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names3, vec!["zeta"]);
+        assert_eq!(p3.next_cursor, None);
+
+        // Namespace filter matches provider_id for both qualified and bare names.
+        let alpha_p1 = reg
+            .index_for_capabilities_filtered(&caps, Some("alpha"), None, Some(2))
+            .unwrap();
+        let alpha_names1: Vec<&str> = alpha_p1.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(alpha_names1, vec!["alpha:shared", "beta"]);
+        assert_eq!(alpha_p1.next_cursor.as_deref(), Some("2"));
+
+        let alpha_p2 = reg
+            .index_for_capabilities_filtered(
+                &caps,
+                Some("alpha"),
+                alpha_p1.next_cursor.as_deref(),
+                Some(2),
+            )
+            .unwrap();
+        let alpha_names2: Vec<&str> = alpha_p2.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(alpha_names2, vec!["zeta"]);
+        assert_eq!(alpha_p2.next_cursor, None);
+
+        // Unknown namespace returns empty without error.
+        let empty = reg
+            .index_for_capabilities_filtered(&caps, Some("missing"), None, Some(10))
+            .unwrap();
+        assert!(empty.entries.is_empty());
+        assert_eq!(empty.next_cursor, None);
+
+        // Limit 0 and invalid cursors return InvalidPagination.
+        assert!(matches!(
+            reg.index_for_capabilities_filtered(&caps, None, None, Some(0)),
+            Err(Error::InvalidPagination { .. })
+        ));
+        for bad_cursor in ["", "bad", "-1", "+1", "999"] {
+            assert!(
+                matches!(
+                    reg.index_for_capabilities_filtered(&caps, None, Some(bad_cursor), Some(2)),
+                    Err(Error::InvalidPagination { .. })
+                ),
+                "expected InvalidPagination for cursor {bad_cursor:?}"
+            );
+        }
     }
 }

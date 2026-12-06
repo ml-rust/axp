@@ -191,6 +191,20 @@ pub enum Error {
     /// The job was cancelled while suspended inside the runtime.
     #[error("job cancelled")]
     JobCancelled,
+
+    /// A read-only host state resource was not found for the given URI.
+    #[error("state not found: `{uri}`")]
+    StateNotFound {
+        /// The state resource URI that was not found.
+        uri: String,
+    },
+
+    /// A discovery pagination cursor or limit parameter was invalid.
+    #[error("invalid pagination: {reason}")]
+    InvalidPagination {
+        /// Human-readable reason for the rejection.
+        reason: String,
+    },
 }
 
 impl From<crate::SchemaValidationError> for Error {

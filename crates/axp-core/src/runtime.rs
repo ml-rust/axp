@@ -4,24 +4,26 @@
 //! [`ProviderRegistry`], and [`ArtifactStore`] behind a single in-process API
 //! without requiring HTTP, JSON-RPC, or wire capability tokens.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{Duration, SystemTime};
 
 use axp_proto::{
-    ApprovalDecision, CapabilityDetail, EnforcementTier, IndexResponse, JobAttachRequest,
-    JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest, JobRespondResponse,
-    JobStartRequest, JobStatusRequest, JobStatusResponse, SessionId,
+    ApprovalDecision, Capability, CapabilityDetail, EnforcementTier, IndexResponse,
+    JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest,
+    JobRespondResponse, JobStartRequest, JobStatusRequest, JobStatusResponse, SessionId,
+    StateListResponse, StateReadResponse,
 };
 use tokio::sync::Notify;
 
 use crate::{
-    ArtifactStore, AuditEvent, CapToken, CapabilitySet, Error, JobEngine, JobEventStream,
-    JobLogStream, JobStore, Provider, ProviderRegistry, Result, SessionOptions, SessionStore,
-    Workspace, builtin_registry,
+    ArtifactStore, AuditEvent, CapToken, CapabilitySet, Error, HostStateStore, JobEngine,
+    JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result, RuntimeCapability,
+    SessionOptions, SessionStore, Workspace, builtin_registry,
 };
 
 enum IdempotencyEntry {
@@ -73,6 +75,7 @@ pub struct AxpRuntime {
     engine: JobEngine,
     registry: Arc<RwLock<ProviderRegistry>>,
     artifacts: ArtifactStore,
+    state: HostStateStore,
     session_counter: Arc<AtomicU64>,
     idempotency: Arc<Mutex<IdempotencyMap>>,
 }
@@ -89,6 +92,7 @@ impl AxpRuntime {
         let jobs = JobStore::new();
         let registry = Arc::new(RwLock::new(registry));
         let artifacts = ArtifactStore::new();
+        let state = HostStateStore::new();
         let engine = JobEngine::new(sessions.clone(), jobs.clone(), Arc::clone(&registry))
             .with_artifacts(artifacts.clone());
         Self {
@@ -97,6 +101,7 @@ impl AxpRuntime {
             engine,
             registry,
             artifacts,
+            state,
             session_counter: Arc::new(AtomicU64::new(1)),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -125,6 +130,11 @@ impl AxpRuntime {
     /// Borrow the runtime's [`ArtifactStore`].
     pub fn artifacts(&self) -> &ArtifactStore {
         &self.artifacts
+    }
+
+    /// Borrow the runtime's [`HostStateStore`].
+    pub fn state(&self) -> &HostStateStore {
+        &self.state
     }
 
     /// Borrow the monotonic session-id counter.
@@ -166,14 +176,109 @@ impl AxpRuntime {
         Ok((id, cap_token))
     }
 
-    /// Close a live session, cancel its running jobs, and purge its idempotency cache.
+    /// Delegate an attenuated child session linked to `parent_id`.
     ///
-    /// Returns the number of running jobs signalled for cancellation.
+    /// Empty `capabilities` produces [`CapabilitySet::default()`] (least privilege).
+    /// Setting `allow_in_process_providers == Some(true)` when the parent disallows
+    /// in-process providers fails with [`Error::CapabilityDenied`]. Child expiration
+    /// is capped by the parent's `expires_at`.
+    pub fn delegate_session(
+        &self,
+        parent_id: &SessionId,
+        capabilities: &[Capability],
+        ttl_secs: Option<u64>,
+        allow_in_process_providers: Option<bool>,
+    ) -> Result<(SessionId, EnforcementTier, CapToken)> {
+        let (workspace, tier, parent_caps, parent_allow_in_process, parent_expires_at) = {
+            let parent = self
+                .sessions
+                .get(parent_id)
+                .ok_or_else(|| Error::SessionNotFound(parent_id.clone()))?;
+            let guard = parent.read().unwrap_or_else(|p| p.into_inner());
+            if guard.closing || guard.is_expired() {
+                return Err(Error::SessionNotFound(parent_id.clone()));
+            }
+            (
+                guard.workspace.clone(),
+                guard.tier,
+                guard.capabilities.clone(),
+                guard.allow_in_process_providers,
+                guard.expires_at,
+            )
+        };
+
+        let child_caps = attenuate_delegated_capabilities(capabilities, &parent_caps)?;
+        let child_allow_in_process = match (parent_allow_in_process, allow_in_process_providers) {
+            (false, Some(true)) => {
+                return Err(Error::CapabilityDenied {
+                    required: "in_process_providers".to_owned(),
+                });
+            }
+            (_, Some(allow)) => allow,
+            (parent_allow, None) => parent_allow,
+        };
+        let child_expires_at = compute_child_expiry(ttl_secs, parent_expires_at);
+
+        let cap_token = CapToken::generate()?;
+        let child_id = self.next_session_id();
+        self.sessions.open_delegated(
+            child_id.clone(),
+            parent_id.clone(),
+            workspace,
+            tier,
+            child_caps,
+            cap_token.clone(),
+            SessionOptions {
+                allow_in_process_providers: child_allow_in_process,
+            },
+            child_expires_at,
+        )?;
+
+        if let Err(err) = self.active_session(parent_id) {
+            let _ = self.sessions.close(&child_id);
+            return Err(err);
+        }
+
+        Ok((child_id, tier, cap_token))
+    }
+
+    /// Close a live session and all delegated child sessions recursively,
+    /// cancelling all running jobs and purging idempotency entries.
+    ///
+    /// Returns the total number of running jobs signalled for cancellation.
     pub fn close_session(&self, session_id: &SessionId) -> Result<usize> {
         self.sessions.mark_closing(session_id)?;
-        let cancelled = self.engine.cancel_for_session(session_id);
-        self.sessions.close(session_id)?;
 
+        let mut total_cancelled = 0usize;
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        visited.insert(session_id.clone());
+        queue.push_back(session_id.clone());
+
+        while let Some(current_id) = queue.pop_front() {
+            let is_root = current_id == *session_id;
+            if !is_root {
+                let _ = self.sessions.mark_closing(&current_id);
+            }
+
+            for child_id in self.sessions.child_ids(&current_id) {
+                if visited.insert(child_id.clone()) {
+                    queue.push_back(child_id);
+                }
+            }
+
+            total_cancelled += self.engine.cancel_for_session(&current_id);
+            let close_res = self.sessions.close(&current_id);
+            if is_root {
+                close_res?;
+            }
+            self.purge_idempotency_for_session(&current_id);
+        }
+
+        Ok(total_cancelled)
+    }
+
+    fn purge_idempotency_for_session(&self, session_id: &SessionId) {
         let waiters = {
             let mut map = lock_idempotency(&self.idempotency);
             let mut waiters = Vec::new();
@@ -192,27 +297,63 @@ impl AxpRuntime {
         for notify in waiters {
             notify.notify_waiters();
         }
-
-        Ok(cancelled)
     }
 
-    fn session_capabilities(&self, session_id: &SessionId) -> Result<CapabilitySet> {
+    fn active_session(&self, session_id: &SessionId) -> Result<Arc<RwLock<crate::Session>>> {
         let session = self
             .sessions
             .get(session_id)
             .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?;
         let guard = session.read().unwrap_or_else(|p| p.into_inner());
-        if guard.closing {
+        if guard.closing || guard.is_expired() {
             return Err(Error::SessionNotFound(session_id.clone()));
         }
+        drop(guard);
+        Ok(session)
+    }
+
+    fn session_capabilities(&self, session_id: &SessionId) -> Result<CapabilitySet> {
+        let session = self.active_session(session_id)?;
+        let guard = session.read().unwrap_or_else(|p| p.into_inner());
         Ok(guard.capabilities.clone())
     }
 
     /// Return the session-scoped capability index for `session_id`.
     pub fn index(&self, session_id: &SessionId) -> Result<IndexResponse> {
+        self.index_filtered(session_id, None, None, None)
+    }
+
+    /// Return a filtered and paginated session-scoped capability index for `session_id`.
+    pub fn index_filtered(
+        &self,
+        session_id: &SessionId,
+        namespace: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<IndexResponse> {
         let capabilities = self.session_capabilities(session_id)?;
         let reg = self.registry.read().unwrap_or_else(|p| p.into_inner());
-        reg.index_for_capabilities(&capabilities)
+        reg.index_for_capabilities_filtered(&capabilities, namespace, cursor, limit)
+    }
+
+    /// List read-only host state summaries for an active session, optionally filtered by `prefix`.
+    pub fn list_state(
+        &self,
+        session_id: &SessionId,
+        prefix: Option<&str>,
+    ) -> Result<StateListResponse> {
+        self.active_session(session_id)?;
+        Ok(StateListResponse {
+            entries: self.state.list(prefix),
+        })
+    }
+
+    /// Read one host state entry by `uri` for an active session.
+    pub fn read_state(&self, session_id: &SessionId, uri: &str) -> Result<StateReadResponse> {
+        self.active_session(session_id)?;
+        self.state.read(uri).ok_or_else(|| Error::StateNotFound {
+            uri: uri.to_owned(),
+        })
     }
 
     /// Describe a single session-visible capability by exposed catalog `name`.
@@ -409,6 +550,43 @@ impl AxpRuntime {
 impl Default for AxpRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn attenuate_delegated_capabilities(
+    requested: &[Capability],
+    parent_caps: &CapabilitySet,
+) -> Result<CapabilitySet> {
+    if requested.is_empty() {
+        return Ok(CapabilitySet::default());
+    }
+    let mut attenuated = Vec::with_capacity(requested.len());
+    for wire_cap in requested {
+        let rc = RuntimeCapability::parse(wire_cap)?;
+        if !parent_caps.permits(&rc) {
+            return Err(Error::CapabilityDenied {
+                required: wire_cap.0.clone(),
+            });
+        }
+        attenuated.push(rc);
+    }
+    Ok(CapabilitySet::new(attenuated))
+}
+
+fn compute_child_expiry(
+    ttl_secs: Option<u64>,
+    parent_expires_at: Option<SystemTime>,
+) -> Option<SystemTime> {
+    let child_exp = ttl_secs.and_then(|secs| {
+        let now = SystemTime::now();
+        now.checked_add(Duration::from_secs(secs))
+            .or_else(|| now.checked_add(Duration::from_secs(u64::from(u32::MAX))))
+    });
+    match (child_exp, parent_expires_at) {
+        (Some(c), Some(p)) => Some(c.min(p)),
+        (Some(c), None) => Some(c),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
     }
 }
 
@@ -1235,5 +1413,271 @@ mod tests {
             got_cancelled.load(std::sync::atomic::Ordering::Acquire),
             "handler must wake with Error::JobCancelled"
         );
+    }
+
+    #[tokio::test]
+    async fn delegate_session_attenuates_caps_ttl_in_process_and_revokes_recursively() {
+        let runtime = AxpRuntime::new();
+        let started = Arc::new(Notify::new());
+        runtime
+            .register_provider(make_greet_provider(Some(Arc::clone(&started))))
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent_caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("greet".into()),
+            RuntimeCapability::Tool("wait_cancel".into()),
+            RuntimeCapability::FsRead(dir.path().to_path_buf()),
+        ]);
+        let (parent_id, _parent_tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                parent_caps,
+                SessionOptions {
+                    allow_in_process_providers: false,
+                },
+            )
+            .expect("open parent");
+
+        // Widening allow_in_process_providers from false to true must fail.
+        let widen_err = runtime
+            .delegate_session(
+                &parent_id,
+                &[Capability("tool:greet".into())],
+                Some(60),
+                Some(true),
+            )
+            .expect_err("widening allow_in_process_providers must fail");
+        assert!(matches!(widen_err, Error::CapabilityDenied { .. }));
+
+        // Widening capabilities beyond parent must fail.
+        let cap_err = runtime
+            .delegate_session(
+                &parent_id,
+                &[Capability("proc.spawn".into())],
+                Some(60),
+                None,
+            )
+            .expect_err("widening capabilities must fail");
+        assert!(matches!(cap_err, Error::CapabilityDenied { .. }));
+
+        // Empty capabilities fails closed with zero grants.
+        let (empty_child, _, _) = runtime
+            .delegate_session(&parent_id, &[], Some(60), None)
+            .expect("empty delegation succeeds");
+        assert!(
+            runtime
+                .index(&empty_child)
+                .expect("empty child index")
+                .entries
+                .is_empty()
+        );
+
+        // Parent with allow_in_process_providers = true and a capped TTL.
+        let (inproc_parent, _inproc_tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![
+                    RuntimeCapability::Tool("greet".into()),
+                    RuntimeCapability::Tool("wait_cancel".into()),
+                ]),
+                SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open in-process parent");
+
+        let (child_id, child_tier, child_tok) = runtime
+            .delegate_session(
+                &inproc_parent,
+                &[Capability("tool:wait_cancel".into())],
+                Some(30),
+                None,
+            )
+            .expect("delegate child");
+        assert_eq!(child_tier, EnforcementTier::DevNone);
+        assert!(runtime.sessions().authorize(&child_id, child_tok.expose()));
+
+        // Grandchild requesting longer TTL is capped by child's expires_at.
+        let (grandchild_id, _, grandchild_tok) = runtime
+            .delegate_session(
+                &child_id,
+                &[Capability("tool:wait_cancel".into())],
+                Some(3600),
+                Some(true),
+            )
+            .expect("delegate grandchild");
+        let child_exp = runtime
+            .sessions()
+            .get(&child_id)
+            .unwrap()
+            .read()
+            .unwrap()
+            .expires_at
+            .expect("child expires_at");
+        let grandchild_exp = runtime
+            .sessions()
+            .get(&grandchild_id)
+            .unwrap()
+            .read()
+            .unwrap()
+            .expires_at
+            .expect("grandchild expires_at");
+        assert!(
+            grandchild_exp <= child_exp,
+            "grandchild TTL must not exceed parent expiration"
+        );
+        assert!(
+            runtime
+                .sessions()
+                .authorize(&grandchild_id, grandchild_tok.expose())
+        );
+
+        // Expired delegated session is rejected by authorize and engine.start.
+        let (expired_id, _, expired_tok) = runtime
+            .delegate_session(
+                &inproc_parent,
+                &[Capability("tool:greet".into())],
+                Some(0),
+                None,
+            )
+            .expect("delegate immediate expiry");
+        assert!(
+            !runtime
+                .sessions()
+                .authorize(&expired_id, expired_tok.expose()),
+            "ttl_secs = 0 session must be immediately expired"
+        );
+        let expired_start = runtime
+            .start_job(&JobStartRequest {
+                session_id: expired_id.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "greet".into(),
+                    params: serde_json::json!({ "name": "late" }),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+            })
+            .await
+            .expect_err("expired session start_job must fail");
+        assert!(matches!(expired_start, Error::SessionNotFound(_)));
+
+        // Start a running job in grandchild, then close root parent -> recursively cancels & revokes.
+        let wait_started = started.notified();
+        tokio::pin!(wait_started);
+        let job_id = runtime
+            .start_job(&JobStartRequest {
+                session_id: grandchild_id.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "wait_cancel".into(),
+                    params: serde_json::json!({}),
+                },
+                cwd: None,
+                capabilities: vec![],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+            })
+            .await
+            .expect("start grandchild job");
+        wait_started.await;
+
+        let cancelled = runtime
+            .close_session(&inproc_parent)
+            .expect("close root parent");
+        assert_eq!(cancelled, 1);
+        assert_eq!(
+            wait_for_terminal(&runtime, &job_id).await,
+            JobStatus::Killed
+        );
+        assert!(runtime.sessions().get(&inproc_parent).is_none());
+        assert!(runtime.sessions().get(&child_id).is_none());
+        assert!(runtime.sessions().get(&grandchild_id).is_none());
+        assert!(!runtime.sessions().authorize(&child_id, child_tok.expose()));
+        assert!(
+            !runtime
+                .sessions()
+                .authorize(&grandchild_id, grandchild_tok.expose())
+        );
+    }
+
+    #[test]
+    fn runtime_index_filtered_and_state_ops_work_for_active_sessions() {
+        let runtime = AxpRuntime::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("git_diff".into()),
+            RuntimeCapability::Tool("git_log".into()),
+            RuntimeCapability::Tool("read_file".into()),
+        ]);
+        let (sid, _tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions::default(),
+            )
+            .expect("open session");
+
+        let page1 = runtime
+            .index_filtered(&sid, Some("native"), None, Some(2))
+            .expect("page 1");
+        assert_eq!(
+            page1
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["git_diff", "git_log"]
+        );
+        assert_eq!(page1.next_cursor.as_deref(), Some("2"));
+
+        let page2 = runtime
+            .index_filtered(&sid, Some("native"), page1.next_cursor.as_deref(), Some(2))
+            .expect("page 2");
+        assert_eq!(
+            page2
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file"]
+        );
+        assert_eq!(page2.next_cursor, None);
+
+        runtime.state().set(
+            "state://mesh/1",
+            "application/json",
+            serde_json::json!({"v": 1}),
+        );
+        runtime.state().set(
+            "state://solver/1",
+            "application/json",
+            serde_json::json!({"v": 2}),
+        );
+
+        let list = runtime
+            .list_state(&sid, Some("state://mesh/"))
+            .expect("list_state");
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.entries[0].uri, "state://mesh/1");
+        assert_eq!(list.entries[0].revision, 1);
+
+        let entry = runtime
+            .read_state(&sid, "state://mesh/1")
+            .expect("read_state");
+        assert_eq!(entry.value, serde_json::json!({"v": 1}));
+
+        let missing = runtime
+            .read_state(&sid, "state://missing")
+            .expect_err("missing state must fail");
+        assert!(matches!(missing, Error::StateNotFound { ref uri } if uri == "state://missing"));
     }
 }

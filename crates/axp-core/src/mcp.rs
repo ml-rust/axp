@@ -108,6 +108,8 @@ impl Provider for McpToolProvider {
             .map(|tool| axp_proto::CapabilityDetail {
                 signature: mcp_tool_signature(&tool.name),
                 schema: tool.schema.clone(),
+                output_schema: None,
+                annotations: None,
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),

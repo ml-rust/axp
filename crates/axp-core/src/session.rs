@@ -102,6 +102,10 @@ pub struct Session {
     pub allow_in_process_providers: bool,
     /// Current workspace/project revision updated by mutating capabilities.
     pub current_revision: Option<String>,
+    /// Optional parent session identifier when created via `session.delegate`.
+    pub parent_session_id: Option<SessionId>,
+    /// Optional wall-clock expiration timestamp after which the session is invalid.
+    pub expires_at: Option<SystemTime>,
     /// The unforgeable credential proving authority over this session;
     /// possession is authority.
     pub(crate) cap_token: CapToken,
@@ -132,12 +136,25 @@ impl Session {
             capabilities,
             allow_in_process_providers: false,
             current_revision: None,
+            parent_session_id: None,
+            expires_at: None,
             cap_token,
             created_at: SystemTime::now(),
             closing: false,
             audit_events: VecDeque::new(),
             max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
         }
+    }
+
+    /// Returns `true` when this session is closing.
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Returns `true` when this session has an expiration timestamp at or before now.
+    pub fn is_expired(&self) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| SystemTime::now() >= expires_at)
     }
 
     /// Enable or disable execution of `TrustedInProcess` providers in this session.
@@ -180,6 +197,17 @@ impl Session {
 pub struct SessionOptions {
     /// Permit invoking [`crate::ExecutionTrust::TrustedInProcess`] providers in this session.
     pub allow_in_process_providers: bool,
+}
+
+struct SessionInit {
+    id: SessionId,
+    parent_session_id: Option<SessionId>,
+    workspace: Workspace,
+    tier: EnforcementTier,
+    capabilities: CapabilitySet,
+    cap_token: CapToken,
+    options: SessionOptions,
+    expires_at: Option<SystemTime>,
 }
 
 // ── SessionStore ──────────────────────────────────────────────────────────────
@@ -244,6 +272,29 @@ impl SessionStore {
         )
     }
 
+    fn open_internal(&self, init: SessionInit) -> Result<Arc<RwLock<Session>>> {
+        let mut map = self.write_map();
+        if map.contains_key(&init.id) {
+            return Err(Error::DuplicateSession(init.id));
+        }
+
+        let mut session = Session::new(
+            init.id.clone(),
+            init.workspace,
+            init.tier,
+            init.capabilities,
+            init.cap_token,
+        );
+        session.parent_session_id = init.parent_session_id;
+        session.expires_at = init.expires_at;
+        session.allow_in_process_providers = init.options.allow_in_process_providers;
+        session.record_audit(AuditEventKind::SessionOpened);
+
+        let handle = Arc::new(RwLock::new(session));
+        map.insert(init.id, Arc::clone(&handle));
+        Ok(handle)
+    }
+
     /// Open a new session with explicit [`SessionOptions`] and insert it into the store.
     ///
     /// A [`SessionOpened`](AuditEventKind::SessionOpened) event is recorded on
@@ -259,37 +310,78 @@ impl SessionStore {
         cap_token: CapToken,
         options: SessionOptions,
     ) -> Result<Arc<RwLock<Session>>> {
-        let mut map = self.write_map();
-        if map.contains_key(&id) {
-            return Err(Error::DuplicateSession(id));
-        }
+        self.open_internal(SessionInit {
+            id,
+            parent_session_id: None,
+            workspace,
+            tier,
+            capabilities,
+            cap_token,
+            options,
+            expires_at: None,
+        })
+    }
 
-        let mut session = Session::new(id.clone(), workspace, tier, capabilities, cap_token);
-        session.allow_in_process_providers = options.allow_in_process_providers;
-        session.record_audit(AuditEventKind::SessionOpened);
-
-        let handle = Arc::new(RwLock::new(session));
-        map.insert(id, Arc::clone(&handle));
-        Ok(handle)
+    /// Open a delegated child session linked to `parent_session_id` with an optional
+    /// expiration timestamp and insert it into the store.
+    ///
+    /// Returns [`Error::DuplicateSession`] if a session with `id` already exists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_delegated(
+        &self,
+        id: SessionId,
+        parent_session_id: SessionId,
+        workspace: Workspace,
+        tier: EnforcementTier,
+        capabilities: CapabilitySet,
+        cap_token: CapToken,
+        options: SessionOptions,
+        expires_at: Option<SystemTime>,
+    ) -> Result<Arc<RwLock<Session>>> {
+        self.open_internal(SessionInit {
+            id,
+            parent_session_id: Some(parent_session_id),
+            workspace,
+            tier,
+            capabilities,
+            cap_token,
+            options,
+            expires_at,
+        })
     }
 
     /// Validate a `presented` capability token against the session identified by
     /// `id`.
     ///
-    /// Returns `true` only if the session exists *and* its stored
-    /// [`CapToken`] matches `presented` in constant time
-    /// ([`CapToken::verify`]).  Returns `false` for an unknown session id.  This
-    /// is the validation primitive that request handlers use to authorize
-    /// calls against a session.
+    /// Returns `true` only if the session exists, is neither closing nor expired,
+    /// *and* its stored [`CapToken`] matches `presented` in constant time
+    /// ([`CapToken::verify`]).  Returns `false` for an unknown, closing, or
+    /// expired session id.
     pub fn authorize(&self, id: &SessionId, presented: &str) -> bool {
         match self.get(id) {
-            Some(handle) => handle
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .cap_token
-                .verify(presented),
+            Some(handle) => {
+                let session = handle.read().unwrap_or_else(|p| p.into_inner());
+                !session.closing && !session.is_expired() && session.cap_token.verify(presented)
+            }
             None => false,
         }
+    }
+
+    /// Return the identifiers of all direct child sessions delegated from `parent_id`.
+    pub fn child_ids(&self, parent_id: &SessionId) -> Vec<SessionId> {
+        let snapshot: Vec<(SessionId, Arc<RwLock<Session>>)> = {
+            let map = self.read_map();
+            map.iter()
+                .map(|(id, handle)| (id.clone(), Arc::clone(handle)))
+                .collect()
+        };
+        snapshot
+            .into_iter()
+            .filter_map(|(id, handle)| {
+                let session = handle.read().unwrap_or_else(|p| p.into_inner());
+                (session.parent_session_id.as_ref() == Some(parent_id)).then_some(id)
+            })
+            .collect()
     }
 
     /// Look up a live session by id, returning a shared handle or `None`.
@@ -689,5 +781,71 @@ mod tests {
             )
             .expect("open opted-in session");
         assert!(opted_in_handle.read().unwrap().allow_in_process_providers);
+    }
+
+    #[test]
+    fn authorize_rejects_closing_and_expired_sessions_and_child_ids_filters_direct_children() {
+        use std::time::Duration;
+
+        let store = make_store();
+        let parent_id = sid("s_parent");
+        let parent_tok = token();
+        let parent_raw = parent_tok.expose().to_owned();
+        store
+            .open(
+                parent_id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                parent_tok,
+            )
+            .expect("open parent");
+        assert!(store.authorize(&parent_id, &parent_raw));
+
+        let child_id = sid("s_child");
+        let child_tok = token();
+        let child_raw = child_tok.expose().to_owned();
+        store
+            .open_delegated(
+                child_id.clone(),
+                parent_id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                child_tok,
+                SessionOptions::default(),
+                Some(SystemTime::now() + Duration::from_secs(60)),
+            )
+            .expect("open child");
+        assert!(store.authorize(&child_id, &child_raw));
+
+        let grandchild_id = sid("s_grandchild");
+        let grandchild_tok = token();
+        let grandchild_raw = grandchild_tok.expose().to_owned();
+        store
+            .open_delegated(
+                grandchild_id.clone(),
+                child_id.clone(),
+                make_workspace(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                grandchild_tok,
+                SessionOptions::default(),
+                Some(SystemTime::now() - Duration::from_secs(1)),
+            )
+            .expect("open expired grandchild");
+
+        assert_eq!(store.child_ids(&parent_id), vec![child_id.clone()]);
+        assert_eq!(store.child_ids(&child_id), vec![grandchild_id.clone()]);
+        assert!(
+            !store.authorize(&grandchild_id, &grandchild_raw),
+            "expired delegated session must fail authorize"
+        );
+
+        store.mark_closing(&child_id).expect("mark child closing");
+        assert!(
+            !store.authorize(&child_id, &child_raw),
+            "closing session must fail authorize"
+        );
     }
 }

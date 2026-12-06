@@ -547,6 +547,8 @@ impl Provider for NativeProvider {
             .map(|d| axp_proto::CapabilityDetail {
                 signature: d.signature.clone(),
                 schema: d.schema.clone(),
+                output_schema: None,
+                annotations: None,
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),
@@ -703,6 +705,8 @@ impl Provider for InProcessProvider {
             .map(|cap| axp_proto::CapabilityDetail {
                 signature: cap.signature.clone(),
                 schema: cap.schema.clone(),
+                output_schema: None,
+                annotations: None,
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),
