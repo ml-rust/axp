@@ -75,7 +75,8 @@ impl TransportError {
                 CoreError::InvalidWorkspace { .. }
                 | CoreError::CapabilityParse { .. }
                 | CoreError::InvalidCodePayload { .. }
-                | CoreError::WorkspaceViolation { .. } => INVALID_PARAMS,
+                | CoreError::WorkspaceViolation { .. }
+                | CoreError::SchemaValidation { .. } => INVALID_PARAMS,
 
                 // JobSpawn, LogBufferOverflow, SandboxUnavailable, SandboxApply,
                 // DuplicateProvider, DuplicateCapability, DescriptionQuality,
@@ -164,6 +165,15 @@ mod tests {
     fn invalid_code_payload_maps_to_invalid_params() {
         let err = TransportError::Runtime(axp_core::Error::InvalidCodePayload {
             reason: "unsupported language".into(),
+        });
+        assert_eq!(err.to_jsonrpc_error().code, INVALID_PARAMS);
+    }
+
+    #[test]
+    fn schema_validation_maps_to_invalid_params() {
+        let err = TransportError::Runtime(axp_core::Error::SchemaValidation {
+            field_path: "/mesh/elements/1".into(),
+            message: "expected type `integer`".into(),
         });
         assert_eq!(err.to_jsonrpc_error().code, INVALID_PARAMS);
     }
