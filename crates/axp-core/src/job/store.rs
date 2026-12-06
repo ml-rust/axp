@@ -1,7 +1,7 @@
 //! In-memory job store and working-directory resolver.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
@@ -177,20 +177,36 @@ impl JobStore {
 /// Resolve an optional relative working directory against a [`Workspace`] root.
 ///
 /// - `None` → workspace root.
-/// - `Some(r)` → `workspace.root().join(r)`, then canonicalized.
+/// - `Some(r)` → must be relative with no `..` (`Component::ParentDir`), then
+///   joined onto `workspace.root()` and canonicalized.
 ///
 /// Returns [`Error::WorkspaceViolation`] if:
-/// - the path does not exist (canonicalize fails), or
-/// - the canonical path falls outside the workspace root.
+/// - `r` is absolute or contains `..` (`Component::ParentDir`),
+/// - the path does not exist (canonicalize fails),
+/// - the canonical path falls outside the workspace root, or
+/// - the canonical path is not a directory.
 pub fn resolve_cwd(rel: Option<&str>, workspace: &Workspace) -> Result<PathBuf> {
     let base = match rel {
         None => workspace.root().to_path_buf(),
-        Some(r) => workspace.root().join(r),
+        Some(r) => {
+            let rel_path = Path::new(r);
+            if rel_path.is_absolute()
+                || rel_path
+                    .components()
+                    .any(|component| component == Component::ParentDir)
+            {
+                return Err(Error::WorkspaceViolation {
+                    path: PathBuf::from(r),
+                });
+            }
+            workspace.root().join(rel_path)
+        }
     };
-    let canonical =
-        std::fs::canonicalize(&base).map_err(|_| Error::WorkspaceViolation { path: base })?;
-    if !workspace.contains(&canonical) {
-        return Err(Error::WorkspaceViolation { path: canonical });
+    let Ok(canonical) = std::fs::canonicalize(&base) else {
+        return Err(Error::WorkspaceViolation { path: base });
+    };
+    if !workspace.contains(&canonical) || !canonical.is_dir() {
+        return Err(Error::WorkspaceViolation { path: base });
     }
     Ok(canonical)
 }
@@ -258,6 +274,49 @@ mod tests {
             matches!(result, Err(Error::WorkspaceViolation { .. })),
             "expected WorkspaceViolation for /etc escape, got {result:?}"
         );
+    }
+
+    #[test]
+    fn resolve_cwd_parent_dir_returns_violation() {
+        let (dir, ws) = make_workspace();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for invalid in ["..", "sub/..", "sub/../../etc"] {
+            let result = resolve_cwd(Some(invalid), &ws);
+            assert!(
+                matches!(result, Err(Error::WorkspaceViolation { ref path }) if path == Path::new(invalid)),
+                "expected WorkspaceViolation({invalid}) for `..`, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_cwd_regular_file_returns_violation() {
+        let (dir, ws) = make_workspace();
+        std::fs::write(dir.path().join("file.txt"), "data").unwrap();
+        let result = resolve_cwd(Some("file.txt"), &ws);
+        assert!(
+            matches!(result, Err(Error::WorkspaceViolation { .. })),
+            "expected WorkspaceViolation for regular file, got {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cwd_symlink_outside_workspace_does_not_leak_target() {
+        let (dir, ws) = make_workspace();
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_canon = std::fs::canonicalize(outside.path()).unwrap();
+        let link = dir.path().join("escape");
+        std::os::unix::fs::symlink(&outside_canon, &link).unwrap();
+
+        let err = resolve_cwd(Some("escape"), &ws).unwrap_err();
+        match err {
+            Error::WorkspaceViolation { path } => {
+                assert_eq!(path, ws.root().join("escape"));
+                assert_ne!(path, outside_canon);
+            }
+            other => panic!("expected WorkspaceViolation, got {other:?}"),
+        }
     }
 
     // ── JobStore ──────────────────────────────────────────────────────────────

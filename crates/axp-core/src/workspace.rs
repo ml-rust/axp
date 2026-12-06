@@ -3,7 +3,7 @@
 //! A [`Workspace`] is a canonical, absolute directory path that serves as the
 //! root of an agent's filesystem access scope.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, Result};
 
@@ -40,6 +40,13 @@ impl Workspace {
             });
         }
 
+        if !canonical.is_dir() {
+            return Err(Error::InvalidWorkspace {
+                path: original,
+                reason: "workspace path must be a directory".to_owned(),
+            });
+        }
+
         Ok(Self { root: canonical })
     }
 
@@ -50,9 +57,17 @@ impl Workspace {
 
     /// Returns `true` if `path` is inside (or equal to) this workspace root.
     ///
-    /// Uses [`Path::starts_with`] which matches on full path components, so
-    /// `/proj-extra` is NOT considered to be inside `/proj`.
+    /// Rejects relative paths and paths containing `..` (`Component::ParentDir`)
+    /// before checking [`Path::starts_with`] on full path components, so
+    /// `/proj-extra` and `/proj/sub/../..` are NOT considered inside `/proj`.
     pub fn contains(&self, path: &Path) -> bool {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
+            return false;
+        }
         path.starts_with(&self.root)
     }
 }
@@ -131,5 +146,27 @@ mod tests {
             Err(Error::InvalidWorkspace { .. }) => {}
             other => panic!("expected InvalidWorkspace, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn new_on_regular_file_returns_err() {
+        let dir = make_dir();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "not a directory").unwrap();
+
+        let result = Workspace::new(&file);
+        assert!(
+            matches!(result, Err(Error::InvalidWorkspace { .. })),
+            "expected InvalidWorkspace for regular file, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn contains_rejects_relative_and_parent_dir_paths() {
+        let dir = make_dir();
+        let ws = Workspace::new(dir.path()).unwrap();
+        assert!(!ws.contains(Path::new("subdir")));
+        assert!(!ws.contains(&ws.root().join("..")));
+        assert!(!ws.contains(&ws.root().join("sub").join("..")));
     }
 }
