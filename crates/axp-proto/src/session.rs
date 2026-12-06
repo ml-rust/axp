@@ -1,7 +1,7 @@
 //! Session lifecycle request, response, and audit event types.
 use serde::{Deserialize, Serialize};
 
-use crate::{Capability, EnforcementTier, JobId, JobStatusProto, SessionId};
+use crate::{ApprovalDecision, Capability, EnforcementTier, JobId, JobStatusProto, SessionId};
 
 /// `session.open` request: open an isolated session over a workspace at a declared tier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +115,24 @@ pub enum SessionAuditEventKind {
         job_id: JobId,
         /// The terminal status reached by the job.
         status: JobStatusProto,
+    },
+    /// A job paused and requested human or host approval.
+    ApprovalRequested {
+        /// The id of the job requesting approval.
+        job_id: JobId,
+        /// The approval prompt identifier.
+        approval_id: String,
+        /// Short summary of the pending action.
+        summary: String,
+    },
+    /// An approval prompt was resolved via `job.respond`.
+    ApprovalResponded {
+        /// The id of the job that received the response.
+        job_id: JobId,
+        /// The resolved approval prompt identifier.
+        approval_id: String,
+        /// Decision recorded (`approve` or `reject`).
+        decision: ApprovalDecision,
     },
 }
 
@@ -234,6 +252,36 @@ mod tests {
         );
         let event2: SessionAuditEvent = serde_json::from_value(value).unwrap();
         assert_eq!(event, event2);
+    }
+
+    #[test]
+    fn session_audit_approval_events_round_trip() {
+        let requested = SessionAuditEvent {
+            ts_millis: 10,
+            kind: SessionAuditEventKind::ApprovalRequested {
+                job_id: JobId("j_1".into()),
+                approval_id: "apr_1".into(),
+                summary: "Write mesh".into(),
+            },
+        };
+        let req_val = serde_json::to_value(&requested).unwrap();
+        assert_eq!(req_val["event"], "approval_requested");
+        let req_back: SessionAuditEvent = serde_json::from_value(req_val).unwrap();
+        assert_eq!(requested, req_back);
+
+        let responded = SessionAuditEvent {
+            ts_millis: 20,
+            kind: SessionAuditEventKind::ApprovalResponded {
+                job_id: JobId("j_1".into()),
+                approval_id: "apr_1".into(),
+                decision: ApprovalDecision::Approve,
+            },
+        };
+        let resp_val = serde_json::to_value(&responded).unwrap();
+        assert_eq!(resp_val["event"], "approval_responded");
+        assert_eq!(resp_val["decision"], "approve");
+        let resp_back: SessionAuditEvent = serde_json::from_value(resp_val).unwrap();
+        assert_eq!(responded, resp_back);
     }
 
     #[test]

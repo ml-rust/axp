@@ -111,6 +111,9 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     cwd: None,
                     capabilities: Vec::new(),
+                    idempotency_key: None,
+                    dry_run: false,
+                    expected_revision: None,
                 })
                 .await
         })
@@ -282,6 +285,9 @@ fn status_label(status: &axp_proto::JobStatusProto) -> String {
     match status {
         axp_proto::JobStatusProto::Pending => "pending".to_owned(),
         axp_proto::JobStatusProto::Running => "running".to_owned(),
+        axp_proto::JobStatusProto::AwaitingApproval { approval_id, .. } => {
+            format!("awaiting_approval:{approval_id}")
+        }
         axp_proto::JobStatusProto::Exited { code } => format!("exited:{code}"),
         axp_proto::JobStatusProto::Killed => "killed".to_owned(),
         axp_proto::JobStatusProto::Failed { reason } => format!("failed:{reason}"),

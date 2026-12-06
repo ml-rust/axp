@@ -36,6 +36,10 @@ pub enum JobPayload {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// `job.start` request.
 ///
 /// `Eq` is absent because the embedded [`JobPayload`] contains `serde_json::Value` via
@@ -55,6 +59,15 @@ pub struct JobStartRequest {
     /// Capability grants scoped to this job (a subset/attenuation of the session's grants).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<Capability>,
+    /// Optional client-supplied idempotency key scoped to `session_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// When true, validate parameters and emit planned effects without executing work.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
+    /// Optional optimistic-concurrency revision expected on the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 impl std::fmt::Debug for JobStartRequest {
@@ -65,6 +78,9 @@ impl std::fmt::Debug for JobStartRequest {
             .field("payload", &self.payload)
             .field("cwd", &self.cwd)
             .field("capabilities", &self.capabilities)
+            .field("idempotency_key", &self.idempotency_key)
+            .field("dry_run", &self.dry_run)
+            .field("expected_revision", &self.expected_revision)
             .finish()
     }
 }
@@ -84,6 +100,13 @@ pub enum JobStatusProto {
     Pending,
     /// Process is running.
     Running,
+    /// Execution is paused waiting for an approval response via `job.respond`.
+    AwaitingApproval {
+        /// Identifier of the pending approval prompt.
+        approval_id: String,
+        /// Human-readable summary of the pending action.
+        summary: String,
+    },
     /// Process exited with this code.
     Exited { code: i32 },
     /// Process was killed (signal/cancel).
@@ -202,6 +225,231 @@ pub struct JobCancelResponse {
     pub ok: bool,
 }
 
+/// Human or host decision for a pending approval prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// Approve the pending action.
+    Approve,
+    /// Reject the pending action.
+    Reject,
+}
+
+/// `job.respond` request: resolve a pending approval prompt for a paused job.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobRespondRequest {
+    /// The session the caller is operating within (must own the job).
+    pub session_id: SessionId,
+    /// Opaque capability token proving authority over the session (from session.open).
+    pub cap_token: String,
+    /// The job awaiting approval.
+    pub job_id: JobId,
+    /// The approval prompt identifier to resolve.
+    pub approval_id: String,
+    /// Decision (`approve` or `reject`).
+    pub decision: ApprovalDecision,
+    /// Optional structured input matching the prompt's `input_schema`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for JobRespondRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobRespondRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("job_id", &self.job_id)
+            .field("approval_id", &self.approval_id)
+            .field("decision", &self.decision)
+            .field("input", &self.input)
+            .finish()
+    }
+}
+
+/// `job.respond` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRespondResponse {
+    /// True when the pending approval prompt was resolved.
+    pub ok: bool,
+}
+
+/// High-level error classification carried by [`ErrorDetail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// Request parameters failed validation.
+    InvalidParams,
+    /// Authentication credentials were missing or invalid.
+    Unauthorized,
+    /// Caller lacks required capability or policy permission.
+    Forbidden,
+    /// Optimistic-concurrency revision or resource state conflict.
+    Conflict,
+    /// Execution exceeded its configured deadline.
+    Timeout,
+    /// Caller exceeded rate or concurrency limits.
+    RateLimited,
+    /// Unexpected internal runtime error.
+    Internal,
+}
+
+/// Typed structured error detail carried in JSON-RPC error `data` or job failures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorDetail {
+    /// Machine-readable error classification.
+    pub kind: ErrorKind,
+    /// Whether retrying the request later can succeed.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Optional backoff hint in milliseconds before retrying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    /// RFC 6901 JSON Pointer to the failing input field on schema errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_path: Option<String>,
+    /// Optional additional structured error metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
+/// Structured union frame streamed over `GET /job/attach?format=structured`
+/// and in-process event streams.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobEventFrame {
+    /// Standard output or error chunk with base64-encoded `data`.
+    Log {
+        /// The job this frame belongs to.
+        job_id: JobId,
+        /// Monotonic sequence number within the job's structured stream.
+        seq: u64,
+        /// Milliseconds since the Unix epoch when the event was recorded.
+        ts_millis: u64,
+        /// Which standard stream the bytes came from.
+        stream: LogStreamProto,
+        /// Base64-encoded payload bytes.
+        data: String,
+    },
+    /// Bounded progress update (`0.0..=100.0`) with optional numeric telemetry.
+    Progress {
+        /// The job this frame belongs to.
+        job_id: JobId,
+        /// Monotonic sequence number within the job's structured stream.
+        seq: u64,
+        /// Milliseconds since the Unix epoch when the event was recorded.
+        ts_millis: u64,
+        /// Completion percentage in `0.0..=100.0`.
+        percent: f32,
+        /// Human-readable status message.
+        message: String,
+        /// Optional structured progress metrics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: Option<serde_json::Value>,
+    },
+    /// Typed JSON result with optional post-mutation revision and undo handle.
+    Result {
+        /// The job this frame belongs to.
+        job_id: JobId,
+        /// Monotonic sequence number within the job's structured stream.
+        seq: u64,
+        /// Milliseconds since the Unix epoch when the event was recorded.
+        ts_millis: u64,
+        /// Structured capability result payload.
+        value: serde_json::Value,
+        /// Optional post-mutation revision string.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+        /// Optional undo handle for reversing mutations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_token: Option<String>,
+    },
+    /// Reference to a content-addressed SHA-256 binary artifact.
+    Artifact {
+        /// The job this frame belongs to.
+        job_id: JobId,
+        /// Monotonic sequence number within the job's structured stream.
+        seq: u64,
+        /// Milliseconds since the Unix epoch when the event was recorded.
+        ts_millis: u64,
+        /// Content-addressed lowercase SHA-256 hex digest.
+        artifact_id: String,
+        /// Media / MIME type of the artifact bytes.
+        media_type: String,
+        /// Exact byte length of the artifact payload.
+        byte_len: u64,
+        /// Optional base64-encoded inline payload for small artifacts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_base64: Option<String>,
+    },
+    /// Execution paused until `job.respond` resolves `approval_id`.
+    AwaitingApproval {
+        /// The job this frame belongs to.
+        job_id: JobId,
+        /// Monotonic sequence number within the job's structured stream.
+        seq: u64,
+        /// Milliseconds since the Unix epoch when the event was recorded.
+        ts_millis: u64,
+        /// Identifier of the pending approval prompt.
+        approval_id: String,
+        /// Short summary of the requested action.
+        summary: String,
+        /// Description of the impact of approving the action.
+        impact: String,
+        /// Optional JSON Schema for structured response input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_schema: Option<serde_json::Value>,
+    },
+    /// Final frame emitted once when the job reaches a terminal status.
+    Terminal {
+        /// The job this frame belongs to.
+        job_id: JobId,
+        /// Monotonic sequence number within the job's structured stream.
+        seq: u64,
+        /// Milliseconds since the Unix epoch when the event was recorded.
+        ts_millis: u64,
+        /// Terminal lifecycle status reached by the job.
+        status: JobStatusProto,
+    },
+}
+
+impl JobEventFrame {
+    /// Return the monotonic sequence number of this frame.
+    pub fn seq(&self) -> u64 {
+        match self {
+            JobEventFrame::Log { seq, .. }
+            | JobEventFrame::Progress { seq, .. }
+            | JobEventFrame::Result { seq, .. }
+            | JobEventFrame::Artifact { seq, .. }
+            | JobEventFrame::AwaitingApproval { seq, .. }
+            | JobEventFrame::Terminal { seq, .. } => *seq,
+        }
+    }
+
+    /// Return the owning job identifier of this frame.
+    pub fn job_id(&self) -> &JobId {
+        match self {
+            JobEventFrame::Log { job_id, .. }
+            | JobEventFrame::Progress { job_id, .. }
+            | JobEventFrame::Result { job_id, .. }
+            | JobEventFrame::Artifact { job_id, .. }
+            | JobEventFrame::AwaitingApproval { job_id, .. }
+            | JobEventFrame::Terminal { job_id, .. } => job_id,
+        }
+    }
+
+    /// Return the Unix-epoch millisecond timestamp of this frame.
+    pub fn ts_millis(&self) -> u64 {
+        match self {
+            JobEventFrame::Log { ts_millis, .. }
+            | JobEventFrame::Progress { ts_millis, .. }
+            | JobEventFrame::Result { ts_millis, .. }
+            | JobEventFrame::Artifact { ts_millis, .. }
+            | JobEventFrame::AwaitingApproval { ts_millis, .. }
+            | JobEventFrame::Terminal { ts_millis, .. } => *ts_millis,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +464,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -239,6 +490,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         let req2: JobStartRequest = serde_json::from_value(value).unwrap();
@@ -256,6 +510,9 @@ mod tests {
             },
             cwd: Some("sub".into()),
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["kind"], "code");
@@ -277,6 +534,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert!(!value.as_object().unwrap().contains_key("lang"));
@@ -421,6 +681,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["kind"], "capability");
@@ -456,6 +719,9 @@ mod tests {
                 payload,
                 cwd: None,
                 capabilities: vec![],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
             };
             let value = serde_json::to_value(&req).unwrap();
             // `cap_token` is a top-level field next to `session_id` and `kind`.
@@ -491,6 +757,9 @@ mod tests {
                 },
                 cwd: None,
                 capabilities: vec![],
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
             },
             secret,
         );
@@ -519,5 +788,172 @@ mod tests {
             },
             secret,
         );
+        assert_debug_redacts_token(
+            &JobRespondRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                job_id: JobId("j_1".into()),
+                approval_id: "apr_1".into(),
+                decision: ApprovalDecision::Approve,
+                input: None,
+            },
+            secret,
+        );
+    }
+
+    #[test]
+    fn job_start_with_idempotency_dry_run_and_expected_revision_round_trips() {
+        let req = JobStartRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "ct_secret".into(),
+            payload: JobPayload::Command {
+                command: "echo hi".into(),
+            },
+            cwd: None,
+            capabilities: vec![],
+            idempotency_key: Some("k_1".into()),
+            dry_run: true,
+            expected_revision: Some("rev_42".into()),
+        };
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(value["idempotency_key"], "k_1");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["expected_revision"], "rev_42");
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("k_1"));
+        assert!(dbg.contains("rev_42"));
+        assert!(!dbg.contains("ct_secret"));
+        let back: JobStartRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(req, back);
+    }
+
+    #[test]
+    fn job_status_proto_awaiting_approval_round_trips() {
+        let orig = JobStatusProto::AwaitingApproval {
+            approval_id: "apr_1".into(),
+            summary: "Overwrite file".into(),
+        };
+        let val = serde_json::to_value(&orig).unwrap();
+        assert_eq!(
+            val,
+            serde_json::json!({
+                "status": "awaiting_approval",
+                "approval_id": "apr_1",
+                "summary": "Overwrite file"
+            })
+        );
+        let back: JobStatusProto = serde_json::from_value(val).unwrap();
+        assert_eq!(orig, back);
+    }
+
+    #[test]
+    fn job_respond_request_and_response_round_trip() {
+        let req = JobRespondRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "ct_secret".into(),
+            job_id: JobId("j_2".into()),
+            approval_id: "apr_1".into(),
+            decision: ApprovalDecision::Reject,
+            input: Some(serde_json::json!({ "reason": "unsafe" })),
+        };
+        let val = serde_json::to_value(&req).unwrap();
+        assert_eq!(val["decision"], "reject");
+        let back: JobRespondRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(req, back);
+
+        let resp = JobRespondResponse { ok: true };
+        let resp_back: JobRespondResponse =
+            serde_json::from_value(serde_json::to_value(&resp).unwrap()).unwrap();
+        assert_eq!(resp, resp_back);
+    }
+
+    #[test]
+    fn error_detail_round_trips() {
+        let detail = ErrorDetail {
+            kind: ErrorKind::Conflict,
+            retryable: true,
+            retry_after_ms: Some(250),
+            field_path: Some("/expected_revision".into()),
+            details: Some(serde_json::json!({ "current": "rev_2" })),
+        };
+        let val = serde_json::to_value(&detail).unwrap();
+        assert_eq!(val["kind"], "conflict");
+        assert_eq!(val["retryable"], true);
+        assert_eq!(val["retry_after_ms"], 250);
+        assert_eq!(val["field_path"], "/expected_revision");
+        let back: ErrorDetail = serde_json::from_value(val).unwrap();
+        assert_eq!(detail, back);
+    }
+
+    #[test]
+    fn job_event_frame_all_variants_round_trip_and_expose_accessors() {
+        let jid = JobId("j_42".into());
+        let frames = [
+            JobEventFrame::Log {
+                job_id: jid.clone(),
+                seq: 1,
+                ts_millis: 100,
+                stream: LogStreamProto::Stdout,
+                data: "aGVsbG8=".into(),
+            },
+            JobEventFrame::Progress {
+                job_id: jid.clone(),
+                seq: 2,
+                ts_millis: 200,
+                percent: 25.0,
+                message: "assembling".into(),
+                metrics: Some(serde_json::json!({ "dof": 120_000 })),
+            },
+            JobEventFrame::Artifact {
+                job_id: jid.clone(),
+                seq: 3,
+                ts_millis: 300,
+                artifact_id: "deadbeef".into(),
+                media_type: "application/octet-stream".into(),
+                byte_len: 16,
+                inline_base64: Some("AQID".into()),
+            },
+            JobEventFrame::AwaitingApproval {
+                job_id: jid.clone(),
+                seq: 4,
+                ts_millis: 400,
+                approval_id: "apr_1".into(),
+                summary: "Overwrite".into(),
+                impact: "Modifies 3 files".into(),
+                input_schema: Some(serde_json::json!({ "type": "object" })),
+            },
+            JobEventFrame::Result {
+                job_id: jid.clone(),
+                seq: 5,
+                ts_millis: 500,
+                value: serde_json::json!({ "ok": true }),
+                revision: Some("rev_2".into()),
+                undo_token: Some("undo_1".into()),
+            },
+            JobEventFrame::Terminal {
+                job_id: jid.clone(),
+                seq: 6,
+                ts_millis: 600,
+                status: JobStatusProto::Exited { code: 0 },
+            },
+        ];
+        let expected_kinds = [
+            "log",
+            "progress",
+            "artifact",
+            "awaiting_approval",
+            "result",
+            "terminal",
+        ];
+
+        for (idx, (frame, expected_kind)) in frames.iter().zip(expected_kinds).enumerate() {
+            assert_eq!(frame.seq(), (idx + 1) as u64);
+            assert_eq!(frame.job_id(), &jid);
+            assert_eq!(frame.ts_millis(), ((idx + 1) * 100) as u64);
+            let value = serde_json::to_value(frame).unwrap();
+            assert_eq!(value["kind"], expected_kind);
+            let back: JobEventFrame = serde_json::from_value(value).unwrap();
+            assert_eq!(frame, &back);
+        }
     }
 }

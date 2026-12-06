@@ -119,6 +119,9 @@ async fn finished_command_job(command: &str) -> FinishedCommandJob {
             },
             cwd: None,
             capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         })
         .await
         .expect("start job");
@@ -181,6 +184,9 @@ async fn client_drives_session_job_and_attach_over_real_http() {
             },
             cwd: None,
             capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         })
         .await
         .expect("start job");
@@ -394,6 +400,9 @@ async fn attach_stream_next_frame_reads_live_running_job() {
             },
             cwd: None,
             capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         })
         .await
         .expect("start job");
