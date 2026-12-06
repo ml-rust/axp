@@ -1580,3 +1580,466 @@ async fn serve_with_shutdown_cancels_active_jobs_and_drains_sse() {
         "active job must be killed on shutdown"
     );
 }
+
+// ── Test: HTTP /artifacts data plane ──────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_artifacts_put_get_range_and_auth() {
+    let (base, dir) = spawn_server().await;
+    let client = reqwest::Client::new();
+    let workspace = dir.path().to_str().expect("workspace path utf-8");
+    let (sid, token) = open_session(&client, &base, workspace).await;
+
+    let payload = b"0123456789abcdef".to_vec();
+
+    // Missing auth headers -> 401.
+    let unauth_put = client
+        .put(format!("{base}/artifacts"))
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("unauth PUT /artifacts");
+    assert_eq!(unauth_put.status(), 401);
+
+    // Wrong bearer token -> 401.
+    let wrong_put = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", "Bearer wrong-token")
+        .header("x-axp-session-id", &sid)
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("wrong token PUT /artifacts");
+    assert_eq!(wrong_put.status(), 401);
+
+    // Valid PUT -> 201 Created + ArtifactMeta JSON.
+    let put_resp = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-axp-session-id", &sid)
+        .header("content-type", "application/octet-stream")
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("PUT /artifacts");
+    assert_eq!(put_resp.status(), 201);
+    let meta: axp_core::ArtifactMeta = put_resp.json().await.expect("ArtifactMeta JSON");
+    assert_eq!(meta.media_type, "application/octet-stream");
+    assert_eq!(meta.byte_len, payload.len() as u64);
+    assert_eq!(meta.id.len(), 64);
+
+    // Unauthorized GET -> 401.
+    let unauth_get = client
+        .get(format!("{base}/artifacts/{}", meta.id))
+        .send()
+        .await
+        .expect("unauth GET /artifacts");
+    assert_eq!(unauth_get.status(), 401);
+
+    // Full GET -> 200 OK with ETag + Content-Type + full bytes.
+    let get_resp = client
+        .get(format!("{base}/artifacts/{}", meta.id))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-axp-session-id", &sid)
+        .send()
+        .await
+        .expect("GET /artifacts");
+    assert_eq!(get_resp.status(), 200);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        get_resp.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some(format!("\"{}\"", meta.id).as_str())
+    );
+    assert_eq!(
+        get_resp.bytes().await.expect("full bytes").as_ref(),
+        payload.as_slice()
+    );
+
+    // Range GET -> 206 Partial Content with slice + Content-Range + ETag + Content-Type.
+    let range_resp = client
+        .get(format!("{base}/artifacts/{}", meta.id))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-axp-session-id", &sid)
+        .header("range", "bytes=2-5")
+        .send()
+        .await
+        .expect("Range GET /artifacts");
+    assert_eq!(range_resp.status(), 206);
+    assert_eq!(
+        range_resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 2-5/16")
+    );
+    assert_eq!(
+        range_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        range_resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("\"{}\"", meta.id).as_str())
+    );
+    assert_eq!(
+        range_resp.bytes().await.expect("slice bytes").as_ref(),
+        b"2345"
+    );
+
+    // Invalid Range -> 416 Range Not Satisfiable.
+    for bad_range in ["bytes=100-200", "bytes=5-2", "bytes=bad"] {
+        let bad_resp = client
+            .get(format!("{base}/artifacts/{}", meta.id))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-axp-session-id", &sid)
+            .header("range", bad_range)
+            .send()
+            .await
+            .expect("invalid Range GET /artifacts");
+        assert_eq!(
+            bad_resp.status(),
+            416,
+            "expected 416 for range {bad_range:?}"
+        );
+    }
+}
+
+// ── Test: idempotent job.start over HTTP ─────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idempotent_job_start_over_http_deduplicates() {
+    let (base, dir) = spawn_server().await;
+    let client = reqwest::Client::new();
+    let workspace = dir.path().to_str().expect("workspace path utf-8");
+    let (sid, token) = open_session(&client, &base, workspace).await;
+
+    let params = serde_json::json!({
+        "session_id": sid,
+        "cap_token": token,
+        "kind": "command",
+        "command": "echo once",
+        "idempotency_key": "http-idem-1",
+    });
+
+    let first = rpc(&client, &base, "job.start", params.clone()).await;
+    assert!(first.get("error").is_none(), "first start failed: {first}");
+    let jid1 = first["result"]["job_id"].as_str().expect("job_id 1");
+
+    let second = rpc(&client, &base, "job.start", params).await;
+    assert!(
+        second.get("error").is_none(),
+        "second start failed: {second}"
+    );
+    let jid2 = second["result"]["job_id"].as_str().expect("job_id 2");
+
+    assert_eq!(jid1, jid2);
+}
+
+// ── Test: structured SSE attach, job.respond, and revision conflict over HTTP ─
+
+fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4));
+    match (lf, crlf) {
+        (Some((p1, l1)), Some((p2, l2))) => {
+            if p1 <= p2 {
+                Some((p1, l1))
+            } else {
+                Some((p2, l2))
+            }
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn decode_sse_structured_block(block: &[u8]) -> Option<axp_proto::JobEventFrame> {
+    let text = String::from_utf8_lossy(block);
+    let mut data_lines = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start());
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let joined = data_lines.join("\n");
+    Some(
+        serde_json::from_str::<axp_proto::JobEventFrame>(&joined)
+            .expect("valid JobEventFrame JSON"),
+    )
+}
+
+async fn next_sse_structured_frame(
+    resp: &mut reqwest::Response,
+    buf: &mut Vec<u8>,
+) -> Option<axp_proto::JobEventFrame> {
+    loop {
+        if let Some((pos, sep_len)) = find_sse_event_boundary(buf) {
+            let block = buf.drain(..pos + sep_len).collect::<Vec<u8>>();
+            if let Some(frame) = decode_sse_structured_block(&block) {
+                return Some(frame);
+            }
+            continue;
+        }
+        match resp.chunk().await.expect("SSE chunk") {
+            Some(chunk) => buf.extend_from_slice(&chunk),
+            None => {
+                if buf.is_empty() {
+                    return None;
+                }
+                let tail = std::mem::take(buf);
+                return decode_sse_structured_block(&tail);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_attach_and_job_respond_over_http() {
+    let provider = axp_core::InProcessProvider::builder("sim")
+        .capability(
+            "hitl_step",
+            "Emit progress, artifact, and approval over structured HTTP stream",
+            "hitl_step(): object",
+            serde_json::json!({ "type": "object" }),
+            |_params, ctx| {
+                Box::pin(async move {
+                    let emitter = ctx.emitter.expect("emitter wired");
+                    emitter.emit_progress(50.0, "halfway", None);
+                    let meta = emitter
+                        .emit_artifact("text/plain", axum::body::Bytes::from_static(b"artifact-ok"))
+                        .expect("emit artifact");
+                    let approval = emitter
+                        .request_approval("Commit result", "Writes revision rev_http", None)
+                        .await?;
+                    assert_eq!(approval.decision, axp_proto::ApprovalDecision::Approve);
+                    Ok(axp_core::InProcessOutput::default()
+                        .with_result(serde_json::json!({ "artifact_id": meta.id }))
+                        .with_revision("rev_http")
+                        .with_undo_token("undo_http"))
+                })
+            },
+        )
+        .build()
+        .expect("valid in-process provider");
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(Arc::new(provider))
+        .expect("register provider");
+    let state = axp_transport::AppState::with_registry(registry);
+    let sessions = state.sessions.clone();
+    let base = spawn_server_with(state).await;
+
+    let client = reqwest::Client::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().to_str().expect("workspace path utf-8");
+
+    let open = rpc(
+        &client,
+        &base,
+        "session.open",
+        serde_json::json!({
+            "workspace": workspace,
+            "sandbox_tier": "dev-none",
+            "capabilities": ["tool:hitl_step"],
+        }),
+    )
+    .await;
+    assert!(open.get("error").is_none(), "session.open failed: {open}");
+    let sid = open["result"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let token = open["result"]["cap_token"]
+        .as_str()
+        .expect("cap_token")
+        .to_owned();
+    sessions
+        .get(&axp_proto::SessionId(sid.clone()))
+        .expect("session exists")
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_allow_in_process_providers(true);
+
+    let start = rpc(
+        &client,
+        &base,
+        "job.start",
+        serde_json::json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "hitl_step",
+            "params": {},
+        }),
+    )
+    .await;
+    assert!(start.get("error").is_none(), "job.start failed: {start}");
+    let jid = start["result"]["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_owned();
+
+    let mut sse_resp = client
+        .get(format!(
+            "{base}/job/attach?session_id={sid}&job_id={jid}&format=structured"
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("GET /job/attach?format=structured");
+    assert_eq!(sse_resp.status(), 200);
+    let mut sse_buf = Vec::new();
+
+    let f1 = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_sse_structured_frame(&mut sse_resp, &mut sse_buf),
+    )
+    .await
+    .expect("progress timeout")
+    .expect("progress frame");
+    assert!(matches!(
+        f1,
+        axp_proto::JobEventFrame::Progress { seq: 1, .. }
+    ));
+
+    let f2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_sse_structured_frame(&mut sse_resp, &mut sse_buf),
+    )
+    .await
+    .expect("artifact timeout")
+    .expect("artifact frame");
+    let artifact_id = match f2 {
+        axp_proto::JobEventFrame::Artifact {
+            seq: 2,
+            artifact_id,
+            ..
+        } => artifact_id,
+        other => panic!("expected Artifact frame, got {other:?}"),
+    };
+
+    // Fetch emitted artifact over HTTP GET /artifacts/{id}.
+    let art_get = client
+        .get(format!("{base}/artifacts/{artifact_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-axp-session-id", &sid)
+        .send()
+        .await
+        .expect("GET emitted artifact");
+    assert_eq!(art_get.status(), 200);
+    assert_eq!(
+        art_get.bytes().await.expect("artifact bytes").as_ref(),
+        b"artifact-ok"
+    );
+
+    let f3 = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_sse_structured_frame(&mut sse_resp, &mut sse_buf),
+    )
+    .await
+    .expect("awaiting timeout")
+    .expect("awaiting frame");
+    let approval_id = match f3 {
+        axp_proto::JobEventFrame::AwaitingApproval {
+            seq: 3,
+            approval_id,
+            ..
+        } => approval_id,
+        other => panic!("expected AwaitingApproval frame, got {other:?}"),
+    };
+
+    let respond = rpc(
+        &client,
+        &base,
+        "job.respond",
+        serde_json::json!({
+            "session_id": sid,
+            "cap_token": token,
+            "job_id": jid,
+            "approval_id": approval_id,
+            "decision": "approve",
+        }),
+    )
+    .await;
+    assert!(
+        respond.get("error").is_none(),
+        "job.respond failed: {respond}"
+    );
+    assert_eq!(respond["result"]["ok"], true);
+
+    let f4 = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_sse_structured_frame(&mut sse_resp, &mut sse_buf),
+    )
+    .await
+    .expect("result timeout")
+    .expect("result frame");
+    assert!(matches!(
+        &f4,
+        axp_proto::JobEventFrame::Result {
+            seq: 4,
+            revision: Some(rev),
+            undo_token: Some(undo),
+            ..
+        } if rev == "rev_http" && undo == "undo_http"
+    ));
+
+    let f5 = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_sse_structured_frame(&mut sse_resp, &mut sse_buf),
+    )
+    .await
+    .expect("terminal timeout")
+    .expect("terminal frame");
+    assert!(matches!(
+        f5,
+        axp_proto::JobEventFrame::Terminal {
+            seq: 5,
+            status: axp_proto::JobStatusProto::Exited { code: 0 },
+            ..
+        }
+    ));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            next_sse_structured_frame(&mut sse_resp, &mut sse_buf),
+        )
+        .await
+        .expect("eof timeout")
+        .is_none()
+    );
+
+    // Check revision conflict over HTTP maps to CONFLICT (-32005).
+    let conflict = rpc(
+        &client,
+        &base,
+        "job.start",
+        serde_json::json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "hitl_step",
+            "params": {},
+            "expected_revision": "stale_rev",
+        }),
+    )
+    .await;
+    assert_eq!(conflict["error"]["code"], axp_transport::CONFLICT);
+}

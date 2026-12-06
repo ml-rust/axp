@@ -70,6 +70,8 @@ pub fn build_router(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/", routing::post(rpc_handler))
         .route("/job/attach", routing::get(crate::attach::attach_sse))
+        .route("/artifacts", routing::put(handlers::put_artifact))
+        .route("/artifacts/{id}", routing::get(handlers::get_artifact))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -290,6 +292,7 @@ pub(crate) async fn dispatch_with_bearer(
         "job.start" => handlers::job_start(state, req.params).await,
         "job.status" => handlers::job_status(state, req.params).await,
         "job.cancel" => handlers::job_cancel(state, req.params).await,
+        "job.respond" => handlers::job_respond(state, req.params).await,
         "job.attach" => {
             return JsonRpcResponse::error(
                 id,

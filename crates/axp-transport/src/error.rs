@@ -1,8 +1,8 @@
 //! Transport-layer error type and mapping to JSON-RPC error objects.
 
 use crate::jsonrpc::{
-    DENIED, INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError, NOT_FOUND, NOT_IMPLEMENTED, PARSE_ERROR,
-    UNAUTHORIZED,
+    CONFLICT, DENIED, INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError, NOT_FOUND, NOT_IMPLEMENTED,
+    PARSE_ERROR, UNAUTHORIZED,
 };
 
 /// Failure modes for the transport layer.
@@ -66,7 +66,10 @@ impl TransportError {
             TransportError::Runtime(core_err) => match core_err {
                 CoreError::SessionNotFound(_)
                 | CoreError::JobNotFound(_)
-                | CoreError::CapabilityNotFound { .. } => NOT_FOUND,
+                | CoreError::CapabilityNotFound { .. }
+                | CoreError::ApprovalNotFound { .. } => NOT_FOUND,
+
+                CoreError::RevisionConflict { .. } => CONFLICT,
 
                 CoreError::CapabilityDenied { .. } => DENIED,
 
@@ -77,6 +80,8 @@ impl TransportError {
                 | CoreError::InvalidCodePayload { .. }
                 | CoreError::WorkspaceViolation { .. }
                 | CoreError::SchemaValidation { .. } => INVALID_PARAMS,
+
+                CoreError::JobCancelled => INTERNAL_ERROR,
 
                 // JobSpawn, LogBufferOverflow, SandboxUnavailable, SandboxApply,
                 // DuplicateProvider, DuplicateCapability, DescriptionQuality,
@@ -219,5 +224,23 @@ mod tests {
     fn data_is_always_none() {
         let err = TransportError::Runtime(axp_core::Error::SessionNotFound(SessionId("x".into())));
         assert!(err.to_jsonrpc_error().data.is_none());
+    }
+
+    #[test]
+    fn approval_not_found_revision_conflict_and_job_cancelled_map_correctly() {
+        let approval = TransportError::Runtime(axp_core::Error::ApprovalNotFound {
+            job_id: JobId("j_1".into()),
+            approval_id: "apr_1".into(),
+        });
+        assert_eq!(approval.to_jsonrpc_error().code, NOT_FOUND);
+
+        let conflict = TransportError::Runtime(axp_core::Error::RevisionConflict {
+            expected: "rev_1".into(),
+            current: Some("rev_2".into()),
+        });
+        assert_eq!(conflict.to_jsonrpc_error().code, CONFLICT);
+
+        let cancelled = TransportError::Runtime(axp_core::Error::JobCancelled);
+        assert_eq!(cancelled.to_jsonrpc_error().code, INTERNAL_ERROR);
     }
 }

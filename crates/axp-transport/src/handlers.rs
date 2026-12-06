@@ -12,12 +12,18 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axp_core::{AuditEvent, AuditEventKind, CapabilitySet, Workspace};
+use axp_core::{ArtifactMeta, AuditEvent, AuditEventKind, CapabilitySet, Workspace};
 use axp_proto::{
-    DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest, JobStartRequest,
-    JobStatusRequest, SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest,
-    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionId, SessionOpenRequest,
-    SessionOpenResponse,
+    DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest, JobRespondRequest,
+    JobStartRequest, JobStatusRequest, SessionAuditEvent, SessionAuditEventKind,
+    SessionAuditRequest, SessionAuditResponse, SessionCloseRequest, SessionCloseResponse,
+    SessionId, SessionOpenRequest, SessionOpenResponse,
+};
+use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -90,6 +96,24 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
         AuditEventKind::JobFinished { job_id, status } => SessionAuditEventKind::JobFinished {
             job_id: job_id.clone(),
             status: status.clone(),
+        },
+        AuditEventKind::ApprovalRequested {
+            job_id,
+            approval_id,
+            summary,
+        } => SessionAuditEventKind::ApprovalRequested {
+            job_id: job_id.clone(),
+            approval_id: approval_id.clone(),
+            summary: summary.clone(),
+        },
+        AuditEventKind::ApprovalResponded {
+            job_id,
+            approval_id,
+            decision,
+        } => SessionAuditEventKind::ApprovalResponded {
+            job_id: job_id.clone(),
+            approval_id: approval_id.clone(),
+            decision: *decision,
         },
         other => {
             return Err(TransportError::Internal(format!(
@@ -259,7 +283,10 @@ pub(crate) async fn job_start(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<JobStartRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    let job_id = state.engine.start(&req).await?;
+    let job_id = state
+        .runtime
+        .start_job_idempotent(&req, req.idempotency_key.as_deref())
+        .await?;
     to_value(&axp_proto::JobStartResponse { job_id })
 }
 
@@ -294,6 +321,224 @@ pub(crate) async fn job_cancel(
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     let resp = state.engine.cancel(&req)?;
     to_value(&resp)
+}
+
+/// Handle `job.respond`: resolve a pending approval prompt on a paused job.
+pub(crate) async fn job_respond(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<JobRespondRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    let resp = state.engine.respond(&req)?;
+    to_value(&resp)
+}
+
+// ── Artifact data plane handlers ───────────────────────────────────────────────
+
+fn artifact_error_response(status: StatusCode, code: i64, message: &str) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": { "code": code, "message": message }
+        })),
+    )
+        .into_response()
+}
+
+fn require_artifact_session(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let Some(token) = crate::router::extract_bearer_token(headers) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    let mut session_headers = headers.get_all("x-axp-session-id").iter();
+    let Some(first_sid) = session_headers.next() else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if session_headers.next().is_some() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Ok(raw_sid) = first_sid.to_str() else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let sid_trimmed = raw_sid.trim();
+    if sid_trimmed.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let session_id = SessionId(sid_trimmed.to_owned());
+    if !state.sessions.authorize(&session_id, token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_byte_range(raw: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let (unit, spec) = trimmed.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let spec = spec.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    match (start_str.is_empty(), end_str.is_empty()) {
+        (true, true) => None,
+        (true, false) => {
+            let suffix = parse_ascii_u64(end_str)?;
+            if suffix == 0 {
+                return None;
+            }
+            let end = total_len - 1;
+            let start = total_len.saturating_sub(suffix);
+            Some((start, end))
+        }
+        (false, true) => {
+            let start = parse_ascii_u64(start_str)?;
+            if start >= total_len {
+                return None;
+            }
+            Some((start, total_len - 1))
+        }
+        (false, false) => {
+            let start = parse_ascii_u64(start_str)?;
+            let end = parse_ascii_u64(end_str)?;
+            if start > end || start >= total_len {
+                return None;
+            }
+            Some((start, end.min(total_len - 1)))
+        }
+    }
+}
+
+fn artifact_headers(meta: &ArtifactMeta) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let content_type = HeaderValue::from_str(&meta.media_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{}\"", meta.id)) {
+        headers.insert(header::ETAG, etag_val);
+    }
+    headers
+}
+
+fn range_not_satisfiable_response(total_len: u64) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+        headers.insert(header::CONTENT_RANGE, val);
+    }
+    (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response()
+}
+
+/// Handle `PUT /artifacts`: store raw artifact bytes and return `201 Created` JSON `ArtifactMeta`.
+pub(crate) async fn put_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = require_artifact_session(&state, &headers) {
+        return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
+    }
+
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+
+    match state.runtime.artifacts().put(media_type, body) {
+        Ok(meta) => (StatusCode::CREATED, axum::Json(meta)).into_response(),
+        Err(axp_core::Error::LogBufferOverflow { cap }) => artifact_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            crate::jsonrpc::INVALID_PARAMS,
+            &format!("artifact exceeds maximum byte capacity of {cap}"),
+        ),
+        Err(err) => artifact_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::jsonrpc::INTERNAL_ERROR,
+            &err.to_string(),
+        ),
+    }
+}
+
+/// Handle `GET /artifacts/{id}`: stream raw artifact bytes with `ETag`, `Content-Type`, and `Range`.
+pub(crate) async fn get_artifact(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(status) = require_artifact_session(&state, &headers) {
+        return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
+    }
+
+    let Some(artifact) = state.runtime.artifacts().get(&id) else {
+        return artifact_error_response(
+            StatusCode::NOT_FOUND,
+            crate::jsonrpc::NOT_FOUND,
+            &format!("artifact not found: {id}"),
+        );
+    };
+
+    let total_len = artifact.meta.byte_len;
+    let mut range_headers = headers.get_all(header::RANGE).iter();
+    if let Some(first_range) = range_headers.next() {
+        let valid_single = range_headers.next().is_none();
+        let parsed = if valid_single {
+            first_range
+                .to_str()
+                .ok()
+                .and_then(|raw| parse_byte_range(raw, total_len))
+        } else {
+            None
+        };
+
+        let Some((start, end)) = parsed else {
+            return range_not_satisfiable_response(total_len);
+        };
+        let Some(end_exclusive) = end.checked_add(1) else {
+            return range_not_satisfiable_response(total_len);
+        };
+        let Some(slice) = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(end_exclusive).ok())
+            .filter(|&(s, e)| s <= e && e <= artifact.data.len())
+            .map(|(s, e)| artifact.data.slice(s..e))
+        else {
+            return range_not_satisfiable_response(total_len);
+        };
+
+        let mut out_headers = artifact_headers(&artifact.meta);
+        if let Ok(range_val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            out_headers.insert(header::CONTENT_RANGE, range_val);
+        }
+        if let Ok(len_val) = HeaderValue::from_str(&slice.len().to_string()) {
+            out_headers.insert(header::CONTENT_LENGTH, len_val);
+        }
+        return (StatusCode::PARTIAL_CONTENT, out_headers, Body::from(slice)).into_response();
+    }
+
+    let mut out_headers = artifact_headers(&artifact.meta);
+    if let Ok(len_val) = HeaderValue::from_str(&artifact.data.len().to_string()) {
+        out_headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    (StatusCode::OK, out_headers, Body::from(artifact.data)).into_response()
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

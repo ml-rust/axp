@@ -22,18 +22,19 @@ use serde::Deserialize;
 
 use crate::{
     TransportError,
-    jsonrpc::{DENIED, INVALID_PARAMS, NOT_FOUND, UNAUTHORIZED},
+    jsonrpc::{CONFLICT, DENIED, INVALID_PARAMS, NOT_FOUND, UNAUTHORIZED},
     state::AppState,
 };
 
 // ── Send-safety assertion ──────────────────────────────────────────────────────
 
-// The `JobLogStream` is moved into the SSE body stream and driven on axum's
-// multi-thread runtime, so it MUST be `Send`. This compile-time check fails the
-// build loudly if that invariant is ever broken upstream.
+// Both streams are moved into SSE bodies and driven on axum's multi-thread
+// runtime, so they MUST be `Send`. This compile-time check fails loudly if
+// that invariant is ever broken upstream.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<axp_core::JobLogStream>();
+    assert_send::<axp_core::JobEventStream>();
 };
 
 // ── Query params ────────────────────────────────────────────────────────────────
@@ -55,6 +56,9 @@ pub(crate) struct AttachParams {
     /// Resume from this sequence number. Defaults to `0` (from the beginning).
     #[serde(default)]
     from_offset: u64,
+    /// Optional stream format (`"structured"` emits `JobEventFrame`; default emits `LogEventFrame`).
+    #[serde(default)]
+    format: Option<String>,
 }
 
 // ── Error type ──────────────────────────────────────────────────────────────────
@@ -87,6 +91,7 @@ impl axum::response::IntoResponse for AttachError {
             DENIED => StatusCode::FORBIDDEN,
             UNAUTHORIZED => StatusCode::UNAUTHORIZED,
             INVALID_PARAMS => StatusCode::BAD_REQUEST,
+            CONFLICT => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (
@@ -100,6 +105,11 @@ impl axum::response::IntoResponse for AttachError {
 }
 
 // ── Handler ─────────────────────────────────────────────────────────────────────
+
+fn sse_json_event<T: serde::Serialize>(seq: u64, frame: &T) -> Option<Event> {
+    let data = serde_json::to_string(frame).ok()?;
+    Some(Event::default().id(seq.to_string()).data(data))
+}
 
 /// Axum handler for `GET /job/attach`.
 ///
@@ -158,24 +168,40 @@ pub(crate) async fn attach_sse(
         return Err(AttachError::from(TransportError::Unauthorized));
     }
 
-    let mut stream = state.engine.attach(&req)?;
-
-    let body = async_stream::stream! {
-        while let Some(frame) = stream.next().await {
-            // A frame that fails to serialize is dropped rather than tearing down
-            // the stream; LogEventFrame is plain data, so this is effectively
-            // unreachable.
-            if let Ok(data) = serde_json::to_string(&frame) {
-                yield Ok::<Event, std::convert::Infallible>(
-                    Event::default().id(frame.seq.to_string()).data(data),
-                );
-            }
+    match params.format.as_deref() {
+        None | Some("log") => {
+            let mut stream = state.engine.attach(&req)?;
+            let body = async_stream::stream! {
+                while let Some(frame) = stream.next().await {
+                    // A frame that fails to serialize is dropped rather than tearing down
+                    // the stream; LogEventFrame is plain data, so this is effectively
+                    // unreachable.
+                    if let Some(event) = sse_json_event(frame.seq, &frame) {
+                        yield Ok::<Event, std::convert::Infallible>(event);
+                    }
+                }
+            };
+            Ok(Sse::new(body)
+                .keep_alive(KeepAlive::default())
+                .into_response())
         }
-    };
-
-    Ok(Sse::new(body)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+        Some("structured") => {
+            let mut stream = state.engine.attach_events(&req)?;
+            let body = async_stream::stream! {
+                while let Some(frame) = stream.next().await {
+                    if let Some(event) = sse_json_event(frame.seq(), &frame) {
+                        yield Ok::<Event, std::convert::Infallible>(event);
+                    }
+                }
+            };
+            Ok(Sse::new(body)
+                .keep_alive(KeepAlive::default())
+                .into_response())
+        }
+        Some(other) => Err(AttachError::from(TransportError::InvalidParams(format!(
+            "unsupported attach format `{other}`"
+        )))),
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -246,6 +272,9 @@ mod tests {
             },
             cwd: None,
             capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
         };
         let jid = state.engine.start(&req).await.expect("start");
         poll_terminal(&state, &jid).await;

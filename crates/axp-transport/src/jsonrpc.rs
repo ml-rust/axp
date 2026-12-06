@@ -29,6 +29,8 @@ pub const NOT_IMPLEMENTED: i64 = -32003;
 /// AXP application error: authentication/authorization failed (unknown session
 /// or invalid capability token).
 pub const UNAUTHORIZED: i64 = -32004;
+/// AXP application error: optimistic-concurrency revision or state conflict.
+pub const CONFLICT: i64 = -32005;
 
 // ── JsonRpcRequest ─────────────────────────────────────────────────────────────
 
