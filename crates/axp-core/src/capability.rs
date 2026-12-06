@@ -112,6 +112,9 @@ impl RuntimeCapability {
             if name.is_empty() {
                 return Err(err("tool name must not be empty after `tool:`"));
             }
+            if name.chars().any(char::is_whitespace) {
+                return Err(err("tool name must not contain whitespace"));
+            }
             return Ok(RuntimeCapability::Tool(name.to_owned()));
         }
 
@@ -121,7 +124,7 @@ impl RuntimeCapability {
         if s.is_empty() {
             return Err(err("empty capability string"));
         }
-        if s.chars().any(|c| c.is_whitespace()) {
+        if s.chars().any(char::is_whitespace) {
             return Err(err("bare tool name must not contain whitespace"));
         }
         Ok(RuntimeCapability::Tool(s.to_owned()))
@@ -266,7 +269,7 @@ fn parse_domain(raw: &str, original: &str) -> Result<String> {
     if raw.contains('/') {
         return Err(err("domain must not contain `/`"));
     }
-    if raw.chars().any(|c| c.is_whitespace()) {
+    if raw.chars().any(char::is_whitespace) {
         return Err(err("domain must not contain whitespace"));
     }
     if raw.contains("://") {
@@ -279,8 +282,14 @@ fn parse_domain(raw: &str, original: &str) -> Result<String> {
             "port notation not supported (use bare domain without `:port`)",
         ));
     }
+    if raw.starts_with('.') || raw.ends_with('.') {
+        return Err(err("domain must not start or end with `.`"));
+    }
+    if raw.contains("..") {
+        return Err(err("domain must not contain consecutive dots `..`"));
+    }
 
-    Ok(raw.to_owned())
+    Ok(raw.to_lowercase())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -460,6 +469,56 @@ mod tests {
             RuntimeCapability::parse_str("tool:").is_err(),
             "empty tool name must be rejected"
         );
+    }
+
+    #[test]
+    fn parse_tool_allows_qualified_colon_and_rejects_whitespace() {
+        let cap = RuntimeCapability::parse_str("tool:docs:search").unwrap();
+        assert_eq!(cap, RuntimeCapability::Tool("docs:search".to_owned()));
+        for invalid in ["tool:my tool", "tool: search", "tool:search\t"] {
+            assert!(
+                matches!(
+                    RuntimeCapability::parse_str(invalid),
+                    Err(Error::CapabilityParse { .. })
+                ),
+                "expected CapabilityParse for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_domain_normalizes_to_lowercase_and_attenuates() {
+        let parent = RuntimeCapability::parse_str("net.connect(Example.COM)").unwrap();
+        assert_eq!(
+            parent,
+            RuntimeCapability::NetConnect("example.com".to_owned())
+        );
+        let child = RuntimeCapability::parse_str("net.connect(API.EXAMPLE.com)").unwrap();
+        assert_eq!(
+            child,
+            RuntimeCapability::NetConnect("api.example.com".to_owned())
+        );
+        assert!(parent.permits(&child));
+    }
+
+    #[test]
+    fn parse_err_net_connect_invalid_dots_and_whitespace() {
+        for invalid in [
+            "net.connect(.)",
+            "net.connect(.example.com)",
+            "net.connect(..example.com)",
+            "net.connect(example.com.)",
+            "net.connect(a..b.com)",
+            "net.connect(example.com )",
+        ] {
+            assert!(
+                matches!(
+                    RuntimeCapability::parse_str(invalid),
+                    Err(Error::CapabilityParse { .. })
+                ),
+                "expected CapabilityParse for {invalid:?}"
+            );
+        }
     }
 
     #[test]
