@@ -68,6 +68,8 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
                     axp_proto::Capability("proc.spawn".to_owned()),
                     axp_proto::Capability("tool:git_diff".to_owned()),
                 ],
+                protocol_version: None,
+                features: Vec::new(),
             })
             .await
     })
@@ -79,6 +81,9 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .index(&axp_proto::IndexRequest {
                     session_id: session.session_id.clone(),
                     cap_token: session.cap_token.clone(),
+                    namespace: None,
+                    limit: None,
+                    cursor: None,
                 })
                 .await
         })

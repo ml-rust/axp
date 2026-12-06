@@ -12,6 +12,23 @@ pub struct IndexEntry {
     pub desc: String,
 }
 
+/// Safety and behavioral annotations for a capability returned by `axp.describe`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityAnnotations {
+    /// Whether the capability only reads state without mutating it.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Whether the capability can destructively modify or delete state.
+    #[serde(default)]
+    pub destructive: bool,
+    /// Whether repeated invocations with the same parameters produce the same effect.
+    #[serde(default)]
+    pub idempotent: bool,
+    /// Whether invoking the capability requires explicit approval.
+    #[serde(default)]
+    pub requires_approval: bool,
+}
+
 /// Full on-demand detail for one capability, returned by `axp.describe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CapabilityDetail {
@@ -19,6 +36,12 @@ pub struct CapabilityDetail {
     pub signature: String,
     /// JSON Schema (2020-12) for the capability's parameters, carried verbatim.
     pub schema: serde_json::Value,
+    /// Optional JSON Schema (2020-12) describing the capability's result payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    /// Optional behavioral and safety annotations for the capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<CapabilityAnnotations>,
 }
 
 /// `axp.index` request — session-scoped.
@@ -28,6 +51,15 @@ pub struct IndexRequest {
     pub session_id: SessionId,
     /// Opaque capability token proving authority over the session (from session.open).
     pub cap_token: String,
+    /// Optional provider namespace filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Optional maximum number of entries to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Optional opaque pagination cursor from a previous `axp.index` response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl std::fmt::Debug for IndexRequest {
@@ -35,15 +67,21 @@ impl std::fmt::Debug for IndexRequest {
         f.debug_struct("IndexRequest")
             .field("session_id", &self.session_id)
             .field("cap_token", &"[REDACTED]")
+            .field("namespace", &self.namespace)
+            .field("limit", &self.limit)
+            .field("cursor", &self.cursor)
             .finish()
     }
 }
 
-/// `axp.index` response — the full catalog as name+description pairs.
+/// `axp.index` response — the catalog as name+description pairs, optionally paginated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexResponse {
-    /// All available capabilities in the session's catalog.
+    /// Available capabilities in the session's catalog.
     pub entries: Vec<IndexEntry>,
+    /// Opaque cursor for fetching the next page when more entries remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// `axp.describe` request — fetch full detail for one capability within a session's catalog.
@@ -83,10 +121,23 @@ mod tests {
                 name: "git_diff".into(),
                 desc: "Show uncommitted changes".into(),
             }],
+            next_cursor: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let resp2: IndexResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, resp2);
+
+        let paged = IndexResponse {
+            entries: vec![IndexEntry {
+                name: "git_diff".into(),
+                desc: "Show uncommitted changes".into(),
+            }],
+            next_cursor: Some("1".into()),
+        };
+        let paged_val = serde_json::to_value(&paged).unwrap();
+        assert_eq!(paged_val["next_cursor"], "1");
+        let paged2: IndexResponse = serde_json::from_value(paged_val).unwrap();
+        assert_eq!(paged, paged2);
     }
 
     #[test]
@@ -96,6 +147,7 @@ mod tests {
                 name: "git_diff".into(),
                 desc: "Show uncommitted changes".into(),
             }],
+            next_cursor: None,
         };
         let value = serde_json::to_value(&resp).unwrap();
         assert_eq!(
@@ -111,11 +163,44 @@ mod tests {
         let detail = CapabilityDetail {
             signature: "git_diff(): string".into(),
             schema: serde_json::json!({"type": "object"}),
+            output_schema: None,
+            annotations: None,
         };
         let json = serde_json::to_string(&detail).unwrap();
         let detail2: CapabilityDetail = serde_json::from_str(&json).unwrap();
-        assert_eq!(detail.signature, detail2.signature);
-        assert_eq!(detail.schema, detail2.schema);
+        assert_eq!(detail, detail2);
+
+        let annotated = CapabilityDetail {
+            signature: "solve(): object".into(),
+            schema: serde_json::json!({"type": "object"}),
+            output_schema: Some(serde_json::json!({"type": "object"})),
+            annotations: Some(CapabilityAnnotations {
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                requires_approval: true,
+            }),
+        };
+        let json2 = serde_json::to_string(&annotated).unwrap();
+        let annotated2: CapabilityDetail = serde_json::from_str(&json2).unwrap();
+        assert_eq!(annotated, annotated2);
+    }
+
+    #[test]
+    fn capability_annotations_default_false_when_omitted() {
+        let parsed: CapabilityAnnotations = serde_json::from_value(serde_json::json!({
+            "read_only": true
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            CapabilityAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: false,
+                requires_approval: false,
+            }
+        );
     }
 
     #[test]
@@ -123,6 +208,8 @@ mod tests {
         let detail: DescribeResponse = CapabilityDetail {
             signature: "git_diff(): string".into(),
             schema: serde_json::json!({"type": "object"}),
+            output_schema: None,
+            annotations: None,
         };
         let value = serde_json::to_value(&detail).unwrap();
         assert_eq!(
@@ -132,6 +219,32 @@ mod tests {
                 "schema": {"type": "object"}
             })
         );
+    }
+
+    #[test]
+    fn index_request_pagination_fields_round_trip() {
+        let req = IndexRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "ct_tok".into(),
+            namespace: Some("native".into()),
+            limit: Some(10),
+            cursor: Some("2".into()),
+        };
+        let val = serde_json::to_value(&req).unwrap();
+        assert_eq!(val["namespace"], "native");
+        assert_eq!(val["limit"], 10);
+        assert_eq!(val["cursor"], "2");
+        let req2: IndexRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(req, req2);
+
+        let minimal: IndexRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "s_1",
+            "cap_token": "ct_tok"
+        }))
+        .unwrap();
+        assert_eq!(minimal.namespace, None);
+        assert_eq!(minimal.limit, None);
+        assert_eq!(minimal.cursor, None);
     }
 
     fn assert_debug_redacts_token<T: std::fmt::Debug>(val: &T, raw_token: &str) {
@@ -147,6 +260,9 @@ mod tests {
             &IndexRequest {
                 session_id: SessionId("s_1".into()),
                 cap_token: secret.into(),
+                namespace: Some("native".into()),
+                limit: Some(5),
+                cursor: Some("0".into()),
             },
             secret,
         );

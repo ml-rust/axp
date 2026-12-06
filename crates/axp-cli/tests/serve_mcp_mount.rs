@@ -34,6 +34,9 @@ async fn serve_mcp_mount_is_visible_in_runtime_discovery() {
         .index(&IndexRequest {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect("index");
@@ -126,6 +129,9 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
         .index(&IndexRequest {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
+            namespace: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect("index");
@@ -259,6 +265,8 @@ async fn serve_rejects_dev_none_when_allow_dev_none_is_omitted() {
         workspace: workspace.path().to_string_lossy().into_owned(),
         sandbox_tier: EnforcementTier::DevNone,
         capabilities: Vec::new(),
+        protocol_version: None,
+        features: Vec::new(),
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -302,6 +310,8 @@ async fn open_session_when_ready(
             .iter()
             .map(|cap| Capability((*cap).to_owned()))
             .collect(),
+        protocol_version: None,
+        features: Vec::new(),
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

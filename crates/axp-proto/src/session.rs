@@ -13,6 +13,12 @@ pub struct SessionOpenRequest {
     /// Requested capability grants (least-privilege, attenuable).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<Capability>,
+    /// Optional AXP protocol version requested by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    /// Optional v0.1 feature identifiers requested by the client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// `session.open` response.
@@ -24,11 +30,73 @@ pub struct SessionOpenResponse {
     pub granted_tier: EnforcementTier,
     /// Opaque object-capability token for subsequent calls.
     pub cap_token: String,
+    /// Negotiated AXP protocol version reported by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    /// Negotiated v0.1 feature identifiers enabled for this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 impl std::fmt::Debug for SessionOpenResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionOpenResponse")
+            .field("session_id", &self.session_id)
+            .field("granted_tier", &self.granted_tier)
+            .field("cap_token", &"[REDACTED]")
+            .field("protocol_version", &self.protocol_version)
+            .field("features", &self.features)
+            .finish()
+    }
+}
+
+/// `session.delegate` request: mint an attenuated child session linked to a parent session.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDelegateRequest {
+    /// Parent session identifier to delegate from.
+    pub session_id: SessionId,
+    /// Opaque capability token proving authority over the parent session.
+    pub cap_token: String,
+    /// Requested capability grants for the child session (empty grants zero capabilities).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<Capability>,
+    /// Optional lifetime in seconds from delegation time (capped by parent expiration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// Optional override for in-process provider execution (cannot widen parent `false` to `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_in_process_providers: Option<bool>,
+}
+
+impl std::fmt::Debug for SessionDelegateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionDelegateRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("capabilities", &self.capabilities)
+            .field("ttl_secs", &self.ttl_secs)
+            .field(
+                "allow_in_process_providers",
+                &self.allow_in_process_providers,
+            )
+            .finish()
+    }
+}
+
+/// `session.delegate` response.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDelegateResponse {
+    /// The assigned child session identifier.
+    pub session_id: SessionId,
+    /// The enforcement tier inherited from the parent session.
+    pub granted_tier: EnforcementTier,
+    /// Opaque object-capability token for the delegated child session.
+    pub cap_token: String,
+}
+
+impl std::fmt::Debug for SessionDelegateResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionDelegateResponse")
             .field("session_id", &self.session_id)
             .field("granted_tier", &self.granted_tier)
             .field("cap_token", &"[REDACTED]")
@@ -149,6 +217,8 @@ mod tests {
                 Capability("fs.read(/proj)".into()),
                 Capability("proc.spawn".into()),
             ],
+            protocol_version: Some("0.1.0".into()),
+            features: vec!["delegation".into(), "state".into()],
         };
         let json = serde_json::to_string(&req).unwrap();
         let req2: SessionOpenRequest = serde_json::from_str(&json).unwrap();
@@ -164,6 +234,8 @@ mod tests {
                 Capability("fs.read(/proj)".into()),
                 Capability("proc.spawn".into()),
             ],
+            protocol_version: None,
+            features: vec![],
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -182,9 +254,14 @@ mod tests {
             workspace: "/proj".into(),
             sandbox_tier: EnforcementTier::KernelLsm,
             capabilities: vec![],
+            protocol_version: None,
+            features: vec![],
         };
         let value = serde_json::to_value(&req).unwrap();
-        assert!(!value.as_object().unwrap().contains_key("capabilities"));
+        let obj = value.as_object().unwrap();
+        assert!(!obj.contains_key("capabilities"));
+        assert!(!obj.contains_key("protocol_version"));
+        assert!(!obj.contains_key("features"));
     }
 
     #[test]
@@ -193,9 +270,45 @@ mod tests {
             session_id: SessionId("s_91".into()),
             granted_tier: EnforcementTier::KernelLsm,
             cap_token: "tok_abc".into(),
+            protocol_version: Some("0.1.0".into()),
+            features: vec!["structured-frames".into(), "state".into()],
         };
         let json = serde_json::to_string(&resp).unwrap();
         let resp2: SessionOpenResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(resp, resp2);
+    }
+
+    #[test]
+    fn session_delegate_request_and_response_round_trip() {
+        let req = SessionDelegateRequest {
+            session_id: SessionId("s_91".into()),
+            cap_token: "ct_parent".into(),
+            capabilities: vec![Capability("tool:git_diff".into())],
+            ttl_secs: Some(300),
+            allow_in_process_providers: Some(false),
+        };
+        let val = serde_json::to_value(&req).unwrap();
+        assert_eq!(val["ttl_secs"], 300);
+        assert_eq!(val["allow_in_process_providers"], false);
+        let req2: SessionDelegateRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(req, req2);
+
+        let minimal: SessionDelegateRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "s_91",
+            "cap_token": "ct_parent"
+        }))
+        .unwrap();
+        assert!(minimal.capabilities.is_empty());
+        assert_eq!(minimal.ttl_secs, None);
+        assert_eq!(minimal.allow_in_process_providers, None);
+
+        let resp = SessionDelegateResponse {
+            session_id: SessionId("s_92".into()),
+            granted_tier: EnforcementTier::KernelLsm,
+            cap_token: "ct_child".into(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let resp2: SessionDelegateResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, resp2);
     }
 
@@ -309,6 +422,26 @@ mod tests {
         assert_debug_redacts_token(
             &SessionOpenResponse {
                 session_id: SessionId("s_1".into()),
+                granted_tier: EnforcementTier::DevNone,
+                cap_token: secret.into(),
+                protocol_version: Some("0.1.0".into()),
+                features: vec!["state".into()],
+            },
+            secret,
+        );
+        assert_debug_redacts_token(
+            &SessionDelegateRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                capabilities: vec![],
+                ttl_secs: Some(60),
+                allow_in_process_providers: None,
+            },
+            secret,
+        );
+        assert_debug_redacts_token(
+            &SessionDelegateResponse {
+                session_id: SessionId("s_2".into()),
                 granted_tier: EnforcementTier::DevNone,
                 cap_token: secret.into(),
             },

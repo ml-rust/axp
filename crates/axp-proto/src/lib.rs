@@ -12,6 +12,7 @@ mod discovery;
 mod ids;
 mod job;
 mod session;
+mod state;
 mod tier;
 mod version;
 
@@ -20,5 +21,6 @@ pub use discovery::*;
 pub use ids::*;
 pub use job::*;
 pub use session::*;
+pub use state::*;
 pub use tier::*;
-pub use version::PROTOCOL_VERSION;
+pub use version::{PROTOCOL_VERSION, SUPPORTED_FEATURES};
