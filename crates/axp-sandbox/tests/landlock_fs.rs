@@ -79,6 +79,7 @@ async fn confines_child_to_workspace() {
 }
 
 /// The `DevNone` tier applies no enforcement: a child can read anywhere.
+#[cfg(unix)]
 #[tokio::test]
 async fn dev_none_does_not_confine() {
     let outside = tempdir().expect("create outside dir");
