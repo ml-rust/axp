@@ -13,16 +13,7 @@ use crate::{Error, Result};
 /// Default maximum total payload bytes retained across all stored artifacts (256 MiB).
 pub const DEFAULT_ARTIFACT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-/// Metadata describing a stored artifact without its payload bytes.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ArtifactMeta {
-    /// Content-addressed lowercase 64-character SHA-256 hex digest.
-    pub id: String,
-    /// Caller-supplied MIME / media type (e.g. `"application/octet-stream"`).
-    pub media_type: String,
-    /// Exact length of the artifact payload in bytes.
-    pub byte_len: u64,
-}
+pub use axp_proto::ArtifactMeta;
 
 /// Stored artifact pairing [`ArtifactMeta`] with zero-copy [`Bytes`] data.
 #[derive(Debug, Clone)]

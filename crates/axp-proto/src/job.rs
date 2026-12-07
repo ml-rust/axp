@@ -89,6 +89,17 @@ impl std::fmt::Debug for JobStartRequest {
     }
 }
 
+/// Metadata describing a stored artifact without its payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactMeta {
+    /// Content-addressed lowercase 64-character SHA-256 hex digest.
+    pub id: String,
+    /// Caller-supplied MIME / media type (e.g. `"application/octet-stream"`).
+    pub media_type: String,
+    /// Exact length of the artifact payload in bytes.
+    pub byte_len: u64,
+}
+
 /// Compact reference to an artifact produced during job execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRef {
@@ -1030,5 +1041,20 @@ mod tests {
             let back: JobEventFrame = serde_json::from_value(value).unwrap();
             assert_eq!(frame, &back);
         }
+    }
+
+    #[test]
+    fn artifact_meta_round_trips() {
+        let meta = ArtifactMeta {
+            id: "a".repeat(64),
+            media_type: "application/octet-stream".into(),
+            byte_len: 128,
+        };
+        let value = serde_json::to_value(&meta).unwrap();
+        assert_eq!(value["id"], "a".repeat(64));
+        assert_eq!(value["media_type"], "application/octet-stream");
+        assert_eq!(value["byte_len"], 128);
+        let back: ArtifactMeta = serde_json::from_value(value).unwrap();
+        assert_eq!(meta, back);
     }
 }
