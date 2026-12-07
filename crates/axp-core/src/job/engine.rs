@@ -26,12 +26,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+#[cfg(feature = "codemode")]
+use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "codemode")]
 use axp_codemode::{
     CapabilityInvokeHandler, CodeModeEngine, CodeModeInterruptHandle, CodeModeRunner,
     DEFAULT_MAX_COMPONENT_BYTES, RunnerConfig,
@@ -95,16 +98,20 @@ struct JobTask {
 
 struct CancelEntry {
     signal: oneshot::Sender<()>,
+    #[cfg(feature = "codemode")]
     code_interrupt: Option<CodeModeInterruptHandle>,
+    #[cfg(feature = "codemode")]
     host_capability_cancel: Option<Arc<HostCapabilityCancelState>>,
     cancel_token: Option<CancellationToken>,
 }
 
+#[cfg(feature = "codemode")]
 #[derive(Debug, Default)]
 struct HostCapabilityCancelState {
     cancelled: AtomicBool,
 }
 
+#[cfg(feature = "codemode")]
 struct CodeJobParams {
     bytes: Vec<u8>,
     capabilities: CapabilitySet,
@@ -113,6 +120,7 @@ struct CodeJobParams {
     allow_in_process_providers: bool,
 }
 
+#[cfg(feature = "codemode")]
 struct CodeJobRun {
     task: JobTask,
     runner: CodeModeRunner,
@@ -141,6 +149,7 @@ struct InProcessJobRun {
     cancel_rx: oneshot::Receiver<()>,
 }
 
+#[cfg(feature = "codemode")]
 struct CodeCapabilityContext {
     registry: Arc<RwLock<ProviderRegistry>>,
     capabilities: CapabilitySet,
@@ -156,6 +165,7 @@ struct CodeCapabilityContext {
     deadline: Option<std::time::Instant>,
 }
 
+#[cfg(feature = "codemode")]
 impl HostCapabilityCancelState {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -189,6 +199,7 @@ pub struct JobEngine {
     /// argv command; the guard is never held across an `.await`.
     registry: Arc<RwLock<ProviderRegistry>>,
     /// Shared WebAssembly engine initialized lazily for code-mode jobs.
+    #[cfg(feature = "codemode")]
     code_engine: Arc<Mutex<Option<CodeModeEngine>>>,
     /// Concurrency limit for `TrustedInProcess` capability executions.
     in_process_semaphore: Arc<tokio::sync::Semaphore>,
@@ -219,6 +230,7 @@ impl JobEngine {
             job_timeout: Some(DEFAULT_JOB_TIMEOUT),
             max_retained_jobs_per_session: DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
             registry,
+            #[cfg(feature = "codemode")]
             code_engine: Arc::new(Mutex::new(None)),
             in_process_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_IN_PROCESS_CONCURRENCY,
@@ -402,6 +414,7 @@ impl JobEngine {
                 let policy = build_sandbox_policy(tier, &workspace, &effective_caps);
                 (cmd, policy)
             }
+            #[cfg(feature = "codemode")]
             JobPayload::Code { code, lang } => {
                 let bytes = decode_code_payload(code, lang.as_deref())?;
                 if req.dry_run {
@@ -427,6 +440,12 @@ impl JobEngine {
                         allow_in_process_providers,
                     },
                 );
+            }
+            #[cfg(not(feature = "codemode"))]
+            JobPayload::Code { .. } => {
+                return Err(Error::NotImplemented(
+                    "code mode requires the `codemode` feature",
+                ));
             }
             JobPayload::Capability { name, params } => {
                 let (provider, local_name) =
@@ -492,7 +511,7 @@ impl JobEngine {
 
         // 6. Register cancellation, insert the Running job, re-check session,
         //    and record the JobStarted audit event.
-        let (task, cancel_rx) = match self.register_running_job(req, cwd, None, None, None) {
+        let (task, cancel_rx) = match self.register_running_job(req, cwd, None) {
             Ok(registered) => registered,
             Err(err) => {
                 abort_child_tree(&mut child, &mut pg_guard).await;
@@ -521,24 +540,30 @@ impl JobEngine {
         &self,
         req: &JobStartRequest,
         cwd: std::path::PathBuf,
-        code_interrupt: Option<CodeModeInterruptHandle>,
-        host_capability_cancel: Option<Arc<HostCapabilityCancelState>>,
         cancel_token: Option<CancellationToken>,
+    ) -> Result<(JobTask, oneshot::Receiver<()>)> {
+        self.register_running_entry(req, cwd, |signal| CancelEntry {
+            signal,
+            #[cfg(feature = "codemode")]
+            code_interrupt: None,
+            #[cfg(feature = "codemode")]
+            host_capability_cancel: None,
+            cancel_token,
+        })
+    }
+
+    fn register_running_entry(
+        &self,
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        build_entry: impl FnOnce(oneshot::Sender<()>) -> CancelEntry,
     ) -> Result<(JobTask, oneshot::Receiver<()>)> {
         // Allocate the job id and register the cancellation channel BEFORE
         // inserting into `self.jobs` so cancel_for_session never sees a
         // job without a cancel entry.
         let id = self.next_job_id();
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.cancels().insert(
-            id.clone(),
-            CancelEntry {
-                signal: cancel_tx,
-                code_interrupt,
-                host_capability_cancel,
-                cancel_token,
-            },
-        );
+        self.cancels().insert(id.clone(), build_entry(cancel_tx));
 
         // Create the job in the Running state and insert it.
         let handle = self.insert_running_job(id.clone(), req, cwd);
@@ -606,6 +631,7 @@ impl JobEngine {
         self.jobs.insert(job)
     }
 
+    #[cfg(feature = "codemode")]
     fn code_mode_engine(&self) -> Result<CodeModeEngine> {
         let mut guard = self.code_engine.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(engine) = guard.as_ref() {
@@ -618,6 +644,7 @@ impl JobEngine {
         Ok(engine)
     }
 
+    #[cfg(feature = "codemode")]
     fn start_code_job(
         &self,
         req: &JobStartRequest,
@@ -654,13 +681,12 @@ impl JobEngine {
             },
         );
         let interrupt = runner.interrupt_handle();
-        let (task, cancel_rx) = match self.register_running_job(
-            req,
-            cwd,
-            Some(interrupt.clone()),
-            Some(host_cancel.clone()),
-            Some(cancel_token.clone()),
-        ) {
+        let (task, cancel_rx) = match self.register_running_entry(req, cwd, |signal| CancelEntry {
+            signal,
+            code_interrupt: Some(interrupt.clone()),
+            host_capability_cancel: Some(host_cancel.clone()),
+            cancel_token: Some(cancel_token.clone()),
+        }) {
             Ok(registered) => registered,
             Err(err) => {
                 cancel_code_signals(&interrupt, &host_cancel, &cancel_token);
@@ -692,7 +718,7 @@ impl JobEngine {
         cwd: std::path::PathBuf,
         planned: serde_json::Value,
     ) -> Result<JobId> {
-        let (task, _cancel_rx) = self.register_running_job(req, cwd, None, None, None)?;
+        let (task, _cancel_rx) = self.register_running_job(req, cwd, None)?;
         let id = task.job_id.clone();
         {
             let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
@@ -722,7 +748,7 @@ impl JobEngine {
     ) -> Result<JobId> {
         let cancel_token = CancellationToken::new();
         let (task, cancel_rx) =
-            self.register_running_job(req, cwd.clone(), None, None, Some(cancel_token.clone()))?;
+            self.register_running_job(req, cwd.clone(), Some(cancel_token.clone()))?;
         let id = task.job_id.clone();
         let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
         let emitter = JobEmitter::new(JobEmitterParts {
@@ -867,6 +893,7 @@ impl JobEngine {
         Ok(())
     }
 
+    #[cfg(feature = "codemode")]
     async fn run_code_to_completion(&self, code_run: CodeJobRun) {
         let CodeJobRun {
             task,
@@ -1211,9 +1238,11 @@ impl JobEngine {
         match self.cancels().remove(job_id) {
             Some(entry) => {
                 let _ = entry.signal.send(());
+                #[cfg(feature = "codemode")]
                 if let Some(interrupt) = entry.code_interrupt {
                     interrupt.interrupt();
                 }
+                #[cfg(feature = "codemode")]
                 if let Some(host_cancel) = entry.host_capability_cancel {
                     host_cancel.cancel();
                 }
@@ -1795,6 +1824,7 @@ where
     }
 }
 
+#[cfg(feature = "codemode")]
 fn decode_code_payload(code: &str, lang: Option<&str>) -> Result<Vec<u8>> {
     match lang {
         Some(lang) if lang != "wasm-component" => {
@@ -1833,6 +1863,7 @@ fn decode_code_payload(code: &str, lang: Option<&str>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "codemode")]
 fn cancel_code_signals(
     interrupt: &CodeModeInterruptHandle,
     host_cancel: &HostCapabilityCancelState,
@@ -2040,6 +2071,7 @@ async fn execute_in_process_guarded(
     outcome
 }
 
+#[cfg(feature = "codemode")]
 fn invoke_code_capability(
     context: &CodeCapabilityContext,
     name: &str,
@@ -2111,6 +2143,7 @@ fn invoke_code_capability(
     }
 }
 
+#[cfg(feature = "codemode")]
 async fn run_in_process_code_capability(
     provider: Arc<dyn Provider>,
     local_name: String,
@@ -2168,6 +2201,7 @@ async fn run_in_process_code_capability(
     })
 }
 
+#[cfg(feature = "codemode")]
 fn run_resolved_command_sync(
     runtime_handle: &tokio::runtime::Handle,
     resolved: ResolvedCommand,
@@ -2187,6 +2221,7 @@ fn run_resolved_command_sync(
     ))
 }
 
+#[cfg(feature = "codemode")]
 async fn run_resolved_command(
     resolved: ResolvedCommand,
     workspace: &Workspace,
@@ -2382,6 +2417,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "codemode")]
     const NOOP_COMPONENT: &str = r#"
         (component
           (core module $m
@@ -2390,6 +2426,7 @@ mod tests {
           (func (export "run") (canon lift (core func $i "run"))))
     "#;
 
+    #[cfg(feature = "codemode")]
     const LOOP_COMPONENT: &str = r#"
         (component
           (core module $m
@@ -2400,6 +2437,7 @@ mod tests {
           (func (export "run") (canon lift (core func $i "run"))))
     "#;
 
+    #[cfg(feature = "codemode")]
     fn wat_escape(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for ch in s.chars() {
@@ -2412,6 +2450,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "codemode")]
     fn capability_invoke_component(name: &str, params_json: &str) -> String {
         let escaped_name = wat_escape(name);
         let escaped_params = wat_escape(params_json);
@@ -2590,6 +2629,28 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "codemode"))]
+    #[tokio::test]
+    async fn code_payload_returns_not_implemented_without_codemode_feature() {
+        let h = harness_with(CapabilitySet::default());
+        let req = code_req(&h.session_id, "unused".into(), None);
+        let result = h.engine.start(&req).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::NotImplemented(
+                    "code mode requires the `codemode` feature"
+                ))
+            ),
+            "expected NotImplemented, got {result:?}"
+        );
+        assert!(
+            h.engine.jobs().get(&JobId("j_1".into())).is_none(),
+            "no job should exist when codemode is disabled"
+        );
+    }
+
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_runs_without_proc_spawn() {
         let h = harness_with(CapabilitySet::default());
@@ -2603,6 +2664,7 @@ mod tests {
         assert_eq!(status, JobStatus::Exited { code: 0 });
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_invalid_base64_is_rejected_without_job() {
         let h = harness_with(CapabilitySet::default());
@@ -2618,6 +2680,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_exceeding_max_component_bytes_rejected_without_job() {
         let h = harness_with(CapabilitySet::default());
@@ -2650,6 +2713,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_unknown_lang_is_rejected() {
         let h = harness_with(CapabilitySet::default());
@@ -2665,6 +2729,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_runner_failure_marks_failed() {
         let h = harness_with(CapabilitySet::default());
@@ -2683,6 +2748,7 @@ mod tests {
         assert!(!err.is_empty(), "stderr should contain the runner error");
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_cancel_loop_marks_killed() {
         let h = harness_with(CapabilitySet::default());
@@ -2758,6 +2824,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "codemode")]
     fn sleepy_capability_harness(caps: CapabilitySet) -> Harness {
         use crate::{CapabilityArg, CapabilityDescriptor, ExecutionSpec, NativeProvider};
 
@@ -2821,6 +2888,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "codemode")]
     fn capability_code_req(
         session_id: &SessionId,
         name: &str,
@@ -2835,6 +2903,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_invokes_registered_capability_with_tool_grant() {
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -2852,6 +2921,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_cancel_inside_host_capability_marks_killed() {
         let h = sleepy_capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -2874,6 +2944,7 @@ mod tests {
         assert_eq!(status, JobStatus::Killed);
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_capability_missing_grant_fails_job() {
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -2888,6 +2959,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_capability_malformed_params_json_fails_job() {
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -2902,6 +2974,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_capability_unknown_name_fails_job() {
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -3078,6 +3151,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn job_level_attenuation_narrows_code_capability_context() {
         let h = capability_harness(CapabilitySet::new(vec![
@@ -3103,6 +3177,7 @@ mod tests {
         assert_eq!(ok_status, JobStatus::Exited { code: 0 });
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn capability_with_proc_spawn_only_is_denied_in_start_and_code_mode() {
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]));
@@ -3304,6 +3379,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out), "hyphen-ok\n");
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_mode_read_file_rejects_outside_workspace_without_fs_read() {
         let outside = tempfile::tempdir().expect("outside tempdir");
@@ -3890,6 +3966,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_mode_job_times_out() {
         let mut h = harness_with(CapabilitySet::default());
@@ -3909,6 +3986,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_mode_host_capability_times_out() {
         let mut h = sleepy_capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -3926,6 +4004,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_payload_capability_malformed_params_json_redacts_secret() {
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -4348,7 +4427,7 @@ mod tests {
     #[tokio::test]
     async fn in_process_cooperative_cancellation_and_timeout() {
         let started = Arc::new(tokio::sync::Notify::new());
-        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started_wait = Arc::clone(&started);
         let saw_cancel_inner = Arc::clone(&saw_cancel);
 
@@ -4495,6 +4574,7 @@ mod tests {
         assert_eq!(max_seen.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_mode_invokes_in_process_capability_when_opted_in_and_denies_otherwise() {
         let make_provider = || {
@@ -4710,6 +4790,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "codemode")]
     #[tokio::test]
     async fn code_mode_receives_json_for_in_process_json_output() {
         let provider = crate::InProcessProvider::builder("sim")
