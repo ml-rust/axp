@@ -122,7 +122,7 @@ pub(crate) async fn mcp_handler(
         Err(status) => return artifact_error_response(status, UNAUTHORIZED, "unauthorized"),
     };
 
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
+    let value: serde_json::Value = match crate::codec::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             let resp = JsonRpcResponse::error(
@@ -133,13 +133,15 @@ pub(crate) async fn mcp_handler(
                     data: None,
                 },
             );
-            return axum::Json(resp).into_response();
+            return crate::codec::json_response(StatusCode::OK, &resp);
         }
     };
 
     let req = match JsonRpcRequest::from_value(value) {
         Ok(r) => r,
-        Err((id, err)) => return axum::Json(JsonRpcResponse::error(id, err)).into_response(),
+        Err((id, err)) => {
+            return crate::codec::json_response(StatusCode::OK, &JsonRpcResponse::error(id, err));
+        }
     };
 
     if req.method == "notifications/initialized"
@@ -156,15 +158,17 @@ pub(crate) async fn mcp_handler(
         "resources/list" => handle_resources_list(&state, &session_id),
         "resources/read" => handle_resources_read(&state, &session_id, req.params),
         _ => {
-            return axum::Json(JsonRpcResponse::error(
-                id,
-                JsonRpcError {
-                    code: METHOD_NOT_FOUND,
-                    message: format!("method not found: {}", req.method),
-                    data: None,
-                },
-            ))
-            .into_response();
+            return crate::codec::json_response(
+                StatusCode::OK,
+                &JsonRpcResponse::error(
+                    id,
+                    JsonRpcError {
+                        code: METHOD_NOT_FOUND,
+                        message: format!("method not found: {}", req.method),
+                        data: None,
+                    },
+                ),
+            );
         }
     };
 
@@ -172,7 +176,7 @@ pub(crate) async fn mcp_handler(
         Ok(v) => JsonRpcResponse::success(id, v),
         Err(te) => JsonRpcResponse::error(id, te.to_jsonrpc_error()),
     };
-    axum::Json(resp).into_response()
+    crate::codec::json_response(StatusCode::OK, &resp)
 }
 
 fn handle_initialize() -> serde_json::Value {
@@ -280,8 +284,7 @@ async fn handle_tools_call(
                 text = "job killed".to_owned();
             }
             (_, Some(sc)) if !is_error => {
-                text = serde_json::to_string(sc)
-                    .map_err(|e| TransportError::Internal(e.to_string()))?;
+                text = crate::codec::to_string(sc).map_err(TransportError::Internal)?;
             }
             _ => {}
         }
@@ -342,9 +345,7 @@ fn handle_resources_read(
     let is_json = entry.content_type.eq_ignore_ascii_case("application/json");
     let text = match entry.value {
         serde_json::Value::String(s) if !is_json => s,
-        other => {
-            serde_json::to_string(&other).map_err(|e| TransportError::Internal(e.to_string()))?
-        }
+        other => crate::codec::to_string(&other).map_err(TransportError::Internal)?,
     };
     to_json_value(McpReadResourceResult {
         contents: vec![McpResourceContent {

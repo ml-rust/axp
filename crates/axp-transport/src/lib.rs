@@ -6,6 +6,7 @@
 //! [`serve`] entry-point that owns the `axum::serve` call.
 
 mod attach;
+mod codec;
 mod error;
 mod handlers;
 mod jsonrpc;

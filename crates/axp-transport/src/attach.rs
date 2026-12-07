@@ -95,20 +95,19 @@ impl axum::response::IntoResponse for AttachError {
             CONFLICT => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (
+        crate::codec::json_response(
             status,
-            axum::Json(serde_json::json!({
+            &serde_json::json!({
                 "error": { "code": err.code, "message": err.message }
-            })),
+            }),
         )
-            .into_response()
     }
 }
 
 // ── Handler ─────────────────────────────────────────────────────────────────────
 
 fn sse_json_event<T: serde::Serialize>(seq: u64, frame: &T) -> Option<Event> {
-    let data = serde_json::to_string(frame).ok()?;
+    let data = crate::codec::to_string(frame).ok()?;
     Some(Event::default().id(seq.to_string()).data(data))
 }
 

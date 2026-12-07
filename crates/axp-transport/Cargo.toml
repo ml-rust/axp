@@ -21,6 +21,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+sonic-rs = { workspace = true, optional = true }
+
+[features]
+sonic = ["dep:sonic-rs"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -485,13 +485,12 @@ pub(crate) async fn job_respond(
 
 /// Build a JSON error response with an HTTP `status` and `{ error: { code, message } }` body.
 pub(crate) fn artifact_error_response(status: StatusCode, code: i64, message: &str) -> Response {
-    (
+    crate::codec::json_response(
         status,
-        axum::Json(serde_json::json!({
+        &serde_json::json!({
             "error": { "code": code, "message": message }
-        })),
+        }),
     )
-        .into_response()
 }
 
 /// Authenticate an HTTP request using `Authorization: Bearer <token>` and `x-axp-session-id`.
@@ -614,7 +613,7 @@ pub(crate) async fn put_artifact(
         .to_owned();
 
     match state.runtime.artifacts().put(media_type, body) {
-        Ok(meta) => (StatusCode::CREATED, axum::Json(meta)).into_response(),
+        Ok(meta) => crate::codec::json_response(StatusCode::CREATED, &meta),
         Err(axp_core::Error::LogBufferOverflow { cap }) => artifact_error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             crate::jsonrpc::INVALID_PARAMS,

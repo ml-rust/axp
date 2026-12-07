@@ -8,7 +8,6 @@
 use std::future::Future;
 
 use axum::{
-    Json,
     body::Body,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Method, Request, StatusCode, header},
@@ -223,7 +222,7 @@ async fn rpc_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
+    let value: serde_json::Value = match crate::codec::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             let resp = JsonRpcResponse::error(
@@ -234,19 +233,21 @@ async fn rpc_handler(
                     data: None,
                 },
             );
-            return Json(resp);
+            return crate::codec::json_response(StatusCode::OK, &resp);
         }
     };
 
     let req = match JsonRpcRequest::from_value(value) {
         Ok(r) => r,
-        Err((id, err)) => return Json(JsonRpcResponse::error(id, err)),
+        Err((id, err)) => {
+            return crate::codec::json_response(StatusCode::OK, &JsonRpcResponse::error(id, err));
+        }
     };
 
     let bearer = extract_bearer_token(&headers);
     let session_header = extract_session_id_header(&headers);
     let resp = dispatch_with_headers(&state, req, bearer, session_header).await;
-    Json(resp)
+    crate::codec::json_response(StatusCode::OK, &resp)
 }
 
 /// Dispatch a parsed JSON-RPC request to the appropriate method handler.
