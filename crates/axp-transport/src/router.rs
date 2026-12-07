@@ -322,6 +322,7 @@ pub(crate) async fn dispatch_with_headers(
         "session.audit" => handlers::session_audit(state, req.params).await,
         "axp.index" => handlers::index(state, req.params).await,
         "axp.describe" => handlers::describe(state, req.params).await,
+        "axp.describe_batch" => handlers::describe_batch(state, req.params).await,
         "state.list" => handlers::state_list(state, req.params).await,
         "state.read" => handlers::state_read(state, req.params).await,
         "job.start" => handlers::job_start(state, req.params).await,
@@ -919,6 +920,72 @@ mod tests {
         assert_eq!(
             dup_hdr_json["error"]["code"],
             crate::jsonrpc::INVALID_PARAMS
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_supports_describe_batch_with_header_only_auth() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new();
+        let (sid, token) = state
+            .runtime
+            .open_session(
+                dir.path(),
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::new(vec![
+                    axp_core::RuntimeCapability::Tool("git_diff".into()),
+                    axp_core::RuntimeCapability::Tool("read_file".into()),
+                ]),
+                axp_core::SessionOptions::default(),
+            )
+            .expect("open session");
+        let router = build_router(state);
+
+        let batch_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 20,
+                            "method": "axp.describe_batch",
+                            "params": {
+                                "names": ["git_diff", "read_file"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let batch_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(batch_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert!(
+            batch_json.get("error").is_none(),
+            "unexpected error: {batch_json}"
+        );
+        assert_eq!(
+            batch_json["result"]["capabilities"]["git_diff"]["signature"],
+            "git_diff(): string"
+        );
+        assert_eq!(
+            batch_json["result"]["capabilities"]["read_file"]["signature"],
+            "read_file(path: string): string"
         );
     }
 }

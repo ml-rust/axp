@@ -81,7 +81,8 @@ impl TransportError {
                 | CoreError::InvalidCodePayload { .. }
                 | CoreError::WorkspaceViolation { .. }
                 | CoreError::SchemaValidation { .. }
-                | CoreError::InvalidPagination { .. } => INVALID_PARAMS,
+                | CoreError::InvalidPagination { .. }
+                | CoreError::InvalidParams { .. } => INVALID_PARAMS,
 
                 CoreError::JobCancelled => INTERNAL_ERROR,
 
@@ -254,5 +255,10 @@ mod tests {
             reason: "limit must be positive".into(),
         });
         assert_eq!(bad_page.to_jsonrpc_error().code, INVALID_PARAMS);
+
+        let bad_params = TransportError::Runtime(axp_core::Error::InvalidParams {
+            reason: "too many names".into(),
+        });
+        assert_eq!(bad_params.to_jsonrpc_error().code, INVALID_PARAMS);
     }
 }

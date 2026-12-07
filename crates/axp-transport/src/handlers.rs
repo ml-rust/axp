@@ -14,11 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_core::{ArtifactMeta, AuditEvent, AuditEventKind, CapabilitySet, Workspace};
 use axp_proto::{
-    DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest, JobRespondRequest,
-    JobStartRequest, JobStatusRequest, PROTOCOL_VERSION, SUPPORTED_FEATURES, SessionAuditEvent,
-    SessionAuditEventKind, SessionAuditRequest, SessionAuditResponse, SessionCloseRequest,
-    SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse, SessionId,
-    SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadRequest,
+    DescribeBatchRequest, DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest,
+    JobRespondRequest, JobStartRequest, JobStatusRequest, PROTOCOL_VERSION, SUPPORTED_FEATURES,
+    SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest, SessionAuditResponse,
+    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
+    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadRequest,
 };
 use axum::{
     body::Body,
@@ -76,6 +76,13 @@ fn authenticated_session_capabilities(
         return Err(TransportError::Unauthorized);
     }
     Ok(guard.capabilities.clone())
+}
+
+fn map_session_missing_to_unauthorized(err: axp_core::Error) -> TransportError {
+    match err {
+        axp_core::Error::SessionNotFound(_) => TransportError::Unauthorized,
+        other => TransportError::Runtime(other),
+    }
 }
 
 fn validate_protocol_version(version: &str) -> Result<(), TransportError> {
@@ -297,24 +304,27 @@ pub(crate) async fn session_audit(
     to_value(&resp)
 }
 
-/// Handle `axp.index`: return the full capability catalog for a session.
+/// Handle `axp.index`: return the capability catalog for a session.
 ///
 /// The caller is authenticated first (unknown session or invalid capability
 /// token → `UNAUTHORIZED`, indistinguishably). The returned catalog is scoped
-/// to the session grants.
+/// to the session grants and optional namespace, keyword query, and pagination.
 pub(crate) async fn index(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<IndexRequest>(params)?;
-    let capabilities = authenticated_session_capabilities(state, &req.session_id, &req.cap_token)?;
-    let reg = state.registry.read().unwrap_or_else(|p| p.into_inner());
-    let resp = reg.index_for_capabilities_filtered(
-        &capabilities,
-        req.namespace.as_deref(),
-        req.cursor.as_deref(),
-        req.limit,
-    )?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    let resp = state
+        .runtime
+        .index_filtered_with_query(
+            &req.session_id,
+            req.namespace.as_deref(),
+            req.query.as_deref(),
+            req.cursor.as_deref(),
+            req.limit,
+        )
+        .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }
 
@@ -357,6 +367,25 @@ pub(crate) async fn describe(
     let reg = state.registry.read().unwrap_or_else(|p| p.into_inner());
     let detail = reg.describe_for_capabilities(&req.name, &capabilities)?;
     to_value(&detail)
+}
+
+/// Handle `axp.describe_batch`: return full detail for multiple capabilities by name.
+///
+/// The caller is authenticated first (unknown session or invalid capability
+/// token → `UNAUTHORIZED`, indistinguishably). Every requested capability name
+/// is validated within the session-scoped catalog (unknown or ungranted name →
+/// `NOT_FOUND`).
+pub(crate) async fn describe_batch(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<DescribeBatchRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    let resp = state
+        .runtime
+        .describe_batch(&req.session_id, &req.names)
+        .map_err(map_session_missing_to_unauthorized)?;
+    to_value(&resp)
 }
 
 /// Handle `job.start`: start a new job in an existing session.
@@ -1518,5 +1547,235 @@ mod tests {
         assert!(!slow_obj.contains_key("artifacts"));
 
         state.runtime.close_session(&sid).expect("close session");
+    }
+
+    fn discovery_test_state() -> AppState {
+        use std::sync::Arc;
+
+        let descriptor = |name: &str, desc: &str, sig: &str| axp_core::CapabilityDescriptor {
+            name: name.to_owned(),
+            desc: desc.to_owned(),
+            signature: sig.to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": { "target": { "type": "string" } },
+                "additionalProperties": false
+            }),
+            exec: axp_core::ExecutionSpec {
+                program: "true".into(),
+                args_template: Vec::new(),
+            },
+        };
+        let provider = axp_core::NativeProvider::new(
+            "eng",
+            vec![
+                descriptor(
+                    "fea_mesh",
+                    "Generate finite element mesh from CAD geometry",
+                    "fea_mesh(target: string): object",
+                ),
+                descriptor(
+                    "fea_solve",
+                    "Solve linear structural step on prepared mesh",
+                    "fea_solve(target: string): object",
+                ),
+                descriptor(
+                    "stress_eval",
+                    "Evaluate stress tensor from FEA displacement field",
+                    "stress_eval(target: string): object",
+                ),
+                descriptor(
+                    "material_lookup",
+                    "Look up isotropic material stiffness and density values",
+                    "material_lookup(target: string): object",
+                ),
+                descriptor(
+                    "thermal_step",
+                    "Compute steady heat flux from MATERIAL properties",
+                    "thermal_step(target: string): object",
+                ),
+                descriptor(
+                    "hidden_fea",
+                    "Hidden FEA tool that must stay invisible to session",
+                    "hidden_fea(target: string): object",
+                ),
+            ],
+        )
+        .expect("valid provider");
+        let mut registry = axp_core::builtin_registry();
+        registry
+            .register(Arc::new(provider))
+            .expect("register provider");
+        AppState::with_registry(registry)
+    }
+
+    #[tokio::test]
+    async fn index_supports_case_insensitive_query_with_pagination() {
+        let state = discovery_test_state();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session_with_capabilities(
+            &state,
+            &dir,
+            &[
+                "tool:fea_mesh",
+                "tool:fea_solve",
+                "tool:stress_eval",
+                "tool:material_lookup",
+                "tool:thermal_step",
+            ],
+        )
+        .await;
+
+        let p1 = call(
+            &state,
+            "axp.index",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "query": "fea",
+                "limit": 2
+            }),
+        )
+        .await;
+        let p1_names: Vec<&str> = p1["result"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(p1_names, vec!["fea_mesh", "fea_solve"]);
+        let cursor = p1["result"]["next_cursor"]
+            .as_str()
+            .expect("next_cursor")
+            .to_owned();
+
+        let p2 = call(
+            &state,
+            "axp.index",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "query": "fea",
+                "limit": 2,
+                "cursor": cursor
+            }),
+        )
+        .await;
+        let p2_names: Vec<&str> = p2["result"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(p2_names, vec!["stress_eval"]);
+        assert!(p2["result"].get("next_cursor").is_none());
+
+        let mat = call(
+            &state,
+            "axp.index",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "query": "MATERIAL"
+            }),
+        )
+        .await;
+        let mat_names: Vec<&str> = mat["result"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(mat_names, vec!["material_lookup", "thermal_step"]);
+    }
+
+    #[tokio::test]
+    async fn describe_batch_returns_multiple_and_preserves_zero_existence_oracle() {
+        let state = discovery_test_state();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session_with_capabilities(
+            &state,
+            &dir,
+            &["tool:fea_mesh", "tool:material_lookup"],
+        )
+        .await;
+
+        let ok = call(
+            &state,
+            "axp.describe_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "names": ["fea_mesh", "material_lookup"]
+            }),
+        )
+        .await;
+        assert!(ok.get("error").is_none(), "unexpected error: {ok}");
+        assert_eq!(
+            ok["result"]["capabilities"]["fea_mesh"]["signature"],
+            "fea_mesh(target: string): object"
+        );
+        assert_eq!(
+            ok["result"]["capabilities"]["material_lookup"]["signature"],
+            "material_lookup(target: string): object"
+        );
+
+        let bad_token = call(
+            &state,
+            "axp.describe_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": "ct_wrong",
+                "names": ["fea_mesh"]
+            }),
+        )
+        .await;
+        assert_eq!(bad_token["error"]["code"], UNAUTHORIZED);
+
+        let too_many_names = vec!["fea_mesh"; 51];
+        let over_cap = call(
+            &state,
+            "axp.describe_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "names": too_many_names
+            }),
+        )
+        .await;
+        assert_eq!(over_cap["error"]["code"], INVALID_PARAMS);
+
+        let ungranted = call(
+            &state,
+            "axp.describe_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "names": ["fea_mesh", "hidden_fea"]
+            }),
+        )
+        .await;
+        let unknown = call(
+            &state,
+            "axp.describe_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "names": ["fea_mesh", "missing_cap"]
+            }),
+        )
+        .await;
+        assert_eq!(ungranted["error"]["code"], NOT_FOUND);
+        assert_eq!(unknown["error"]["code"], NOT_FOUND);
+        assert_eq!(
+            ungranted["error"]["message"]
+                .as_str()
+                .expect("message")
+                .replace("hidden_fea", "<CAP>"),
+            unknown["error"]["message"]
+                .as_str()
+                .expect("message")
+                .replace("missing_cap", "<CAP>")
+        );
     }
 }
