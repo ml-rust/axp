@@ -4,7 +4,7 @@
 //! [`ProviderRegistry`], and [`ArtifactStore`] behind a single in-process API
 //! without requiring HTTP, JSON-RPC, or wire capability tokens.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock,
@@ -13,8 +13,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime};
 
 use axp_proto::{
-    ApprovalDecision, Capability, CapabilityDetail, EnforcementTier, IndexResponse,
-    JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest,
+    ApprovalDecision, Capability, CapabilityDetail, DescribeBatchResponse, EnforcementTier,
+    IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest,
     JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest, JobStatusResponse,
     SessionId, StateListResponse, StateReadResponse,
 };
@@ -25,6 +25,8 @@ use crate::{
     JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result, RuntimeCapability,
     SessionOptions, SessionStore, Workspace, builtin_registry,
 };
+
+const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
 
 enum IdempotencyEntry {
     Pending(Arc<Notify>),
@@ -331,9 +333,27 @@ impl AxpRuntime {
         cursor: Option<&str>,
         limit: Option<usize>,
     ) -> Result<IndexResponse> {
+        self.index_filtered_with_query(session_id, namespace, None, cursor, limit)
+    }
+
+    /// Return a namespace- and keyword-filtered, paginated session-scoped capability index.
+    pub fn index_filtered_with_query(
+        &self,
+        session_id: &SessionId,
+        namespace: Option<&str>,
+        query: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<IndexResponse> {
         let capabilities = self.session_capabilities(session_id)?;
         let reg = self.registry.read().unwrap_or_else(|p| p.into_inner());
-        reg.index_for_capabilities_filtered(&capabilities, namespace, cursor, limit)
+        reg.index_for_capabilities_filtered_with_query(
+            &capabilities,
+            namespace,
+            query,
+            cursor,
+            limit,
+        )
     }
 
     /// List read-only host state summaries for an active session, optionally filtered by `prefix`.
@@ -361,6 +381,35 @@ impl AxpRuntime {
         let capabilities = self.session_capabilities(session_id)?;
         let reg = self.registry.read().unwrap_or_else(|p| p.into_inner());
         reg.describe_for_capabilities(name, &capabilities)
+    }
+
+    /// Describe up to 50 session-visible capabilities by exposed catalog name.
+    pub fn describe_batch(
+        &self,
+        session_id: &SessionId,
+        names: &[String],
+    ) -> Result<DescribeBatchResponse> {
+        if names.len() > MAX_DESCRIBE_BATCH_NAMES {
+            return Err(Error::InvalidParams {
+                reason: format!(
+                    "describe_batch accepts at most {MAX_DESCRIBE_BATCH_NAMES} capability names, got {}",
+                    names.len()
+                ),
+            });
+        }
+        let capabilities = self.session_capabilities(session_id)?;
+        let reg = self.registry.read().unwrap_or_else(|p| p.into_inner());
+        let mut details = BTreeMap::new();
+        for name in names {
+            if details.contains_key(name) {
+                continue;
+            }
+            let detail = reg.describe_for_capabilities(name, &capabilities)?;
+            details.insert(name.clone(), detail);
+        }
+        Ok(DescribeBatchResponse {
+            capabilities: details,
+        })
     }
 
     /// Start a job directly without wire token authentication.
@@ -1747,5 +1796,208 @@ mod tests {
             .read_state(&sid, "state://missing")
             .expect_err("missing state must fail");
         assert!(matches!(missing, Error::StateNotFound { ref uri } if uri == "state://missing"));
+    }
+
+    fn make_discovery_provider() -> Arc<dyn Provider> {
+        use crate::{CapabilityDescriptor, ExecutionSpec, NativeProvider};
+
+        let descriptor = |name: &str, desc: &str, sig: &str| CapabilityDescriptor {
+            name: name.to_owned(),
+            desc: desc.to_owned(),
+            signature: sig.to_owned(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": { "target": { "type": "string" } },
+                "additionalProperties": false
+            }),
+            exec: ExecutionSpec {
+                program: "true".into(),
+                args_template: Vec::new(),
+            },
+        };
+        let provider = NativeProvider::new(
+            "eng",
+            vec![
+                descriptor(
+                    "fea_mesh",
+                    "Generate finite element mesh from CAD geometry",
+                    "fea_mesh(target: string): object",
+                ),
+                descriptor(
+                    "fea_solve",
+                    "Solve linear structural step on prepared mesh",
+                    "fea_solve(target: string): object",
+                ),
+                descriptor(
+                    "stress_eval",
+                    "Evaluate stress tensor from FEA displacement field",
+                    "stress_eval(target: string): object",
+                ),
+                descriptor(
+                    "material_lookup",
+                    "Look up isotropic material stiffness and density values",
+                    "material_lookup(target: string): object",
+                ),
+                descriptor(
+                    "thermal_step",
+                    "Compute steady heat flux from MATERIAL properties",
+                    "thermal_step(target: string): object",
+                ),
+                descriptor(
+                    "hidden_fea",
+                    "Hidden FEA tool that must stay invisible to session",
+                    "hidden_fea(target: string): object",
+                ),
+            ],
+        )
+        .expect("valid native discovery provider");
+        Arc::new(provider)
+    }
+
+    #[test]
+    fn runtime_index_filtered_with_query_matches_name_and_desc_with_pagination() {
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(make_discovery_provider())
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("fea_mesh".into()),
+            RuntimeCapability::Tool("fea_solve".into()),
+            RuntimeCapability::Tool("stress_eval".into()),
+            RuntimeCapability::Tool("material_lookup".into()),
+            RuntimeCapability::Tool("thermal_step".into()),
+        ]);
+        let (sid, _tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions::default(),
+            )
+            .expect("open session");
+
+        let p1 = runtime
+            .index_filtered_with_query(&sid, Some("eng"), Some("  fea  "), None, Some(2))
+            .expect("query page 1");
+        assert_eq!(
+            p1.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fea_mesh", "fea_solve"]
+        );
+        assert_eq!(p1.next_cursor.as_deref(), Some("2"));
+
+        let p2 = runtime
+            .index_filtered_with_query(
+                &sid,
+                Some("eng"),
+                Some("fea"),
+                p1.next_cursor.as_deref(),
+                Some(2),
+            )
+            .expect("query page 2");
+        assert_eq!(
+            p2.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["stress_eval"]
+        );
+        assert_eq!(p2.next_cursor, None);
+
+        let mat = runtime
+            .index_filtered_with_query(&sid, Some("eng"), Some("MATERIAL"), None, None)
+            .expect("material query");
+        assert_eq!(
+            mat.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["material_lookup", "thermal_step"]
+        );
+
+        let blank = runtime
+            .index_filtered_with_query(&sid, Some("eng"), Some("   "), None, None)
+            .expect("blank query treated as unfiltered");
+        assert_eq!(blank.entries.len(), 5);
+    }
+
+    #[test]
+    fn runtime_describe_batch_returns_multiple_and_hides_ungranted() {
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(make_discovery_provider())
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("fea_mesh".into()),
+            RuntimeCapability::Tool("material_lookup".into()),
+        ]);
+        let (sid, _tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions::default(),
+            )
+            .expect("open session");
+
+        let batch = runtime
+            .describe_batch(
+                &sid,
+                &[
+                    "fea_mesh".to_owned(),
+                    "material_lookup".to_owned(),
+                    "fea_mesh".to_owned(),
+                ],
+            )
+            .expect("batch describe");
+        assert_eq!(batch.capabilities.len(), 2);
+        assert_eq!(
+            batch.capabilities["fea_mesh"].signature,
+            "fea_mesh(target: string): object"
+        );
+        assert_eq!(
+            batch.capabilities["material_lookup"].signature,
+            "material_lookup(target: string): object"
+        );
+
+        let empty = runtime.describe_batch(&sid, &[]).expect("empty batch");
+        assert!(empty.capabilities.is_empty());
+
+        let exact_cap = vec!["fea_mesh".to_owned(); MAX_DESCRIBE_BATCH_NAMES];
+        let at_limit = runtime
+            .describe_batch(&sid, &exact_cap)
+            .expect("50 names allowed");
+        assert_eq!(at_limit.capabilities.len(), 1);
+
+        let over_limit = vec!["fea_mesh".to_owned(); MAX_DESCRIBE_BATCH_NAMES + 1];
+        let err = runtime
+            .describe_batch(&sid, &over_limit)
+            .expect_err("51 names must fail");
+        assert!(matches!(err, Error::InvalidParams { .. }));
+
+        let ungranted_err = runtime
+            .describe_batch(&sid, &["fea_mesh".to_owned(), "hidden_fea".to_owned()])
+            .expect_err("ungranted must fail");
+        let unknown_err = runtime
+            .describe_batch(&sid, &["fea_mesh".to_owned(), "missing_tool".to_owned()])
+            .expect_err("unknown must fail");
+        assert!(matches!(
+            ungranted_err,
+            Error::CapabilityNotFound { ref name } if name == "hidden_fea"
+        ));
+        assert!(matches!(
+            unknown_err,
+            Error::CapabilityNotFound { ref name } if name == "missing_tool"
+        ));
+        assert_eq!(
+            ungranted_err.to_string().replace("hidden_fea", "<CAP>"),
+            unknown_err.to_string().replace("missing_tool", "<CAP>"),
+        );
     }
 }

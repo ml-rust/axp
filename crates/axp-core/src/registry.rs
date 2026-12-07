@@ -190,11 +190,35 @@ impl ProviderRegistry {
         cursor: Option<&str>,
         limit: Option<usize>,
     ) -> Result<axp_proto::IndexResponse> {
+        self.index_for_capabilities_filtered_with_query(
+            capabilities,
+            namespace,
+            None,
+            cursor,
+            limit,
+        )
+    }
+
+    /// Returns a deterministically sorted, optionally namespace- and keyword-filtered,
+    /// cursor-paginated capability catalog visible to a session with `capabilities`.
+    pub fn index_for_capabilities_filtered_with_query(
+        &self,
+        capabilities: &CapabilitySet,
+        namespace: Option<&str>,
+        query: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<axp_proto::IndexResponse> {
         if limit == Some(0) {
             return Err(Error::InvalidPagination {
                 reason: "limit must be greater than zero".to_owned(),
             });
         }
+
+        let q_lower = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
 
         let mut matched: Vec<(&String, &CatalogEntry)> = self
             .catalog
@@ -202,6 +226,10 @@ impl ProviderRegistry {
             .filter(|(exposed_name, entry)| {
                 discovery_permitted(capabilities, exposed_name)
                     && namespace.is_none_or(|ns| entry.provider_id == ns)
+                    && q_lower.as_deref().is_none_or(|q| {
+                        exposed_name.to_ascii_lowercase().contains(q)
+                            || entry.desc.to_ascii_lowercase().contains(q)
+                    })
             })
             .collect();
         matched.sort_by_key(|(a, _)| *a);

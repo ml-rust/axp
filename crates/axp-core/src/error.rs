@@ -205,6 +205,13 @@ pub enum Error {
         /// Human-readable reason for the rejection.
         reason: String,
     },
+
+    /// Method or runtime arguments failed validation.
+    #[error("invalid params: {reason}")]
+    InvalidParams {
+        /// Human-readable reason for the rejection.
+        reason: String,
+    },
 }
 
 impl From<crate::SchemaValidationError> for Error {
