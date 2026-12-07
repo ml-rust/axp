@@ -148,9 +148,10 @@ fn denied_syscalls() -> Vec<i64> {
         libc::SYS_iopl as i64,
         libc::SYS_ioperm as i64,
         libc::SYS_uselib as i64,
-        libc::SYS_create_module as i64,
-        libc::SYS_query_module as i64,
-        libc::SYS_get_kernel_syms as i64,
+        // Linux x86_64 ABI numbers for legacy 2.4 module syscalls removed in libc 0.2.191.
+        174_i64, // __NR_create_module
+        178_i64, // __NR_query_module
+        177_i64, // __NR_get_kernel_syms
     ]);
 
     syscalls
