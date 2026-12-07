@@ -1,0 +1,208 @@
+# Manual distribution workflow. Push a v* tag first; `Release Prepare` validates
+# the tag and runs the full suite. Then run this workflow with that tag.
+#
+# Stages:
+#   publish_crate   -> crates.io: all 7 crates in topological order, waiting for
+#                      each crate in the sparse index before the next
+#   github_release  -> GitHub Release, with the changelog section as the body
+#
+# Each stage is idempotent and independently selectable: an already-indexed
+# version is skipped, rate limits (HTTP 429) are retried automatically, and the
+# release is overwritten in place. A crates.io outage or a bad release body is
+# fixed by re-dispatching with only the stage that failed enabled — nothing is
+# re-published and no second version is burned.
+#
+# Required secret: CARGO_REGISTRY_TOKEN (environment `crates-io`).
+
+name: Release
+run-name: Release ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.1.0"
+        required: true
+        type: string
+      publish_crate:
+        description: "Publish all 7 axp crates to crates.io"
+        type: boolean
+        default: true
+      github_release:
+        description: "Create the GitHub Release"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Always runs. Cheap, and it guarantees the dispatched tag still means what
+  # the prepare run assumed it meant.
+  validate-version:
+    uses: ./.github/workflows/release-validate.yml
+    with:
+      ref: ${{ inputs.tag }}
+
+  # ── crates.io ───────────────────────────────────────────────────────────────
+  # A verifying publish (no `--no-verify`) is the strongest available guarantee
+  # that the uploaded tarball builds from a clean checkout — the failure mode
+  # where a file is missing from the package but present in git.
+  publish-crate:
+    name: Publish to crates.io
+    needs: validate-version
+    if: inputs.publish_crate
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Set version from tag
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+
+      # Each crate is skipped when its version is already published, so a
+      # partial run resumes cleanly at the first unpublished crate.
+      - name: Publish all 7 crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(cargo metadata --no-deps --format-version=1 \
+            | jq -r '.packages[] | select(.name == "axp-proto") | .version')
+
+          is_published() {
+            curl -sf \
+              -H "User-Agent: axp-ci (github.com/ml-rust/axp)" \
+              "https://crates.io/api/v1/crates/$1/$2" > /dev/null 2>&1
+          }
+
+          # The sparse index, not the API, is what `cargo publish` resolves
+          # downstream dependencies against. The API can list a version before
+          # the index serves it.
+          in_index() {
+            local lower="${1,,}"
+            local p1="${lower:0:2}"
+            local p2="${lower:2:2}"
+            curl -sf "https://index.crates.io/${p1}/${p2}/${lower}" \
+              | jq -e --arg v "$2" 'select(.vers == $v)' > /dev/null
+          }
+
+          publish_with_retry() {
+            local crate="$1"
+            local version="$2"
+            local max_retries=15
+            local attempt=0
+
+            while true; do
+              local log_file="/tmp/publish-${crate}.log"
+              set +e
+              cargo publish -p "$crate" --allow-dirty 2>&1 | tee "$log_file"
+              local rc=${PIPESTATUS[0]}
+              set -e
+
+              if [[ "$rc" -eq 0 ]]; then
+                return 0
+              fi
+
+              if grep -qiE '429|Too Many Requests' "$log_file"; then
+                attempt=$((attempt + 1))
+                if [[ "$attempt" -gt "$max_retries" ]]; then
+                  echo "::error::Rate-limited publishing ${crate}@${version} after ${max_retries} retries"
+                  return "$rc"
+                fi
+                echo "Rate-limited (429) publishing ${crate}@${version}; sleeping 65s (retry ${attempt}/${max_retries})..."
+                sleep 65
+              else
+                echo "::error::Failed to publish ${crate}@${version} (exit ${rc})"
+                return "$rc"
+              fi
+            done
+          }
+
+          CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-transport axp-client axp-cli)
+
+          for crate in "${CRATES[@]}"; do
+            if is_published "$crate" "$VERSION"; then
+              echo "${crate}@${VERSION} already published — skipping"
+            else
+              echo "Publishing ${crate}@${VERSION}..."
+              publish_with_retry "$crate" "$VERSION"
+            fi
+
+            echo "Waiting for ${crate}@${VERSION} in the crates.io index..."
+            for attempt in $(seq 1 60); do
+              if in_index "$crate" "$VERSION"; then
+                echo "${crate}@${VERSION} is in the index"
+                break
+              fi
+              if [[ "$attempt" == 60 ]]; then
+                echo "::error::${crate}@${VERSION} did not reach the index; re-run this stage"
+                exit 1
+              fi
+              sleep 10
+            done
+          done
+
+  # ── GitHub Release ──────────────────────────────────────────────────────────
+  # Independent of publish-crate: a crates.io outage must not block cutting the
+  # release, and re-running this stage alone is the fix for a bad release body.
+  github-release:
+    name: Create GitHub Release
+    needs: validate-version
+    if: inputs.github_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      # The changelog is the release notes. Auto-generated notes list commit
+      # subjects, which describe what was done to the code; the changelog
+      # describes what changed for the person upgrading. `validate-version` has
+      # already proved this section exists and is non-empty.
+      - name: Build release notes from the changelog
+        env:
+          TAG: ${{ inputs.tag }}
+          BASE: ${{ needs.validate-version.outputs.base_version }}
+        run: |
+          set -euo pipefail
+          # `-l` is required: `git tag` with a pattern but no list flag is the
+          # create form, which errors out and leaves the notes silently
+          # missing their compare link.
+          PREVIOUS_TAG=$(git tag -l --sort=-v:refname 'v*' | grep -v "^${TAG}$" | head -n 1 || true)
+
+          bash scripts/ci/changelog_section.sh "$BASE" /tmp/changelog-section.md
+
+          {
+            cat /tmp/changelog-section.md
+            echo
+            if [[ -n "$PREVIOUS_TAG" ]]; then
+              echo "**Full diff:** https://github.com/ml-rust/axp/compare/${PREVIOUS_TAG}...${TAG}"
+            else
+              echo "**Tree:** https://github.com/ml-rust/axp/tree/${TAG}"
+            fi
+          } > /tmp/release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: axp ${{ needs.validate-version.outputs.version }}
+          body_path: /tmp/release-notes.md
+          draft: false
+          prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
