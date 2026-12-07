@@ -7,30 +7,52 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 | Endpoint | Purpose |
 | -------- | ------- |
 | `POST /` | JSON-RPC 2.0 requests and responses. |
-| `GET /job/attach` | Server-Sent Events stream of one job's log. |
+| `POST /mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). |
+| `GET /job/attach` | Server-Sent Events stream of one job's log or structured frames. |
+| `PUT /artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
+| `GET /artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
 
 The default address is `127.0.0.1:7300`. Set another address with `axp serve --addr <socket-addr>`.
+
+Middleware enforces four HTTP rules on every route:
+
+- `Origin`: Requests carrying an `Origin` header fail with `403 Forbidden`.
+- `Host`: Requests with multiple `Host` headers or a `Host` outside loopback and `--allow-host` fail with `403 Forbidden`.
+- `Content-Type`: `POST /` and `POST /mcp` require one `application/json` header or fail with `415 Unsupported Media Type`.
+- Body size: Request bodies are capped at 8 MiB.
 
 Every JSON-RPC request needs `"jsonrpc": "2.0"`, a `method`, and `params`.
 
 ## Authentication
 
-`session.open` returns a `cap_token`. Every other JSON-RPC method requires `session_id` and `cap_token` in `params`. `GET /job/attach` takes `session_id` as a query parameter, prefers `Authorization: Bearer <cap_token>`, and accepts `cap_token` as an optional query fallback.
+When `AXP_BOOTSTRAP_TOKEN` or `--bootstrap-token-file` is set, `session.open` requires `Authorization: Bearer <token>`.
 
-An unknown session and a wrong token return the same `UNAUTHORIZED` error. The error does not reveal whether a session exists.
+`session.open` returns `session_id` and `cap_token`. Authenticate subsequent calls by route:
+
+- `POST /`: Pass `session_id` and `cap_token` in `params`, or via `x-axp-session-id` and `Authorization: Bearer <cap_token>` headers.
+- `GET /job/attach`: Pass `Authorization: Bearer <cap_token>` (or `cap_token` query fallback) and `session_id` (query or `x-axp-session-id` header).
+- `POST /mcp`, `PUT /artifacts`, and `GET /artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers.
+
+An unknown session, expired or closing session, and wrong token return the same `UNAUTHORIZED` error. The error does not reveal whether a session exists.
 
 ## Methods
 
 | Method | Params | Result |
 | ------ | ------ | ------ |
-| `session.open` | `workspace` (absolute path), `sandbox_tier`, `capabilities` (optional string array) | `session_id`, `granted_tier`, `cap_token` |
+| `session.open` | `workspace` (absolute path), `sandbox_tier`, `capabilities` (optional array), `protocol_version` (optional), `features` (optional array) | `session_id`, `granted_tier`, `cap_token`, `protocol_version`, `features` |
+| `session.delegate` | `session_id`, `cap_token`, `capabilities` (optional array), `ttl_secs` (optional), `allow_in_process_providers` (optional bool) | `session_id`, `granted_tier`, `cap_token` |
 | `session.close` | `session_id`, `cap_token` | `ok` |
-| `session.audit` | `session_id`, `cap_token` | `events` (each with `ts_millis` and `event`) |
-| `axp.index` | `session_id`, `cap_token` | `entries` (each with `name` and `desc`) |
-| `axp.describe` | `session_id`, `cap_token`, `name` | `signature`, `schema` |
-| `job.start` | `session_id`, `cap_token`, a payload (see [Job payloads](#job-payloads)), `cwd` (optional), `capabilities` (optional) | `job_id` |
-| `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status`, `seq` |
+| `session.audit` | `session_id`, `cap_token` | `events` (each with `ts_millis`, `event`, and event fields) |
+| `axp.index` | `session_id`, `cap_token`, `namespace` (optional), `query` (optional), `limit` (optional), `cursor` (optional) | `entries` (`name`, `desc`), `next_cursor` (optional) |
+| `axp.describe` | `session_id`, `cap_token`, `name` | `signature`, `schema`, `output_schema` (optional), `annotations` (optional) |
+| `axp.describe_batch` | `session_id`, `cap_token`, `names` (string array) | `capabilities` (map of name to detail) |
+| `state.list` | `session_id`, `cap_token`, `prefix` (optional) | `entries` (`uri`, `content_type`, `revision`) |
+| `state.read` | `session_id`, `cap_token`, `uri` | `uri`, `content_type`, `revision`, `value` |
+| `state.read_batch` | `session_id`, `cap_token`, `uris` (string array) | `entries` (map of URI to state entry) |
+| `job.start` | `session_id`, `cap_token`, payload ([Job payloads](#job-payloads)), `cwd` (optional), `capabilities` (optional), `idempotency_key` (optional), `dry_run` (optional), `expected_revision` (optional), `wait_ms` (optional) | `job_id`, plus optional `status`, `result`, `revision`, `undo_token`, `artifacts` |
+| `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status` (`pending`, `running`, `awaiting_approval`, `exited`, `killed`, `failed`), `seq` |
 | `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
+| `job.respond` | `session_id`, `cap_token`, `job_id`, `approval_id`, `decision` (`approve` or `reject`), `input` (optional) | `ok` |
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none`. See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
@@ -47,7 +69,7 @@ curl -s http://127.0.0.1:7300/ \
 The response has this shape:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>"}}
+{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>","protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state"]}}
 ```
 
 ## Job payloads
@@ -94,29 +116,51 @@ Registration fails with a description-quality error when a description breaks a 
 
 ## Streaming logs
 
-`GET /job/attach` prefers `Authorization: Bearer <cap_token>` over the `cap_token` query parameter. It takes these query parameters:
+`GET /job/attach` takes `Authorization: Bearer <cap_token>` or `cap_token`, and `session_id` query or `x-axp-session-id` header. It accepts these query parameters:
 
 | Parameter | Required | Meaning |
 | --------- | -------- | ------- |
-| `session_id` | Yes | Session that owns the job. |
+| `session_id` | No | Session that owns the job (or pass `x-axp-session-id` header). |
 | `cap_token` | No | Session token fallback when `Authorization: Bearer <cap_token>` is absent. |
 | `job_id` | Yes | Job to attach to. |
 | `from_offset` | No | Sequence number to resume from. Default `0`. |
+| `format` | No | `log` (default) for `LogEventFrame`, or `structured` for `JobEventFrame`. |
 
 When `Last-Event-ID` parses as a `u64`, the stream resumes at `id + 1` instead of `from_offset`.
 
-Each SSE event has these fields:
+Each SSE event sets `id` to the sequence `seq`. By default (`format=log`), `data` holds `LogEventFrame` JSON (`job_id`, `seq`, `stream`, byte-array `data`, `ts_millis`).
 
-| Field | Content |
-| ----- | ------- |
-| `id` | Sequence number of the frame. |
-| `data` | JSON object with `job_id`, `seq`, `stream` (`stdout` or `stderr`), `data` (raw bytes as a JSON number array), and `ts_millis`. |
+With `?format=structured`, `data` holds a `JobEventFrame` tagged by `kind`:
+
+| `kind` | Fields |
+| ------ | ------ |
+| `log` | `job_id`, `seq`, `ts_millis`, `stream` (`stdout` or `stderr`), base64 `data` |
+| `progress` | `job_id`, `seq`, `ts_millis`, `percent`, `message`, optional `metrics` |
+| `result` | `job_id`, `seq`, `ts_millis`, `value`, optional `revision`, optional `undo_token` |
+| `artifact` | `job_id`, `seq`, `ts_millis`, `artifact_id`, `media_type`, `byte_len`, optional `inline_base64` |
+| `awaiting_approval` | `job_id`, `seq`, `ts_millis`, `approval_id`, `summary`, `impact`, optional `input_schema` |
+| `terminal` | `job_id`, `seq`, `ts_millis`, `status` |
 
 Jobs keep running when the client disconnects. Reattach with the job id and the last `id` value received.
 
+## Artifacts and MCP edge
+
+- `PUT /artifacts` stores raw bytes under their lowercase SHA-256 hex digest and returns `ArtifactMeta`.
+- `GET /artifacts/{id}` returns raw bytes with `ETag` and supports single byte-range `Range` requests (`206 Partial Content`).
+- `POST /mcp` serves `initialize`, `notifications/*`, `tools/list`, `tools/call`, `resources/list`, and `resources/read` (including `artifact://<id>`).
+
 ## Audit events
 
-`session.audit` returns events for four kinds: session opened, session closed, job started, and job finished. Job events carry the `job_id`. Job finished events also carry the terminal status.
+`session.audit` returns events for six kinds:
+
+| `event` | Extra fields |
+| ------- | ------------ |
+| `session_opened` | None |
+| `session_closed` | None |
+| `job_started` | `job_id` |
+| `job_finished` | `job_id`, `status` |
+| `approval_requested` | `job_id`, `approval_id`, `summary` |
+| `approval_responded` | `job_id`, `approval_id`, `decision` |
 
 The audit log does not record file writes, file reads, or network attempts.
 
@@ -129,7 +173,8 @@ The audit log does not record file writes, file reads, or network attempts.
 | -32601 | `METHOD_NOT_FOUND` | The method name is unknown. |
 | -32602 | `INVALID_PARAMS` | The params do not match the method, or the workspace path is invalid. |
 | -32603 | `INTERNAL_ERROR` | The server failed to process a valid request. |
-| -32001 | `NOT_FOUND` | The capability or job does not exist. |
-| -32002 | `DENIED` | The session lacks the grant that the call requires. |
+| -32001 | `NOT_FOUND` | The capability, job, approval, state URI, or artifact does not exist. |
+| -32002 | `DENIED` | The session lacks the grant or policy permission that the call requires. |
 | -32003 | `NOT_IMPLEMENTED` | The runtime does not implement the requested feature. |
-| -32004 | `UNAUTHORIZED` | The session is unknown, or the `cap_token` is wrong. |
+| -32004 | `UNAUTHORIZED` | The session is unknown, expired, or closing, or the `cap_token` is wrong. |
+| -32005 | `CONFLICT` | The `expected_revision` or resource state conflicts. |

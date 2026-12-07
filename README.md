@@ -5,7 +5,7 @@
 <h3>A protocol for sandboxed agent execution with lean context use.</h3>
 
 <p>
-AXP gives AI agents a sandboxed place to run code and tools. On Linux, `kernel-lsm` jobs run under Landlock and seccomp-bpf.
+AXP gives AI agents a sandboxed place to run code and tools. On Linux, `kernel-lsm` runs under Landlock and seccomp-bpf. On macOS, `process-token` runs under Seatbelt.
 </p>
 
 <p>
@@ -41,14 +41,13 @@ AXP (Agent Execution Protocol) gives each agent a session. The session binds a w
 
 AXP is an early draft. The protocol and the runtime will change.
 
-- **What is here:** a JSON-RPC over HTTP protocol, a runtime server (`axp serve`), and a Rust client (`axp-client`). Agents run shell commands, WebAssembly components, and named capabilities as jobs.
-- **Language:** the runtime and client are Rust. Python is not needed. The sandbox calls the Linux kernel through Landlock and seccomp. Code mode runs WebAssembly through `wasmtime`.
+- **What is here:** a JSON-RPC over HTTP server (`axp serve`), an embeddable runtime (`AxpRuntime`, `InProcessProvider`), and `axp-client`. Agents run shell commands, WebAssembly components, and named capabilities as jobs.
+- **Language:** the runtime and client are Rust. Python is not needed. The sandbox calls Landlock and seccomp on Linux, or Seatbelt on macOS. Code mode runs WebAssembly through `wasmtime`.
 - **Built on:** `tokio`, `axum`, `landlock`, `seccompiler`, and `wasmtime`.
 
 ### Not supported yet
 
-- Sandbox tiers `container` and `process-token`. Job start fails.
-- Sandboxing on macOS and Windows. Only `dev-none`, which enforces nothing, runs there.
+- Sandbox tier `container` and Windows `process-token` (fails closed). Job start fails.
 - Network filtering for `net.connect` and a PTY for `pty.open`.
 - SDKs for TypeScript, Python, and Go.
 - Persistent sessions. A server restart ends all sessions and jobs.
@@ -61,16 +60,18 @@ An agent opens a session with `session.open`. The session holds a workspace, a s
 Agent ──► session.open ──► Session
                              ├─► Workspace     (root directory for file access)
                              ├─► Sandbox tier  (enforced for each job)
-                             ├─► Capabilities  (grants, checked per call)
-                             ├─► Discovery     (axp.index, axp.describe)
-                             ├─► Jobs          (command, code, capability)
+                             ├─► Capabilities  (grants, checked per call, session.delegate)
+                             ├─► Discovery     (axp.index, axp.describe, axp.describe_batch)
+                             ├─► Host state    (state.list, state.read, state.read_batch)
+                             ├─► Jobs          (command, code, capability, job.respond, artifacts)
                              └─► Audit         (session.audit)
 ```
 
-- **Capabilities.** A grant names one permission: `fs.read(<path>)`, `fs.write(<path>)`, `proc.spawn`, `tool:<name>`, `net.connect(<domain>)`, or `pty.open`. A job can request only the grants that its session holds. The [Sandbox tiers](#sandbox-tiers) section lists what each grant enforces.
-- **Discovery.** `axp.index` returns each capability with a one-line description. `axp.describe` returns the signature and JSON Schema for one name.
-- **Jobs.** `job.start` runs a shell command, a base64 WebAssembly component, or a named capability. Output streams as log frames. Jobs keep running when the client disconnects. `GET /job/attach` replays the log from a sequence offset.
-- **Audit.** `session.audit` returns session open and close events and job start and finish events. The audit log does not cover file or network activity.
+- **Capabilities.** A grant names one permission: `fs.read(<path>)`, `fs.write(<path>)`, `proc.spawn`, `tool:<name>`, `net.connect(<domain>)`, or `pty.open`. A job can request only grants its session holds. `session.delegate` mints attenuated child sessions. The [Sandbox tiers](#sandbox-tiers) section lists what each grant enforces.
+- **Discovery.** `axp.index` filters capabilities by `namespace`, `query`, `limit`, and `cursor`. `axp.describe` and `axp.describe_batch` return signatures, schemas, `output_schema`, and `annotations`.
+- **Host state.** `state.list`, `state.read`, and `state.read_batch` expose read-only host state URIs.
+- **Jobs.** `job.start` runs shell commands, WebAssembly components, or named capabilities. It supports `wait_ms` synchronous results, `dry_run`, `expected_revision`, and `job.respond` approvals. `GET /job/attach` streams log frames or structured frames (`?format=structured`). `PUT /artifacts` and `GET /artifacts/{id}` store and fetch content-addressed payloads.
+- **Audit.** `session.audit` returns session, job, and approval events. The audit log does not cover file or network activity.
 
 The methods, parameters, and error codes are listed in [docs/RUNTIME-API.md](docs/RUNTIME-API.md).
 
@@ -82,7 +83,7 @@ Prerequisites: Rust 1.85 or later. AXP is not on crates.io, so build it from thi
 
 ```bash
 cargo build --release -p axp-cli
-./target/release/axp serve
+./target/release/axp serve --allow-dev-none
 ```
 
 The server prints `AXP runtime listening on http://127.0.0.1:7300` and runs until you stop it.
@@ -95,7 +96,7 @@ curl -s http://127.0.0.1:7300/ \
   -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"workspace":"/absolute/path/to/project","sandbox_tier":"dev-none","capabilities":["proc.spawn"]}}'
 ```
 
-The `result` object holds `session_id` and `cap_token`. Copy both values into the next requests. The `dev-none` tier enforces no sandbox. Use `kernel-lsm` on Linux to enforce one.
+The `result` object holds `session_id` and `cap_token`. Copy both values into the next requests. The `dev-none` tier enforces no sandbox and requires `--allow-dev-none`. Use `kernel-lsm` on Linux or `process-token` on macOS to enforce one.
 
 Start a command job:
 
@@ -120,11 +121,18 @@ Each `data:` line holds the frame. The `data` field is a byte array. For `echo h
 | Flag | Default | Purpose |
 | ---- | ------- | ------- |
 | `--addr <socket-addr>` | `127.0.0.1:7300` | Address to bind. |
+| `--allow-non-loopback` | `false` | Allow binding to a non-loopback IP address. |
+| `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier. |
+| `--workspace-root <PATH>` | None | Restrict session workspaces to this root directory (repeatable). |
+| `--bootstrap-token-file <PATH>` | None | File containing the bootstrap bearer token for `session.open`. |
+| `--allow-host <HOST>` | None | Extra HTTP `Host` header value to allow (repeatable). |
 | `--mcp-provider <id>` | None | Provider id for one static MCP tool. Use with the other three `--mcp-*` flags. |
 | `--mcp-tool <name>` | None | Tool name for one static MCP tool. |
 | `--mcp-desc <text>` | None | Description for one static MCP tool. |
 | `--mcp-bridge <program>` | None | Bridge program that runs the tool. |
 | `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
+
+Set `AXP_BOOTSTRAP_TOKEN` instead of `--bootstrap-token-file` to pass the bootstrap token via environment variable.
 
 ## Sandbox tiers
 
@@ -132,27 +140,31 @@ Each session declares a sandbox tier. A job fails to start when the host cannot 
 
 | Tier | Enforcement | Support |
 | ---- | ----------- | ------- |
-| `kernel-lsm` | Landlock limits file access. A seccomp-bpf filter blocks `ptrace`, `process_vm_readv`, `process_vm_writev`, and io_uring calls. | Linux with Landlock. Other systems fail the job at start. |
-| `dev-none` | None | All systems. Development only. |
+| `kernel-lsm` | Landlock limits file access, `rlimit` clamps resources, and seccomp-bpf blocks `ptrace`, `process_vm_readv`, `process_vm_writev`, and io_uring calls. | Linux with Landlock. Other systems fail job start. |
+| `process-token` | Seatbelt (`sandbox_init`) and `rlimit` on macOS (best-effort). Windows builds `WindowsSandboxPlan` and fails closed. | macOS. Windows and Linux fail job start. |
+| `dev-none` | None | All systems. Requires `--allow-dev-none` on `axp serve`. |
 | `container` | Not implemented | Job start fails. |
-| `process-token` | Not implemented | Job start fails. |
 
 Under `kernel-lsm`, a job reads the workspace and the `fs.read` paths. It writes only to `fs.write` paths.
 
 | Grant | Enforced by | Notes |
 | ----- | ----------- | ----- |
-| `fs.read(<path>)` | Landlock under `kernel-lsm` | The workspace root is always readable. |
-| `fs.write(<path>)` | Landlock under `kernel-lsm` | The workspace root is read-only unless a write grant covers it. |
+| `fs.read(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | The workspace root is always readable. |
+| `fs.write(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | The workspace root is read-only unless a write grant covers it. |
 | `proc.spawn` | Engine check | Required for `command` jobs. The seccomp filter does not block `execve`. |
 | `tool:<name>` | Engine check | Required for `capability` jobs. Authorizes one named capability. |
 | `net.connect(<domain>)` | None | Accepted and parsed. The runtime does not filter or block network access. |
 | `pty.open` | None | Accepted and parsed. The runtime does not open a PTY. |
 
-Sandboxing limits what a job can reach. It does not stop prompt injection. The design also covers macOS Seatbelt and Windows AppContainer backends. See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md#72-kernel-sandbox-portable-contract-per-os-backends).
+Call `axp_sandbox::probe_capabilities()` to check which tiers the host enforces. Sandboxing limits what a job can reach. It does not stop prompt injection. See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md#72-kernel-sandbox-portable-contract-per-os-backends).
 
 ## MCP mounts
 
-AXP does not implement the MCP wire protocol. `axp serve` mounts static tool descriptors. Each call runs a bridge program that you supply. This repo does not ship a bridge program.
+AXP supports three MCP integration paths:
+
+- **Static mounts:** `axp serve` mounts static tool descriptors and runs your bridge program per call.
+- **Live stdio client:** `McpStdioClientProvider` in `axp-core` connects to external MCP stdio servers.
+- **Inbound HTTP edge:** `POST /mcp` exposes AXP tools, host state resources, and `artifact://<id>` reads to MCP clients.
 
 ```bash
 axp serve \
@@ -168,11 +180,11 @@ To mount one or more tools from one provider, pass a JSON file with `--mcp-confi
 
 | Area | State |
 | ---- | ----- |
-| Protocol | Early draft. See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md). |
-| Runtime (`axp serve`) | Early development. Sessions and jobs live in memory, so a server restart ends them. |
-| Sandbox | `kernel-lsm` on Linux only. |
-| Code mode | WebAssembly components only. |
-| Static MCP mounts | Available. |
+| Protocol | v0.1 draft (`0.1.0`). See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md). |
+| Runtime | `axp serve` HTTP server and embeddable `AxpRuntime` (`InProcessProvider`). Sessions and jobs live in memory. |
+| Sandbox | `kernel-lsm` on Linux. `process-token` on macOS (best-effort). Windows `process-token` fails closed. |
+| Code mode | WebAssembly components via `wasmtime`. |
+| MCP interop | Static mounts, `McpStdioClientProvider`, and `POST /mcp` HTTP edge. |
 | Rust client | `axp-client` crate in this workspace. |
 | SDKs (TypeScript, Python, Go) | Planned. |
 
