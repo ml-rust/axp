@@ -5,6 +5,11 @@ use crate::SessionId;
 
 /// Metadata summary for one host state resource returned by `state.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct StateSummary {
     /// Unique resource URI (e.g. `"state://project/mesh"`).
     pub uri: String,
@@ -29,6 +34,11 @@ pub struct StateEntry {
 
 /// `state.list` request — session-scoped, optionally filtered by URI prefix.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct StateListRequest {
     /// Live session identifier.
     pub session_id: SessionId,
@@ -51,6 +61,11 @@ impl std::fmt::Debug for StateListRequest {
 
 /// `state.list` response containing matching state summaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct StateListResponse {
     /// State summaries ordered by URI.
     pub entries: Vec<StateSummary>,
@@ -58,6 +73,11 @@ pub struct StateListResponse {
 
 /// `state.read` request — reads one host state entry by URI.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct StateReadRequest {
     /// Live session identifier.
     pub session_id: SessionId,
@@ -82,6 +102,11 @@ pub type StateReadResponse = StateEntry;
 
 /// `state.read_batch` request — reads multiple host state entries by URI.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct StateReadBatchRequest {
     /// Live session identifier.
     pub session_id: SessionId,

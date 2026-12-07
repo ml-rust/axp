@@ -5,6 +5,11 @@ use crate::{ApprovalDecision, Capability, EnforcementTier, JobId, JobStatusProto
 
 /// `session.open` request: open an isolated session over a workspace at a declared tier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionOpenRequest {
     /// Filesystem path to the isolated workspace root; default-deny outside it.
     pub workspace: String,
@@ -23,6 +28,11 @@ pub struct SessionOpenRequest {
 
 /// `session.open` response.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionOpenResponse {
     /// The assigned session identifier.
     pub session_id: SessionId,
@@ -52,6 +62,11 @@ impl std::fmt::Debug for SessionOpenResponse {
 
 /// `session.delegate` request: mint an attenuated child session linked to a parent session.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionDelegateRequest {
     /// Parent session identifier to delegate from.
     pub session_id: SessionId,
@@ -85,6 +100,11 @@ impl std::fmt::Debug for SessionDelegateRequest {
 
 /// `session.delegate` response.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionDelegateResponse {
     /// The assigned child session identifier.
     pub session_id: SessionId,
@@ -106,6 +126,11 @@ impl std::fmt::Debug for SessionDelegateResponse {
 
 /// `session.close` request: close a live session and revoke its capability token.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionCloseRequest {
     /// The session to close.
     pub session_id: SessionId,
@@ -124,6 +149,11 @@ impl std::fmt::Debug for SessionCloseRequest {
 
 /// `session.close` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionCloseResponse {
     /// True when the session was closed.
     pub ok: bool,
@@ -131,6 +161,11 @@ pub struct SessionCloseResponse {
 
 /// `session.audit` request: read audit events for a live session.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionAuditRequest {
     /// The live session to read audit events from.
     pub session_id: SessionId,
@@ -149,6 +184,11 @@ impl std::fmt::Debug for SessionAuditRequest {
 
 /// `session.audit` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionAuditResponse {
     /// Ordered audit events recorded for the live session.
     pub events: Vec<SessionAuditEvent>,
@@ -156,6 +196,11 @@ pub struct SessionAuditResponse {
 
 /// A serializable audit event recorded for a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionAuditEvent {
     /// Milliseconds since the Unix epoch when the event was recorded.
     pub ts_millis: u64,
@@ -166,6 +211,11 @@ pub struct SessionAuditEvent {
 
 /// Serializable audit event payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SessionAuditEventKind {
     /// The session was opened.

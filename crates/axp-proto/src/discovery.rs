@@ -5,6 +5,11 @@ use crate::SessionId;
 
 /// One entry in the cheap breadth catalog returned by `axp.index`: name + one-line description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct IndexEntry {
     /// The capability name.
     pub name: String,
@@ -14,6 +19,11 @@ pub struct IndexEntry {
 
 /// Safety and behavioral annotations for a capability returned by `axp.describe`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct CapabilityAnnotations {
     /// Whether the capability only reads state without mutating it.
     #[serde(default)]
@@ -46,6 +56,11 @@ pub struct CapabilityDetail {
 
 /// `axp.index` request — session-scoped.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct IndexRequest {
     /// The session to query capabilities for.
     pub session_id: SessionId,
@@ -80,6 +95,11 @@ impl std::fmt::Debug for IndexRequest {
 
 /// `axp.index` response — the catalog as name+description pairs, optionally paginated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct IndexResponse {
     /// Available capabilities in the session's catalog.
     pub entries: Vec<IndexEntry>,
@@ -92,6 +112,11 @@ pub struct IndexResponse {
 /// `session_id` is REQUIRED: describe resolves a name within the same session-scoped catalog
 /// that `index` returns.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct DescribeRequest {
     /// The session whose catalog to query.
     pub session_id: SessionId,
@@ -116,6 +141,11 @@ pub type DescribeResponse = CapabilityDetail;
 
 /// `axp.describe_batch` request — fetch full detail for multiple capabilities within a session's catalog.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct DescribeBatchRequest {
     /// The session whose catalog to query.
     pub session_id: SessionId,

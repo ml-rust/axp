@@ -91,6 +91,11 @@ impl std::fmt::Debug for JobStartRequest {
 
 /// Metadata describing a stored artifact without its payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct ArtifactMeta {
     /// Content-addressed lowercase 64-character SHA-256 hex digest.
     pub id: String,
@@ -102,6 +107,11 @@ pub struct ArtifactMeta {
 
 /// Compact reference to an artifact produced during job execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct ArtifactRef {
     /// Content-addressed lowercase SHA-256 hex digest.
     pub artifact_id: String,
@@ -136,6 +146,11 @@ pub struct JobStartResponse {
 
 /// Wire-format job status. Internally tagged on `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum JobStatusProto {
     /// Created, not yet started.
@@ -159,6 +174,11 @@ pub enum JobStatusProto {
 
 /// Which standard stream a log frame came from (wire form).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LogStreamProto {
     /// Standard output.
@@ -169,6 +189,11 @@ pub enum LogStreamProto {
 
 /// A single log frame streamed to an attached client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct LogEventFrame {
     /// The job this frame belongs to.
     pub job_id: JobId,
@@ -184,6 +209,11 @@ pub struct LogEventFrame {
 
 /// `job.attach` request: reattach to a job's log stream from a given offset.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct JobAttachRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -209,6 +239,11 @@ impl std::fmt::Debug for JobAttachRequest {
 
 /// `job.status` request.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct JobStatusRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -230,6 +265,11 @@ impl std::fmt::Debug for JobStatusRequest {
 
 /// `job.status` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct JobStatusResponse {
     /// The job this status describes.
     pub job_id: JobId,
@@ -241,6 +281,11 @@ pub struct JobStatusResponse {
 
 /// `job.cancel` request.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct JobCancelRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -262,6 +307,11 @@ impl std::fmt::Debug for JobCancelRequest {
 
 /// `job.cancel` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct JobCancelResponse {
     /// True if a running job was signalled; false if it was already finished.
     pub ok: bool,
@@ -269,6 +319,11 @@ pub struct JobCancelResponse {
 
 /// Human or host decision for a pending approval prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     /// Approve the pending action.
@@ -310,6 +365,11 @@ impl std::fmt::Debug for JobRespondRequest {
 
 /// `job.respond` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct JobRespondResponse {
     /// True when the pending approval prompt was resolved.
     pub ok: bool,
@@ -317,6 +377,11 @@ pub struct JobRespondResponse {
 
 /// High-level error classification carried by [`ErrorDetail`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// Request parameters failed validation.

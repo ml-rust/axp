@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 /// or a named tool/skill. This crate carries it verbatim; structured parsing into OS
 /// policy is the sandbox layer's responsibility.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct Capability(pub String);
 
 impl Capability {

@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 /// A session declares its tier so a client KNOWS the guarantee it is getting and can
 /// refuse to run sensitive work under a weaker tier; the host cannot silently downgrade it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum EnforcementTier {
     /// Kernel-enforced isolation via an LSM (Linux Landlock/seccomp, macOS Seatbelt).

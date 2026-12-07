@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 
 /// Opaque session identifier (e.g. "s_91"). Treat the inner string as opaque — do not parse it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct SessionId(pub String);
 
 impl SessionId {
@@ -14,6 +19,11 @@ impl SessionId {
 
 /// Opaque job identifier (e.g. "j_5"). Treat the inner string as opaque.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct JobId(pub String);
 
 impl JobId {
