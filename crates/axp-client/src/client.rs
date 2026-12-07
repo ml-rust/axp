@@ -153,6 +153,11 @@ impl Client {
     ///
     /// The URL must be absolute, use `http` or `https`, include a host, and omit
     /// credentials, query strings, and fragments.
+    ///
+    /// `axp-client` builds with plain HTTP by default (`reqwest`
+    /// `default-features = false`). Enable a `reqwest` TLS feature or pass a
+    /// TLS-enabled [`reqwest::Client`] via [`Client::with_http_client`] to
+    /// connect to `https://` URLs.
     pub fn new(base_url: impl AsRef<str>) -> Result<Self> {
         let base_url = parse_base_url(base_url.as_ref())?;
         // Keep connect bounded while leaving SSE attach streams untimed.
@@ -164,7 +169,9 @@ impl Client {
 
     /// Create a client with a caller-supplied [`reqwest::Client`].
     ///
-    /// Applies the same base URL checks as [`Client::new`].
+    /// Applies the same base URL checks as [`Client::new`]. Pass a TLS-enabled
+    /// [`reqwest::Client`] here to connect to `https://` URLs when `axp-client`
+    /// builds with plain HTTP (`reqwest` `default-features = false`).
     pub fn with_http_client(base_url: impl AsRef<str>, http: reqwest::Client) -> Result<Self> {
         let base_url = parse_base_url(base_url.as_ref())?;
         Ok(Self { base_url, http })

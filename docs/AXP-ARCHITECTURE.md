@@ -2,36 +2,31 @@
 
 ## Technical Architecture (v0 draft)
 
-> **What AXP is:** an open protocol giving AI agents a secure, streaming place to run code and tools. AXP defines a **sandbox-and-capability contract**:
-> an isolated session, explicit least-privilege capabilities, OS-level sandboxing, and structured
-> streaming execution. It complements MCP and currently ships a static MCP tool mount
-> in `axp serve`.
+> **What AXP is:** an open protocol giving AI agents a sandboxed, streaming place to run code and tools. AXP defines a **sandbox-and-capability contract**: an isolated session, explicit least-privilege capabilities, OS-level sandboxing, and structured streaming execution. It complements MCP with static mounts, a live stdio client, and an inbound `POST /mcp` edge.
 >
-> **Relationship to MCP.** MCP standardizes how agents discover and call tools. AXP gives an agent a safe, isolated environment to _execute_ in. The two compose,
-> with current shipped support limited to a static MCP tool mount (see §8).
+> **Relationship to MCP.** MCP standardizes how agents discover and call tools. AXP gives an agent an isolated environment to execute in. The two compose bidirectionally (see §8).
 
-This document describes the protocol's object model, layers, and security design. It is a working
-draft and will evolve through an open RFC process.
+This document describes the protocol's object model, layers, and security design. It is a working draft and evolves through an open RFC process.
 
 ---
 
 ## 1. Design principles
 
-AXP is organized around five ideas:
+AXP uses five design principles:
 
 1. **Session-first:** every agent gets an isolated, stateful, resumable execution session.
-2. **Workspace-first:** each session is bound to an isolated filesystem workspace.
-3. **Stream-first:** execution is a structured async job with streaming logs, not atomic call/return.
-4. **Capability-first:** the agent holds explicit, least-privilege, attenuable capabilities, never blanket access.
-5. **Sandbox-first:** a kernel-enforced boundary is established by a trusted supervisor _before_ the session starts.
+2. **Workspace-first:** each session binds to an isolated filesystem workspace.
+3. **Stream-first:** execution runs as a structured async job with streaming logs instead of atomic call/return.
+4. **Capability-first:** the agent holds explicit, least-privilege, attenuable capabilities instead of blanket access.
+5. **Sandbox-first:** a trusted supervisor enforces a kernel boundary before the session starts.
 
-**In one line:** _AXP gives agents a safe, streaming, lean-context environment to operate._
+**In one line:** AXP gives agents an isolated, streaming, lean-context environment to operate.
 
 ---
 
 ## 2. The object model
 
-```
+```text
 Client (agent host)
    │  opens
    ▼
@@ -41,94 +36,86 @@ Session ── bound to ──► Workspace        (isolated filesystem root)
    │
    ├── Discovery ──► CapabilityIndex (name + 1-line desc)  →  describe(name) on demand
    ├── Execution ──► Job (async, streaming logs, durable, reattachable)
-   │                └─► optional PTY (interactive programs only)
-   └── Providers ──► Native | CodeMode | MCP-Bridge | Skill
+   └── Providers ──► Native | CodeMode | MCP-Bridge | InProcess
 ```
 
-| Primitive           | Definition                                                                                                                                                                                                                       |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Session**         | The unit of stateful execution context. Resumable by `session_id`. Carries the workspace, sandbox tier, capability set, and audit stream.                                                                                        |
-| **Workspace**       | An isolated filesystem root the session can touch. Default-deny outside it.                                                                                                                                                       |
-| **Capability**      | An explicit, **unforgeable, attenuable** permission token: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, or a named tool/skill. A holder can derive a _weaker_ child capability, never a stronger one. |
-| **SandboxTier**     | The enforcement guarantee in effect: `kernel-lsm` \| `container` \| `process-token` \| `dev-none`. Declared per session. Cannot be self-downgraded.                                                                              |
-| **Provider**        | A backend that supplies capabilities. Native (syscalls/CLIs), CodeMode (sandboxed code runtime), MCP-Bridge (mounts MCP servers), Skill (procedure bundles).                                                                     |
-| **Job**             | A structured async execution (a command or a code submission) with a reliable, ordered, **resumable** log stream. Decoupled from connection lifetime.                                                                            |
-| **CapabilityIndex** | The discovery surface: every capability as `name: one-line description`. Full typed schema fetched only on demand.                                                                                                              |
+| Primitive | Definition |
+| --------- | ---------- |
+| **Session** | Stateful execution context identified by `session_id`. Carries the workspace, sandbox tier, capability set, and audit stream. |
+| **Workspace** | Isolated filesystem root the session touches. Default-deny outside it. |
+| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, or `tool:<name>`. A holder can derive a weaker child grant, never a stronger one. |
+| **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
+| **Provider** | Backend supplying capabilities: Native, CodeMode, MCP-Bridge, `McpStdioClientProvider`, or `InProcessProvider`. |
+| **Job** | Structured async execution (`command`, `code`, or `capability`) with an ordered, resumable log stream. |
+| **CapabilityIndex** | Discovery surface listing `name: one-line description`. Full schemas load only on demand. |
 
 ---
 
 ## 3. Layered protocol stack
 
-| Layer            | Responsibility                                                    | Approach                                                                                                                                          |
-| ---------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L0 Transport** | Move framed messages                                              | Streamable-HTTP baseline (single endpoint, POST → resumable SSE, `Last-Event-ID`). Includes stdio for local and optional gRPC / Cap'n Proto fast-path. |
-| **L1 Control**   | Handshake, auth, capability negotiation, sandbox-tier declaration | Stateful session. OAuth/OIDC supported where the identity provider differs from the server.                                                       |
-| **L2 Discovery** | Lazy capability discovery                                         | Compact index for breadth + full schema on demand (§6). Registration includes a description-quality check.                                        |
-| **L3 Execution** | Run jobs, stream logs, reattach                                   | Structured async jobs + durable replay buffer. Opt-in PTY capability.                                                                             |
-| **L4 Providers** | Supply capabilities                                               | Native / CodeMode / MCP-Bridge / Skill behind one `Provider` interface.                                                                           |
-| **L5 Security**  | Enforce the boundary                                              | Object-capability tokens + kernel sandbox + egress proxy + audit + control/data-plane separation.                                                 |
+| Layer | Responsibility | Approach |
+| ----- | -------------- | -------- |
+| **L0 Transport** | Move framed messages | Streamable-HTTP (`POST /`, resumable SSE `GET /job/attach` with `Last-Event-ID`, `POST /mcp`, `/artifacts`). Optional `rkyv` zero-copy types on `axp-proto`. |
+| **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, and `session.delegate` attenuation. |
+| **L2 Discovery** | Lazy capability discovery | Compact `axp.index` catalog plus on-demand `axp.describe` and `axp.describe_batch`. Registration runs a description-quality check. |
+| **L3 Execution** | Run jobs, stream logs, reattach | Structured async jobs with durable replay buffer, `wait_ms` inline results, and `job.respond` approvals. |
+| **L4 Providers** | Supply capabilities | Native, CodeMode, `McpToolProvider`, `McpStdioClientProvider`, and `InProcessProvider` behind one `Provider` trait. |
+| **L5 Security** | Enforce the boundary | Capability tokens, OS sandbox, process-group cleanup, HTTP host/origin checks, and session audit log. |
 
-**A note on token efficiency.** The model never sees L0 framing bytes. The parser discards them before tokenization. So the wire format is a _latency/bandwidth_ concern, not a _context_
-concern. Context efficiency lives entirely at L2: what enters the model's context window.
+**A note on token efficiency.** The model never sees L0 framing bytes. The parser discards them before tokenization. Wire format affects latency and bandwidth rather than model context. Context efficiency lives at L2, which controls what enters the model's context window.
 
 ---
 
 ## 4. Wire formats: two independent concerns
 
 1. **Model-facing representation (L2)** (what the model reads):
-   - **Discovery index:** `name: one-line description`. Compact, and sufficient to choose a tool (§6).
-   - **On-demand detail:** **TypeScript-style signatures** + JSON Schema 2020-12 (for validation),
-     generated from a single IDL source. TypeScript-style signatures are compact and align with how
-     models read code.
-   - The model emits **JSON or code**, which it reads fluently.
+   - **Discovery index:** `name: one-line description`. Compact and sufficient to select a capability (§6).
+   - **On-demand detail:** TypeScript-style signatures, JSON Schema 2020-12 input schemas, optional `output_schema`, and safety annotations.
+   - The model emits JSON or code.
 2. **Network representation (L0)** (what crosses the socket):
-   - **JSON-RPC 2.0** baseline (universal, MCP-compatible).
-   - Optional negotiated **Cap'n Proto** (object-capability references) or **Protobuf** binary fast-path
-     for latency-sensitive deployments.
+   - **JSON-RPC 2.0** over HTTP baseline with SSE log and structured event streams.
+   - Optional `sonic` feature on `axp-transport` enables `sonic-rs` JSON handling.
+   - Optional `rkyv` feature on `axp-proto` adds zero-copy serialization derives on fixed-schema wire types.
 
 ---
 
 ## 5. Execution model: structured async jobs
 
-Execution is modeled as a structured async **job** with a streaming log, not a live interactive terminal. This matches how agents reason over discrete, finite results.
+Execution uses a structured async **job** with a streaming log instead of a live interactive terminal. This matches how agents reason over discrete, finite results.
 
-```
-job.start { command | code, capabilities[], cwd }     → { job_id }      # idempotent
-   ↳ stream: ordered, reliable, resumable log events   (SSE / gRPC)
-job.attach { job_id, from_offset }                     → replays from durable buffer
-job.signal { job_id, signal }                          → SIGINT / custom
-job.cancel { job_id }
-job.status { job_id }                                  → running | exited(code) | killed
+```text
+job.start { kind, ..., capabilities[], cwd }  → { job_id }
+   ↳ GET /job/attach?from_offset=...          → ordered, resumable SSE stream
+job.respond { job_id, approval_id, decision } → approve or reject paused step
+job.cancel { job_id }                         → signal running job
+job.status { job_id }                         → pending | running | awaiting_approval | exited | killed | failed
 ```
 
 **Reliability (transport-independent):**
 
-- Command lifetime is **decoupled** from connection lifetime.
-- **Reattach-by-job-id** with an **offset/epoch durable replay buffer**: an agent can detach, do other work, and reconnect. Output is never lost.
-- **Idempotent** job start, plus explicit **in-band cancel/signal**.
-- The model's log channel is **reliable, ordered, and resumable**.
+- Command lifetime is decoupled from connection lifetime.
+- **Reattach-by-job-id** replays from a bounded offset buffer via `from_offset` or `Last-Event-ID`.
+- **Idempotent** job start via `idempotency_key`, plus explicit cancel and approval responses.
+- The log channel is ordered and resumable.
 
-**Code-mode** (first-class): the agent submits code that calls capabilities as ordinary SDK functions,
-executed inside the sandbox. This keeps context lean and lets the agent compose steps without an
-inference round-trip per step. The execution runtime is lightweight (for example, an embeddable JS engine, Python, or shell) with no heavy runtime dependency.
+**Code mode** (`kind: "code"`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when the `codemode` feature is enabled. Components call session capabilities without an inference round-trip per step. Disabling `codemode` makes `job.start` return `-32003` (`NOT_IMPLEMENTED`).
 
-**PTY** is an **opt-in capability** (`pty.open`) for genuinely interactive programs (REPLs, `ssh`,
-password prompts, editors). Cross-platform: openpty (Unix) / ConPTY (Windows).
+**PTY** (`pty.open`): the grant parses and validates cleanly, while PTY allocation remains unimplemented in the current runtime.
 
 ---
 
 ## 6. Discovery: index for breadth, schema on demand
 
-The model receives a **compact index of every capability** (`name: description`) to retain full awareness of available tools. The **full typed schema is fetched only for
-the capability it selects**, to fill in arguments.
+The model receives a **compact index of every capability** (`name: description`) to track available tools. The **full typed schema loads only for the selected capability** to fill in arguments.
 
-```
-axp.index            → [{name, desc}, …]    # the whole catalog, cheaply
-axp.describe(name)   → {signature, schema}  # full detail, only for the chosen tool
+```text
+axp.index            → {entries: [{name, desc}, …], next_cursor?}
+axp.describe(name)   → {signature, schema, output_schema?, annotations?}
+axp.describe_batch   → {capabilities: {name: detail, …}}
 ```
 
-- **Adaptive:** very small catalogs can inline full detail. Large catalogs stay index-only, optionally with search/ranking over providers.
-- **Description quality is the key factor in good selection.** Tool registration includes a **conformance check**. It flags vague or near-duplicate descriptions before publication.
+- **Filtering and pagination:** `axp.index` filters by `namespace`, `query`, `limit`, and `cursor`.
+- **Description quality check:** capability registration rejects missing, too-short, too-long, multiline, or name-echoing descriptions.
 
 ---
 
@@ -136,101 +123,94 @@ axp.describe(name)   → {signature, schema}  # full detail, only for the chosen
 
 ### 7.1 Object-capability core
 
-- Capabilities are **unforgeable references**, not forgeable strings. Possession is authority.
-- **Attenuation:** any holder can mint a strictly weaker child capability (narrower path, fewer verbs, shorter TTL). This enables safe delegation to sub-agents or code-mode.
+- Capabilities use unforgeable session tokens (`cap_token`) paired with explicit grant sets. Possession of the token and session grant authorizes execution.
+- **Attenuation:** `session.delegate` mints a strictly weaker child session with narrower grants, optional shorter TTL, and `allow_in_process_providers` control.
 
 ### 7.2 Kernel sandbox (portable contract, per-OS backends)
 
-The agent requests capabilities **abstractly**. A trusted supervisor compiles them to OS-native policy.
-The agent **never writes OS-specific policy**. This provides a cross-platform layer and defends against config-based escapes.
+The agent requests capabilities **abstractly**. A trusted supervisor compiles them to OS-native policy. The agent **never writes OS-specific policy**. This provides a cross-platform contract and blocks config-based escapes.
 
-| OS / Arch              | Enforcement backend                                             | Tier            |
-| ---------------------- | --------------------------------------------------------------- | --------------- |
-| Linux (x86_64/arm64)   | Bubblewrap + **Landlock** + **seccomp-bpf** + network namespace | `kernel-lsm`    |
-| macOS (x86_64/arm64)   | **Seatbelt** / `sandbox_init` (SBPL)                            | `process-token` |
-| Windows (x86_64/arm64) | **AppContainer** + Restricted Token + Job Object + per-user WFP | `process-token` |
-| any                    | container / microVM (Firecracker / libkrun) fallback            | `container`     |
+| OS / Arch | Enforcement backend | Tier |
+| --------- | ------------------- | ---- |
+| Linux (x86_64/arm64) | **Landlock** + **seccomp-bpf** + **setrlimit** | `kernel-lsm` |
+| macOS (x86_64/arm64) | **Seatbelt** / `sandbox_init` (SBPL) + **setrlimit** | `process-token` |
+| Windows (x86_64/arm64) | `WindowsSandboxPlan` (AppContainer planned, fails closed) | `process-token` |
+| any | Container / microVM (planned, fails closed) | `container` |
 
-- **The tier is declared per session.** A client can refuse to run sensitive work under a weaker tier.
-  A session's tier **cannot be silently downgraded** by agent-local config.
-- Sandbox guarantees differ by platform. AXP states the tier honestly rather than implying uniform isolation.
+- **The tier is declared per session.** A client can refuse to run sensitive work under a weaker tier. A session's tier **cannot be downgraded** by agent-local config.
+- Sandbox guarantees differ by platform. AXP states the tier honestly and fails closed when an OS cannot enforce it.
 
 ### 7.3 Network egress
 
-Operating systems provide no kernel primitive for _domain_ allowlisting. AXP routes network capabilities through an **out-of-process egress proxy** in a per-process network namespace (default-deny + allowlist). Residual risks (SNI fronting, ECH, DNS-based exfiltration) are documented
-rather than glossed over.
+Operating systems provide no kernel primitive for domain allowlisting. The protocol design reserves `net.connect(<domain>)` for an out-of-process egress proxy. The current runtime parses and propagates `net.connect` grants, while network filtering remains unimplemented.
 
 ### 7.4 Control/data-plane separation
 
-- Sandbox **policy is control-plane** and lives **outside** the workspace. The agent process cannot
-  author or disable its own sandbox.
-- Config and rules files are treated as **untrusted data**. They (and their parent directories) are mounted read-only.
-- Policy is compiled by the supervisor **before** the session is initialized.
+- Sandbox **policy is control-plane** and lives outside the workspace. The agent process cannot alter or disable its own sandbox.
+- Workspace files are read-only unless covered by an explicit `fs.write` grant.
+- Policy compiles in the supervisor before spawning each child process.
 
 ### 7.5 Honest limits
 
-In-OS sandboxes share the host kernel. Sandboxing contains **blast radius**. It does not stop prompt injection. Hardened deployments combine it with control/data-plane separation, egress filtering,
-and human approval for irreversible actions. AXP ships an **append-only audit log** (every command,
-file mutation, capability request, and network attempt) as a first-class primitive.
+In-OS sandboxes share the host kernel. Sandboxing limits **blast radius**. It does not stop prompt injection. Hardened deployments pair sandboxing with control/data-plane separation and human approval (`job.respond`) for sensitive actions. AXP records session lifecycle, job lifecycle, and approval events in `session.audit`. File mutations and network attempts are not audited.
 
 ---
 
-## 8. MCP interoperability: current mount mode
+## 8. MCP interoperability: bidirectional integration
 
-AXP is designed to work with the existing MCP ecosystem, not around it.
+AXP works alongside the existing MCP ecosystem without coupling core internals to MCP.
 
-1. **AXP-alone:** the agent runs against native capabilities, code-mode, or CLIs with no MCP involved.
-2. **AXP + MCP:** the runtime **mounts MCP servers as a `Provider`**. Each MCP tool becomes an AXP capability with index discovery, schema-on-demand, sandboxing, and audit.
-
-Current shipped surface: `axp serve` can mount static MCP tools in one of two ways. For a one-off
-tool, supply all four flags together: `--mcp-provider`, `--mcp-tool`, `--mcp-desc`, and
-`--mcp-bridge`. For one or more static tools from one provider, use `--mcp-config <path>`. Pass a JSON file with one `provider`, one `bridge`, and a non-empty `tools` list. The JSON format is
-narrow: one provider per file, no live MCP discovery, and no general AXP config surface. The bridge process runs via argv. Bridge args default to `["call"]` in JSON configs, followed by provider, tool, and params arguments.
-
-AXP internals are not coupled to MCP, and MCP is never required. It is one `Provider` behind a clean interface.
+1. **AXP-alone:** the agent runs against native capabilities, WebAssembly code mode, or CLIs with no MCP involved.
+2. **Static MCP mounts (`axp serve`):** mount static tool descriptors using `--mcp-provider`, `--mcp-tool`, `--mcp-desc`, and `--mcp-bridge`, or load multiple tools via `--mcp-config <path>`.
+3. **Live MCP stdio client (`axp-core`):** `McpStdioClientProvider` spawns an external MCP stdio server and exposes its tools as AXP capabilities.
+4. **Inbound MCP HTTP edge (`axp-transport`):** `POST /mcp` serves `initialize`, `notifications/*`, `tools/list`, and `tools/call`. It also serves `resources/list` and `resources/read`, including `artifact://<id>`.
 
 ---
 
 ## 9. Implementation
 
-- **Core: Rust.** A single static binary, cross-compiled to **Linux / macOS / Windows × x86_64 / arm64**.
-  No GC, direct kernel/PTY access, first-class ARM. Runs as a local daemon or a remote server.
-- **SDKs:** TypeScript, Python, Go as thin bindings over the Rust core.
-- **Single schema source:** one IDL → generates TypeScript signatures (model-facing) + JSON Schema
-  (validation) + binary descriptors (transport).
+- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-transport`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
+- **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-proto` adds optional `rkyv` derives, and `axp-transport` adds optional `sonic` JSON parsing.
+- **SDKs:** `axp-client` provides the Rust async HTTP/SSE client. TypeScript, Python, and Go SDKs are planned.
 
 ---
 
-## 10. Minimal message sketch (illustrative, JSON-RPC baseline)
+## 10. Minimal message sketch (illustrative, JSON-RPC + SSE baseline)
 
 ```jsonc
 // 1. open a sandboxed session
-→ {"method":"session.open","params":{
+→ {"jsonrpc":"2.0","id":1,"method":"session.open","params":{
      "workspace":"/proj","sandbox_tier":"kernel-lsm",
-     "capabilities":["fs.read(/proj)","fs.write(/proj)","proc.spawn","net.connect(api.github.com)"]}}
-← {"result":{"session_id":"s_91","granted_tier":"kernel-lsm","cap_token":"…"}}
+     "capabilities":["fs.read(/proj)","fs.write(/proj)","proc.spawn"]}}
+← {"jsonrpc":"2.0","id":1,"result":{
+     "session_id":"s_91","granted_tier":"kernel-lsm","cap_token":"ct_...",
+     "protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state"]}}
 
-// 2. lazy discovery: cheap index of everything
-→ {"method":"axp.index","params":{"session_id":"s_91"}}
-← {"result":[{"name":"git_diff","desc":"Show uncommitted working-tree changes"}, …]}
+// 2. lazy discovery: compact index of authorized capabilities
+→ {"jsonrpc":"2.0","id":2,"method":"axp.index","params":{"session_id":"s_91","cap_token":"ct_..."}}
+← {"jsonrpc":"2.0","id":2,"result":{"entries":[{"name":"git_diff","desc":"Show uncommitted working-tree changes"}]}}
 
 // 3. detail only for the chosen tool
-→ {"method":"axp.describe","params":{"name":"git_diff"}}
-← {"result":{"signature":"git_diff(): string","schema":{ /* JSON Schema */ }}}
+→ {"jsonrpc":"2.0","id":3,"method":"axp.describe","params":{"session_id":"s_91","cap_token":"ct_...","name":"git_diff"}}
+← {"jsonrpc":"2.0","id":3,"result":{"signature":"git_diff(): string","schema":{ /* JSON Schema */ }}}
 
 // 4. structured async job with streaming logs
-→ {"method":"job.start","params":{"session_id":"s_91","command":"git diff"}}
-← {"result":{"job_id":"j_5"}}
-← (stream) {"job":"j_5","seq":0,"stream":"stdout","data":"diff --git …"}
-← (stream) {"job":"j_5","exit":0}
+→ {"jsonrpc":"2.0","id":4,"method":"job.start","params":{
+     "session_id":"s_91","cap_token":"ct_...","kind":"command","command":"git diff"}}
+← {"jsonrpc":"2.0","id":4,"result":{"job_id":"j_5"}}
 
-// reattach after disconnect: durable replay from offset
-→ {"method":"job.attach","params":{"job_id":"j_5","from_offset":0}}
+// 5. attach or reattach via GET /job/attach?session_id=s_91&job_id=j_5&from_offset=0
+//    (header: Authorization: Bearer ct_...)
+← id: 0
+← data: {"job_id":"j_5","seq":0,"stream":"stdout","data":[100,105,102,102],"ts_millis":1700000000000}
+
+// with ?format=structured, frames carry a tagged kind (e.g. terminal)
+← id: 1
+← data: {"kind":"terminal","job_id":"j_5","seq":1,"ts_millis":1700000000100,"status":{"status":"exited","code":0}}
 ```
 
 ---
 
 ## 11. Status & contributing
 
-This is an early draft. The protocol is developed in the open under an Apache-2.0 license, with changes
-proposed through a public RFC process. Feedback, implementations, and conformance reports are welcome. See `CONTRIBUTING.md` and the RFC repository.
+This is an early draft. The protocol develops in the open under an Apache-2.0 license, with changes proposed through a public RFC process. Feedback, implementations, and conformance reports are welcome. See `CONTRIBUTING.md` and `rfcs/README.md`.

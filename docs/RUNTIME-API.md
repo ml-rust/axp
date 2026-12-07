@@ -14,6 +14,8 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 
 The default address is `127.0.0.1:7300`. Set another address with `axp serve --addr <socket-addr>`.
 
+Optional Cargo features: `axp-proto` provides `rkyv` for zero-copy derives, and `axp-transport` provides `sonic` for `sonic-rs` JSON handling.
+
 Middleware enforces four HTTP rules on every route:
 
 - `Origin`: Requests carrying an `Origin` header fail with `403 Forbidden`.
@@ -83,6 +85,8 @@ The response has this shape:
 | `capability` | `name`: registry capability name. `params`: JSON object passed to the resolver | `tool:<name>` |
 
 The `cwd` field is relative to the workspace. The `capabilities` field lists job-level grants. Each job grant must fit inside the session grants.
+
+Code mode (`kind: "code"`) requires the default `codemode` feature on `axp-core` and `axp-transport`. Without `codemode`, `job.start` returns `-32003` (`NOT_IMPLEMENTED`).
 
 ### Example: start a command job
 

@@ -79,7 +79,17 @@ The protocol design is in [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md). 
 
 ## Quick Start
 
-Prerequisites: Rust 1.85 or later. AXP is not on crates.io, so build it from this repo.
+Prerequisites: Rust 1.85 or later. Build the workspace from source or depend on its crates via path or git dependencies.
+
+Cargo feature flags:
+
+| Crate | Default | Optional |
+| ----- | ------- | -------- |
+| `axp-core` | `codemode` | Disable default features to omit `wasmtime`. |
+| `axp-proto` | None | `rkyv` |
+| `axp-transport` | `codemode` | `sonic` |
+
+Build and start the server:
 
 ```bash
 cargo build --release -p axp-cli
@@ -185,8 +195,19 @@ To mount one or more tools from one provider, pass a JSON file with `--mcp-confi
 | Sandbox | `kernel-lsm` on Linux. `process-token` on macOS (best-effort). Windows `process-token` fails closed. |
 | Code mode | WebAssembly components via `wasmtime`. |
 | MCP interop | Static mounts, `McpStdioClientProvider`, and `POST /mcp` HTTP edge. |
-| Rust client | `axp-client` crate in this workspace. |
+| Rust client | `axp-client` crate in this workspace. See [Rust client](#rust-client). |
 | SDKs (TypeScript, Python, Go) | Planned. |
+
+### Rust client
+
+`axp-client` exposes `Client` for HTTP JSON-RPC calls, SSE streams, and artifact transfers:
+
+- Session and approvals: `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit`, and `respond_job`.
+- Discovery and host state: `index`, `describe`, `describe_batch`, `list_state`, `read_state`, and `read_state_batch`.
+- Jobs and streams: `start_job`, `job_status`, `cancel_job`, `attach_job`, `attach_job_stream`, and `attach_job_events_stream`.
+- Artifacts: `put_artifact`, `get_artifact`, and `get_artifact_range`.
+
+`axp-client` builds with plain HTTP by default (`reqwest` with `default-features = false`). Enable a `reqwest` TLS feature or pass a TLS-enabled `reqwest::Client` via `with_http_client` for `https://` URLs.
 
 ## Contributing
 
