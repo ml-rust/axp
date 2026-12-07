@@ -3,13 +3,13 @@
 use std::collections::VecDeque;
 
 use axp_proto::{
-    DescribeBatchRequest, DescribeBatchResponse, DescribeRequest, DescribeResponse, IndexRequest,
-    IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobStartRequest,
-    JobStartResponse, JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest,
-    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
-    SessionDelegateResponse, SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest,
-    StateListResponse, StateReadBatchRequest, StateReadBatchResponse, StateReadRequest,
-    StateReadResponse,
+    ArtifactMeta, DescribeBatchRequest, DescribeBatchResponse, DescribeRequest, DescribeResponse,
+    IndexRequest, IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse,
+    JobEventFrame, JobRespondRequest, JobRespondResponse, JobStartRequest, JobStartResponse,
+    JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest, SessionAuditResponse,
+    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
+    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateListResponse,
+    StateReadBatchRequest, StateReadBatchResponse, StateReadRequest, StateReadResponse,
 };
 
 use crate::{Error, Result, rpc};
@@ -45,21 +45,23 @@ impl AttachJobOptions {
     }
 }
 
-/// Open `job.attach` SSE response.
-///
-/// Use [`AttachedJob::next_frame`] to read log frames until the stream ends.
 #[derive(Debug)]
-pub struct AttachedJob {
+struct SseFrameStream<T> {
     response: reqwest::Response,
-    decoder: rpc::SseFrameDecoder,
-    pending: VecDeque<LogEventFrame>,
+    decoder: rpc::SseFrameDecoder<T>,
+    pending: VecDeque<T>,
 }
 
-impl AttachedJob {
-    /// Return the next log frame from the attached stream.
-    ///
-    /// A return value of `Ok(None)` means the server closed the SSE stream.
-    pub async fn next_frame(&mut self) -> Result<Option<LogEventFrame>> {
+impl<T: serde::de::DeserializeOwned> SseFrameStream<T> {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            decoder: rpc::SseFrameDecoder::default(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<T>> {
         if let Some(frame) = self.pending.pop_front() {
             return Ok(Some(frame));
         }
@@ -77,10 +79,44 @@ impl AttachedJob {
     }
 }
 
+/// Open `job.attach` SSE response.
+///
+/// Use [`AttachedJob::next_frame`] to read log frames until the stream ends.
+#[derive(Debug)]
+pub struct AttachedJob {
+    stream: SseFrameStream<LogEventFrame>,
+}
+
+impl AttachedJob {
+    /// Return the next log frame from the attached stream.
+    ///
+    /// A return value of `Ok(None)` means the server closed the SSE stream.
+    pub async fn next_frame(&mut self) -> Result<Option<LogEventFrame>> {
+        self.stream.next().await
+    }
+}
+
+/// Open structured `job.attach` SSE response (`format=structured`).
+///
+/// Use [`AttachedJobEvents::next_event`] to read structured job event frames until the stream ends.
+#[derive(Debug)]
+pub struct AttachedJobEvents {
+    stream: SseFrameStream<JobEventFrame>,
+}
+
+impl AttachedJobEvents {
+    /// Return the next structured job event frame from the attached stream.
+    ///
+    /// A return value of `Ok(None)` means the server closed the SSE stream.
+    pub async fn next_event(&mut self) -> Result<Option<JobEventFrame>> {
+        self.stream.next().await
+    }
+}
+
 fn parse_base_url(base_url: &str) -> Result<reqwest::Url> {
     let mut base_url = reqwest::Url::parse(base_url).map_err(|e| Error::Url(e.to_string()))?;
     match base_url.scheme() {
-        "http" => {}
+        "http" | "https" => {}
         scheme => {
             return Err(Error::InvalidBaseUrl(format!(
                 "unsupported scheme {scheme}"
@@ -115,7 +151,7 @@ fn parse_base_url(base_url: &str) -> Result<reqwest::Url> {
 impl Client {
     /// Create a client for an AXP server base URL.
     ///
-    /// The URL must be absolute, use `http`, include a host, and omit
+    /// The URL must be absolute, use `http` or `https`, include a host, and omit
     /// credentials, query strings, and fragments.
     pub fn new(base_url: impl AsRef<str>) -> Result<Self> {
         let base_url = parse_base_url(base_url.as_ref())?;
@@ -137,6 +173,22 @@ impl Client {
     /// Open a workspace session.
     pub async fn open_session(&self, request: &SessionOpenRequest) -> Result<SessionOpenResponse> {
         self.rpc("session.open", request).await
+    }
+
+    /// Open a workspace session using a bootstrap bearer token.
+    pub async fn open_session_with_token(
+        &self,
+        request: &SessionOpenRequest,
+        bootstrap_token: &str,
+    ) -> Result<SessionOpenResponse> {
+        rpc::call_with_bearer(
+            &self.http,
+            self.base_url.clone(),
+            "session.open",
+            request,
+            Some(bootstrap_token),
+        )
+        .await
     }
 
     /// Delegate an attenuated child session from a live parent session.
@@ -228,13 +280,18 @@ impl Client {
         self.rpc("job.cancel", request).await
     }
 
+    /// Resolve a pending approval prompt for a paused job.
+    pub async fn respond_job(&self, request: &JobRespondRequest) -> Result<JobRespondResponse> {
+        self.rpc("job.respond", request).await
+    }
+
     /// Replay a finite `job.attach` SSE stream into log frames.
     ///
     /// This helper is intended for already-terminal jobs or otherwise finite
     /// streams. It waits for the HTTP response body to complete.
     pub async fn attach_job(&self, request: &JobAttachRequest) -> Result<Vec<LogEventFrame>> {
         let response = self
-            .send_attach_request(request, AttachJobOptions::default())
+            .send_attach_request(request, AttachJobOptions::default(), None)
             .await?;
 
         let body = response.bytes().await?;
@@ -260,12 +317,130 @@ impl Client {
         request: &JobAttachRequest,
         options: AttachJobOptions,
     ) -> Result<AttachedJob> {
-        let response = self.send_attach_request(request, options).await?;
+        let response = self.send_attach_request(request, options, None).await?;
         Ok(AttachedJob {
-            response,
-            decoder: rpc::SseFrameDecoder::default(),
-            pending: VecDeque::new(),
+            stream: SseFrameStream::new(response),
         })
+    }
+
+    /// Open a resumable structured `job.attach` SSE stream (`format=structured`).
+    pub async fn attach_job_events_stream(
+        &self,
+        request: &JobAttachRequest,
+    ) -> Result<AttachedJobEvents> {
+        self.attach_job_events_stream_with_options(request, &AttachJobOptions::default())
+            .await
+    }
+
+    /// Open a resumable structured `job.attach` SSE stream (`format=structured`) with attach options.
+    pub async fn attach_job_events_stream_with_options(
+        &self,
+        request: &JobAttachRequest,
+        options: &AttachJobOptions,
+    ) -> Result<AttachedJobEvents> {
+        let response = self
+            .send_attach_request(request, *options, Some("structured"))
+            .await?;
+        Ok(AttachedJobEvents {
+            stream: SseFrameStream::new(response),
+        })
+    }
+
+    /// Store raw artifact bytes under a session and return its metadata.
+    pub async fn put_artifact(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        media_type: &str,
+        data: Vec<u8>,
+    ) -> Result<ArtifactMeta> {
+        let url = self
+            .base_url
+            .join("artifacts")
+            .map_err(|e| Error::Url(e.to_string()))?;
+        let response = self
+            .http
+            .put(url)
+            .bearer_auth(cap_token)
+            .header("x-axp-session-id", session_id.as_str())
+            .header(reqwest::header::CONTENT_TYPE, media_type)
+            .body(data)
+            .send()
+            .await?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
+            return Err(Error::HttpStatus(status.as_u16()));
+        }
+        Ok(response.json::<ArtifactMeta>().await?)
+    }
+
+    /// Fetch an artifact's media type and full payload bytes.
+    pub async fn get_artifact(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        artifact_id: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        self.fetch_artifact(session_id, cap_token, artifact_id, None)
+            .await
+    }
+
+    /// Fetch a byte range of an artifact using an HTTP `Range` header.
+    pub async fn get_artifact_range(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        artifact_id: &str,
+        range: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        self.fetch_artifact(session_id, cap_token, artifact_id, Some(range))
+            .await
+    }
+
+    async fn fetch_artifact(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        artifact_id: &str,
+        range: Option<&str>,
+    ) -> Result<(String, Vec<u8>)> {
+        let mut url = self
+            .base_url
+            .join("artifacts")
+            .map_err(|e| Error::Url(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|()| Error::InvalidBaseUrl("base URL cannot be a base".to_owned()))?
+            .push(artifact_id);
+
+        let mut request = self
+            .http
+            .get(url)
+            .bearer_auth(cap_token)
+            .header("x-axp-session-id", session_id.as_str());
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        let accepted = match range {
+            Some(_) => {
+                status == reqwest::StatusCode::OK || status == reqwest::StatusCode::PARTIAL_CONTENT
+            }
+            None => status == reqwest::StatusCode::OK,
+        };
+        if !accepted {
+            return Err(Error::HttpStatus(status.as_u16()));
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let bytes = response.bytes().await?.to_vec();
+        Ok((content_type, bytes))
     }
 
     async fn rpc<T, R>(&self, method: &'static str, params: &T) -> Result<R>
@@ -280,17 +455,28 @@ impl Client {
         &self,
         request: &JobAttachRequest,
         options: AttachJobOptions,
+        format: Option<&str>,
     ) -> Result<reqwest::Response> {
         let mut url = self
             .base_url
             .join("job/attach")
             .map_err(|e| Error::Url(e.to_string()))?;
-        url.query_pairs_mut()
-            .append_pair("session_id", request.session_id.as_str())
-            .append_pair("job_id", request.job_id.as_str())
-            .append_pair("from_offset", &request.from_offset.to_string());
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("session_id", request.session_id.as_str())
+                .append_pair("job_id", request.job_id.as_str())
+                .append_pair("from_offset", &request.from_offset.to_string());
+            if let Some(format) = format {
+                query.append_pair("format", format);
+            }
+        }
 
-        let mut builder = self.http.get(url).bearer_auth(&request.cap_token);
+        let mut builder = self
+            .http
+            .get(url)
+            .bearer_auth(&request.cap_token)
+            .header("x-axp-session-id", request.session_id.as_str());
         if let Some(last_event_id) = options.last_event_id {
             builder = builder.header("Last-Event-ID", last_event_id.to_string());
         }
@@ -330,10 +516,12 @@ mod tests {
     }
 
     #[test]
-    fn new_normalizes_http_base_url() {
+    fn new_normalizes_http_and_https_base_urls() {
         for (input, expected) in [
             ("http://example.test:8080", "http://example.test:8080/"),
             ("http://example.test/api", "http://example.test/api/"),
+            ("https://example.test", "https://example.test/"),
+            ("https://example.test/api", "https://example.test/api/"),
         ] {
             assert_eq!(client(input).base_url.as_str(), expected);
         }
@@ -341,7 +529,7 @@ mod tests {
 
     #[test]
     fn new_rejects_unsupported_scheme() {
-        let err = Client::new("https://example.test").expect_err("invalid base URL");
+        let err = Client::new("ftp://example.test").expect_err("invalid base URL");
         assert!(
             matches!(err, Error::InvalidBaseUrl(message) if message.contains("unsupported scheme"))
         );

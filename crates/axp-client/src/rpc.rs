@@ -8,6 +8,7 @@ use crate::{Error, Result, RpcError};
 
 const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 const SSE_PUSH_SLICE_BYTES: usize = 64 * 1024;
+const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
 #[derive(Debug, Serialize)]
 struct RpcRequest<'a, T: ?Sized> {
@@ -40,18 +41,31 @@ where
     T: Serialize + ?Sized,
     R: DeserializeOwned,
 {
+    call_with_bearer(http, base_url, method, params, None).await
+}
+
+pub(crate) async fn call_with_bearer<P, R>(
+    http: &reqwest::Client,
+    base_url: reqwest::Url,
+    method: &'static str,
+    params: &P,
+    bearer: Option<&str>,
+) -> Result<R>
+where
+    P: Serialize + ?Sized,
+    R: DeserializeOwned,
+{
     let body = RpcRequest {
         jsonrpc: "2.0",
         id: 1,
         method,
         params,
     };
-    let response = http
-        .post(base_url)
-        .timeout(std::time::Duration::from_secs(30))
-        .json(&body)
-        .send()
-        .await?;
+    let mut request = http.post(base_url).timeout(DEFAULT_RPC_TIMEOUT).json(&body);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await?;
     if !response.status().is_success() {
         return Err(Error::HttpStatus(response.status().as_u16()));
     }
@@ -118,21 +132,32 @@ pub(crate) fn decode_http_error(body: &[u8]) -> Option<RpcError> {
         .ok()
 }
 
-pub(crate) fn parse_sse_frames(body: &[u8]) -> Result<Vec<LogEventFrame>> {
-    let mut decoder = SseFrameDecoder::default();
+pub(crate) fn parse_sse_frames<T: DeserializeOwned>(body: &[u8]) -> Result<Vec<T>> {
+    let mut decoder = SseFrameDecoder::<T>::default();
     let mut frames = decoder.push(body)?;
     frames.extend(decoder.finish()?);
     Ok(frames)
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct SseFrameDecoder {
+#[derive(Debug)]
+pub(crate) struct SseFrameDecoder<T = LogEventFrame> {
     pending: Vec<u8>,
     current: Vec<u8>,
+    _marker: std::marker::PhantomData<fn() -> T>,
 }
 
-impl SseFrameDecoder {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<LogEventFrame>> {
+impl<T> Default for SseFrameDecoder<T> {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            current: Vec::new(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: DeserializeOwned> SseFrameDecoder<T> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<T>> {
         let mut frames = Vec::new();
         for slice in bytes.chunks(SSE_PUSH_SLICE_BYTES) {
             if self.pending.len().saturating_add(slice.len()) > MAX_SSE_BUFFER_BYTES {
@@ -148,7 +173,7 @@ impl SseFrameDecoder {
         Ok(frames)
     }
 
-    pub(crate) fn finish(mut self) -> Result<Vec<LogEventFrame>> {
+    pub(crate) fn finish(mut self) -> Result<Vec<T>> {
         let mut frames = Vec::new();
         self.drain_lines(true, &mut frames)?;
         if !self.pending.is_empty() {
@@ -167,11 +192,7 @@ impl SseFrameDecoder {
         Ok(frames)
     }
 
-    fn drain_lines(
-        &mut self,
-        flush_trailing_cr: bool,
-        frames: &mut Vec<LogEventFrame>,
-    ) -> Result<()> {
+    fn drain_lines(&mut self, flush_trailing_cr: bool, frames: &mut Vec<T>) -> Result<()> {
         let mut cursor = 0usize;
         let res = loop {
             let rest = &self.pending[cursor..];
@@ -224,7 +245,7 @@ impl SseFrameDecoder {
     }
 }
 
-fn decode_sse_event(event: &[u8], frames: &mut Vec<LogEventFrame>) -> Result<()> {
+fn decode_sse_event<T: DeserializeOwned>(event: &[u8], frames: &mut Vec<T>) -> Result<()> {
     let mut data = Vec::new();
     let mut saw_data = false;
 
@@ -244,7 +265,7 @@ fn decode_sse_event(event: &[u8], frames: &mut Vec<LogEventFrame>) -> Result<()>
     }
 
     if saw_data {
-        let frame = serde_json::from_slice::<LogEventFrame>(&data)?;
+        let frame = serde_json::from_slice::<T>(&data)?;
         frames.push(frame);
     }
 
@@ -375,7 +396,7 @@ mod tests {
             "id:0\ndata:{}\n\n",
             serde_json::to_string(&frame).expect("json")
         );
-        let frames = parse_sse_frames(body.as_bytes()).expect("frames");
+        let frames = parse_sse_frames::<LogEventFrame>(body.as_bytes()).expect("frames");
         assert_eq!(frames, vec![frame]);
     }
 
@@ -392,7 +413,7 @@ mod tests {
         let split = json.find(',').expect("comma") + 1;
         let body = format!("id:2\ndata:{}\ndata:{}\n\n", &json[..split], &json[split..]);
 
-        let frames = parse_sse_frames(body.as_bytes()).expect("frames");
+        let frames = parse_sse_frames::<LogEventFrame>(body.as_bytes()).expect("frames");
 
         assert_eq!(frames, vec![frame]);
     }
@@ -416,7 +437,7 @@ mod tests {
             .expect("utf8 byte")
             + 1;
 
-        let mut decoder = SseFrameDecoder::default();
+        let mut decoder = SseFrameDecoder::<LogEventFrame>::default();
         let mut frames = decoder.push(&bytes[..split]).expect("first chunk");
         frames.extend(decoder.push(&bytes[split..]).expect("second chunk"));
         frames.extend(decoder.finish().expect("finish"));
@@ -440,7 +461,7 @@ mod tests {
             &json[..split],
             &json[split..]
         );
-        let frames = parse_sse_frames(body.as_bytes()).expect("frames");
+        let frames = parse_sse_frames::<LogEventFrame>(body.as_bytes()).expect("frames");
         assert_eq!(frames, vec![frame]);
     }
 
@@ -473,12 +494,12 @@ mod tests {
             serde_json::to_string(&frame0).expect("json"),
             serde_json::to_string(&frame1).expect("json"),
         );
-        let mut bare_decoder = SseFrameDecoder::default();
+        let mut bare_decoder = SseFrameDecoder::<LogEventFrame>::default();
         let mut bare_frames = bare_decoder.push(bare_cr.as_bytes()).expect("push bare cr");
         bare_frames.extend(bare_decoder.finish().expect("finish bare cr"));
         assert_eq!(bare_frames, vec![frame0.clone(), frame1.clone()]);
 
-        let mut split_decoder = SseFrameDecoder::default();
+        let mut split_decoder = SseFrameDecoder::<LogEventFrame>::default();
         let mut split_frames = Vec::new();
         split_frames.extend(
             split_decoder
@@ -520,7 +541,7 @@ mod tests {
 
     #[test]
     fn sse_decoder_rejects_pending_and_current_buffer_overflow() {
-        let mut pending_decoder = SseFrameDecoder::default();
+        let mut pending_decoder = SseFrameDecoder::<LogEventFrame>::default();
         let chunk = vec![b'a'; 1024 * 1024];
         let mut pending_err = None;
         for _ in 0..17 {
@@ -531,7 +552,7 @@ mod tests {
         }
         assert!(matches!(pending_err, Some(Error::InvalidRpcResponse(_))));
 
-        let mut current_decoder = SseFrameDecoder::default();
+        let mut current_decoder = SseFrameDecoder::<LogEventFrame>::default();
         let mut line = Vec::with_capacity(64 * 1024);
         line.extend_from_slice(b"data:");
         line.resize(64 * 1024 - 1, b'b');
@@ -560,7 +581,7 @@ mod tests {
             serde_json::to_string(&valid).expect("json")
         );
 
-        let mut decoder = SseFrameDecoder::default();
+        let mut decoder = SseFrameDecoder::<LogEventFrame>::default();
         let err = decoder
             .push(b"id:0\ndata: {not-json\n\n")
             .expect_err("corrupt frame must error");
@@ -573,12 +594,69 @@ mod tests {
         assert_eq!(recovered, vec![valid.clone()]);
 
         let combined = format!("id:0\ndata: {{bad\n\n{valid_sse}");
-        let mut combined_decoder = SseFrameDecoder::default();
+        let mut combined_decoder = SseFrameDecoder::<LogEventFrame>::default();
         let err2 = combined_decoder
             .push(combined.as_bytes())
             .expect_err("first event errors");
         assert!(matches!(err2, Error::Json(_)));
         let remaining = combined_decoder.finish().expect("remaining valid event");
         assert_eq!(remaining, vec![valid]);
+    }
+
+    #[test]
+    fn default_rpc_timeout_provides_margin_above_server_wait_clamp() {
+        assert_eq!(DEFAULT_RPC_TIMEOUT, std::time::Duration::from_secs(35));
+    }
+
+    #[test]
+    fn sse_decoder_decodes_job_event_frames() {
+        use axp_proto::{JobEventFrame, JobStatusProto};
+
+        let frames = [
+            JobEventFrame::Progress {
+                job_id: JobId("j_evt".to_owned()),
+                seq: 1,
+                ts_millis: 10,
+                percent: 50.0,
+                message: "halfway".to_owned(),
+                metrics: None,
+            },
+            JobEventFrame::AwaitingApproval {
+                job_id: JobId("j_evt".to_owned()),
+                seq: 2,
+                ts_millis: 20,
+                approval_id: "apr_1".to_owned(),
+                summary: "Apply".to_owned(),
+                impact: "Writes output".to_owned(),
+                input_schema: None,
+            },
+            JobEventFrame::Result {
+                job_id: JobId("j_evt".to_owned()),
+                seq: 3,
+                ts_millis: 30,
+                value: json!({"ok": true}),
+                revision: Some("rev_1".to_owned()),
+                undo_token: None,
+            },
+            JobEventFrame::Terminal {
+                job_id: JobId("j_evt".to_owned()),
+                seq: 4,
+                ts_millis: 40,
+                status: JobStatusProto::Exited { code: 0 },
+            },
+        ];
+
+        let mut body = String::new();
+        for frame in &frames {
+            body.push_str(&format!(
+                "id:{}\ndata:{}\n\n",
+                frame.seq(),
+                serde_json::to_string(frame).expect("json")
+            ));
+        }
+
+        let decoded: Vec<JobEventFrame> =
+            parse_sse_frames(body.as_bytes()).expect("decoded frames");
+        assert_eq!(decoded, frames);
     }
 }

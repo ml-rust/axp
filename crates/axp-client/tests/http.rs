@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use axp_client::{AttachJobOptions, Client, Error};
 use axp_proto::{
-    Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest, JobId,
-    JobPayload, JobStartRequest, JobStartResponse, JobStatusProto, JobStatusRequest, LogEventFrame,
-    LogStreamProto, PROTOCOL_VERSION, SUPPORTED_FEATURES, SessionAuditRequest, SessionCloseRequest,
-    SessionDelegateRequest, SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest,
-    StateReadRequest,
+    ApprovalDecision, Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest,
+    JobEventFrame, JobId, JobPayload, JobRespondRequest, JobStartRequest, JobStartResponse,
+    JobStatusProto, JobStatusRequest, LogEventFrame, LogStreamProto, PROTOCOL_VERSION,
+    SUPPORTED_FEATURES, SessionAuditRequest, SessionCloseRequest, SessionDelegateRequest,
+    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1120,6 +1120,491 @@ async fn client_read_state_batch_works_over_http() {
         .await
         .expect_err("missing URI must fail");
     assert!(matches!(missing, Error::Rpc { code: -32001, .. }));
+
+    let _ = client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_open_session_with_bootstrap_token_over_http() {
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token("bootstrap-secret")
+        .expect("bootstrap policy");
+    let base = spawn_server_with_state(axp_transport::AppState::new().with_policy(policy)).await;
+    let client = Client::new(&base).expect("client");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = SessionOpenRequest {
+        workspace: dir.path().to_string_lossy().into_owned(),
+        sandbox_tier: EnforcementTier::DevNone,
+        capabilities: vec![Capability("tool:git_diff".to_owned())],
+        protocol_version: None,
+        features: Vec::new(),
+    };
+
+    let missing_err = client
+        .open_session(&req)
+        .await
+        .expect_err("missing bootstrap token must fail");
+    assert!(matches!(missing_err, Error::Rpc { code: -32004, .. }));
+
+    let wrong_err = client
+        .open_session_with_token(&req, "wrong-bootstrap")
+        .await
+        .expect_err("wrong bootstrap token must fail");
+    assert!(matches!(wrong_err, Error::Rpc { code: -32004, .. }));
+
+    let session = client
+        .open_session_with_token(&req, "bootstrap-secret")
+        .await
+        .expect("valid bootstrap token must open session");
+    let index = client
+        .index(&IndexRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            namespace: None,
+            query: None,
+            limit: None,
+            cursor: None,
+        })
+        .await
+        .expect("index on bootstrap-opened session");
+    assert!(index.entries.iter().any(|entry| entry.name == "git_diff"));
+
+    let closed = client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close session");
+    assert!(closed.ok);
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).await.expect("read request headers");
+        assert!(n > 0, "unexpected EOF while reading HTTP request headers");
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).await.expect("read request body");
+        assert!(n > 0, "unexpected EOF while reading HTTP request body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = buf[header_end..header_end + content_len].to_vec();
+    (headers, body)
+}
+
+async fn write_http_chunk(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
+    let size_line = format!("{:x}\r\n", payload.len());
+    stream
+        .write_all(size_line.as_bytes())
+        .await
+        .expect("chunk size");
+    stream.write_all(payload).await.expect("chunk body");
+    stream.write_all(b"\r\n").await.expect("chunk crlf");
+    stream.flush().await.expect("chunk flush");
+}
+
+fn format_sse_job_event(frame: &JobEventFrame) -> Vec<u8> {
+    format!(
+        "id:{}\ndata:{}\n\n",
+        frame.seq(),
+        serde_json::to_string(frame).expect("serialize JobEventFrame")
+    )
+    .into_bytes()
+}
+
+fn has_header_value(raw_headers: &str, expected_name: &str, expected_value: &str) -> bool {
+    raw_headers.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case(expected_name) && value.trim() == expected_value
+        })
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_attach_job_events_stream_and_respond_job_hitl_over_http() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("local addr"));
+    let (decision_tx, decision_rx) = tokio::sync::mpsc::channel::<ApprovalDecision>(1);
+
+    let server_task = tokio::spawn(async move {
+        let mut decision_rx = Some(decision_rx);
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let (headers, body) = read_http_request(&mut stream).await;
+            let request_line = headers.lines().next().unwrap_or("");
+            if request_line.starts_with("GET /job/attach?") {
+                assert!(
+                    request_line.contains("format=structured"),
+                    "expected format=structured in {request_line}"
+                );
+                assert!(request_line.contains("session_id=s_hitl"));
+                assert!(request_line.contains("job_id=j_hitl"));
+                assert!(has_header_value(
+                    &headers,
+                    "authorization",
+                    "Bearer ct_hitl"
+                ));
+                assert!(has_header_value(&headers, "x-axp-session-id", "s_hitl"));
+
+                let mut rx = decision_rx.take().expect("single attach connection");
+                handles.push(tokio::spawn(async move {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .expect("write sse headers");
+                    write_http_chunk(
+                        &mut stream,
+                        &format_sse_job_event(&JobEventFrame::Progress {
+                            job_id: JobId("j_hitl".to_owned()),
+                            seq: 1,
+                            ts_millis: 100,
+                            percent: 50.0,
+                            message: "awaiting approval".to_owned(),
+                            metrics: None,
+                        }),
+                    )
+                    .await;
+                    write_http_chunk(
+                        &mut stream,
+                        &format_sse_job_event(&JobEventFrame::AwaitingApproval {
+                            job_id: JobId("j_hitl".to_owned()),
+                            seq: 2,
+                            ts_millis: 200,
+                            approval_id: "apr_hitl_1".to_owned(),
+                            summary: "Apply changes".to_owned(),
+                            impact: "Writes output".to_owned(),
+                            input_schema: Some(serde_json::json!({ "type": "object" })),
+                        }),
+                    )
+                    .await;
+
+                    let decision = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                        .await
+                        .expect("approval timeout")
+                        .expect("approval channel open");
+                    assert_eq!(decision, ApprovalDecision::Approve);
+
+                    write_http_chunk(
+                        &mut stream,
+                        &format_sse_job_event(&JobEventFrame::Result {
+                            job_id: JobId("j_hitl".to_owned()),
+                            seq: 3,
+                            ts_millis: 300,
+                            value: serde_json::json!({ "applied": true }),
+                            revision: Some("rev_hitl".to_owned()),
+                            undo_token: Some("undo_hitl".to_owned()),
+                        }),
+                    )
+                    .await;
+                    write_http_chunk(
+                        &mut stream,
+                        &format_sse_job_event(&JobEventFrame::Terminal {
+                            job_id: JobId("j_hitl".to_owned()),
+                            seq: 4,
+                            ts_millis: 400,
+                            status: JobStatusProto::Exited { code: 0 },
+                        }),
+                    )
+                    .await;
+                    stream.write_all(b"0\r\n\r\n").await.expect("end chunk");
+                    stream.flush().await.expect("flush end");
+                    let _ = stream.shutdown().await;
+                }));
+            } else if request_line.starts_with("POST / ") {
+                let decision_tx = decision_tx.clone();
+                handles.push(tokio::spawn(async move {
+                    let rpc_req: serde_json::Value =
+                        serde_json::from_slice(&body).expect("json-rpc body");
+                    assert_eq!(rpc_req["method"], "job.respond");
+                    let respond_req: JobRespondRequest =
+                        serde_json::from_value(rpc_req["params"].clone())
+                            .expect("JobRespondRequest");
+                    assert_eq!(respond_req.session_id, SessionId("s_hitl".to_owned()));
+                    assert_eq!(respond_req.cap_token, "ct_hitl");
+                    assert_eq!(respond_req.job_id, JobId("j_hitl".to_owned()));
+                    assert_eq!(respond_req.approval_id, "apr_hitl_1");
+                    assert_eq!(respond_req.decision, ApprovalDecision::Approve);
+                    assert_eq!(
+                        respond_req.input,
+                        Some(serde_json::json!({ "note": "approved" }))
+                    );
+
+                    let resp_body = br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    stream
+                        .write_all(header.as_bytes())
+                        .await
+                        .expect("write rpc header");
+                    stream.write_all(resp_body).await.expect("write rpc body");
+                    stream.flush().await.expect("flush rpc");
+                    let _ = stream.shutdown().await;
+                    decision_tx
+                        .send(respond_req.decision)
+                        .await
+                        .expect("notify sse task");
+                }));
+            } else {
+                panic!("unexpected request line: {request_line}");
+            }
+        }
+        for handle in handles {
+            handle.await.expect("connection task join");
+        }
+    });
+
+    let client = Client::new(&base).expect("client");
+    let mut events = client
+        .attach_job_events_stream(&JobAttachRequest {
+            session_id: SessionId("s_hitl".to_owned()),
+            cap_token: "ct_hitl".to_owned(),
+            job_id: JobId("j_hitl".to_owned()),
+            from_offset: 0,
+        })
+        .await
+        .expect("attach_job_events_stream");
+
+    let first = tokio::time::timeout(Duration::from_secs(2), events.next_event())
+        .await
+        .expect("progress timeout")
+        .expect("progress event")
+        .expect("progress frame");
+    assert!(matches!(first, JobEventFrame::Progress { seq: 1, .. }));
+
+    let second = tokio::time::timeout(Duration::from_secs(2), events.next_event())
+        .await
+        .expect("awaiting timeout")
+        .expect("awaiting event")
+        .expect("awaiting frame");
+    let approval_id = match second {
+        JobEventFrame::AwaitingApproval {
+            seq: 2,
+            approval_id,
+            ..
+        } => approval_id,
+        other => panic!("expected AwaitingApproval frame, got {other:?}"),
+    };
+
+    let respond = client
+        .respond_job(&JobRespondRequest {
+            session_id: SessionId("s_hitl".to_owned()),
+            cap_token: "ct_hitl".to_owned(),
+            job_id: JobId("j_hitl".to_owned()),
+            approval_id,
+            decision: ApprovalDecision::Approve,
+            input: Some(serde_json::json!({ "note": "approved" })),
+        })
+        .await
+        .expect("respond_job");
+    assert!(respond.ok);
+
+    let third = tokio::time::timeout(Duration::from_secs(2), events.next_event())
+        .await
+        .expect("result timeout")
+        .expect("result event")
+        .expect("result frame");
+    assert!(matches!(
+        &third,
+        JobEventFrame::Result {
+            seq: 3,
+            value,
+            revision: Some(rev),
+            undo_token: Some(undo),
+            ..
+        } if value["applied"] == true && rev == "rev_hitl" && undo == "undo_hitl"
+    ));
+
+    let fourth = tokio::time::timeout(Duration::from_secs(2), events.next_event())
+        .await
+        .expect("terminal timeout")
+        .expect("terminal event")
+        .expect("terminal frame");
+    assert!(matches!(
+        fourth,
+        JobEventFrame::Terminal {
+            seq: 4,
+            status: JobStatusProto::Exited { code: 0 },
+            ..
+        }
+    ));
+
+    let eof = tokio::time::timeout(Duration::from_secs(2), events.next_event())
+        .await
+        .expect("eof timeout")
+        .expect("eof event");
+    assert!(eof.is_none());
+
+    server_task.await.expect("server join");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_attach_job_events_stream_and_respond_job_against_axp_transport() {
+    let fixture = finished_command_job("printf 'structured-transport\\n'").await;
+    let attach = finished_command_attach_request(&fixture);
+
+    let mut events = fixture
+        .client
+        .attach_job_events_stream(&attach)
+        .await
+        .expect("attach structured stream");
+    let mut frames = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), events.next_event())
+        .await
+        .expect("frame timeout")
+        .expect("next_event")
+    {
+        frames.push(frame);
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, JobEventFrame::Log { .. })),
+        "expected Log frame in structured stream: {frames:?}"
+    );
+    assert!(
+        matches!(
+            frames.last(),
+            Some(JobEventFrame::Terminal {
+                status: JobStatusProto::Exited { code: 0 },
+                ..
+            })
+        ),
+        "expected Terminal Exited(0) frame last: {frames:?}"
+    );
+
+    let mut resumed = fixture
+        .client
+        .attach_job_events_stream_with_options(
+            &attach,
+            &AttachJobOptions::new().with_last_event_id(1_000_000),
+        )
+        .await
+        .expect("resumed structured stream");
+    assert!(
+        resumed
+            .next_event()
+            .await
+            .expect("resumed next_event")
+            .is_none(),
+        "Last-Event-ID past end must suppress earlier structured frames"
+    );
+
+    let respond_err = fixture
+        .client
+        .respond_job(&JobRespondRequest {
+            session_id: fixture.session.session_id.clone(),
+            cap_token: fixture.session.cap_token.clone(),
+            job_id: fixture.started.job_id.clone(),
+            approval_id: "apr_missing".to_owned(),
+            decision: ApprovalDecision::Approve,
+            input: None,
+        })
+        .await
+        .expect_err("respond_job without pending approval must return NOT_FOUND");
+    assert!(matches!(respond_err, Error::Rpc { code: -32001, .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_put_get_and_range_artifact_over_http() {
+    let base = spawn_server().await;
+    let client = Client::new(&base).expect("client");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let session = client
+        .open_session(&SessionOpenRequest {
+            workspace: dir.path().to_string_lossy().into_owned(),
+            sandbox_tier: EnforcementTier::DevNone,
+            capabilities: Vec::new(),
+            protocol_version: None,
+            features: Vec::new(),
+        })
+        .await
+        .expect("open session");
+
+    let payload = b"0123456789abcdef".to_vec();
+    let meta = client
+        .put_artifact(
+            &session.session_id,
+            &session.cap_token,
+            "text/plain",
+            payload.clone(),
+        )
+        .await
+        .expect("put_artifact");
+    assert_eq!(meta.media_type, "text/plain");
+    assert_eq!(meta.byte_len, payload.len() as u64);
+    assert_eq!(meta.id.len(), 64);
+
+    let (content_type, full_bytes) = client
+        .get_artifact(&session.session_id, &session.cap_token, &meta.id)
+        .await
+        .expect("get_artifact");
+    assert_eq!(content_type, "text/plain");
+    assert_eq!(full_bytes, payload);
+
+    let (range_ct, range_bytes) = client
+        .get_artifact_range(
+            &session.session_id,
+            &session.cap_token,
+            &meta.id,
+            "bytes=2-5",
+        )
+        .await
+        .expect("get_artifact_range");
+    assert_eq!(range_ct, "text/plain");
+    assert_eq!(range_bytes, b"2345");
+
+    let unauth_err = client
+        .put_artifact(&session.session_id, "ct_wrong", "text/plain", payload)
+        .await
+        .expect_err("wrong bearer token must return 401");
+    assert!(matches!(unauth_err, Error::HttpStatus(401)));
+
+    let missing_err = client
+        .get_artifact(&session.session_id, &session.cap_token, &"0".repeat(64))
+        .await
+        .expect_err("missing artifact must return 404");
+    assert!(matches!(missing_err, Error::HttpStatus(404)));
+
+    let bad_range_err = client
+        .get_artifact_range(
+            &session.session_id,
+            &session.cap_token,
+            &meta.id,
+            "bytes=100-200",
+        )
+        .await
+        .expect_err("unsatisfiable range must return 416");
+    assert!(matches!(bad_range_err, Error::HttpStatus(416)));
 
     let _ = client
         .close_session(&SessionCloseRequest {

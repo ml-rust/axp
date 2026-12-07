@@ -8,5 +8,5 @@ mod client;
 mod error;
 mod rpc;
 
-pub use client::{AttachJobOptions, AttachedJob, Client};
+pub use client::{AttachJobOptions, AttachedJob, AttachedJobEvents, Client};
 pub use error::{Error, Result, RpcError};
