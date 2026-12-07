@@ -174,6 +174,7 @@ async fn client_drives_session_job_and_attach_over_real_http() {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -251,6 +252,7 @@ async fn client_drives_session_job_and_attach_over_real_http() {
             session_id: session.session_id,
             cap_token: session.cap_token,
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -283,6 +285,7 @@ async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -530,6 +533,7 @@ async fn index_returns_http_status_for_non_rpc_not_found_response() {
             session_id: SessionId("s_dummy".to_owned()),
             cap_token: "ct_dummy".to_owned(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -548,6 +552,7 @@ async fn rpc_error_response_is_explicit() {
             session_id: axp_proto::SessionId("s_missing".to_owned()),
             cap_token: "ct_missing".to_owned(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -630,6 +635,7 @@ async fn rpc_decodes_null_id_error_over_real_http() {
             session_id: SessionId("s_1".to_owned()),
             cap_token: "ct_1".to_owned(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -802,6 +808,7 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
             namespace: Some("native".to_owned()),
+            query: None,
             limit: Some(2),
             cursor: None,
         })
@@ -821,6 +828,7 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
             namespace: Some("native".to_owned()),
+            query: None,
             limit: Some(2),
             cursor: p1.next_cursor,
         })
@@ -852,6 +860,7 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
             session_id: child.session_id.clone(),
             cap_token: child.cap_token.clone(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -972,6 +981,74 @@ async fn client_start_job_with_wait_ms_returns_inline_status_over_http() {
         .await
         .expect("start slow job");
     assert_eq!(slow.status, None);
+
+    let _ = client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_query_filters_index_and_describe_batch_works_over_http() {
+    let base = spawn_server().await;
+    let client = Client::new(&base).expect("client");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().to_string_lossy().into_owned();
+
+    let session = client
+        .open_session(&SessionOpenRequest {
+            workspace,
+            sandbox_tier: EnforcementTier::DevNone,
+            capabilities: vec![
+                Capability("tool:git_diff".to_owned()),
+                Capability("tool:git_log".to_owned()),
+                Capability("tool:read_file".to_owned()),
+            ],
+            protocol_version: None,
+            features: Vec::new(),
+        })
+        .await
+        .expect("open session");
+
+    let filtered = client
+        .index(&IndexRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            namespace: None,
+            query: Some("GIT".to_owned()),
+            limit: None,
+            cursor: None,
+        })
+        .await
+        .expect("filtered index");
+    assert_eq!(
+        filtered
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["git_diff", "git_log"]
+    );
+
+    let batch = client
+        .describe_batch(
+            &session.session_id,
+            &session.cap_token,
+            vec!["git_diff".to_owned(), "read_file".to_owned()],
+        )
+        .await
+        .expect("describe_batch");
+    assert_eq!(batch.capabilities.len(), 2);
+    assert_eq!(
+        batch.capabilities["git_diff"].signature,
+        "git_diff(): string"
+    );
+    assert_eq!(
+        batch.capabilities["read_file"].signature,
+        "read_file(path: string): string"
+    );
 
     let _ = client
         .close_session(&SessionCloseRequest {

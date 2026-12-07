@@ -3,12 +3,12 @@
 use std::collections::VecDeque;
 
 use axp_proto::{
-    DescribeRequest, DescribeResponse, IndexRequest, IndexResponse, JobAttachRequest,
-    JobCancelRequest, JobCancelResponse, JobStartRequest, JobStartResponse, JobStatusRequest,
-    JobStatusResponse, LogEventFrame, SessionAuditRequest, SessionAuditResponse,
-    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
-    SessionOpenRequest, SessionOpenResponse, StateListRequest, StateListResponse, StateReadRequest,
-    StateReadResponse,
+    DescribeBatchRequest, DescribeBatchResponse, DescribeRequest, DescribeResponse, IndexRequest,
+    IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobStartRequest,
+    JobStartResponse, JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest,
+    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
+    SessionDelegateResponse, SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest,
+    StateListResponse, StateReadRequest, StateReadResponse,
 };
 
 use crate::{Error, Result, rpc};
@@ -170,6 +170,21 @@ impl Client {
     /// Return full detail for one capability.
     pub async fn describe(&self, request: &DescribeRequest) -> Result<DescribeResponse> {
         self.rpc("axp.describe", request).await
+    }
+
+    /// Return full detail for multiple capabilities in one batch.
+    pub async fn describe_batch(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        names: Vec<String>,
+    ) -> Result<DescribeBatchResponse> {
+        let request = DescribeBatchRequest {
+            session_id: session_id.clone(),
+            cap_token: cap_token.to_owned(),
+            names,
+        };
+        self.rpc("axp.describe_batch", &request).await
     }
 
     /// List read-only host state summaries, optionally filtered by URI prefix.
