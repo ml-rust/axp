@@ -11,6 +11,7 @@
 //! local name (e.g. `"search"`).  When **two or more** providers expose the same local name,
 //! every occurrence is qualified as `"<provider_id>:<local_name>"` (e.g. `"a:search"`).
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -215,24 +216,45 @@ impl ProviderRegistry {
             });
         }
 
-        let q_lower = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map(str::to_ascii_lowercase);
+        let mut tokens: Vec<String> = query.map_or_else(Vec::new, |q| {
+            q.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        });
+        tokens.sort();
+        tokens.dedup();
 
-        let mut matched: Vec<(&String, &CatalogEntry)> = self
+        let mut matched: Vec<(usize, &String, &CatalogEntry)> = self
             .catalog
             .iter()
-            .filter(|(exposed_name, entry)| {
-                discovery_permitted(capabilities, exposed_name)
-                    && namespace.is_none_or(|ns| entry.provider_id == ns)
-                    && q_lower.as_deref().is_none_or(|q| {
-                        exposed_name.to_ascii_lowercase().contains(q)
-                            || entry.desc.to_ascii_lowercase().contains(q)
-                    })
+            .filter_map(|(exposed_name, entry)| {
+                if !discovery_permitted(capabilities, exposed_name)
+                    || !namespace.is_none_or(|ns| entry.provider_id == ns)
+                {
+                    return None;
+                }
+                if tokens.is_empty() {
+                    return Some((0, exposed_name, entry));
+                }
+                let haystack = format!(
+                    "{} {}",
+                    exposed_name.to_ascii_lowercase(),
+                    entry.desc.to_ascii_lowercase()
+                );
+                let match_count = tokens
+                    .iter()
+                    .filter(|t| haystack.contains(t.as_str()))
+                    .count();
+                (match_count > 0).then_some((match_count, exposed_name, entry))
             })
             .collect();
-        matched.sort_by_key(|(a, _)| *a);
+
+        matched.sort_by(|(count_a, name_a, _), (count_b, name_b, _)| {
+            Reverse(*count_a)
+                .cmp(&Reverse(*count_b))
+                .then_with(|| name_a.cmp(name_b))
+        });
 
         let total = matched.len();
         let start = parse_pagination_cursor(cursor, total)?;
@@ -245,7 +267,7 @@ impl ProviderRegistry {
             .into_iter()
             .skip(start)
             .take(end.saturating_sub(start))
-            .map(|(exposed_name, entry)| axp_proto::IndexEntry {
+            .map(|(_, exposed_name, entry)| axp_proto::IndexEntry {
                 name: exposed_name.clone(),
                 desc: entry.desc.clone(),
             })
@@ -1165,5 +1187,60 @@ mod tests {
                 "expected InvalidPagination for cursor {bad_cursor:?}"
             );
         }
+    }
+
+    #[test]
+    fn index_for_capabilities_filtered_with_query_ranks_and_dedups_tokens() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(native(
+            "eng",
+            &[
+                (
+                    "a_fea_only",
+                    "Run FEA analysis on an input mesh",
+                    "a_fea_only(): string",
+                ),
+                (
+                    "b_mesh_5000",
+                    "Generate 5000 element structural mesh",
+                    "b_mesh_5000(): string",
+                ),
+                (
+                    "z_fea_5000_elem",
+                    "Solve FEA model with 5000 element limit",
+                    "z_fea_5000_elem(): string",
+                ),
+            ],
+        ))
+        .unwrap();
+
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("a_fea_only".into()),
+            RuntimeCapability::Tool("b_mesh_5000".into()),
+            RuntimeCapability::Tool("z_fea_5000_elem".into()),
+        ]);
+
+        // Duplicate "fea" tokens count once; 3-token match ranks first, 2-token second, 1-token third.
+        let ranked = reg
+            .index_for_capabilities_filtered_with_query(
+                &caps,
+                None,
+                Some("fea FEA 5000 element"),
+                None,
+                None,
+            )
+            .unwrap();
+        let names: Vec<&str> = ranked.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["z_fea_5000_elem", "b_mesh_5000", "a_fea_only"]);
+
+        // Punctuation-only query yields no tokens and preserves lexicographical ordering.
+        let punct = reg
+            .index_for_capabilities_filtered_with_query(&caps, None, Some("...---"), None, None)
+            .unwrap();
+        let punct_names: Vec<&str> = punct.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            punct_names,
+            vec!["a_fea_only", "b_mesh_5000", "z_fea_5000_elem"]
+        );
     }
 }
