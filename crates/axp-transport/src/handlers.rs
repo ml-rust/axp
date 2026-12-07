@@ -18,7 +18,8 @@ use axp_proto::{
     JobRespondRequest, JobStartRequest, JobStatusRequest, PROTOCOL_VERSION, SUPPORTED_FEATURES,
     SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest, SessionAuditResponse,
     SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
-    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadRequest,
+    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadBatchRequest,
+    StateReadRequest,
 };
 use axum::{
     body::Body,
@@ -349,6 +350,20 @@ pub(crate) async fn state_read(
     let req = parse_params::<StateReadRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     let resp = state.runtime.read_state(&req.session_id, &req.uri)?;
+    to_value(&resp)
+}
+
+/// Handle `state.read_batch`: read multiple host state entries by URI.
+pub(crate) async fn state_read_batch(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<StateReadBatchRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    let resp = state
+        .runtime
+        .read_state_batch(&req.session_id, &req.uris)
+        .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }
 
@@ -1777,5 +1792,80 @@ mod tests {
                 .expect("message")
                 .replace("missing_cap", "<CAP>")
         );
+    }
+
+    #[tokio::test]
+    async fn state_read_batch_returns_entries_and_rejects_missing_or_oversized() {
+        let state = AppState::new();
+        state.runtime.state().set(
+            "state://project/mesh",
+            "application/json",
+            json!({"elements": 5000}),
+        );
+        state.runtime.state().set(
+            "state://solver/tol",
+            "application/json",
+            json!({"tol": 1e-6}),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session(&state, &dir).await;
+
+        let ok = call(
+            &state,
+            "state.read_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "uris": ["state://project/mesh", "state://solver/tol"]
+            }),
+        )
+        .await;
+        assert!(ok.get("error").is_none(), "unexpected error: {ok}");
+        assert_eq!(
+            ok["result"]["entries"]["state://project/mesh"]["value"],
+            json!({"elements": 5000})
+        );
+        assert_eq!(
+            ok["result"]["entries"]["state://solver/tol"]["value"],
+            json!({"tol": 1e-6})
+        );
+
+        let bad_token = call(
+            &state,
+            "state.read_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": "ct_wrong",
+                "uris": ["state://project/mesh"]
+            }),
+        )
+        .await;
+        assert_eq!(bad_token["error"]["code"], UNAUTHORIZED);
+
+        let too_many_uris = vec!["state://project/mesh"; 51];
+        let over_cap = call(
+            &state,
+            "state.read_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "uris": too_many_uris
+            }),
+        )
+        .await;
+        assert_eq!(over_cap["error"]["code"], INVALID_PARAMS);
+
+        let missing = call(
+            &state,
+            "state.read_batch",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "uris": ["state://project/mesh", "state://missing"]
+            }),
+        )
+        .await;
+        assert_eq!(missing["error"]["code"], NOT_FOUND);
     }
 }

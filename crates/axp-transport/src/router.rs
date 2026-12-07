@@ -325,6 +325,7 @@ pub(crate) async fn dispatch_with_headers(
         "axp.describe_batch" => handlers::describe_batch(state, req.params).await,
         "state.list" => handlers::state_list(state, req.params).await,
         "state.read" => handlers::state_read(state, req.params).await,
+        "state.read_batch" => handlers::state_read_batch(state, req.params).await,
         "job.start" => handlers::job_start(state, req.params).await,
         "job.status" => handlers::job_status(state, req.params).await,
         "job.cancel" => handlers::job_cancel(state, req.params).await,
@@ -987,5 +988,112 @@ mod tests {
             batch_json["result"]["capabilities"]["read_file"]["signature"],
             "read_file(path: string): string"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_supports_state_read_batch_with_header_only_auth() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new();
+        state.runtime.state().set(
+            "state://project/mesh",
+            "application/json",
+            json!({"elements": 128}),
+        );
+        state.runtime.state().set(
+            "state://solver/tol",
+            "application/json",
+            json!({"tol": 1e-6}),
+        );
+        let (sid, token) = state
+            .runtime
+            .open_session(
+                dir.path(),
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::default(),
+                axp_core::SessionOptions::default(),
+            )
+            .expect("open session");
+        let router = build_router(state);
+
+        let batch_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 21,
+                            "method": "state.read_batch",
+                            "params": {
+                                "uris": ["state://project/mesh", "state://solver/tol"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let batch_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(batch_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert!(
+            batch_json.get("error").is_none(),
+            "unexpected error: {batch_json}"
+        );
+        assert_eq!(
+            batch_json["result"]["entries"]["state://project/mesh"]["value"],
+            json!({"elements": 128})
+        );
+        assert_eq!(
+            batch_json["result"]["entries"]["state://solver/tol"]["value"],
+            json!({"tol": 1e-6})
+        );
+
+        let missing_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 22,
+                            "method": "state.read_batch",
+                            "params": {
+                                "uris": ["state://project/mesh", "state://missing"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing_resp.status(), StatusCode::OK);
+        let missing_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(missing_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(missing_json["error"]["code"], crate::jsonrpc::NOT_FOUND);
     }
 }
