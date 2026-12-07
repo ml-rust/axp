@@ -370,6 +370,15 @@ impl Provider for McpStdioClientProvider {
                 return Err(Error::JobCancelled);
             }
 
+            if ctx.dry_run {
+                return InProcessOutput::json(&serde_json::json!({
+                    "dry_run": true,
+                    "kind": "capability",
+                    "name": local_name,
+                    "params": params,
+                }));
+            }
+
             let mut transport = tokio::select! {
                 biased;
                 _ = ctx.cancel_token.cancelled() => return Err(Error::JobCancelled),
@@ -758,6 +767,7 @@ done
                 byte_cap: 64 * 1024,
                 deadline: None,
                 emitter: None,
+                dry_run: false,
             }
         }
 
@@ -836,6 +846,7 @@ done
                     idempotency_key: None,
                     dry_run: false,
                     expected_revision: None,
+                    wait_ms: None,
                 })
                 .await
                 .expect_err("in-process MCP call must be denied when opt-in is false");
@@ -881,6 +892,7 @@ done
                     idempotency_key: None,
                     dry_run: false,
                     expected_revision: None,
+                    wait_ms: None,
                 })
                 .await
                 .expect("start echo_tool");
@@ -916,6 +928,7 @@ done
                     idempotency_key: None,
                     dry_run: false,
                     expected_revision: None,
+                    wait_ms: None,
                 })
                 .await
                 .expect("start fail_tool");
@@ -1123,6 +1136,33 @@ done
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(exited, "child process {child_pid} survived Drop");
+        }
+
+        #[tokio::test]
+        async fn dry_run_short_circuits_without_calling_external_mcp_server() {
+            let paths = MockPaths::new();
+            let provider = McpStdioClientProvider::connect("mcp_dry", "sh", paths.args())
+                .await
+                .expect("connect");
+            let ws_dir = tempfile::tempdir().expect("ws tempdir");
+            let mut ctx = make_ctx(ws_dir.path(), CancellationToken::new());
+            ctx.dry_run = true;
+
+            let out = provider
+                .invoke_in_process("hang_tool", &json!({"x": 1}), ctx)
+                .await
+                .expect("dry_run must succeed without calling external server");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                out.result,
+                Some(json!({
+                    "dry_run": true,
+                    "kind": "capability",
+                    "name": "hang_tool",
+                    "params": {"x": 1}
+                }))
+            );
+            assert!(!paths.hang_marker.exists());
         }
     }
 }

@@ -42,8 +42,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
 use axp_proto::{
-    EnforcementTier, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobEventFrame, JobId,
-    JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest, JobStatusProto, SessionId,
+    ArtifactRef, EnforcementTier, JobAttachRequest, JobCancelRequest, JobCancelResponse,
+    JobEventFrame, JobId, JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest,
+    JobStartResponse, JobStatusProto, SessionId,
 };
 use axp_sandbox::{SandboxError, SandboxPolicy};
 
@@ -136,6 +137,7 @@ struct InProcessJobRun {
     local_name: String,
     params: serde_json::Value,
     ctx: InvocationContext,
+    dry_run: bool,
     cancel_rx: oneshot::Receiver<()>,
 }
 
@@ -467,18 +469,6 @@ impl JobEngine {
                                 required: format!("in_process:{name}"),
                             });
                         }
-                        if req.dry_run {
-                            return self.finish_dry_run_job(
-                                req,
-                                cwd,
-                                serde_json::json!({
-                                    "dry_run": true,
-                                    "kind": "capability",
-                                    "name": name,
-                                    "params": params,
-                                }),
-                            );
-                        }
                         return self.start_in_process_job(
                             req,
                             cwd,
@@ -752,6 +742,7 @@ impl JobEngine {
             byte_cap: self.log_byte_cap,
             deadline,
             emitter: Some(emitter),
+            dry_run: req.dry_run,
         };
         let run = InProcessJobRun {
             task,
@@ -759,6 +750,7 @@ impl JobEngine {
             local_name: job.local_name,
             params: job.params,
             ctx,
+            dry_run: req.dry_run,
             cancel_rx,
         };
         let engine = self.clone();
@@ -775,6 +767,7 @@ impl JobEngine {
             local_name,
             params,
             ctx,
+            dry_run,
             cancel_rx,
         } = run;
         let JobTask {
@@ -795,7 +788,7 @@ impl JobEngine {
 
         let final_status = match outcome {
             InProcessGuardOutcome::Completed(Ok(output)) => {
-                match self.push_in_process_output(&session_id, &handle, output, false) {
+                match self.push_in_process_output(&session_id, &handle, output, dry_run) {
                     Ok(()) => JobStatus::Exited { code: 0 },
                     Err(err) => JobStatus::Failed {
                         reason: err.to_string(),
@@ -814,13 +807,13 @@ impl JobEngine {
             }
             InProcessGuardOutcome::Cancelled(maybe_res) => {
                 if let Some(Ok(output)) = maybe_res {
-                    let _ = self.push_in_process_output(&session_id, &handle, output, false);
+                    let _ = self.push_in_process_output(&session_id, &handle, output, dry_run);
                 }
                 JobStatus::Killed
             }
             InProcessGuardOutcome::TimedOut(maybe_res) => {
                 if let Some(Ok(output)) = maybe_res {
-                    let _ = self.push_in_process_output(&session_id, &handle, output, false);
+                    let _ = self.push_in_process_output(&session_id, &handle, output, dry_run);
                 }
                 JobStatus::Failed {
                     reason: "job timed out".into(),
@@ -1325,8 +1318,98 @@ impl JobEngine {
         Ok(axp_proto::JobStatusResponse {
             job_id: req.job_id.clone(),
             status: j.status.clone().into(),
-            seq: j.replay_log.next_seq(),
+            seq: j
+                .replay_log
+                .next_seq()
+                .max(j.next_event_seq.saturating_sub(1)),
         })
+    }
+
+    /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to reach a terminal state.
+    ///
+    /// Retains the job handle across the wait so terminal eviction cannot lose the result.
+    /// Returns inline terminal status, latest `Result` fields, and `ArtifactRef` entries
+    /// when finished before the deadline, or a pending response on timeout.
+    pub async fn wait_for_completion(
+        &self,
+        session_id: &SessionId,
+        job_id: &JobId,
+        wait_ms: u64,
+    ) -> Result<JobStartResponse> {
+        let handle = self.lookup_owned(session_id, job_id)?;
+        let notify = {
+            let j = handle.read().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(&j.structured_notify)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(30_000));
+
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let completed = {
+                let job = handle.read().unwrap_or_else(|p| p.into_inner());
+                if job.status.is_terminal() {
+                    let mut result = None;
+                    let mut revision = None;
+                    let mut undo_token = None;
+                    let mut artifacts = Vec::new();
+                    for frame in &job.structured_events {
+                        match frame {
+                            JobEventFrame::Result {
+                                value,
+                                revision: rev,
+                                undo_token: undo,
+                                ..
+                            } => {
+                                result = Some(value.clone());
+                                revision = rev.clone();
+                                undo_token = undo.clone();
+                            }
+                            JobEventFrame::Artifact {
+                                artifact_id,
+                                media_type,
+                                byte_len,
+                                ..
+                            } => {
+                                artifacts.push(ArtifactRef {
+                                    artifact_id: artifact_id.clone(),
+                                    media_type: media_type.clone(),
+                                    byte_len: *byte_len,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(JobStartResponse {
+                        job_id: job_id.clone(),
+                        status: Some(job.status.clone().into()),
+                        result,
+                        revision,
+                        undo_token,
+                        artifacts,
+                    })
+                } else {
+                    None
+                }
+            };
+
+            if let Some(resp) = completed {
+                return Ok(resp);
+            }
+
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Ok(JobStartResponse {
+                    job_id: job_id.clone(),
+                    status: None,
+                    result: None,
+                    revision: None,
+                    undo_token: None,
+                    artifacts: Vec::new(),
+                });
+            }
+        }
     }
 
     /// Attach to a job's log stream from `from_offset`.
@@ -2012,6 +2095,7 @@ fn invoke_code_capability(
                 byte_cap: context.stdout_byte_cap,
                 deadline: context.deadline,
                 emitter: None,
+                dry_run: false,
             };
 
             context
@@ -2057,6 +2141,21 @@ async fn run_in_process_code_capability(
             });
         }
     };
+
+    if output.stdout.is_empty() {
+        let Some(result) = output.result else {
+            return Ok(String::new());
+        };
+        let json_str = serde_json::to_string(&result).map_err(|e| Error::JobSpawn {
+            reason: format!("failed to serialize in-process capability result: {e}"),
+        })?;
+        if json_str.len() > stdout_byte_cap {
+            return Err(Error::LogBufferOverflow {
+                cap: stdout_byte_cap,
+            });
+        }
+        return Ok(json_str);
+    }
 
     if output.stdout.len() > stdout_byte_cap {
         return Err(Error::LogBufferOverflow {
@@ -2279,6 +2378,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         }
     }
 
@@ -2389,6 +2489,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         }
     }
 
@@ -2716,6 +2817,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         }
     }
 
@@ -3122,6 +3224,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         assert!(matches!(
             h.engine.start(&denied_req).await,
@@ -3192,6 +3295,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let id = h.engine.start(&req).await.expect("start");
         let status = poll_terminal(&h.engine, &id).await;
@@ -4171,6 +4275,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let err = h.engine.start(&req).await.unwrap_err();
         assert!(
@@ -4457,5 +4562,277 @@ mod tests {
             "expected inproc:hi in stdout, got {:?}",
             String::from_utf8_lossy(&stdout)
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_completion_returns_inline_results_and_handles_timeout() {
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "fast_json",
+                "Emit artifact and JSON result quickly",
+                "fast_json(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        let emitter = ctx.emitter.expect("emitter");
+                        emitter
+                            .emit_artifact("text/csv", Bytes::from_static(b"a,b\n1,2\n"))
+                            .expect("emit artifact");
+                        Ok(InProcessOutput::json(&serde_json::json!({"rows": 1}))?
+                            .with_revision("rev_fast")
+                            .with_undo_token("undo_fast"))
+                    })
+                },
+            )
+            .capability(
+                "slow_wait",
+                "Sleep briefly then finish after short wait deadline",
+                "slow_wait(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        tokio::select! {
+                            _ = ctx.cancel_token.cancelled() => Err(Error::JobCancelled),
+                            _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                                InProcessOutput::json(&serde_json::json!({"done": true}))
+                            }
+                        }
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("fast_json".into()),
+                RuntimeCapability::Tool("slow_wait".into()),
+            ]),
+            true,
+            provider,
+        );
+
+        let fast_id = h
+            .engine
+            .start(&capability_req(&h.session_id, "fast_json"))
+            .await
+            .expect("start fast");
+        let fast_resp = h
+            .engine
+            .wait_for_completion(&h.session_id, &fast_id, 2_000)
+            .await
+            .expect("wait fast");
+        assert_eq!(fast_resp.job_id, fast_id);
+        assert_eq!(fast_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+        assert_eq!(fast_resp.result, Some(serde_json::json!({"rows": 1})));
+        assert_eq!(fast_resp.revision.as_deref(), Some("rev_fast"));
+        assert_eq!(fast_resp.undo_token.as_deref(), Some("undo_fast"));
+        assert_eq!(fast_resp.artifacts.len(), 1);
+        assert_eq!(fast_resp.artifacts[0].media_type, "text/csv");
+        assert_eq!(fast_resp.artifacts[0].byte_len, 8);
+
+        let slow_id = h
+            .engine
+            .start(&capability_req(&h.session_id, "slow_wait"))
+            .await
+            .expect("start slow");
+        let pending_resp = h
+            .engine
+            .wait_for_completion(&h.session_id, &slow_id, 10)
+            .await
+            .expect("wait timeout");
+        assert_eq!(pending_resp.job_id, slow_id);
+        assert_eq!(pending_resp.status, None);
+        assert_eq!(pending_resp.result, None);
+        assert_eq!(pending_resp.revision, None);
+        assert_eq!(pending_resp.undo_token, None);
+        assert!(pending_resp.artifacts.is_empty());
+        assert_eq!(
+            poll_terminal(&h.engine, &slow_id).await,
+            JobStatus::Exited { code: 0 }
+        );
+    }
+
+    #[tokio::test]
+    async fn status_reports_nonzero_seq_for_structured_only_jobs_without_log_duplication() {
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "structured_only",
+                "Return JSON result without writing to stdout",
+                "structured_only(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| {
+                    Box::pin(async move { InProcessOutput::json(&serde_json::json!({"ok": true})) })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("structured_only".into())]),
+            true,
+            provider,
+        );
+        let id = h
+            .engine
+            .start(&capability_req(&h.session_id, "structured_only"))
+            .await
+            .expect("start");
+        assert_eq!(
+            poll_terminal(&h.engine, &id).await,
+            JobStatus::Exited { code: 0 }
+        );
+
+        let st = h
+            .engine
+            .status(&status_req(&h.session_id, &id))
+            .expect("status");
+        assert!(st.seq >= 2, "expected non-zero seq >= 2, got {}", st.seq);
+        assert!(collected_bytes(&h.engine, &id, LogStream::Stdout).is_empty());
+
+        let mut events = h
+            .engine
+            .attach_events(&attach_req(&h.session_id, &id, 0))
+            .expect("attach_events");
+        let mut frames = Vec::new();
+        while let Some(frame) = events.next().await {
+            frames.push(frame);
+        }
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, JobEventFrame::Log { .. })),
+            "InProcessOutput::json must not emit duplicate Log frame: {frames:?}"
+        );
+        assert!(matches!(
+            &frames[0],
+            JobEventFrame::Result { value, .. } if *value == serde_json::json!({"ok": true})
+        ));
+    }
+
+    #[tokio::test]
+    async fn code_mode_receives_json_for_in_process_json_output() {
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "json_cap",
+                "Return structured JSON output to code mode caller",
+                "json_cap(msg: string): object",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "msg": { "type": "string" } },
+                    "required": ["msg"],
+                    "additionalProperties": false
+                }),
+                |params, _ctx| {
+                    Box::pin(async move {
+                        let msg = params
+                            .get("msg")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        InProcessOutput::json(&serde_json::json!({ "echo": msg }))
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("json_cap".into())]),
+            true,
+            provider,
+        );
+        let req = capability_code_req(&h.session_id, "json_cap", r#"{"msg":"ping"}"#);
+        let id = h.engine.start(&req).await.expect("start");
+        assert_eq!(
+            poll_terminal(&h.engine, &id).await,
+            JobStatus::Exited { code: 0 }
+        );
+        let stdout = collected_bytes(&h.engine, &id, LogStream::Stdout);
+        let text = String::from_utf8_lossy(&stdout);
+        assert!(
+            text.contains(r#"{"echo":"ping"}"#),
+            "expected serialized JSON in code-mode output, got {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_dry_run_passes_flag_and_does_not_mutate_revision() {
+        let provider = crate::InProcessProvider::builder("sim")
+            .capability(
+                "mutate_state",
+                "Return projected revision in dry-run mode or mutate live",
+                "mutate_state(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        if ctx.dry_run {
+                            Ok(
+                                InProcessOutput::json(&serde_json::json!({ "preview": true }))?
+                                    .with_revision("rev_projected"),
+                            )
+                        } else {
+                            Ok(
+                                InProcessOutput::json(&serde_json::json!({ "applied": true }))?
+                                    .with_revision("rev_live"),
+                            )
+                        }
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("mutate_state".into())]),
+            true,
+            provider,
+        );
+        let mut dry_req = capability_req(&h.session_id, "mutate_state");
+        dry_req.dry_run = true;
+        let dry_id = h.engine.start(&dry_req).await.expect("start dry_run");
+        let dry_resp = h
+            .engine
+            .wait_for_completion(&h.session_id, &dry_id, 2_000)
+            .await
+            .expect("wait dry_run");
+        assert_eq!(
+            dry_resp.result,
+            Some(serde_json::json!({ "preview": true }))
+        );
+        assert_eq!(dry_resp.revision.as_deref(), Some("rev_projected"));
+
+        let session_rev_after_dry = h
+            .engine
+            .sessions
+            .get(&h.session_id)
+            .expect("session")
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_revision
+            .clone();
+        assert_eq!(session_rev_after_dry, None);
+
+        let live_id = h
+            .engine
+            .start(&capability_req(&h.session_id, "mutate_state"))
+            .await
+            .expect("start live");
+        let live_resp = h
+            .engine
+            .wait_for_completion(&h.session_id, &live_id, 2_000)
+            .await
+            .expect("wait live");
+        assert_eq!(live_resp.revision.as_deref(), Some("rev_live"));
+
+        let session_rev_after_live = h
+            .engine
+            .sessions
+            .get(&h.session_id)
+            .expect("session")
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_revision
+            .clone();
+        assert_eq!(session_rev_after_live.as_deref(), Some("rev_live"));
     }
 }

@@ -302,6 +302,8 @@ pub struct InvocationContext {
     pub deadline: Option<std::time::Instant>,
     /// Optional structured progress, artifact, and approval emitter.
     pub emitter: Option<JobEmitter>,
+    /// When true, the handler returns a projected preview without mutating state.
+    pub dry_run: bool,
 }
 
 /// Output produced by an in-process capability invocation.
@@ -336,16 +338,13 @@ impl InProcessOutput {
         }
     }
 
-    /// Serialize `value` as JSON on `stdout` and populate `result`.
+    /// Populate `result` with serialized JSON without duplicating bytes onto `stdout`.
     pub fn json<T: serde::Serialize>(value: &T) -> Result<Self> {
         let json_value = serde_json::to_value(value).map_err(|err| Error::JobSpawn {
             reason: format!("failed to serialize in-process JSON output: {err}"),
         })?;
-        let encoded = serde_json::to_vec(&json_value).map_err(|err| Error::JobSpawn {
-            reason: format!("failed to serialize in-process JSON output: {err}"),
-        })?;
         Ok(Self {
-            stdout: bytes::Bytes::from(encoded),
+            stdout: bytes::Bytes::new(),
             result: Some(json_value),
             ..Self::default()
         })
@@ -1030,6 +1029,7 @@ mod tests {
             byte_cap: 1024,
             deadline: None,
             emitter: None,
+            dry_run: false,
         };
         let out = provider
             .invoke_in_process(
@@ -1039,7 +1039,8 @@ mod tests {
             )
             .await
             .expect("invoke succeeds");
-        assert_eq!(out.stdout, bytes::Bytes::from_static(br#"{"echo":"hi"}"#));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.result, Some(serde_json::json!({ "echo": "hi" })));
         assert!(out.stderr.is_empty());
 
         let missing = provider

@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 use axp_proto::{
     ApprovalDecision, Capability, CapabilityDetail, EnforcementTier, IndexResponse,
     JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest,
-    JobRespondResponse, JobStartRequest, JobStatusRequest, JobStatusResponse, SessionId,
-    StateListResponse, StateReadResponse,
+    JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest, JobStatusResponse,
+    SessionId, StateListResponse, StateReadResponse,
 };
 use tokio::sync::Notify;
 
@@ -369,6 +369,18 @@ impl AxpRuntime {
             .await
     }
 
+    /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to complete.
+    pub async fn wait_job_response(
+        &self,
+        session_id: &SessionId,
+        job_id: &JobId,
+        wait_ms: u64,
+    ) -> Result<JobStartResponse> {
+        self.engine
+            .wait_for_completion(session_id, job_id, wait_ms)
+            .await
+    }
+
     /// Start a job with optional per-session single-flight idempotency deduplication.
     ///
     /// When `idempotency_key` is `Some(key)`, concurrent calls sharing the same
@@ -704,6 +716,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let greet_id = runtime.start_job(&greet_req).await.expect("start greet");
 
@@ -752,6 +765,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let wait_id = runtime
             .start_job(&wait_req)
@@ -803,6 +817,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
 
         let first = runtime
@@ -909,6 +924,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let err = runtime
             .start_job_idempotent(&bad_req, Some("retry-key"))
@@ -929,6 +945,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let job_id = runtime
             .start_job_idempotent(&good_req, Some("retry-key"))
@@ -991,6 +1008,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let job_id = runtime.start_job(&req).await.expect("start job");
         wait_started.await;
@@ -1009,6 +1027,8 @@ mod tests {
         use axp_proto::JobEventFrame;
         use bytes::Bytes;
 
+        let dry_run_called = Arc::new(AtomicBool::new(false));
+        let dry_run_called_clone = Arc::clone(&dry_run_called);
         let handler_called = Arc::new(AtomicBool::new(false));
         let handler_called_clone = Arc::clone(&handler_called);
 
@@ -1024,8 +1044,17 @@ mod tests {
                     "additionalProperties": false
                 }),
                 move |params, ctx| {
+                    let dry_run_called_clone = Arc::clone(&dry_run_called_clone);
                     let handler_called_clone = Arc::clone(&handler_called_clone);
                     Box::pin(async move {
+                        if ctx.dry_run {
+                            dry_run_called_clone.store(true, Ordering::Release);
+                            return Ok(InProcessOutput::json(&serde_json::json!({
+                                "dry_run": true,
+                                "steps": params["steps"],
+                            }))?
+                            .with_revision("rev_preview"));
+                        }
                         handler_called_clone.store(true, Ordering::Release);
                         let emitter = ctx.emitter.expect("emitter must be wired");
                         emitter.emit_progress(
@@ -1090,6 +1119,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: Some("rev_1".into()),
+                wait_ms: None,
             })
             .await
             .expect_err("stale revision must fail");
@@ -1098,7 +1128,7 @@ mod tests {
             Error::RevisionConflict { ref expected, current: None } if expected == "rev_1"
         ));
 
-        // 2. dry_run validates without invoking handler and emits Result + Terminal.
+        // 2. dry_run passes ctx.dry_run=true to handler without approval or revision mutation.
         let dry_id = runtime
             .start_job(&JobStartRequest {
                 session_id: sid.clone(),
@@ -1112,12 +1142,22 @@ mod tests {
                 idempotency_key: None,
                 dry_run: true,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect("dry_run succeeds");
+        let dry_resp = runtime
+            .wait_job_response(&sid, &dry_id, 2_000)
+            .await
+            .expect("wait dry_run");
+        assert_eq!(dry_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+        assert!(
+            dry_run_called.load(Ordering::Acquire),
+            "dry_run must invoke in-process handler with ctx.dry_run = true"
+        );
         assert!(
             !handler_called.load(Ordering::Acquire),
-            "dry_run must not invoke in-process handler"
+            "dry_run must not enter live execution or request approval"
         );
         let mut dry_stream = runtime
             .attach_job_events(&sid, &dry_id, 0)
@@ -1129,7 +1169,8 @@ mod tests {
         assert_eq!(dry_frames.len(), 2);
         assert!(matches!(
             &dry_frames[0],
-            JobEventFrame::Result { value, revision: None, .. } if value["dry_run"] == true
+            JobEventFrame::Result { value, revision: Some(rev), .. }
+                if value["dry_run"] == true && value["steps"] == 4 && rev == "rev_preview"
         ));
         assert!(matches!(
             &dry_frames[1],
@@ -1138,6 +1179,16 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            runtime
+                .sessions()
+                .get(&sid)
+                .expect("session")
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .current_revision,
+            None
+        );
 
         // 3. Full run: Progress -> Artifact -> AwaitingApproval -> respond_approval -> Result -> Terminal.
         let job_id = runtime
@@ -1153,6 +1204,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect("start solve");
@@ -1272,6 +1324,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: true,
                 expected_revision: Some("rev_1".into()),
+                wait_ms: None,
             })
             .await
             .expect_err("old revision must conflict");
@@ -1296,12 +1349,24 @@ mod tests {
                 idempotency_key: None,
                 dry_run: true,
                 expected_revision: Some("rev_2".into()),
+                wait_ms: None,
             })
             .await
             .expect("matching revision succeeds");
         assert_eq!(
             wait_for_terminal(&runtime, &matching_ok).await,
             JobStatus::Exited { code: 0 }
+        );
+        assert_eq!(
+            runtime
+                .sessions()
+                .get(&sid)
+                .expect("session")
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .current_revision
+                .as_deref(),
+            Some("rev_2")
         );
 
         let audit = runtime.audit_events(&sid).expect("audit");
@@ -1379,6 +1444,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect("start job");
@@ -1563,6 +1629,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect_err("expired session start_job must fail");
@@ -1584,6 +1651,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect("start grandchild job");
