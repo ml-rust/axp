@@ -594,6 +594,8 @@ struct InProcessCapability {
     desc: String,
     signature: String,
     schema: serde_json::Value,
+    output_schema: Option<serde_json::Value>,
+    annotations: Option<axp_proto::CapabilityAnnotations>,
     handler: InProcessHandler,
 }
 
@@ -640,11 +642,32 @@ impl InProcessProvider {
 impl InProcessProviderBuilder {
     /// Register an async capability handler with metadata and parameter schema.
     pub fn capability<F>(
+        self,
+        name: impl Into<String>,
+        desc: impl Into<String>,
+        signature: impl Into<String>,
+        schema: serde_json::Value,
+        handler: F,
+    ) -> Self
+    where
+        F: for<'a> Fn(&'a serde_json::Value, InvocationContext) -> InProcessFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.capability_with_meta(name, desc, signature, schema, None, None, handler)
+    }
+
+    /// Register an async capability handler with optional output schema and annotations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capability_with_meta<F>(
         mut self,
         name: impl Into<String>,
         desc: impl Into<String>,
         signature: impl Into<String>,
         schema: serde_json::Value,
+        output_schema: Option<serde_json::Value>,
+        annotations: Option<axp_proto::CapabilityAnnotations>,
         handler: F,
     ) -> Self
     where
@@ -658,6 +681,8 @@ impl InProcessProviderBuilder {
             desc: desc.into(),
             signature: signature.into(),
             schema,
+            output_schema,
+            annotations,
             handler: Arc::new(handler),
         });
         self
@@ -704,8 +729,8 @@ impl Provider for InProcessProvider {
             .map(|cap| axp_proto::CapabilityDetail {
                 signature: cap.signature.clone(),
                 schema: cap.schema.clone(),
-                output_schema: None,
-                annotations: None,
+                output_schema: cap.output_schema.clone(),
+                annotations: cap.annotations,
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),
@@ -1048,5 +1073,50 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(missing, Error::CapabilityNotFound { ref name } if name == "missing"));
+    }
+
+    #[test]
+    fn in_process_provider_capability_with_meta_surfaces_output_schema_and_annotations() {
+        let output_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "converged": { "type": "boolean" } },
+            "required": ["converged"],
+            "additionalProperties": false
+        });
+        let annotations = axp_proto::CapabilityAnnotations {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            requires_approval: true,
+        };
+
+        let provider = InProcessProvider::builder("sim")
+            .capability(
+                "plain",
+                "Capability without metadata",
+                "plain(): string",
+                serde_json::json!({ "type": "object" }),
+                |_params, _ctx| Box::pin(async move { Ok(InProcessOutput::text("ok")) }),
+            )
+            .capability_with_meta(
+                "annotated",
+                "Capability with output schema and annotations",
+                "annotated(): object",
+                serde_json::json!({ "type": "object" }),
+                Some(output_schema.clone()),
+                Some(annotations),
+                |_params, _ctx| Box::pin(async move { Ok(InProcessOutput::default()) }),
+            )
+            .build()
+            .expect("valid provider");
+
+        let plain_detail = provider.describe("plain").expect("describe plain");
+        assert_eq!(plain_detail.output_schema, None);
+        assert_eq!(plain_detail.annotations, None);
+
+        let annotated_detail = provider.describe("annotated").expect("describe annotated");
+        assert_eq!(annotated_detail.signature, "annotated(): object");
+        assert_eq!(annotated_detail.output_schema, Some(output_schema));
+        assert_eq!(annotated_detail.annotations, Some(annotations));
     }
 }

@@ -449,6 +449,24 @@ impl AxpRuntime {
             .await
     }
 
+    /// Start a job and wait for inline completion when `req.wait_ms` is set.
+    pub async fn start_job_response(&self, req: &JobStartRequest) -> Result<JobStartResponse> {
+        let job_id = self.start_job(req).await?;
+        if let Some(wait_ms) = req.wait_ms {
+            self.wait_job_response(&req.session_id, &job_id, wait_ms)
+                .await
+        } else {
+            Ok(JobStartResponse {
+                job_id,
+                status: None,
+                result: None,
+                revision: None,
+                undo_token: None,
+                artifacts: Vec::new(),
+            })
+        }
+    }
+
     /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to complete.
     pub async fn wait_job_response(
         &self,
@@ -2216,6 +2234,122 @@ mod tests {
         assert_eq!(
             ungranted_err.to_string().replace("hidden_fea", "<CAP>"),
             unknown_err.to_string().replace("missing_tool", "<CAP>"),
+        );
+    }
+
+    #[tokio::test]
+    async fn start_job_response_handles_wait_ms_some_and_none() {
+        use bytes::Bytes;
+
+        let release = crate::CancellationToken::new();
+        let release_clone = release.clone();
+        let provider = InProcessProvider::builder("sim")
+            .capability(
+                "fast_meta",
+                "Emit artifact and return structured result immediately",
+                "fast_meta(): object",
+                serde_json::json!({ "type": "object" }),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        let emitter = ctx.emitter.expect("emitter must be wired");
+                        emitter
+                            .emit_artifact("text/plain", Bytes::from_static(b"inline-art"))
+                            .expect("emit artifact");
+                        Ok(InProcessOutput::json(&serde_json::json!({ "done": true }))?
+                            .with_revision("rev_inline")
+                            .with_undo_token("undo_inline"))
+                    })
+                },
+            )
+            .capability(
+                "gated",
+                "Wait on test signal before returning greeting",
+                "gated(): string",
+                serde_json::json!({ "type": "object" }),
+                move |_params, _ctx| {
+                    let release_clone = release_clone.clone();
+                    Box::pin(async move {
+                        release_clone.cancelled().await;
+                        Ok(InProcessOutput::text("released"))
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(Arc::new(provider))
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("fast_meta".into()),
+            RuntimeCapability::Tool("gated".into()),
+        ]);
+        let (sid, _tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open session");
+
+        let wait_resp = runtime
+            .start_job_response(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "fast_meta".into(),
+                    params: serde_json::json!({}),
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+                wait_ms: Some(2_000),
+            })
+            .await
+            .expect("start_job_response with wait_ms");
+        assert_eq!(wait_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+        assert_eq!(wait_resp.result, Some(serde_json::json!({ "done": true })));
+        assert_eq!(wait_resp.revision.as_deref(), Some("rev_inline"));
+        assert_eq!(wait_resp.undo_token.as_deref(), Some("undo_inline"));
+        assert_eq!(wait_resp.artifacts.len(), 1);
+        assert_eq!(wait_resp.artifacts[0].media_type, "text/plain");
+        assert_eq!(wait_resp.artifacts[0].byte_len, 10);
+
+        let async_resp = runtime
+            .start_job_response(&JobStartRequest {
+                session_id: sid,
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "gated".into(),
+                    params: serde_json::json!({}),
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+                wait_ms: None,
+            })
+            .await
+            .expect("start_job_response without wait_ms");
+        assert_eq!(async_resp.status, None);
+        assert_eq!(async_resp.result, None);
+        assert_eq!(async_resp.revision, None);
+        assert_eq!(async_resp.undo_token, None);
+        assert!(async_resp.artifacts.is_empty());
+
+        release.cancel();
+        assert_eq!(
+            wait_for_terminal(&runtime, &async_resp.job_id).await,
+            JobStatus::Exited { code: 0 }
         );
     }
 }
