@@ -1057,3 +1057,74 @@ async fn client_query_filters_index_and_describe_batch_works_over_http() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_read_state_batch_works_over_http() {
+    let state = axp_transport::AppState::new();
+    state.runtime.state().set(
+        "state://project/mesh",
+        "application/json",
+        serde_json::json!({ "elements": 5000 }),
+    );
+    state.runtime.state().set(
+        "state://solver/config",
+        "application/json",
+        serde_json::json!({ "tol": 1e-5 }),
+    );
+    let base = spawn_server_with_state(state).await;
+    let client = Client::new(&base).expect("client");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().to_string_lossy().into_owned();
+
+    let session = client
+        .open_session(&SessionOpenRequest {
+            workspace,
+            sandbox_tier: EnforcementTier::DevNone,
+            capabilities: Vec::new(),
+            protocol_version: None,
+            features: Vec::new(),
+        })
+        .await
+        .expect("open session");
+
+    let batch = client
+        .read_state_batch(
+            &session.session_id,
+            &session.cap_token,
+            vec![
+                "state://project/mesh".to_owned(),
+                "state://solver/config".to_owned(),
+            ],
+        )
+        .await
+        .expect("read_state_batch");
+    assert_eq!(batch.entries.len(), 2);
+    assert_eq!(
+        batch.entries["state://project/mesh"].value,
+        serde_json::json!({ "elements": 5000 })
+    );
+    assert_eq!(
+        batch.entries["state://solver/config"].value,
+        serde_json::json!({ "tol": 1e-5 })
+    );
+
+    let missing = client
+        .read_state_batch(
+            &session.session_id,
+            &session.cap_token,
+            vec![
+                "state://project/mesh".to_owned(),
+                "state://missing".to_owned(),
+            ],
+        )
+        .await
+        .expect_err("missing URI must fail");
+    assert!(matches!(missing, Error::Rpc { code: -32001, .. }));
+
+    let _ = client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await;
+}

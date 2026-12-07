@@ -8,7 +8,8 @@ use axp_proto::{
     JobStartResponse, JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest,
     SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
     SessionDelegateResponse, SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest,
-    StateListResponse, StateReadRequest, StateReadResponse,
+    StateListResponse, StateReadBatchRequest, StateReadBatchResponse, StateReadRequest,
+    StateReadResponse,
 };
 
 use crate::{Error, Result, rpc};
@@ -195,6 +196,21 @@ impl Client {
     /// Read a single host state entry by URI.
     pub async fn read_state(&self, request: &StateReadRequest) -> Result<StateReadResponse> {
         self.rpc("state.read", request).await
+    }
+
+    /// Read multiple host state entries by URI in one batch.
+    pub async fn read_state_batch(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        uris: Vec<String>,
+    ) -> Result<StateReadBatchResponse> {
+        let request = StateReadBatchRequest {
+            session_id: session_id.clone(),
+            cap_token: cap_token.to_owned(),
+            uris,
+        };
+        self.rpc("state.read_batch", &request).await
     }
 
     /// Start a job.
