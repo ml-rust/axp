@@ -8,7 +8,10 @@ edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/ml-rust/axp"
+readme = "README.md"
 authors = ["The AXP Authors"]
+keywords = ["agent", "protocol", "sandbox", "mcp", "execution"]
+categories = ["development-tools", "api-bindings"]
 
 [workspace.dependencies]
 # External

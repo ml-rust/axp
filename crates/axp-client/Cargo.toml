@@ -1,11 +1,15 @@
 [package]
 name = "axp-client"
+description = "Async HTTP and SSE client for the AXP JSON-RPC API"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 axp-proto = { workspace = true }
