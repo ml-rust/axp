@@ -12,6 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -94,7 +95,10 @@ struct ReadResourceParams {
 struct McpResourceContent {
     uri: String,
     mime_type: String,
-    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -236,6 +240,7 @@ async fn handle_tools_call(
         idempotency_key: None,
         dry_run: false,
         expected_revision: None,
+        wait_ms: None,
     };
 
     let job_id = state.runtime.start_job(&job_req).await?;
@@ -264,16 +269,24 @@ async fn handle_tools_call(
         }
     }
 
+    let is_error = !matches!(terminal_status, Some(JobStatusProto::Exited { code: 0 }));
     let mut text = String::from_utf8_lossy(&log_bytes).into_owned();
     if text.is_empty() {
-        if let Some(JobStatusProto::Failed { reason }) = &terminal_status {
-            text = reason.clone();
-        } else if matches!(terminal_status, Some(JobStatusProto::Killed)) {
-            text = "job killed".to_owned();
+        match (&terminal_status, structured_content.as_ref()) {
+            (Some(JobStatusProto::Failed { reason }), _) => {
+                text = reason.clone();
+            }
+            (Some(JobStatusProto::Killed), _) => {
+                text = "job killed".to_owned();
+            }
+            (_, Some(sc)) if !is_error => {
+                text = serde_json::to_string(sc)
+                    .map_err(|e| TransportError::Internal(e.to_string()))?;
+            }
+            _ => {}
         }
     }
 
-    let is_error = !matches!(terminal_status, Some(JobStatusProto::Exited { code: 0 }));
     to_json_value(CallToolResult {
         content: vec![CallToolTextContent { kind: "text", text }],
         is_error,
@@ -305,6 +318,26 @@ fn handle_resources_read(
 ) -> Result<serde_json::Value, TransportError> {
     let read_params: ReadResourceParams =
         serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
+    if let Some(artifact_id) = read_params.uri.strip_prefix("artifact://") {
+        let Some(artifact) = state.runtime.artifacts().get(artifact_id) else {
+            return Err(TransportError::Runtime(axp_core::Error::StateNotFound {
+                uri: read_params.uri,
+            }));
+        };
+        let (text, blob) = match std::str::from_utf8(&artifact.data) {
+            Ok(s) => (Some(s.to_owned()), None),
+            Err(_) => (None, Some(STANDARD.encode(&artifact.data))),
+        };
+        return to_json_value(McpReadResourceResult {
+            contents: vec![McpResourceContent {
+                uri: read_params.uri,
+                mime_type: artifact.meta.media_type,
+                text,
+                blob,
+            }],
+        });
+    }
+
     let entry = state.runtime.read_state(session_id, &read_params.uri)?;
     let is_json = entry.content_type.eq_ignore_ascii_case("application/json");
     let text = match entry.value {
@@ -317,67 +350,16 @@ fn handle_resources_read(
         contents: vec![McpResourceContent {
             uri: entry.uri,
             mime_type: entry.content_type,
-            text,
+            text: Some(text),
+            blob: None,
         }],
     })
 }
 
-fn decode_base64_value(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 fn decode_base64(input: &str) -> Result<Vec<u8>, TransportError> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if bytes.len() % 4 != 0 {
-        return Err(TransportError::Internal(
-            "invalid base64 length in job log frame".to_owned(),
-        ));
-    }
-
-    let invalid = || TransportError::Internal("invalid base64 data in job log frame".to_owned());
-    let total_chunks = bytes.len() / 4;
-    let mut out = Vec::with_capacity(total_chunks * 3);
-
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == total_chunks;
-        let v0 = decode_base64_value(chunk[0]).ok_or_else(invalid)?;
-        let v1 = decode_base64_value(chunk[1]).ok_or_else(invalid)?;
-
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err(invalid());
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-            continue;
-        }
-
-        let v2 = decode_base64_value(chunk[2]).ok_or_else(invalid)?;
-        if chunk[3] == b'=' {
-            if !is_last {
-                return Err(invalid());
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-            continue;
-        }
-
-        let v3 = decode_base64_value(chunk[3]).ok_or_else(invalid)?;
-        out.push((v0 << 2) | (v1 >> 4));
-        out.push((v1 << 4) | (v2 >> 2));
-        out.push((v2 << 6) | v3);
-    }
-
-    Ok(out)
+    STANDARD
+        .decode(input)
+        .map_err(|e| TransportError::Internal(format!("invalid base64 data in job log frame: {e}")))
 }
 
 #[cfg(test)]
@@ -422,6 +404,10 @@ mod tests {
                     desc: "Return structured output from the test tool".to_owned(),
                 },
                 CapabilityListing {
+                    name: "json_only_tool".to_owned(),
+                    desc: "Return JSON result without stdout bytes".to_owned(),
+                },
+                CapabilityListing {
                     name: "fail_tool".to_owned(),
                     desc: "Fail execution cleanly for error testing".to_owned(),
                 },
@@ -449,6 +435,12 @@ mod tests {
                         idempotent: true,
                         requires_approval: false,
                     }),
+                }),
+                "json_only_tool" => Ok(CapabilityDetail {
+                    signature: "json_only_tool(input: object): object".to_owned(),
+                    schema,
+                    output_schema: None,
+                    annotations: None,
                 }),
                 "fail_tool" => Ok(CapabilityDetail {
                     signature: "fail_tool(input: object): object".to_owned(),
@@ -487,6 +479,9 @@ mod tests {
                 "succeed_tool" => Box::pin(async move {
                     Ok(InProcessOutput::text("hello world").with_result(json!({"answer": 42})))
                 }),
+                "json_only_tool" => {
+                    Box::pin(async move { InProcessOutput::json(&json!({"computed": 99})) })
+                }
                 "fail_tool" => Box::pin(async move {
                     Err(Error::JobSpawn {
                         reason: "tool blew up".to_owned(),
@@ -978,6 +973,116 @@ mod tests {
                 "id": 23,
                 "method": "resources/read",
                 "params": { "uri": "state://missing" }
+            }),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::OK);
+        assert_eq!(missing_body["error"]["code"], NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_serializes_structured_content_into_text_when_stdout_empty() {
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::Tool("json_only_tool".into())]);
+        let router = build_router(state);
+
+        let (status, body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "json_only_tool"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["result"],
+            json!({
+                "content": [{ "type": "text", "text": "{\"computed\":99}" }],
+                "isError": false,
+                "structuredContent": { "computed": 99 }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_resources_read_exposes_utf8_and_binary_artifacts_and_maps_missing() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![]);
+        let csv_meta = state
+            .runtime
+            .artifacts()
+            .put("text/csv", axum::body::Bytes::from_static(b"a,b\n1,2\n"))
+            .expect("put csv");
+        let bin_bytes: &[u8] = &[0xff, 0x00, 0xfe, 0x01];
+        let bin_meta = state
+            .runtime
+            .artifacts()
+            .put(
+                "application/octet-stream",
+                axum::body::Bytes::copy_from_slice(bin_bytes),
+            )
+            .expect("put bin");
+        let router = build_router(state);
+
+        let (csv_status, csv_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "resources/read",
+                "params": { "uri": format!("artifact://{}", csv_meta.id) }
+            }),
+        )
+        .await;
+        assert_eq!(csv_status, StatusCode::OK);
+        assert_eq!(
+            csv_body["result"]["contents"],
+            json!([{
+                "uri": format!("artifact://{}", csv_meta.id),
+                "mimeType": "text/csv",
+                "text": "a,b\n1,2\n"
+            }])
+        );
+
+        let (bin_status, bin_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "resources/read",
+                "params": { "uri": format!("artifact://{}", bin_meta.id) }
+            }),
+        )
+        .await;
+        assert_eq!(bin_status, StatusCode::OK);
+        assert_eq!(
+            bin_body["result"]["contents"],
+            json!([{
+                "uri": format!("artifact://{}", bin_meta.id),
+                "mimeType": "application/octet-stream",
+                "blob": STANDARD.encode(bin_bytes)
+            }])
+        );
+
+        let (missing_status, missing_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "resources/read",
+                "params": { "uri": "artifact://nonexistent" }
             }),
         )
         .await;
