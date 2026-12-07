@@ -96,14 +96,16 @@ impl SandboxPolicy {
 
     /// Apply this policy to a child command before it is spawned.
     ///
-    /// - `DevNone` → no-op, `Ok(())`.
-    /// - `KernelLsm` → on Linux, installs real Landlock filesystem enforcement
+    /// - `DevNone` -> no-op, `Ok(())`.
+    /// - `KernelLsm` -> on Linux, installs Landlock filesystem enforcement
     ///   (see `crate::linux::enforce`) followed by a seccomp-bpf syscall filter
     ///   (see `crate::seccomp::apply`) on `cmd`, each via a `pre_exec` hook. If
-    ///   Landlock is unavailable it returns `Err(Unavailable)` — it does NOT
-    ///   silently no-op, which would be false security. On non-Linux it returns
-    ///   `Err(Unavailable)`.
-    /// - `Container` / `ProcessToken` → `Err(Unavailable)` (not supported on this backend).
+    ///   Landlock is unavailable it returns `Err(Unavailable)` rather than
+    ///   silently downgrading. On non-Linux it returns `Err(Unavailable)`.
+    /// - `ProcessToken` -> on macOS, installs Seatbelt confinement and resource
+    ///   limits via `pre_exec` (`crate::macos::enforce`). On Windows and other
+    ///   platforms it returns `Err(Unavailable)` (fail-closed).
+    /// - `Container` -> `Err(Unavailable)` (not yet implemented on this backend).
     pub fn apply(&self, cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
         match self.tier {
             EnforcementTier::DevNone => Ok(()),
@@ -121,14 +123,34 @@ impl SandboxPolicy {
                     let _ = cmd;
                     Err(SandboxError::Unavailable {
                         tier: self.tier,
-                        reason: "kernel-lsm enforcement requires Linux".into(),
+                        reason: "kernel-lsm enforcement requires Linux (Landlock + seccomp); on macOS use process-token for Seatbelt".into(),
                     })
                 }
             }
-            EnforcementTier::Container | EnforcementTier::ProcessToken => {
+            EnforcementTier::ProcessToken => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::macos::enforce(self, cmd)
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    crate::windows::enforce(self, cmd)
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    let _ = cmd;
+                    Err(SandboxError::Unavailable {
+                        tier: self.tier,
+                        reason: "process-token tier is not supported on this platform; on Linux use kernel-lsm".into(),
+                    })
+                }
+            }
+            EnforcementTier::Container => {
+                let _ = cmd;
                 Err(SandboxError::Unavailable {
                     tier: self.tier,
-                    reason: "tier not supported by the Linux backend".into(),
+                    reason: "container/microVM isolation is not yet implemented on this backend"
+                        .into(),
                 })
             }
         }
@@ -214,6 +236,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn apply_process_token_is_unavailable() {
         let mut cmd = tokio::process::Command::new("true");
@@ -226,8 +249,34 @@ mod tests {
         );
         assert!(matches!(
             policy.apply(&mut cmd),
-            Err(SandboxError::Unavailable { .. })
+            Err(SandboxError::Unavailable {
+                tier: EnforcementTier::ProcessToken,
+                ..
+            })
         ));
+    }
+
+    #[test]
+    fn apply_matches_probe_capabilities_across_all_tiers() {
+        let caps = crate::probe_capabilities();
+        for tier in [
+            EnforcementTier::DevNone,
+            EnforcementTier::KernelLsm,
+            EnforcementTier::ProcessToken,
+            EnforcementTier::Container,
+        ] {
+            let mut cmd = tokio::process::Command::new("true");
+            let policy = SandboxPolicy::from_parts(tier, Vec::new(), Vec::new(), false, false);
+            let result = policy.apply(&mut cmd);
+            if caps.supports(tier) {
+                assert!(result.is_ok(), "expected Ok for {tier:?}, got {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(SandboxError::Unavailable { tier: t, .. }) if t == tier),
+                    "expected Unavailable for {tier:?}, got {result:?}"
+                );
+            }
+        }
     }
 
     #[test]

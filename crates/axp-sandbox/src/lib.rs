@@ -1,15 +1,23 @@
-//! AXP sandbox backends. The Linux backend enforces [`SandboxPolicy`] via
-//! Landlock confinement, resource limits, and a seccomp-bpf filter on a child
-//! process. Other platforms are no-ops or refusals.
+//! AXP sandbox backends across host platforms.
+//!
+//! - Linux (`KernelLsm`): enforces [`SandboxPolicy`] via Landlock confinement,
+//!   resource limits, and a seccomp-bpf filter on the child process.
+//! - macOS (`ProcessToken`): enforces [`SandboxPolicy`] via Seatbelt
+//!   (`sandbox_init`) and resource limits on the child process; [`build_sbpl_profile`]
+//!   is exposed on all platforms for testing and inspection.
+//! - Windows (`ProcessToken`): translates [`SandboxPolicy`] into
+//!   [`WindowsSandboxPlan`] and fails closed until an AppContainer + Job Object
+//!   process-creation wrapper is wired.
 //!
 //! # `unsafe` policy
 //! This crate is the only crate in the workspace permitted to use `unsafe`.
 //! `unsafe` is confined to:
-//! - `linux` and `seccomp` `pre_exec` hooks: run `setrlimit`, Landlock
-//!   `restrict_self`, and seccomp `apply_filter` on pre-fork state without locks
-//!   or allocations.
-//! - `linux` parent setup: calls `libc::fstat` on an open `O_PATH` descriptor
-//!   and `libc::getrlimit` to clamp child limits.
+//! - `linux`, `seccomp`, and `macos` `pre_exec` hooks: run `setrlimit`,
+//!   Landlock `restrict_self`, seccomp `apply_filter`, or Seatbelt
+//!   `sandbox_init` / `sandbox_free_error` on pre-fork state without locks or
+//!   Rust allocations.
+//! - `linux` and `macos` parent setup: calls `libc::fstat` on an open
+//!   `O_PATH` descriptor (Linux) and `libc::getrlimit` to clamp child limits.
 //! - `process::kill_process_group`: calls `libc::kill` on a validated negative
 //!   `pid_t` (`<= -2`).
 pub use axp_proto::EnforcementTier;
@@ -17,13 +25,17 @@ pub use axp_proto::EnforcementTier;
 mod error;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod macos;
 mod policy;
 mod probe;
 mod process;
 #[cfg(target_os = "linux")]
 mod seccomp;
+pub mod windows;
 
 pub use error::{Result, SandboxError};
+pub use macos::build_sbpl_profile;
 pub use policy::{ResourceLimits, SandboxPolicy};
-pub use probe::landlock_available;
+pub use probe::{SandboxCapabilities, landlock_available, probe_capabilities};
 pub use process::kill_process_group;
+pub use windows::{WindowsJobLimits, WindowsSandboxPlan};
