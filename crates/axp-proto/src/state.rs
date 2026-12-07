@@ -1,4 +1,4 @@
-//! Read-only host state request and response types (`state.list`, `state.read`).
+//! Read-only host state request and response types (`state.list`, `state.read`, `state.read_batch`).
 use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
@@ -80,6 +80,34 @@ impl std::fmt::Debug for StateReadRequest {
 /// `state.read` response is the full [`StateEntry`].
 pub type StateReadResponse = StateEntry;
 
+/// `state.read_batch` request — reads multiple host state entries by URI.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateReadBatchRequest {
+    /// Live session identifier.
+    pub session_id: SessionId,
+    /// Opaque capability token proving authority over the session.
+    pub cap_token: String,
+    /// Resource URIs to read.
+    pub uris: Vec<String>,
+}
+
+impl std::fmt::Debug for StateReadBatchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateReadBatchRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("uris", &self.uris)
+            .finish()
+    }
+}
+
+/// `state.read_batch` response — state entries keyed by URI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateReadBatchResponse {
+    /// Full state entries keyed by resource URI.
+    pub entries: std::collections::BTreeMap<String, StateReadResponse>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +172,33 @@ mod tests {
     }
 
     #[test]
+    fn state_read_batch_request_and_response_round_trip() {
+        let req = StateReadBatchRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "ct_secret".into(),
+            uris: vec!["state://mesh/a".into(), "state://solver/tol".into()],
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let req2: StateReadBatchRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(req, req2);
+
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "state://mesh/a".into(),
+            StateEntry {
+                uri: "state://mesh/a".into(),
+                content_type: "application/json".into(),
+                revision: 3,
+                value: serde_json::json!({ "nodes": 42 }),
+            },
+        );
+        let resp = StateReadBatchResponse { entries };
+        let json = serde_json::to_string(&resp).unwrap();
+        let resp2: StateReadBatchResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(resp, resp2);
+    }
+
+    #[test]
     fn state_requests_redact_cap_tokens_in_debug() {
         let secret = "ct_secret_state_token";
         assert_debug_redacts_token(
@@ -159,6 +214,14 @@ mod tests {
                 session_id: SessionId("s_1".into()),
                 cap_token: secret.into(),
                 uri: "state://a".into(),
+            },
+            secret,
+        );
+        assert_debug_redacts_token(
+            &StateReadBatchRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                uris: vec!["state://a".into()],
             },
             secret,
         );
