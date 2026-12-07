@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
   pull_request:
 
 env:
@@ -30,14 +32,20 @@ jobs:
         run: |
           cargo clippy -p axp-core --no-default-features --all-targets -- -D warnings
           cargo clippy -p axp-proto --features rkyv --all-targets -- -D warnings
+          cargo clippy -p axp-transport --no-default-features --all-targets -- -D warnings
           cargo clippy -p axp-transport --no-default-features --features sonic --all-targets -- -D warnings
+          cargo clippy -p axp-transport --features sonic --all-targets -- -D warnings
+          cargo clippy --workspace --all-features --all-targets -- -D warnings
       - name: Run tests
         run: cargo nextest run --workspace
       - name: Run tests (feature matrix)
         run: |
           cargo nextest run -p axp-core --no-default-features
           cargo nextest run -p axp-proto --features rkyv
+          cargo nextest run -p axp-transport --no-default-features
           cargo nextest run -p axp-transport --no-default-features --features sonic
+          cargo nextest run -p axp-transport --features sonic
+          cargo nextest run --workspace --all-features
       - name: Run doctests
         run: cargo test --workspace --doc
 
