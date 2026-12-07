@@ -16,7 +16,7 @@ use axp_proto::{
     ApprovalDecision, Capability, CapabilityDetail, DescribeBatchResponse, EnforcementTier,
     IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest,
     JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest, JobStatusResponse,
-    SessionId, StateListResponse, StateReadResponse,
+    SessionId, StateListResponse, StateReadBatchResponse, StateReadResponse,
 };
 use tokio::sync::Notify;
 
@@ -27,6 +27,8 @@ use crate::{
 };
 
 const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
+/// Maximum number of state URIs accepted by [`AxpRuntime::read_state_batch`].
+pub const MAX_STATE_READ_BATCH_URIS: usize = 50;
 
 enum IdempotencyEntry {
     Pending(Arc<Notify>),
@@ -374,6 +376,35 @@ impl AxpRuntime {
         self.state.read(uri).ok_or_else(|| Error::StateNotFound {
             uri: uri.to_owned(),
         })
+    }
+
+    /// Read up to 50 host state entries by URI for an active session.
+    pub fn read_state_batch(
+        &self,
+        session_id: &SessionId,
+        uris: &[String],
+    ) -> Result<StateReadBatchResponse> {
+        self.active_session(session_id)?;
+        if uris.len() > MAX_STATE_READ_BATCH_URIS {
+            return Err(Error::InvalidParams {
+                reason: format!(
+                    "state.read_batch accepts at most {MAX_STATE_READ_BATCH_URIS} URIs, got {}",
+                    uris.len()
+                ),
+            });
+        }
+        let mut entries = BTreeMap::new();
+        for uri in uris {
+            if entries.contains_key(uri) {
+                continue;
+            }
+            let entry = self
+                .state
+                .read(uri)
+                .ok_or_else(|| Error::StateNotFound { uri: uri.clone() })?;
+            entries.insert(uri.clone(), entry);
+        }
+        Ok(StateReadBatchResponse { entries })
     }
 
     /// Describe a single session-visible capability by exposed catalog `name`.
@@ -1923,6 +1954,193 @@ mod tests {
             .index_filtered_with_query(&sid, Some("eng"), Some("   "), None, None)
             .expect("blank query treated as unfiltered");
         assert_eq!(blank.entries.len(), 5);
+    }
+
+    #[test]
+    fn runtime_index_filtered_with_query_tokenizes_and_ranks_by_match_count() {
+        use crate::{CapabilityDescriptor, ExecutionSpec, NativeProvider};
+
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(make_discovery_provider())
+            .expect("register discovery provider");
+
+        let extra_provider = NativeProvider::new(
+            "solvers",
+            vec![CapabilityDescriptor {
+                name: "solve_5000".to_owned(),
+                desc: "Run FEA job on 5000 element structural model".to_owned(),
+                signature: "solve_5000(target: string): object".to_owned(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": { "target": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+                exec: ExecutionSpec {
+                    program: "true".into(),
+                    args_template: Vec::new(),
+                },
+            }],
+        )
+        .expect("valid extra provider");
+        runtime
+            .register_provider(Arc::new(extra_provider))
+            .expect("register extra provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("fea_mesh".into()),
+            RuntimeCapability::Tool("fea_solve".into()),
+            RuntimeCapability::Tool("stress_eval".into()),
+            RuntimeCapability::Tool("material_lookup".into()),
+            RuntimeCapability::Tool("thermal_step".into()),
+            RuntimeCapability::Tool("solve_5000".into()),
+        ]);
+        let (sid, _tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions::default(),
+            )
+            .expect("open session");
+
+        let mat_or_fea = runtime
+            .index_filtered_with_query(&sid, None, Some("material FEA"), None, None)
+            .expect("multi-word OR query");
+        assert_eq!(
+            mat_or_fea
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "fea_mesh",
+                "fea_solve",
+                "material_lookup",
+                "solve_5000",
+                "stress_eval",
+                "thermal_step",
+            ]
+        );
+
+        let ranked = runtime
+            .index_filtered_with_query(&sid, None, Some("FEA 5000 element"), None, None)
+            .expect("ranked multi-word query");
+        assert_eq!(
+            ranked
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["solve_5000", "fea_mesh", "fea_solve", "stress_eval"]
+        );
+
+        let p1 = runtime
+            .index_filtered_with_query(&sid, None, Some("FEA 5000 element"), None, Some(2))
+            .expect("ranked page 1");
+        assert_eq!(
+            p1.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["solve_5000", "fea_mesh"]
+        );
+        assert_eq!(p1.next_cursor.as_deref(), Some("2"));
+
+        let p2 = runtime
+            .index_filtered_with_query(
+                &sid,
+                None,
+                Some("FEA 5000 element"),
+                p1.next_cursor.as_deref(),
+                Some(2),
+            )
+            .expect("ranked page 2");
+        assert_eq!(
+            p2.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fea_solve", "stress_eval"]
+        );
+        assert_eq!(p2.next_cursor, None);
+    }
+
+    #[test]
+    fn runtime_read_state_batch_reads_multiple_and_enforces_limits_and_missing() {
+        let runtime = AxpRuntime::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, _tok) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                SessionOptions::default(),
+            )
+            .expect("open session");
+
+        runtime.state().set(
+            "state://mesh/1",
+            "application/json",
+            serde_json::json!({"elements": 5000}),
+        );
+        runtime.state().set(
+            "state://solver/tol",
+            "application/json",
+            serde_json::json!({"tol": 1e-6}),
+        );
+
+        let batch = runtime
+            .read_state_batch(
+                &sid,
+                &[
+                    "state://mesh/1".to_owned(),
+                    "state://solver/tol".to_owned(),
+                    "state://mesh/1".to_owned(),
+                ],
+            )
+            .expect("batch state read");
+        assert_eq!(batch.entries.len(), 2);
+        assert_eq!(
+            batch.entries["state://mesh/1"].value,
+            serde_json::json!({"elements": 5000})
+        );
+        assert_eq!(
+            batch.entries["state://solver/tol"].value,
+            serde_json::json!({"tol": 1e-6})
+        );
+
+        let empty = runtime.read_state_batch(&sid, &[]).expect("empty batch");
+        assert!(empty.entries.is_empty());
+
+        let exact_cap = vec!["state://mesh/1".to_owned(); MAX_STATE_READ_BATCH_URIS];
+        let at_limit = runtime
+            .read_state_batch(&sid, &exact_cap)
+            .expect("50 URIs allowed");
+        assert_eq!(at_limit.entries.len(), 1);
+
+        let over_limit = vec!["state://mesh/1".to_owned(); MAX_STATE_READ_BATCH_URIS + 1];
+        let limit_err = runtime
+            .read_state_batch(&sid, &over_limit)
+            .expect_err("51 URIs must fail");
+        assert!(matches!(limit_err, Error::InvalidParams { .. }));
+
+        let missing_err = runtime
+            .read_state_batch(
+                &sid,
+                &["state://mesh/1".to_owned(), "state://missing".to_owned()],
+            )
+            .expect_err("missing URI must fail");
+        assert!(
+            matches!(missing_err, Error::StateNotFound { ref uri } if uri == "state://missing")
+        );
+
+        runtime.close_session(&sid).expect("close session");
+        let closed_err = runtime
+            .read_state_batch(&sid, &["state://mesh/1".to_owned()])
+            .expect_err("closed session must fail");
+        assert!(matches!(closed_err, Error::SessionNotFound(_)));
     }
 
     #[test]

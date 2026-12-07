@@ -60,7 +60,7 @@ pub use provider::{
     ResolvedCommand,
 };
 pub use registry::ProviderRegistry;
-pub use runtime::AxpRuntime;
+pub use runtime::{AxpRuntime, MAX_STATE_READ_BATCH_URIS};
 pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionOptions, SessionStore,
