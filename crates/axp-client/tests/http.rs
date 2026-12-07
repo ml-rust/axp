@@ -125,6 +125,7 @@ async fn finished_command_job(command: &str) -> FinishedCommandJob {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect("start job");
@@ -195,6 +196,7 @@ async fn client_drives_session_job_and_attach_over_real_http() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect("start job");
@@ -421,6 +423,7 @@ async fn attach_stream_next_frame_reads_live_running_job() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect("start job");
@@ -914,4 +917,66 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
         .await
         .expect_err("child must be revoked after parent close");
     assert!(matches!(child_revoked, Error::Rpc { code: -32004, .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_start_job_with_wait_ms_returns_inline_status_over_http() {
+    let base = spawn_server().await;
+    let client = Client::new(&base).expect("client");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().to_string_lossy().into_owned();
+
+    let session = client
+        .open_session(&SessionOpenRequest {
+            workspace,
+            sandbox_tier: EnforcementTier::DevNone,
+            capabilities: vec![Capability("proc.spawn".to_owned())],
+            protocol_version: None,
+            features: Vec::new(),
+        })
+        .await
+        .expect("open session");
+
+    let fast = client
+        .start_job(&JobStartRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            payload: JobPayload::Command {
+                command: "printf 'fast-http\\n'".to_owned(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(2_000),
+        })
+        .await
+        .expect("start fast job");
+    assert_eq!(fast.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let slow = client
+        .start_job(&JobStartRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            payload: JobPayload::Command {
+                command: "sleep 1".to_owned(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(10),
+        })
+        .await
+        .expect("start slow job");
+    assert_eq!(slow.status, None);
+
+    let _ = client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await;
 }
