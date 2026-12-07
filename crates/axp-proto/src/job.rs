@@ -68,6 +68,9 @@ pub struct JobStartRequest {
     /// Optional optimistic-concurrency revision expected on the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<String>,
+    /// Optional bounded wait duration in milliseconds for synchronous completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for JobStartRequest {
@@ -81,15 +84,43 @@ impl std::fmt::Debug for JobStartRequest {
             .field("idempotency_key", &self.idempotency_key)
             .field("dry_run", &self.dry_run)
             .field("expected_revision", &self.expected_revision)
+            .field("wait_ms", &self.wait_ms)
             .finish()
     }
 }
 
-/// `job.start` response. Streaming logs/exit follow out-of-band keyed by this id.
+/// Compact reference to an artifact produced during job execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    /// Content-addressed lowercase SHA-256 hex digest.
+    pub artifact_id: String,
+    /// Media / MIME type of the artifact bytes.
+    pub media_type: String,
+    /// Exact byte length of the artifact payload.
+    pub byte_len: u64,
+}
+
+/// `job.start` response. Streaming logs/exit follow out-of-band keyed by this id,
+/// or inline fields are populated when `wait_ms` completes in time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobStartResponse {
     /// The identifier assigned to the newly started job.
     pub job_id: JobId,
+    /// Terminal status when `wait_ms` completed before the deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<JobStatusProto>,
+    /// Latest structured `Result` payload when completed within `wait_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    /// Post-mutation revision from the latest structured `Result`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Undo handle from the latest structured `Result`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_token: Option<String>,
+    /// Artifacts emitted before synchronous completion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactRef>,
 }
 
 /// Wire-format job status. Internally tagged on `status`.
@@ -467,6 +498,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -493,6 +525,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         let req2: JobStartRequest = serde_json::from_value(value).unwrap();
@@ -513,6 +546,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["kind"], "code");
@@ -537,6 +571,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert!(!value.as_object().unwrap().contains_key("lang"));
@@ -546,8 +581,14 @@ mod tests {
     fn job_start_response_round_trips() {
         let resp = JobStartResponse {
             job_id: JobId("j_5".into()),
+            status: None,
+            result: None,
+            revision: None,
+            undo_token: None,
+            artifacts: Vec::new(),
         };
         let json = serde_json::to_string(&resp).unwrap();
+        assert_eq!(json, r#"{"job_id":"j_5"}"#);
         let resp2: JobStartResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, resp2);
     }
@@ -684,6 +725,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["kind"], "capability");
@@ -722,6 +764,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             };
             let value = serde_json::to_value(&req).unwrap();
             // `cap_token` is a top-level field next to `session_id` and `kind`.
@@ -760,6 +803,7 @@ mod tests {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             },
             secret,
         );
@@ -814,17 +858,48 @@ mod tests {
             idempotency_key: Some("k_1".into()),
             dry_run: true,
             expected_revision: Some("rev_42".into()),
+            wait_ms: Some(1500),
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["idempotency_key"], "k_1");
         assert_eq!(value["dry_run"], true);
         assert_eq!(value["expected_revision"], "rev_42");
+        assert_eq!(value["wait_ms"], 1500);
         let dbg = format!("{req:?}");
         assert!(dbg.contains("k_1"));
         assert!(dbg.contains("rev_42"));
+        assert!(dbg.contains("1500"));
         assert!(!dbg.contains("ct_secret"));
         let back: JobStartRequest = serde_json::from_value(value).unwrap();
         assert_eq!(req, back);
+    }
+
+    #[test]
+    fn job_start_response_with_inline_completion_round_trips() {
+        let resp = JobStartResponse {
+            job_id: JobId("j_99".into()),
+            status: Some(JobStatusProto::Exited { code: 0 }),
+            result: Some(serde_json::json!({ "ok": true })),
+            revision: Some("rev_3".into()),
+            undo_token: Some("undo_3".into()),
+            artifacts: vec![ArtifactRef {
+                artifact_id: "deadbeef".into(),
+                media_type: "text/csv".into(),
+                byte_len: 12,
+            }],
+        };
+        let value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(value["job_id"], "j_99");
+        assert_eq!(
+            value["status"],
+            serde_json::json!({"status": "exited", "code": 0})
+        );
+        assert_eq!(value["result"], serde_json::json!({"ok": true}));
+        assert_eq!(value["revision"], "rev_3");
+        assert_eq!(value["undo_token"], "undo_3");
+        assert_eq!(value["artifacts"][0]["artifact_id"], "deadbeef");
+        let back: JobStartResponse = serde_json::from_value(value).unwrap();
+        assert_eq!(resp, back);
     }
 
     #[test]

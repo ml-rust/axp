@@ -119,6 +119,7 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
                     idempotency_key: None,
                     dry_run: false,
                     expected_revision: None,
+                    wait_ms: None,
                 })
                 .await
         })
