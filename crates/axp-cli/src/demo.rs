@@ -82,6 +82,7 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
                     session_id: session.session_id.clone(),
                     cap_token: session.cap_token.clone(),
                     namespace: None,
+                    query: None,
                     limit: None,
                     cursor: None,
                 })

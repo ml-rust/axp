@@ -54,6 +54,9 @@ pub struct IndexRequest {
     /// Optional provider namespace filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// Optional case-insensitive substring filter applied to capability name and description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     /// Optional maximum number of entries to return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
@@ -68,6 +71,7 @@ impl std::fmt::Debug for IndexRequest {
             .field("session_id", &self.session_id)
             .field("cap_token", &"[REDACTED]")
             .field("namespace", &self.namespace)
+            .field("query", &self.query)
             .field("limit", &self.limit)
             .field("cursor", &self.cursor)
             .finish()
@@ -109,6 +113,34 @@ impl std::fmt::Debug for DescribeRequest {
 
 /// `axp.describe` response is the capability detail itself (flat `{signature, schema}` on the wire).
 pub type DescribeResponse = CapabilityDetail;
+
+/// `axp.describe_batch` request — fetch full detail for multiple capabilities within a session's catalog.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescribeBatchRequest {
+    /// The session whose catalog to query.
+    pub session_id: SessionId,
+    /// Opaque capability token proving authority over the session (from session.open).
+    pub cap_token: String,
+    /// The names of the capabilities to describe.
+    pub names: Vec<String>,
+}
+
+impl std::fmt::Debug for DescribeBatchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DescribeBatchRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("names", &self.names)
+            .finish()
+    }
+}
+
+/// `axp.describe_batch` response — capability details keyed by exposed capability name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribeBatchResponse {
+    /// Full capability details keyed by capability name.
+    pub capabilities: std::collections::BTreeMap<String, CapabilityDetail>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -227,11 +259,13 @@ mod tests {
             session_id: SessionId("s_1".into()),
             cap_token: "ct_tok".into(),
             namespace: Some("native".into()),
+            query: Some("diff".into()),
             limit: Some(10),
             cursor: Some("2".into()),
         };
         let val = serde_json::to_value(&req).unwrap();
         assert_eq!(val["namespace"], "native");
+        assert_eq!(val["query"], "diff");
         assert_eq!(val["limit"], 10);
         assert_eq!(val["cursor"], "2");
         let req2: IndexRequest = serde_json::from_value(val).unwrap();
@@ -243,8 +277,36 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(minimal.namespace, None);
+        assert_eq!(minimal.query, None);
         assert_eq!(minimal.limit, None);
         assert_eq!(minimal.cursor, None);
+    }
+
+    #[test]
+    fn describe_batch_round_trips() {
+        let req = DescribeBatchRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "ct_tok".into(),
+            names: vec!["git_diff".into(), "read_file".into()],
+        };
+        let req_val = serde_json::to_value(&req).unwrap();
+        let req2: DescribeBatchRequest = serde_json::from_value(req_val).unwrap();
+        assert_eq!(req, req2);
+
+        let mut capabilities = std::collections::BTreeMap::new();
+        capabilities.insert(
+            "git_diff".into(),
+            CapabilityDetail {
+                signature: "git_diff(): string".into(),
+                schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                annotations: None,
+            },
+        );
+        let resp = DescribeBatchResponse { capabilities };
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        let resp2: DescribeBatchResponse = serde_json::from_value(resp_val).unwrap();
+        assert_eq!(resp, resp2);
     }
 
     fn assert_debug_redacts_token<T: std::fmt::Debug>(val: &T, raw_token: &str) {
@@ -261,6 +323,7 @@ mod tests {
                 session_id: SessionId("s_1".into()),
                 cap_token: secret.into(),
                 namespace: Some("native".into()),
+                query: Some("diff".into()),
                 limit: Some(5),
                 cursor: Some("0".into()),
             },
@@ -271,6 +334,14 @@ mod tests {
                 session_id: SessionId("s_1".into()),
                 cap_token: secret.into(),
                 name: "git_diff".into(),
+            },
+            secret,
+        );
+        assert_debug_redacts_token(
+            &DescribeBatchRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: secret.into(),
+                names: vec!["git_diff".into()],
             },
             secret,
         );

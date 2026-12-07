@@ -385,6 +385,7 @@ async fn collect_paginated_index(
             session_id: sid.clone(),
             cap_token: token.to_owned(),
             namespace: None,
+            query: None,
             limit: Some(page_limit),
             cursor: cursor.clone(),
         };

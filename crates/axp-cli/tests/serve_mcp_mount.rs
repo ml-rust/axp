@@ -35,6 +35,7 @@ async fn serve_mcp_mount_is_visible_in_runtime_discovery() {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
@@ -130,6 +131,7 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
             session_id: session.session_id.clone(),
             cap_token: session.cap_token.clone(),
             namespace: None,
+            query: None,
             limit: None,
             cursor: None,
         })
