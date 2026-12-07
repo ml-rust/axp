@@ -1,12 +1,26 @@
 # Changelog
 
+All notable changes to this project appear in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
 ## [Unreleased]
 
-- `runtime`: add embeddable `AxpRuntime` and `InProcessProvider` to host AXP in-process.
-- `protocol`: add v0.1 negotiation, `session.delegate`, `job.respond`, `dry_run`, `expected_revision`, and `wait_ms` inline results.
-- `discovery`: add `axp.index` filters (`namespace`, `query`, `limit`, `cursor`), `axp.describe_batch`, and `state.list`, `state.read`, `state.read_batch`.
-- `artifacts`: add `PUT /artifacts`, `GET /artifacts/{id}` with `Range` support, and `GET /job/attach?format=structured`.
-- `mcp`: add `POST /mcp` edge adapter with `artifact://<id>` reads and `McpStdioClientProvider`.
-- `auth`: add `Authorization: Bearer` and `x-axp-session-id` headers, `--bootstrap-token-file`, `AXP_BOOTSTRAP_TOKEN`, and `--workspace-root`.
-- `sandbox`: add Linux `rlimit` and seccomp hardening, macOS Seatbelt `process-token`, Windows sandbox plan, and `probe_capabilities()`.
-- `security`: add `Host`, `Origin`, and `Content-Type` middleware, process-group cleanup, and zero-oracle auth errors.
+### Added
+
+- `runtime`: add an embeddable in-process runtime, typed tool schemas, and synchronous job waiting.
+- `client`: add token login, batch discovery and state reads, approval replies, structured streams, and artifact transfers.
+- `protocol`: add v0.1 negotiation, session delegation, job approvals, dry runs, and optimistic concurrency checks.
+- `discovery`: add catalog filters, pagination, batch capability inspection, and read-only host state queries.
+- `artifacts`: add content-addressed artifact storage, byte-range downloads, and structured job event streams.
+- `mcp`: add an inbound MCP HTTP endpoint with artifact reads and a live MCP stdio client.
+- `sandbox`: add Linux resource and seccomp limits, macOS Seatbelt support, and host capability probing.
+
+### Changed
+
+- `features`: allow disabling WebAssembly code mode and add optional zero-copy binary types, fast JSON parsing, and `reqwest` 0.13.
+
+### Security
+
+- `auth`: add bearer and session headers, bootstrap tokens, and workspace-root containment flags.
+- `http`: add `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session auth.
