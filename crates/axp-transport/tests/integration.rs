@@ -13,11 +13,13 @@ use axp_core::{
     CapabilityArg, CapabilityDescriptor, ExecutionSpec, McpBridgeCommand, McpToolDescriptor,
     McpToolProvider, NativeProvider, ProviderRegistry,
 };
+#[cfg(feature = "codemode")]
 use base64::{Engine as _, engine::general_purpose};
 
 /// Terminal `JobStatusProto` discriminant values; shared by the poll helpers.
 const TERMINAL_STATUSES: [&str; 3] = ["exited", "killed", "failed"];
 
+#[cfg(feature = "codemode")]
 const NOOP_COMPONENT_WAT: &str = r#"
     (component
       (core module $m
@@ -26,6 +28,7 @@ const NOOP_COMPONENT_WAT: &str = r#"
       (func (export "run") (canon lift (core func $i "run"))))
 "#;
 
+#[cfg(feature = "codemode")]
 fn noop_component_base64() -> String {
     let bytes = wat::parse_str(NOOP_COMPONENT_WAT).expect("valid wat");
     general_purpose::STANDARD.encode(bytes)
@@ -492,6 +495,7 @@ async fn attach_resume_past_end_yields_no_frames() {
 
 // ── Test: code-mode WASM component runs over HTTP without proc.spawn ──────────
 
+#[cfg(feature = "codemode")]
 #[tokio::test(flavor = "multi_thread")]
 async fn code_payload_wasm_component_runs_over_http_without_proc_spawn() {
     let (base, dir) = spawn_server().await;
