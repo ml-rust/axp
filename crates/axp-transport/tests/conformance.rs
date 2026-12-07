@@ -731,6 +731,7 @@ async fn zero_existence_oracle_across_runtime_and_http() {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect_err("ungranted/unknown tool must fail");
@@ -1356,6 +1357,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect_err("runtime widening must fail");
@@ -1398,6 +1400,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect("runtime narrowed tool_a succeeds");
@@ -1419,6 +1422,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect_err("narrowed tool_b must fail");
@@ -1436,6 +1440,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect_err("narrowed command must fail");
@@ -2109,6 +2114,7 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
                 idempotency_key: None,
                 dry_run: false,
                 expected_revision: None,
+                wait_ms: None,
             })
             .await
             .expect("runtime start_job");
@@ -2465,6 +2471,7 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect("start runtime command job");
@@ -2482,6 +2489,7 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect("start runtime wait_hold job");
@@ -2499,6 +2507,7 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         })
         .await
         .expect("start runtime pause_approval job");

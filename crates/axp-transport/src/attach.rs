@@ -46,7 +46,8 @@ const _: fn() = || {
 #[derive(Debug, Deserialize)]
 pub(crate) struct AttachParams {
     /// Session that owns the job (must match the job's owner).
-    session_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     /// Optional query-param capability token fallback (from `session.open`) for
     /// clients such as browser `EventSource` that cannot set `Authorization`.
     #[serde(default)]
@@ -147,6 +148,22 @@ pub(crate) async fn attach_sse(
         }
     };
 
+    let session_id = match (
+        params.session_id,
+        crate::router::extract_session_id_header(&headers),
+    ) {
+        (Some(query_sid), _) => query_sid,
+        (None, Some(header_sid)) => header_sid.to_owned(),
+        (None, None) if headers.contains_key("x-axp-session-id") => {
+            return Err(AttachError::from(TransportError::Unauthorized));
+        }
+        (None, None) => {
+            return Err(AttachError::from(TransportError::InvalidParams(
+                "missing session_id".into(),
+            )));
+        }
+    };
+
     // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
     let from_offset = headers
         .get("last-event-id")
@@ -156,7 +173,7 @@ pub(crate) async fn attach_sse(
         .unwrap_or(params.from_offset);
 
     let req = axp_proto::JobAttachRequest {
-        session_id: axp_proto::SessionId(params.session_id),
+        session_id: axp_proto::SessionId(session_id),
         cap_token,
         job_id: axp_proto::JobId(params.job_id),
         from_offset,
@@ -275,6 +292,7 @@ mod tests {
             idempotency_key: None,
             dry_run: false,
             expected_revision: None,
+            wait_ms: None,
         };
         let jid = state.engine.start(&req).await.expect("start");
         poll_terminal(&state, &jid).await;
@@ -746,5 +764,76 @@ mod tests {
             );
             assert_non_sse_response(&resp);
         }
+    }
+
+    #[tokio::test]
+    async fn attach_header_only_session_and_bearer_auth_streams_sse() {
+        let (state, sid, token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/job/attach?job_id={}", jid.0))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", format!("  {}  ", sid.0))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let payload = collected_log_bytes(&String::from_utf8_lossy(&bytes));
+        assert!(payload.windows(5).any(|w| w == b"hello"));
+
+        // Query session_id takes precedence over header.
+        let query_wins = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", "s_wrong")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(query_wins.status(), StatusCode::OK);
+
+        // Malformed or duplicate x-axp-session-id without query session_id -> 401 Unauthorized.
+        for bad_hdr in ["", "   "] {
+            let bad = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/job/attach?job_id={}", jid.0))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-axp-session-id", bad_hdr)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+            assert_non_sse_response(&bad);
+        }
+
+        let dup = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/job/attach?job_id={}", jid.0))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(dup.status(), StatusCode::UNAUTHORIZED);
+        assert_non_sse_response(&dup);
     }
 }

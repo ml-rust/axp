@@ -200,10 +200,23 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     Some(token)
 }
 
+pub(crate) fn extract_session_id_header(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all("x-axp-session-id").iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = value.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw)
+}
+
 /// Axum handler for `POST /`.
 ///
 /// Parses the raw request bytes as a JSON-RPC 2.0 request and delegates to
-/// [`dispatch_with_bearer`].  Parse failures return a JSON-RPC PARSE_ERROR with
+/// [`dispatch_with_headers`].  Parse failures return a JSON-RPC PARSE_ERROR with
 /// id `null` (HTTP 200 — protocol errors are in-body per JSON-RPC spec).
 async fn rpc_handler(
     State(state): State<AppState>,
@@ -231,7 +244,8 @@ async fn rpc_handler(
     };
 
     let bearer = extract_bearer_token(&headers);
-    let resp = dispatch_with_bearer(&state, req, bearer).await;
+    let session_header = extract_session_id_header(&headers);
+    let resp = dispatch_with_headers(&state, req, bearer, session_header).await;
     Json(resp)
 }
 
@@ -247,14 +261,15 @@ async fn rpc_handler(
 ///
 /// The response id always echoes the request id (`null` when absent).
 pub async fn dispatch(state: &AppState, req: JsonRpcRequest) -> JsonRpcResponse {
-    dispatch_with_bearer(state, req, None).await
+    dispatch_with_headers(state, req, None, None).await
 }
 
-/// Dispatch a parsed JSON-RPC request with an optional HTTP bearer token.
-pub(crate) async fn dispatch_with_bearer(
+/// Dispatch a parsed JSON-RPC request with optional HTTP bearer and session headers.
+pub(crate) async fn dispatch_with_headers(
     state: &AppState,
-    req: JsonRpcRequest,
+    mut req: JsonRpcRequest,
     bearer: Option<&str>,
+    session_header: Option<&str>,
 ) -> JsonRpcResponse {
     if req
         .id
@@ -282,6 +297,22 @@ pub(crate) async fn dispatch_with_bearer(
                 data: None,
             },
         );
+    }
+
+    if req.method != "session.open" {
+        if req.params.is_null() && (bearer.is_some() || session_header.is_some()) {
+            req.params = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(obj) = req.params.as_object_mut() {
+            if let Some(sid) = session_header {
+                obj.entry("session_id")
+                    .or_insert_with(|| serde_json::Value::String(sid.to_owned()));
+            }
+            if let Some(token) = bearer {
+                obj.entry("cap_token")
+                    .or_insert_with(|| serde_json::Value::String(token.to_owned()));
+            }
+        }
     }
 
     let result = match req.method.as_str() {
@@ -759,5 +790,135 @@ mod tests {
         let bad_id_val = serde_json::to_value(&bad_id).expect("serialize");
         assert_eq!(bad_id_val["id"], serde_json::Value::Null);
         assert_eq!(bad_id_val["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_authenticates_with_bearer_and_session_id_headers() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new();
+        let (sid, token) = state
+            .runtime
+            .open_session(
+                dir.path(),
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::new(vec![
+                    axp_core::RuntimeCapability::ProcSpawn,
+                    axp_core::RuntimeCapability::Tool("git_diff".into()),
+                ]),
+                axp_core::SessionOptions::default(),
+            )
+            .expect("open session");
+        let router = build_router(state);
+
+        // Body omits both session_id and cap_token; headers supply them.
+        let index_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                    .header("x-axp-session-id", format!("  {}  ", sid.0))
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 10,
+                            "method": "axp.index",
+                            "params": {}
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(index_resp.status(), StatusCode::OK);
+        let index_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(index_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        let entries = index_json["result"]["entries"]
+            .as_array()
+            .expect("entries array");
+        assert!(entries.iter().any(|e| e["name"] == "git_diff"));
+
+        // Explicit body fields take precedence over header values.
+        let wrong_body_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 11,
+                            "method": "axp.index",
+                            "params": {
+                                "cap_token": "ct_wrong_body"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let wrong_body_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(wrong_body_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(
+            wrong_body_json["error"]["code"],
+            crate::jsonrpc::UNAUTHORIZED
+        );
+
+        // Duplicate x-axp-session-id headers are ignored -> missing session_id.
+        let dup_hdr_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                    .header("x-axp-session-id", &sid.0)
+                    .header("x-axp-session-id", &sid.0)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 12,
+                            "method": "axp.index",
+                            "params": {}
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let dup_hdr_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(dup_hdr_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(
+            dup_hdr_json["error"]["code"],
+            crate::jsonrpc::INVALID_PARAMS
+        );
     }
 }

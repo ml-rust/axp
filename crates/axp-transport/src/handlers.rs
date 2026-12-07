@@ -375,7 +375,22 @@ pub(crate) async fn job_start(
         .runtime
         .start_job_idempotent(&req, req.idempotency_key.as_deref())
         .await?;
-    to_value(&axp_proto::JobStartResponse { job_id })
+    let resp = if let Some(wait_ms) = req.wait_ms {
+        state
+            .runtime
+            .wait_job_response(&req.session_id, &job_id, wait_ms)
+            .await?
+    } else {
+        axp_proto::JobStartResponse {
+            job_id,
+            status: None,
+            result: None,
+            revision: None,
+            undo_token: None,
+            artifacts: Vec::new(),
+        }
+    };
+    to_value(&resp)
 }
 
 /// Handle `job.status`: return the current status of a job.
@@ -446,21 +461,9 @@ pub(crate) fn require_header_session(
     let Some(token) = crate::router::extract_bearer_token(headers) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-
-    let mut session_headers = headers.get_all("x-axp-session-id").iter();
-    let Some(first_sid) = session_headers.next() else {
+    let Some(sid_trimmed) = crate::router::extract_session_id_header(headers) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if session_headers.next().is_some() {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let Ok(raw_sid) = first_sid.to_str() else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-    let sid_trimmed = raw_sid.trim();
-    if sid_trimmed.is_empty() {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     let session_id = SessionId(sid_trimmed.to_owned());
     if !state.sessions.authorize(&session_id, token) {
         return Err(StatusCode::UNAUTHORIZED);
@@ -1399,5 +1402,121 @@ mod tests {
         )
         .await;
         assert_eq!(after_close["error"]["code"], UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn job_start_with_wait_ms_returns_inline_completion_or_pending_on_timeout() {
+        use std::sync::Arc;
+
+        let provider = axp_core::InProcessProvider::builder("sim")
+            .capability(
+                "fast_result",
+                "Emit artifact and JSON result for synchronous fast-path",
+                "fast_result(): object",
+                json!({ "type": "object" }),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        let emitter = ctx.emitter.expect("emitter");
+                        emitter
+                            .emit_artifact(
+                                "text/plain",
+                                axum::body::Bytes::from_static(b"artifact-body"),
+                            )
+                            .expect("emit artifact");
+                        Ok(axp_core::InProcessOutput::json(&json!({ "sum": 7 }))?
+                            .with_revision("rev_sync")
+                            .with_undo_token("undo_sync"))
+                    })
+                },
+            )
+            .capability(
+                "slow_result",
+                "Sleep past short wait_ms to exercise pending timeout path",
+                "slow_result(): object",
+                json!({ "type": "object" }),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        tokio::select! {
+                            _ = ctx.cancel_token.cancelled() => Err(axp_core::Error::JobCancelled),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
+                                axp_core::InProcessOutput::json(&json!({ "late": true }))
+                            }
+                        }
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let mut registry = axp_core::builtin_registry();
+        registry
+            .register(Arc::new(provider))
+            .expect("register provider");
+        let state = AppState::with_registry(registry);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = state
+            .runtime
+            .open_session(
+                dir.path(),
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::new(vec![
+                    axp_core::RuntimeCapability::Tool("fast_result".into()),
+                    axp_core::RuntimeCapability::Tool("slow_result".into()),
+                ]),
+                axp_core::SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open session");
+        let token_str = token.expose().to_owned();
+
+        let fast = call(
+            &state,
+            "job.start",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token_str,
+                "kind": "capability",
+                "name": "fast_result",
+                "params": {},
+                "wait_ms": 2000
+            }),
+        )
+        .await;
+        assert!(fast.get("error").is_none(), "fast job.start error: {fast}");
+        assert_eq!(
+            fast["result"]["status"],
+            json!({ "status": "exited", "code": 0 })
+        );
+        assert_eq!(fast["result"]["result"], json!({ "sum": 7 }));
+        assert_eq!(fast["result"]["revision"], "rev_sync");
+        assert_eq!(fast["result"]["undo_token"], "undo_sync");
+        assert_eq!(fast["result"]["artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(fast["result"]["artifacts"][0]["media_type"], "text/plain");
+        assert_eq!(fast["result"]["artifacts"][0]["byte_len"], 13);
+
+        let slow = call(
+            &state,
+            "job.start",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token_str,
+                "kind": "capability",
+                "name": "slow_result",
+                "params": {},
+                "wait_ms": 10
+            }),
+        )
+        .await;
+        assert!(slow.get("error").is_none(), "slow job.start error: {slow}");
+        let slow_obj = slow["result"].as_object().expect("result object");
+        assert!(slow_obj.contains_key("job_id"));
+        assert!(!slow_obj.contains_key("status"));
+        assert!(!slow_obj.contains_key("result"));
+        assert!(!slow_obj.contains_key("revision"));
+        assert!(!slow_obj.contains_key("undo_token"));
+        assert!(!slow_obj.contains_key("artifacts"));
+
+        state.runtime.close_session(&sid).expect("close session");
     }
 }
