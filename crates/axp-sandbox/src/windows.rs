@@ -2,7 +2,7 @@
 //!
 //! [`WindowsSandboxPlan`] and [`WindowsJobLimits`] are pure Rust and compile on
 //! all platforms so policy translation and path validation can be unit-tested
-//! everywhere. On Windows, [`enforce`] validates the plan and fails closed
+//! everywhere. On Windows, `enforce` validates the plan and fails closed
 //! until the AppContainer + Job Object process-creation wrapper is wired.
 use std::path::{Path, PathBuf};
 

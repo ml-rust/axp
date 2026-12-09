@@ -252,7 +252,7 @@ async fn rpc_handler(
 
 /// Dispatch a parsed JSON-RPC request to the appropriate method handler.
 ///
-/// Each known method delegates to its handler in [`crate::handlers`].  The
+/// Each known method delegates to its handler in `crate::handlers`.  The
 /// result of the handler (`Ok(Value)` or `Err(TransportError)`) is converted
 /// into a [`JsonRpcResponse`] with the echoed request id.
 ///
