@@ -208,6 +208,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "axp-studio"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "axp-core",
+ "axp-proto",
+ "axp-transport",
+ "axum",
+ "reqwest",
+ "rkyv",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "axp-transport"
 version = "0.1.0"
 dependencies = [
