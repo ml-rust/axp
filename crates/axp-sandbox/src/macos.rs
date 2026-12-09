@@ -2,7 +2,7 @@
 //!
 //! [`build_sbpl_profile`] is pure Rust and compiles on all platforms so SBPL
 //! profile generation and escaping can be unit-tested everywhere. On macOS,
-//! [`enforce`] clamps resource limits in the parent and installs a `pre_exec`
+//! `enforce` clamps resource limits in the parent and installs a `pre_exec`
 //! hook that applies `setrlimit` and `sandbox_init` in the child before `exec`.
 //!
 //! # Safety

@@ -179,7 +179,7 @@ enum JsonRpcBody {
 ///
 /// The `jsonrpc` field is always `"2.0"`.  The `id` mirrors the request's id
 /// (or `null` when the request had no id).  Exactly one of `result` or `error`
-/// appears in the serialized form, enforced by the flattened [`JsonRpcBody`].
+/// appears in the serialized form, enforced by the flattened `JsonRpcBody`.
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
     /// Always `"2.0"`.

@@ -417,7 +417,7 @@ impl JobReplayLog for FileJobReplayLog {
 ///
 /// This is the repo-native in-memory facade used by current callers. The
 /// durable-facing abstraction is [`JobReplayLog`]; this type preserves the
-/// existing `LogBuffer` API while delegating to [`InMemoryJobReplayLog`].
+/// existing `LogBuffer` API while delegating to `InMemoryJobReplayLog`.
 ///
 /// `seq == index`, so [`since`](LogBuffer::since) is O(1) slicing and a
 /// re-attaching subscriber can replay everything from any offset.

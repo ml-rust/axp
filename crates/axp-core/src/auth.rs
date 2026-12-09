@@ -33,7 +33,7 @@ const TOKEN_PREFIX: &str = "ct_";
 ///
 /// Possession of the raw value *is* authority over the associated session.
 /// The value is high-entropy random data and is treated as a secret: see the
-/// [module docs](self) for the redaction and constant-time guarantees.
+/// module docs for the redaction and constant-time guarantees.
 ///
 /// `Clone` is derived so the minted token can be both stored on the session and
 /// returned to the caller.  No other common trait is derived on purpose — in
@@ -45,7 +45,7 @@ pub struct CapToken(String);
 impl CapToken {
     /// Mint a fresh capability token from the operating-system CSPRNG.
     ///
-    /// Reads [`TOKEN_BYTES`] bytes of OS entropy, lowercase-hex-encodes them,
+    /// Reads `TOKEN_BYTES` bytes of OS entropy, lowercase-hex-encodes them,
     /// and prefixes the result with `"ct_"`.  The resulting token is
     /// `3 + 2 * TOKEN_BYTES` characters long.
     ///

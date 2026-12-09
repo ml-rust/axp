@@ -22,7 +22,7 @@
 //!
 //! Capability attenuation is a security-sensitive operation: a child grant can
 //! only narrow (never broaden) authority, and verbs are strictly orthogonal.
-//! See [`capability`] for the full contract.
+//! See the `capability` module for the full contract.
 
 mod artifact;
 mod auth;

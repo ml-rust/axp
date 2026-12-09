@@ -88,7 +88,7 @@ enum ServeMcpMount {
 
 /// Entry point called from `main.rs`.
 ///
-/// Stays synchronous and returns an [`ExitCode`]; the `serve` arm boots a
+/// Stays synchronous and returns an [`ExitCode`](std::process::ExitCode); the `serve` arm boots a
 /// Tokio runtime internally via [`tokio::runtime::Runtime::block_on`].
 pub fn run() -> std::process::ExitCode {
     let cli = Cli::parse();
