@@ -1,0 +1,31 @@
+[package]
+name = "axp-studio"
+description = "Domain-free assistant runtime for AXP desktop studios: activity bus, LLM client, meta-tools, and agent harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+axp-core = { workspace = true, default-features = false }
+axp-proto = { workspace = true }
+axp-transport = { workspace = true, default-features = false }
+async-stream = { workspace = true }
+axum = { workspace = true }
+reqwest = { workspace = true }
+rkyv = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
