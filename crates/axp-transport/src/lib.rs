@@ -7,6 +7,7 @@
 
 mod attach;
 mod codec;
+mod discovery;
 mod error;
 mod handlers;
 mod jsonrpc;
@@ -14,6 +15,10 @@ mod mcp_edge;
 mod router;
 mod state;
 
+pub use discovery::{
+    AXP_DOCS_URL, AXP_SPEC_URL, BasePath, DEFAULT_DISCOVERY_SUMMARY, DEFAULT_DISCOVERY_TITLE,
+    MAX_DISCOVERY_SUMMARY_BYTES, MAX_DISCOVERY_TITLE_BYTES, MCP_SPEC_URL,
+};
 pub use error::TransportError;
 pub use jsonrpc::{
     CONFLICT, DENIED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError,

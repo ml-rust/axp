@@ -1354,11 +1354,12 @@ impl JobEngine {
         })
     }
 
-    /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to reach a terminal state.
+    /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to reach a terminal state
+    /// or pause on [`JobStatus::AwaitingApproval`].
     ///
     /// Retains the job handle across the wait so terminal eviction cannot lose the result.
-    /// Returns inline terminal status, latest `Result` fields, and `ArtifactRef` entries
-    /// when finished before the deadline, or a pending response on timeout.
+    /// Returns inline status, latest `Result` fields, and `ArtifactRef` entries when the job
+    /// completes or pauses for approval before the deadline, or a pending response on timeout.
     pub async fn wait_for_completion(
         &self,
         session_id: &SessionId,
@@ -1379,7 +1380,9 @@ impl JobEngine {
 
             let completed = {
                 let job = handle.read().unwrap_or_else(|p| p.into_inner());
-                if job.status.is_terminal() {
+                if job.status.is_terminal()
+                    || matches!(job.status, JobStatus::AwaitingApproval { .. })
+                {
                     let mut result = None;
                     let mut revision = None;
                     let mut undo_token = None;

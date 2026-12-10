@@ -6,23 +6,24 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 
 | Endpoint | Purpose |
 | -------- | ------- |
-| `POST /` | JSON-RPC 2.0 requests and responses. |
-| `POST /mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). |
-| `GET /job/attach` | Server-Sent Events stream of one job's log or structured frames. |
-| `PUT /artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
-| `GET /artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
+| `POST <base>` | JSON-RPC 2.0 requests and responses (default `<base>` is `/`; non-root mounts such as `--base-path /axp` also accept `<base>/`). |
+| `GET` / `HEAD <base>` | Unauthenticated L0 endpoint discovery (`application/json`, `text/markdown`, `text/plain`, or `text/html` via `Accept`, with `Vary: Accept` and representation-scoped `ETag`). |
+| `POST <base>/mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). Optional; omitted when disabled via `ServerPolicy::with_mcp_edge(false)`. |
+| `GET` / `HEAD <base>/mcp` | Returns `405 Method Not Allowed` (`Allow: POST`) for MCP/SSE/non-HTML clients, or a static HTML notice referencing MCP and AXP for browsers (`Accept: text/html`). |
+| `GET <base>/job/attach` | Server-Sent Events stream of one job's log or structured frames. |
+| `PUT <base>/artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
+| `GET <base>/artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
 
-The default address is `127.0.0.1:7300`. Set another address with `axp serve --addr <socket-addr>`.
+The default address is `127.0.0.1:7300` at base path `/`. Configure with `axp serve --addr <socket-addr> --base-path /axp --title <text> --summary <text>`.
 
 Optional Cargo features: `axp-proto` provides `rkyv` for zero-copy derives, and `axp-transport` provides `sonic` for `sonic-rs` JSON handling.
 
 Middleware enforces four HTTP rules on every route:
 
 - `Origin`: Requests carrying an `Origin` header fail with `403 Forbidden`.
-- `Host`: Requests with multiple `Host` headers or a `Host` outside loopback and `--allow-host` fail with `403 Forbidden`.
-- `Content-Type`: `POST /` and `POST /mcp` require one `application/json` header or fail with `415 Unsupported Media Type`.
+- `Host`: Requests with a missing, duplicate, malformed, or disallowed `Host` (outside loopback and `--allow-host`) fail with `403 Forbidden`.
+- `Content-Type`: `POST <base>` (and `<base>/`) and `POST <base>/mcp` require one `application/json` header or fail with `415 Unsupported Media Type`.
 - Body size: Request bodies are capped at 8 MiB.
-
 Every JSON-RPC request needs `"jsonrpc": "2.0"`, a `method`, and `params`.
 
 ## Authentication

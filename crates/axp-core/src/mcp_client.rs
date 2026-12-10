@@ -20,8 +20,8 @@ use crate::{
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-const DESC_MIN_BYTES: usize = 10;
-const DESC_MAX_BYTES: usize = 120;
+const DESC_MIN_BYTES: usize = axp_proto::MIN_CAPABILITY_DESC_LEN;
+const DESC_MAX_BYTES: usize = axp_proto::MAX_CAPABILITY_DESC_LEN;
 
 #[derive(Debug, Clone)]
 struct McpDiscoveredTool {

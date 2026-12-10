@@ -1613,3 +1613,99 @@ async fn client_put_get_and_range_artifact_over_http() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn client_discovers_and_round_trips_under_base_path() {
+    let policy = axp_transport::ServerPolicy::default()
+        .with_base_path("/axp")
+        .expect("base_path")
+        .with_title("Pilot Studio")
+        .expect("title");
+    let base = spawn_server_with_state(axp_transport::AppState::new().with_policy(policy)).await;
+    // Pass without trailing slash to exercise parse_base_url + dual /axp & /axp/ mount.
+    let client = Client::new(format!("{base}/axp")).expect("client");
+
+    let doc = client.discover().await.expect("discover");
+    assert_eq!(doc.protocol, "axp");
+    assert_eq!(doc.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(doc.title, "Pilot Studio");
+    assert_eq!(doc.endpoints.rpc, "/axp");
+    assert_eq!(doc.endpoints.attach, "/axp/job/attach");
+    assert_eq!(doc.endpoints.artifacts, "/axp/artifacts");
+    assert_eq!(doc.endpoints.mcp.as_deref(), Some("/axp/mcp"));
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let session = client
+        .open_session(&SessionOpenRequest {
+            workspace: workspace.path().to_string_lossy().into_owned(),
+            sandbox_tier: EnforcementTier::DevNone,
+            capabilities: vec![
+                Capability("tool:read_file".into()),
+                Capability("proc.spawn".into()),
+                Capability("artifact.read(*)".into()),
+            ],
+            protocol_version: None,
+            features: Vec::new(),
+        })
+        .await
+        .expect("open_session under /axp");
+
+    let index = client
+        .index(&IndexRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            namespace: None,
+            query: None,
+            limit: None,
+            cursor: None,
+        })
+        .await
+        .expect("index under /axp");
+    assert!(index.entries.iter().any(|e| e.name == "read_file"));
+
+    let meta = client
+        .put_artifact(
+            &session.session_id,
+            &session.cap_token,
+            "text/plain",
+            b"base-path artifact".to_vec(),
+        )
+        .await
+        .expect("put_artifact under /axp");
+    let (ct, bytes) = client
+        .get_artifact(&session.session_id, &session.cap_token, &meta.id)
+        .await
+        .expect("get_artifact under /axp");
+    assert_eq!(ct, "text/plain");
+    assert_eq!(bytes, b"base-path artifact");
+
+    let started = client
+        .start_job(&JobStartRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            payload: JobPayload::Command {
+                command: "echo base-path-ok".into(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(5_000),
+        })
+        .await
+        .expect("start_job under /axp");
+    assert_eq!(started.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let frames = client
+        .attach_job(&JobAttachRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            job_id: started.job_id,
+            from_offset: 0,
+        })
+        .await
+        .expect("attach_job under /axp");
+    let out: Vec<u8> = frames.into_iter().flat_map(|f| f.data).collect();
+    assert!(String::from_utf8_lossy(&out).contains("base-path-ok"));
+}

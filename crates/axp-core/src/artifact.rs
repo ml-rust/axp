@@ -306,7 +306,7 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
 }
 
 /// Compute the lowercase 64-character FIPS 180-4 SHA-256 hex digest of `data`.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     let mut state = SHA256_INIT;
     let mut chunks = data.chunks_exact(64);
     for chunk in chunks.by_ref() {

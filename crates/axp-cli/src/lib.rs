@@ -19,7 +19,7 @@ pub struct Cli {
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
     /// Run the AXP runtime as an HTTP (JSON-RPC + SSE) server.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Run demos against an existing AXP runtime.
     Demo(demo::DemoArgs),
 }
@@ -50,6 +50,18 @@ pub struct ServeArgs {
     /// Additional allowed HTTP `Host` header value (repeatable).
     #[arg(long = "allow-host", value_name = "HOST")]
     pub allow_hosts: Vec<String>,
+
+    /// HTTP mount prefix for all AXP routes (e.g. `/axp`).
+    #[arg(long = "base-path", value_name = "PATH", default_value = "/")]
+    pub base_path: String,
+
+    /// Optional public display title emitted by L0 endpoint discovery.
+    #[arg(long = "title", value_name = "TEXT")]
+    pub title: Option<String>,
+
+    /// Optional public single-line summary emitted by L0 endpoint discovery.
+    #[arg(long = "summary", value_name = "TEXT")]
+    pub summary: Option<String>,
 
     /// Static MCP provider id to expose through the served runtime.
     #[arg(long = "mcp-provider")]
@@ -98,7 +110,7 @@ pub fn run() -> std::process::ExitCode {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
         }
-        Some(Command::Serve(args)) => run_async("server error", serve(args)),
+        Some(Command::Serve(args)) => run_async("server error", serve(*args)),
         Some(Command::Demo(args)) => run_async("demo error", demo::run(args)),
     }
 }
@@ -153,7 +165,14 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
     .with_policy(policy);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    println!("AXP runtime listening on http://{local_addr}");
+    if state.policy.base_path.is_root() {
+        println!("AXP runtime listening on http://{local_addr}");
+    } else {
+        println!(
+            "AXP runtime listening on http://{local_addr}{}",
+            state.policy.base_path
+        );
+    }
     axp_transport::serve_with_shutdown(listener, state, shutdown_signal()).await
 }
 
@@ -200,8 +219,16 @@ fn build_server_policy_with_env(
         .with_allow_dev_none(args.allow_dev_none)
         .with_workspace_roots(&args.workspace_roots)
         .map_err(invalid_input)?
-        .with_allowed_hosts(&args.allow_hosts);
+        .with_allowed_hosts(&args.allow_hosts)
+        .with_base_path(&args.base_path)
+        .map_err(invalid_input)?;
 
+    if let Some(title) = &args.title {
+        policy = policy.with_title(title).map_err(invalid_input)?;
+    }
+    if let Some(summary) = &args.summary {
+        policy = policy.with_summary(summary).map_err(invalid_input)?;
+    }
     if let Some(token) = bootstrap_token {
         policy = policy.with_bootstrap_token(&token).map_err(invalid_input)?;
     }
@@ -402,7 +429,7 @@ mod tests {
         let cli = Cli::try_parse_from(["axp", "serve"]).expect("parse");
         match cli.command {
             Some(Command::Serve(args)) => {
-                let mount = mcp_mount(args).expect("valid default");
+                let mount = mcp_mount(*args).expect("valid default");
                 assert_eq!(mount, None);
             }
             other => panic!("expected Serve, got {other:?}"),
@@ -414,7 +441,7 @@ mod tests {
         let cli = Cli::try_parse_from(["axp", "serve", "--mcp-provider", "docs"]).expect("parse");
         match cli.command {
             Some(Command::Serve(args)) => {
-                let err = mcp_mount(args).expect_err("partial MCP args must fail");
+                let err = mcp_mount(*args).expect_err("partial MCP args must fail");
                 assert!(err.to_string().contains("must be supplied together"));
             }
             other => panic!("expected Serve, got {other:?}"),
@@ -434,7 +461,8 @@ mod tests {
         .expect("parse");
         match cli.command {
             Some(Command::Serve(args)) => {
-                let err = mcp_mount(args).expect_err("mixed MCP config and static flags must fail");
+                let err =
+                    mcp_mount(*args).expect_err("mixed MCP config and static flags must fail");
                 assert!(err.to_string().contains("cannot be combined"));
             }
             other => panic!("expected Serve, got {other:?}"),
@@ -447,7 +475,7 @@ mod tests {
         let Some(Command::Serve(args)) = cli.command else {
             panic!("expected Serve");
         };
-        let err = serve(args)
+        let err = serve(*args)
             .await
             .expect_err("non-loopback without --allow-non-loopback must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
@@ -601,8 +629,40 @@ mod tests {
             let Some(Command::Serve(args)) = cli.command else {
                 panic!("expected Serve");
             };
-            let err = mcp_mount(args).expect_err("invalid static MCP flag must fail");
+            let err = mcp_mount(*args).expect_err("invalid static MCP flag must fail");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn serve_parses_and_validates_discovery_and_base_path_flags() {
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--base-path",
+            "/axp/",
+            "--title",
+            "Acme Runtime",
+            "--summary",
+            "Public AXP endpoint for agents",
+        ])
+        .expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+        let policy =
+            build_server_policy_with_env(&args, Err(std::env::VarError::NotPresent)).expect("ok");
+        assert_eq!(policy.base_path.rpc_path(), "/axp");
+        assert_eq!(policy.title, "Acme Runtime");
+        assert_eq!(policy.summary, "Public AXP endpoint for agents");
+
+        let bad_cli = Cli::try_parse_from(["axp", "serve", "--base-path", "no-leading-slash"])
+            .expect("parse");
+        let Some(Command::Serve(bad_args)) = bad_cli.command else {
+            panic!("expected Serve");
+        };
+        let err = build_server_policy_with_env(&bad_args, Err(std::env::VarError::NotPresent))
+            .expect_err("missing leading slash must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

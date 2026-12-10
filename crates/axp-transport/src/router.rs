@@ -5,7 +5,7 @@
 //! `dispatch` function routes each JSON-RPC method to its handler in
 //! [`crate::handlers`].
 
-use std::future::Future;
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -17,6 +17,7 @@ use axum::{
 };
 
 use crate::{
+    discovery::PreparedDiscovery,
     handlers,
     jsonrpc::{
         INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND,
@@ -62,16 +63,55 @@ where
 
 /// Build the axum [`Router`](axum::Router) for the AXP endpoints.
 ///
-/// Registers `POST /` for JSON-RPC 2.0 and `GET /job/attach` for the resumable
-/// SSE log stream.  The `state` is cloned into the router; all handlers share it
-/// cheaply via `Arc`-backed fields.
+/// Mounts all routes under `state.policy.base_path`:
+/// - `POST` + `GET`/`HEAD` on `<base>` (and `<base>/` for non-root mounts) for
+///   JSON-RPC 2.0 and L0 discovery,
+/// - `GET <base>/job/attach` for resumable SSE job streams,
+/// - `PUT <base>/artifacts` and `GET <base>/artifacts/{id}` for content-addressed artifacts,
+/// - `POST` + `GET`/`HEAD` on `<base>/mcp` when `state.policy.mcp_enabled` is `true`.
 pub fn build_router(state: AppState) -> axum::Router {
-    axum::Router::new()
-        .route("/", routing::post(rpc_handler))
-        .route("/mcp", routing::post(crate::mcp_edge::mcp_handler))
-        .route("/job/attach", routing::get(crate::attach::attach_sse))
-        .route("/artifacts", routing::put(handlers::put_artifact))
-        .route("/artifacts/{id}", routing::get(handlers::get_artifact))
+    let discovery = Arc::new(PreparedDiscovery::from_policy(&state.policy));
+    let base = &state.policy.base_path;
+
+    let axp_get = {
+        let d = Arc::clone(&discovery);
+        move |method: Method, headers: HeaderMap| {
+            let d = Arc::clone(&d);
+            async move { d.serve_axp(&method, &headers) }
+        }
+    };
+
+    let mut router = axum::Router::new()
+        .route(
+            base.rpc_path(),
+            routing::post(rpc_handler).get(axp_get.clone()),
+        )
+        .route(&base.attach_path(), routing::get(crate::attach::attach_sse))
+        .route(&base.artifacts_path(), routing::put(handlers::put_artifact))
+        .route(
+            &base.artifact_item_path(),
+            routing::get(handlers::get_artifact),
+        );
+
+    if let Some(slash_path) = base.rpc_slash_path() {
+        router = router.route(&slash_path, routing::post(rpc_handler).get(axp_get));
+    }
+
+    if state.policy.mcp_enabled {
+        let mcp_get = {
+            let d = Arc::clone(&discovery);
+            move |method: Method, headers: HeaderMap| {
+                let d = Arc::clone(&d);
+                async move { d.serve_mcp_get(&method, &headers) }
+            }
+        };
+        router = router.route(
+            &base.mcp_path(),
+            routing::post(crate::mcp_edge::mcp_handler).get(mcp_get),
+        );
+    }
+
+    router
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -90,22 +130,28 @@ async fn security_middleware(
     }
 
     let mut hosts = req.headers().get_all(header::HOST).iter();
-    if let Some(first_host) = hosts.next() {
-        if hosts.next().is_some() {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        let Ok(raw_host) = first_host.to_str() else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        let Some(host) = normalize_host_header(raw_host) else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        if !is_allowed_host(&host, &state.policy.allowed_hosts) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    let Some(first_host) = hosts.next() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if hosts.next().is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(raw_host) = first_host.to_str() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(host) = normalize_host_header(raw_host) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !is_allowed_host(&host, &state.policy.allowed_hosts) {
+        return StatusCode::FORBIDDEN.into_response();
     }
 
-    if req.method() == Method::POST && matches!(req.uri().path(), "/" | "/mcp") {
+    if req.method() == Method::POST
+        && state
+            .policy
+            .base_path
+            .is_json_rpc_post_path(req.uri().path(), state.policy.mcp_enabled)
+    {
         let mut content_types = req.headers().get_all(header::CONTENT_TYPE).iter();
         let Some(first_ct) = content_types.next() else {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
@@ -336,7 +382,10 @@ pub(crate) async fn dispatch_with_headers(
                 id,
                 JsonRpcError {
                     code: INVALID_REQUEST,
-                    message: "job.attach is a streaming endpoint; connect with GET /job/attach (text/event-stream)".into(),
+                    message: format!(
+                        "job.attach is a streaming endpoint; connect with GET {} (text/event-stream)",
+                        state.policy.base_path.attach_path()
+                    ),
                     data: None,
                 },
             );
@@ -500,6 +549,20 @@ mod tests {
                 .expect("response");
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "host={host}");
         }
+
+        let missing_host = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing_host.status(), StatusCode::FORBIDDEN);
 
         let dup = router
             .clone()
