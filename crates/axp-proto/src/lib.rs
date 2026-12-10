@@ -51,6 +51,7 @@ mod rkyv_tests {
             id: "a".repeat(64),
             media_type: "application/octet-stream".into(),
             byte_len: 128,
+            filename: Some("mesh.step".into()),
         };
         let meta_bytes = rkyv::to_bytes::<Error>(&meta).expect("serialize ArtifactMeta");
         let meta_archived =
@@ -58,6 +59,18 @@ mod rkyv_tests {
         let meta_back: ArtifactMeta = rkyv::deserialize::<ArtifactMeta, Error>(meta_archived)
             .expect("deserialize ArtifactMeta");
         assert_eq!(meta, meta_back);
+
+        for open_req in [
+            SessionOpenRequest::default(),
+            SessionOpenRequest::new("/proj", EnforcementTier::KernelLsm, vec![]),
+        ] {
+            let bytes = rkyv::to_bytes::<Error>(&open_req).expect("serialize SessionOpenRequest");
+            let archived = rkyv::access::<ArchivedSessionOpenRequest, Error>(&bytes)
+                .expect("access SessionOpenRequest");
+            let back: SessionOpenRequest = rkyv::deserialize::<SessionOpenRequest, Error>(archived)
+                .expect("deserialize SessionOpenRequest");
+            assert_eq!(open_req, back);
+        }
 
         for status in [
             JobStatusProto::Pending,

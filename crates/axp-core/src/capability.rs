@@ -26,6 +26,7 @@ use crate::{Error, Result};
 const PREFIX_FS_READ: &str = "fs.read(";
 const PREFIX_FS_WRITE: &str = "fs.write(";
 const PREFIX_NET_CONNECT: &str = "net.connect(";
+const PREFIX_ARTIFACT_READ: &str = "artifact.read(";
 
 /// A structured, runtime representation of a single capability grant.
 ///
@@ -52,6 +53,8 @@ pub enum RuntimeCapability {
     PtyOpen,
     /// Permission to invoke a named tool.
     Tool(String),
+    /// Permission to read content-addressed artifacts (`None` = wildcard `*`, `Some(hex)` = single digest).
+    ArtifactRead(Option<String>),
 }
 
 impl RuntimeCapability {
@@ -98,6 +101,21 @@ impl RuntimeCapability {
                 .ok_or_else(|| err("expected closing `)` for net.connect(...)"))?;
             let domain = parse_domain(inner, s)?;
             return Ok(RuntimeCapability::NetConnect(domain));
+        }
+
+        if s.starts_with(PREFIX_ARTIFACT_READ) {
+            let inner = extract_paren_inner(s, PREFIX_ARTIFACT_READ)
+                .ok_or_else(|| err("expected closing `)` for artifact.read(...)"))?;
+            if inner == "*" {
+                return Ok(RuntimeCapability::ArtifactRead(None));
+            }
+            let hex = inner.strip_prefix("sha256:").unwrap_or(inner);
+            if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(err(
+                    "artifact.read(...) requires `*` or a 64-character lowercase SHA-256 hex digest",
+                ));
+            }
+            return Ok(RuntimeCapability::ArtifactRead(Some(hex.to_owned())));
         }
 
         if s == "proc.spawn" {
@@ -167,6 +185,11 @@ impl RuntimeCapability {
             (RuntimeCapability::ProcSpawn, RuntimeCapability::ProcSpawn) => true,
             (RuntimeCapability::PtyOpen, RuntimeCapability::PtyOpen) => true,
             (RuntimeCapability::Tool(pn), RuntimeCapability::Tool(cn)) => pn == cn,
+            (RuntimeCapability::ArtifactRead(None), RuntimeCapability::ArtifactRead(_)) => true,
+            (
+                RuntimeCapability::ArtifactRead(Some(pa)),
+                RuntimeCapability::ArtifactRead(Some(ca)),
+            ) => pa == ca,
             _ => false,
         }
     }
@@ -181,6 +204,8 @@ impl std::fmt::Display for RuntimeCapability {
             RuntimeCapability::ProcSpawn => write!(f, "proc.spawn"),
             RuntimeCapability::PtyOpen => write!(f, "pty.open"),
             RuntimeCapability::Tool(n) => write!(f, "tool:{n}"),
+            RuntimeCapability::ArtifactRead(None) => write!(f, "artifact.read(*)"),
+            RuntimeCapability::ArtifactRead(Some(id)) => write!(f, "artifact.read({id})"),
         }
     }
 }

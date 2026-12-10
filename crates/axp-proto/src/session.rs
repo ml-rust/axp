@@ -4,26 +4,50 @@ use serde::{Deserialize, Serialize};
 use crate::{ApprovalDecision, Capability, EnforcementTier, JobId, JobStatusProto, SessionId};
 
 /// `session.open` request: open an isolated session over a workspace at a declared tier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
 pub struct SessionOpenRequest {
-    /// Filesystem path to the isolated workspace root; default-deny outside it.
-    pub workspace: String,
-    /// Requested sandbox enforcement tier.
-    pub sandbox_tier: EnforcementTier,
+    /// Filesystem path to the isolated workspace root; when omitted, uses server default if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Requested sandbox enforcement tier; when omitted, uses server default if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_tier: Option<EnforcementTier>,
     /// Requested capability grants (least-privilege, attenuable).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub capabilities: Vec<Capability>,
+    ///
+    /// `None` (omitted on the wire) uses server-configured default capabilities when present,
+    /// otherwise empty grants. `Some(vec![])` explicitly requests zero capabilities and NEVER
+    /// substitutes server defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<Capability>>,
     /// Optional AXP protocol version requested by the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<String>,
     /// Optional v0.1 feature identifiers requested by the client.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+}
+
+impl SessionOpenRequest {
+    /// Convenience constructor for explicit workspace, tier, and capability grants.
+    #[must_use]
+    pub fn new(
+        workspace: impl Into<String>,
+        sandbox_tier: EnforcementTier,
+        capabilities: Vec<Capability>,
+    ) -> Self {
+        Self {
+            workspace: Some(workspace.into()),
+            sandbox_tier: Some(sandbox_tier),
+            capabilities: Some(capabilities),
+            protocol_version: None,
+            features: Vec::new(),
+        }
+    }
 }
 
 /// `session.open` response.
@@ -261,12 +285,12 @@ mod tests {
     #[test]
     fn session_open_request_round_trips() {
         let req = SessionOpenRequest {
-            workspace: "/proj".into(),
-            sandbox_tier: EnforcementTier::KernelLsm,
-            capabilities: vec![
+            workspace: Some("/proj".into()),
+            sandbox_tier: Some(EnforcementTier::KernelLsm),
+            capabilities: Some(vec![
                 Capability("fs.read(/proj)".into()),
                 Capability("proc.spawn".into()),
-            ],
+            ]),
             protocol_version: Some("0.1.0".into()),
             features: vec!["delegation".into(), "state".into()],
         };
@@ -278,12 +302,12 @@ mod tests {
     #[test]
     fn session_open_request_json_shape() {
         let req = SessionOpenRequest {
-            workspace: "/proj".into(),
-            sandbox_tier: EnforcementTier::KernelLsm,
-            capabilities: vec![
+            workspace: Some("/proj".into()),
+            sandbox_tier: Some(EnforcementTier::KernelLsm),
+            capabilities: Some(vec![
                 Capability("fs.read(/proj)".into()),
                 Capability("proc.spawn".into()),
-            ],
+            ]),
             protocol_version: None,
             features: vec![],
         };
@@ -299,19 +323,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_capabilities_omitted_from_json() {
-        let req = SessionOpenRequest {
-            workspace: "/proj".into(),
-            sandbox_tier: EnforcementTier::KernelLsm,
-            capabilities: vec![],
-            protocol_version: None,
-            features: vec![],
-        };
-        let value = serde_json::to_value(&req).unwrap();
-        let obj = value.as_object().unwrap();
-        assert!(!obj.contains_key("capabilities"));
-        assert!(!obj.contains_key("protocol_version"));
-        assert!(!obj.contains_key("features"));
+    fn omitted_vs_explicit_empty_capabilities_are_distinguishable_on_wire() {
+        let omitted = SessionOpenRequest::default();
+        let omitted_val = serde_json::to_value(&omitted).unwrap();
+        let omitted_obj = omitted_val.as_object().unwrap();
+        assert!(omitted_obj.is_empty());
+        assert_eq!(
+            serde_json::from_value::<SessionOpenRequest>(omitted_val).unwrap(),
+            omitted
+        );
+
+        let explicit_empty = SessionOpenRequest::new("/proj", EnforcementTier::KernelLsm, vec![]);
+        let explicit_val = serde_json::to_value(&explicit_empty).unwrap();
+        assert_eq!(explicit_val["capabilities"], serde_json::json!([]));
+        assert_eq!(
+            serde_json::from_value::<SessionOpenRequest>(explicit_val)
+                .unwrap()
+                .capabilities,
+            Some(vec![])
+        );
     }
 
     #[test]

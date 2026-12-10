@@ -1222,9 +1222,15 @@ impl JobEngine {
         // Drop the cancellation sender; the job is finished.
         self.cancels().remove(&job_id);
 
-        // Enforce per-session terminal job retention cap.
+        // Enforce per-session terminal job retention cap (0 when session is already closed so
+        // finishing cancelled jobs do not leak in JobStore).
+        let max_retained = if self.sessions.get(&session_id).is_some() {
+            self.max_retained_jobs_per_session
+        } else {
+            0
+        };
         self.jobs
-            .evict_terminal_for_session(&session_id, self.max_retained_jobs_per_session);
+            .evict_terminal_for_session(&session_id, max_retained);
     }
 
     /// Send the cancellation signal for a job (best-effort SIGKILL via the drainer).
@@ -1409,6 +1415,7 @@ impl JobEngine {
                                     artifact_id: artifact_id.clone(),
                                     media_type: media_type.clone(),
                                     byte_len: *byte_len,
+                                    filename: None,
                                 });
                             }
                             _ => {}
@@ -1573,7 +1580,9 @@ fn build_sandbox_policy(
             RuntimeCapability::FsWrite(p) => fs_write.push(p.clone()),
             RuntimeCapability::NetConnect(_) => allow_network = true,
             RuntimeCapability::ProcSpawn => allow_proc_spawn = true,
-            RuntimeCapability::PtyOpen | RuntimeCapability::Tool(_) => {}
+            RuntimeCapability::PtyOpen
+            | RuntimeCapability::Tool(_)
+            | RuntimeCapability::ArtifactRead(_) => {}
         }
     }
     SandboxPolicy::from_parts(tier, fs_read, fs_write, allow_proc_spawn, allow_network)

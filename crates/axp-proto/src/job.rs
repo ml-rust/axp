@@ -103,6 +103,9 @@ pub struct ArtifactMeta {
     pub media_type: String,
     /// Exact length of the artifact payload in bytes.
     pub byte_len: u64,
+    /// Optional single-segment suggested filename (e.g. `"bracket.step"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
 }
 
 /// Compact reference to an artifact produced during job execution.
@@ -119,6 +122,9 @@ pub struct ArtifactRef {
     pub media_type: String,
     /// Exact byte length of the artifact payload.
     pub byte_len: u64,
+    /// Optional single-segment suggested filename (e.g. `"bracket.step"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
 }
 
 /// `job.start` response. Streaming logs/exit follow out-of-band keyed by this id,
@@ -962,6 +968,7 @@ mod tests {
                 artifact_id: "deadbeef".into(),
                 media_type: "text/csv".into(),
                 byte_len: 12,
+                filename: None,
             }],
         };
         let value = serde_json::to_value(&resp).unwrap();
@@ -1114,11 +1121,13 @@ mod tests {
             id: "a".repeat(64),
             media_type: "application/octet-stream".into(),
             byte_len: 128,
+            filename: Some("part.step".into()),
         };
         let value = serde_json::to_value(&meta).unwrap();
         assert_eq!(value["id"], "a".repeat(64));
         assert_eq!(value["media_type"], "application/octet-stream");
         assert_eq!(value["byte_len"], 128);
+        assert_eq!(value["filename"], "part.step");
         let back: ArtifactMeta = serde_json::from_value(value).unwrap();
         assert_eq!(meta, back);
     }

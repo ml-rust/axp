@@ -111,6 +111,20 @@ impl AxpRuntime {
         }
     }
 
+    /// Replace the runtime's [`ArtifactStore`] (e.g. with a disk-backed or custom backend)
+    /// before serving or starting jobs.
+    #[must_use]
+    pub fn with_artifacts(mut self, artifacts: ArtifactStore) -> Self {
+        self.engine = JobEngine::new(
+            self.sessions.clone(),
+            self.jobs.clone(),
+            Arc::clone(&self.registry),
+        )
+        .with_artifacts(artifacts.clone());
+        self.artifacts = artifacts;
+        self
+    }
+
     /// Borrow the runtime's [`SessionStore`].
     pub fn sessions(&self) -> &SessionStore {
         &self.sessions
@@ -277,6 +291,9 @@ impl AxpRuntime {
                 close_res?;
             }
             self.purge_idempotency_for_session(&current_id);
+            self.engine
+                .jobs()
+                .evict_terminal_for_session(&current_id, 0);
         }
         self.state.wake_subscribers();
 
@@ -891,13 +908,27 @@ mod tests {
             .await
             .expect("start wait_cancel");
         wait_started.await;
-
+        let wait_handle = runtime
+            .jobs()
+            .get(&wait_id)
+            .expect("job exists before close");
         let cancelled = runtime.close_session(&sid).expect("close_session");
         assert_eq!(cancelled, 1);
-        assert_eq!(
-            wait_for_terminal(&runtime, &wait_id).await,
-            JobStatus::Killed
-        );
+        let mut final_status = JobStatus::Running;
+        for _ in 0..200 {
+            final_status = wait_handle
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .status
+                .clone();
+            if final_status.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(final_status, JobStatus::Killed);
+        // Once the cancelled job finishes on a closed session, JobStore must reclaim it.
+        assert!(runtime.jobs().get(&wait_id).is_none());
         assert!(matches!(
             runtime.audit_events(&sid),
             Err(Error::SessionNotFound(_))

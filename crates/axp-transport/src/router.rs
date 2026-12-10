@@ -55,6 +55,7 @@ where
     let signal = async move {
         shutdown.await;
         state.runtime.shutdown();
+        state.cleanup_all_ephemeral_workspaces();
     };
     axum::serve(listener, router)
         .with_graceful_shutdown(signal)

@@ -195,17 +195,55 @@ pub(crate) async fn session_open(
         return Err(TransportError::Unauthorized);
     }
 
-    let req = parse_params::<SessionOpenRequest>(params)?;
-    if let Some(ref version) = req.protocol_version {
+    let normalized_params = if params.is_null() {
+        serde_json::json!({})
+    } else {
+        params
+    };
+    let req = parse_params::<SessionOpenRequest>(normalized_params)?;
+    let resp = open_session_with_policy(state, &req)?;
+    to_value(&resp)
+}
+
+/// Shared fail-closed session opener enforcing `ServerPolicy` defaults, workspace root
+/// containment, sandbox tier policy, capability ceilings, and per-session scratch dirs.
+pub(crate) fn open_session_with_policy(
+    state: &AppState,
+    req: &SessionOpenRequest,
+) -> Result<SessionOpenResponse, TransportError> {
+    if let Some(version) = &req.protocol_version {
         validate_protocol_version(version)?;
     }
-    if req.sandbox_tier == EnforcementTier::DevNone && !state.policy.allow_dev_none {
+
+    let sandbox_tier = req
+        .sandbox_tier
+        .or(state.policy.default_sandbox_tier)
+        .ok_or_else(|| TransportError::InvalidParams("missing sandbox_tier".into()))?;
+
+    if sandbox_tier == EnforcementTier::DevNone && !state.policy.allow_dev_none {
         return Err(TransportError::PolicyDenied(
             "dev-none sandbox tier is disabled by server policy".into(),
         ));
     }
 
-    let workspace = Workspace::new(&req.workspace)?;
+    let (workspace, ephemeral_dir) = match &req.workspace {
+        Some(raw) => (Workspace::new(raw)?, None),
+        None => match &state.policy.default_workspace {
+            Some(crate::DefaultWorkspace::Shared(root)) => (Workspace::new(root)?, None),
+            Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
+                let dir_path = create_ephemeral_session_dir(root)?;
+                match Workspace::new(&dir_path) {
+                    Ok(ws) => (ws, Some(dir_path)),
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&dir_path);
+                        return Err(err.into());
+                    }
+                }
+            }
+            None => return Err(TransportError::InvalidParams("missing workspace".into())),
+        },
+    };
+
     if !state.policy.allowed_workspace_roots.is_empty()
         && !state
             .policy
@@ -213,29 +251,86 @@ pub(crate) async fn session_open(
             .iter()
             .any(|root| workspace.root().starts_with(root))
     {
+        let rejected_path = workspace.root().to_path_buf();
+        if let Some(dir) = ephemeral_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         return Err(axp_core::Error::WorkspaceViolation {
-            path: PathBuf::from(req.workspace),
+            path: rejected_path,
         }
         .into());
     }
 
-    let caps = CapabilitySet::from_wire(&req.capabilities)?;
+    let caps = match &req.capabilities {
+        Some(wire_caps) => CapabilitySet::from_wire(wire_caps)?,
+        None => state
+            .policy
+            .default_capabilities
+            .clone()
+            .unwrap_or_default(),
+    };
+    if let Some(max_caps) = &state.policy.max_capabilities {
+        for grant in caps.grants() {
+            if !max_caps.permits(grant) {
+                if let Some(dir) = ephemeral_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(TransportError::PolicyDenied(format!(
+                    "capability `{grant}` exceeds server policy ceiling"
+                )));
+            }
+        }
+    }
+
     let negotiated_features = negotiate_features(&req.features);
     let id = state.next_session_id();
-    // Mint a high-entropy sparse capability; `?` maps axp_core::Error::Entropy
-    // into TransportError via the `Runtime` `#[from]` conversion.
     let cap_token = axp_core::CapToken::generate()?;
     let resp = SessionOpenResponse {
         cap_token: cap_token.expose().to_owned(),
         session_id: id.clone(),
-        granted_tier: req.sandbox_tier,
+        granted_tier: sandbox_tier,
         protocol_version: Some(PROTOCOL_VERSION.to_owned()),
         features: negotiated_features,
     };
-    state
-        .sessions
-        .open(id, workspace, req.sandbox_tier, caps, cap_token)?;
-    to_value(&resp)
+    let open_res = state.sessions.open_with_options(
+        id.clone(),
+        workspace,
+        sandbox_tier,
+        caps,
+        cap_token,
+        axp_core::SessionOptions {
+            allow_in_process_providers: state.policy.allow_in_process_providers,
+        },
+    );
+    if let Err(err) = open_res {
+        if let Some(dir) = ephemeral_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        return Err(err.into());
+    }
+    if let Some(dir) = ephemeral_dir {
+        state.register_ephemeral_workspace(id, dir);
+    }
+    Ok(resp)
+}
+
+fn create_ephemeral_session_dir(root: &std::path::Path) -> Result<PathBuf, TransportError> {
+    let suffix = axp_core::CapToken::generate()?.expose().to_owned();
+    let subdir = root.join(format!("sess_{suffix}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&subdir)
+            .map_err(|e| TransportError::Internal(format!("create session workspace: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&subdir)
+            .map_err(|e| TransportError::Internal(format!("create session workspace: {e}")))?;
+    }
+    Ok(subdir)
 }
 
 /// Handle `session.delegate`: mint an attenuated child session linked to a live parent session.
@@ -274,6 +369,7 @@ pub(crate) async fn session_close(
         .runtime
         .close_session(&req.session_id)
         .map_err(|_| TransportError::Unauthorized)?;
+    state.cleanup_ephemeral_workspace(&req.session_id);
     to_value(&SessionCloseResponse { ok: true })
 }
 
@@ -583,6 +679,11 @@ fn artifact_headers(meta: &ArtifactMeta) -> HeaderMap {
     if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{}\"", meta.id)) {
         headers.insert(header::ETAG, etag_val);
     }
+    if let Some(filename) = &meta.filename
+        && let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disp);
+    }
     headers
 }
 
@@ -612,12 +713,35 @@ pub(crate) async fn put_artifact(
         .unwrap_or("application/octet-stream")
         .to_owned();
 
-    match state.runtime.artifacts().put(media_type, body) {
+    let filename = match headers.get("x-axp-filename") {
+        Some(val) => match val.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => {
+                return artifact_error_response(
+                    StatusCode::BAD_REQUEST,
+                    crate::jsonrpc::INVALID_PARAMS,
+                    "x-axp-filename must be valid UTF-8",
+                );
+            }
+        },
+        None => None,
+    };
+
+    match state
+        .runtime
+        .artifacts()
+        .put_with_filename(media_type, filename, body)
+    {
         Ok(meta) => crate::codec::json_response(StatusCode::CREATED, &meta),
         Err(axp_core::Error::LogBufferOverflow { cap }) => artifact_error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             crate::jsonrpc::INVALID_PARAMS,
             &format!("artifact exceeds maximum byte capacity of {cap}"),
+        ),
+        Err(axp_core::Error::InvalidParams { reason }) => artifact_error_response(
+            StatusCode::BAD_REQUEST,
+            crate::jsonrpc::INVALID_PARAMS,
+            &reason,
         ),
         Err(err) => artifact_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -633,8 +757,32 @@ pub(crate) async fn get_artifact(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(status) = require_header_session(&state, &headers) {
-        return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
+    let session_id = match require_header_session(&state, &headers) {
+        Ok(sid) => sid,
+        Err(status) => {
+            return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
+        }
+    };
+    if !axp_core::is_valid_artifact_id(&id) {
+        return artifact_error_response(
+            StatusCode::NOT_FOUND,
+            crate::jsonrpc::NOT_FOUND,
+            &format!("artifact not found: {id}"),
+        );
+    }
+    if state.policy.enforce_artifact_read_grant {
+        let required = axp_core::RuntimeCapability::ArtifactRead(Some(id.clone()));
+        let permitted = state.sessions.get(&session_id).is_some_and(|handle| {
+            let session = handle.read().unwrap_or_else(|p| p.into_inner());
+            session.capabilities.permits(&required)
+        });
+        if !permitted {
+            return artifact_error_response(
+                StatusCode::FORBIDDEN,
+                crate::jsonrpc::DENIED,
+                &format!("capability denied: requires `artifact.read({id})`"),
+            );
+        }
     }
 
     let Some(artifact) = state.runtime.artifacts().get(&id) else {
