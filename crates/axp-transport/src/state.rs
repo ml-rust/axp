@@ -1,7 +1,8 @@
 //! Shared application state threaded through axum handlers.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, atomic::AtomicU64};
+use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
 
 use crate::TransportError;
 use crate::discovery::{
@@ -9,11 +10,10 @@ use crate::discovery::{
     MAX_DISCOVERY_TITLE_BYTES, validate_discovery_text,
 };
 use axp_core::{
-    AxpRuntime, CapToken, JobEngine, McpBridgeCommand, McpToolDescriptor, McpToolProvider,
-    ProviderRegistry, SessionStore, Workspace, builtin_registry,
+    AxpRuntime, CapToken, CapabilitySet, JobEngine, McpBridgeCommand, McpToolDescriptor,
+    McpToolProvider, ProviderRegistry, SessionStore, Workspace, builtin_registry,
 };
-use axp_proto::SessionId;
-
+use axp_proto::{EnforcementTier, SessionId};
 fn static_mcp_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -25,6 +25,16 @@ fn static_mcp_bridge_args() -> Vec<String> {
     vec!["call".to_owned()]
 }
 
+/// Default workspace mode used when `session.open` (or MCP auto-session) omits `workspace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultWorkspace {
+    /// Create an isolated `0700` CSPRNG subdirectory under this root per session,
+    /// removed automatically when the session closes. Recommended for multi-client / remote hosts.
+    PerSessionSubdir(PathBuf),
+    /// Share one pre-existing workspace directory across sessions.
+    /// Intended only for single-user local studio hosts.
+    Shared(PathBuf),
+}
 /// Server-level security policy enforced by the transport layer.
 #[derive(Debug, Clone)]
 pub struct ServerPolicy {
@@ -55,6 +65,35 @@ pub struct ServerPolicy {
     /// Whether the inbound MCP Streamable HTTP edge (`<base>/mcp`) is mounted
     /// and advertised in L0 discovery (defaults to `true`).
     pub mcp_enabled: bool,
+
+    /// Optional default workspace used when `session.open` omits `workspace`.
+    pub default_workspace: Option<DefaultWorkspace>,
+
+    /// Optional default capabilities granted when `session.open` omits `capabilities` (`None`).
+    ///
+    /// Never applied when the caller explicitly passes `"capabilities": []` (`Some(vec![])`).
+    pub default_capabilities: Option<CapabilitySet>,
+
+    /// Optional capability ceiling enforced on `session.open`: every requested or default
+    /// capability must be permitted by this set.
+    pub max_capabilities: Option<CapabilitySet>,
+
+    /// Optional default sandbox tier used when `session.open` omits `sandbox_tier`.
+    ///
+    /// Defaults to `None` (fail closed); never bypasses `allow_dev_none`.
+    pub default_sandbox_tier: Option<EnforcementTier>,
+
+    /// Whether HTTP/MCP sessions may invoke `TrustedInProcess` providers (defaults to `false`).
+    pub allow_in_process_providers: bool,
+
+    /// Whether `GET <base>/artifacts/{id}` requires `artifact.read(<id>)` or `artifact.read(*)`.
+    ///
+    /// Defaults to `false` for backward-compatible single-tenant usage; set `true` on multi-tenant
+    /// or cloud deployments to prevent cross-session artifact reads.
+    pub enforce_artifact_read_grant: bool,
+
+    /// Whether the MCP edge exposes `resources/list` and `resources/read` (defaults to `true`).
+    pub mcp_expose_resources: bool,
 }
 
 impl Default for ServerPolicy {
@@ -68,6 +107,13 @@ impl Default for ServerPolicy {
             title: DEFAULT_DISCOVERY_TITLE.to_owned(),
             summary: DEFAULT_DISCOVERY_SUMMARY.to_owned(),
             mcp_enabled: true,
+            default_workspace: None,
+            default_capabilities: None,
+            max_capabilities: None,
+            default_sandbox_tier: None,
+            allow_in_process_providers: false,
+            enforce_artifact_read_grant: false,
+            mcp_expose_resources: true,
         }
     }
 }
@@ -161,6 +207,63 @@ impl ServerPolicy {
         self.mcp_enabled = enabled;
         self
     }
+
+    /// Configure an isolated per-session subdirectory root for sessions omitting `workspace`.
+    pub fn with_default_workspace_per_session(
+        mut self,
+        root: impl AsRef<Path>,
+    ) -> axp_core::Result<Self> {
+        let ws = Workspace::new(root)?;
+        self.default_workspace = Some(DefaultWorkspace::PerSessionSubdir(ws.root().to_path_buf()));
+        Ok(self)
+    }
+
+    /// Configure a shared default workspace directory for sessions omitting `workspace`.
+    pub fn with_default_workspace_shared(
+        mut self,
+        root: impl AsRef<Path>,
+    ) -> axp_core::Result<Self> {
+        let ws = Workspace::new(root)?;
+        self.default_workspace = Some(DefaultWorkspace::Shared(ws.root().to_path_buf()));
+        Ok(self)
+    }
+
+    /// Configure default capabilities granted when `session.open` omits `capabilities` (`None`).
+    pub fn with_default_capabilities(mut self, caps: CapabilitySet) -> Self {
+        self.default_capabilities = Some(caps);
+        self
+    }
+
+    /// Configure a maximum capability ceiling enforced on `session.open`.
+    pub fn with_max_capabilities(mut self, caps: CapabilitySet) -> Self {
+        self.max_capabilities = Some(caps);
+        self
+    }
+
+    /// Configure the default sandbox tier used when `session.open` omits `sandbox_tier`.
+    pub fn with_default_sandbox_tier(mut self, tier: EnforcementTier) -> Self {
+        self.default_sandbox_tier = Some(tier);
+        self
+    }
+
+    /// Explicitly opt in to `TrustedInProcess` providers on HTTP/MCP sessions.
+    pub fn with_allow_in_process_providers(mut self, allow: bool) -> Self {
+        self.allow_in_process_providers = allow;
+        self
+    }
+
+    /// Require `artifact.read(<id>)` or `artifact.read(*)` on `GET <base>/artifacts/{id}` and
+    /// MCP `artifact://` reads.
+    pub fn with_enforce_artifact_read_grant(mut self, enforce: bool) -> Self {
+        self.enforce_artifact_read_grant = enforce;
+        self
+    }
+
+    /// Enable or disable MCP `resources/list` and `resources/read` exposure.
+    pub fn with_mcp_expose_resources(mut self, expose: bool) -> Self {
+        self.mcp_expose_resources = expose;
+        self
+    }
 }
 
 fn normalize_allowed_host(raw: &str) -> Option<String> {
@@ -206,6 +309,10 @@ pub struct AppState {
 
     /// Server security policy enforced by middleware and `session.open`.
     pub policy: ServerPolicy,
+
+    /// Ephemeral per-session workspace directories created under `DefaultWorkspace::PerSessionSubdir`,
+    /// removed when the owning session closes.
+    pub(crate) ephemeral_workspaces: Arc<Mutex<HashMap<SessionId, PathBuf>>>,
 }
 
 impl AppState {
@@ -241,6 +348,7 @@ impl AppState {
             registry,
             session_counter,
             policy: ServerPolicy::default(),
+            ephemeral_workspaces: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -248,6 +356,40 @@ impl AppState {
     pub fn with_policy(mut self, policy: ServerPolicy) -> Self {
         self.policy = policy;
         self
+    }
+
+    pub(crate) fn register_ephemeral_workspace(&self, sid: SessionId, path: PathBuf) {
+        let mut map = self
+            .ephemeral_workspaces
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.insert(sid, path);
+    }
+
+    pub(crate) fn cleanup_ephemeral_workspace(&self, sid: &SessionId) {
+        let path = {
+            let mut map = self
+                .ephemeral_workspaces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.remove(sid)
+        };
+        if let Some(dir) = path {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    pub(crate) fn cleanup_all_ephemeral_workspaces(&self) {
+        let dirs: Vec<PathBuf> = {
+            let mut map = self
+                .ephemeral_workspaces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.drain().map(|(_, p)| p).collect()
+        };
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Build runtime state with the built-in providers plus one static MCP tool

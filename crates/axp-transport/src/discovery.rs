@@ -287,12 +287,16 @@ impl PreparedDiscovery {
             endpoints,
             quickstart: vec![
                 format!(
-                    "POST {rpc} (Content-Type: application/json) JSON-RPC 2.0 'session.open' to obtain session_id and cap_token."
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"workspace\":\"<path>\",\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit workspace/sandbox_tier/capabilities if server defaults apply)"
                 ),
-                format!("POST {rpc} 'axp.index' to list authorized capabilities."),
-                format!("POST {rpc} 'axp.describe' to load schemas on demand."),
                 format!(
-                    "POST {rpc} 'job.start' (optional wait_ms for 1-RTT inline result); attach via {attach} to stream SSE frames."
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{{\"name\":\"<capability>\"}}}}"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{{}},\"wait_ms\":10000}}}} (stream SSE via GET {attach})"
                 ),
             ],
         };

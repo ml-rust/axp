@@ -269,6 +269,23 @@ impl JobStore {
         }
         evicted
     }
+
+    /// Remove all jobs (including terminal entries) associated with `sid`.
+    ///
+    /// Returns the number of jobs removed from the store.
+    pub fn remove_for_session(&self, sid: &SessionId) -> usize {
+        let mut idx = self.write();
+        let Some(ids) = idx.by_session.remove(sid) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for jid in ids {
+            if idx.jobs.remove(&jid).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
 // ── resolve_cwd ───────────────────────────────────────────────────────────────

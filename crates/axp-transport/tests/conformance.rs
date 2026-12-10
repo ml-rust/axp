@@ -3283,3 +3283,221 @@ async fn state_subscribe_sse_replays_resumes_filters_and_closes_on_session_close
         "prefix filter must exclude unrelated URI: {sse_text}"
     );
 }
+
+// ── 9. Policy Defaults, Ceilings, Ephemeral Workspaces & Artifact Read Grants ──
+
+#[tokio::test]
+async fn policy_defaults_distinguish_omitted_vs_explicit_empty_caps_and_clean_up_ephemeral_dirs() {
+    let root_dir = tempfile::tempdir().expect("root_dir");
+    let disk_art_dir = tempfile::tempdir().expect("disk_art_dir");
+    let runtime = axp_core::AxpRuntime::new().with_artifacts(
+        axp_core::ArtifactStore::on_disk(disk_art_dir.path(), 1024 * 1024).expect("disk store"),
+    );
+    let policy = axp_transport::ServerPolicy::default()
+        .with_default_workspace_per_session(root_dir.path())
+        .expect("per-session workspace")
+        .with_workspace_roots([root_dir.path()])
+        .expect("workspace roots")
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_capabilities(axp_core::CapabilitySet::new(vec![RuntimeCapability::Tool(
+            "read_file".into(),
+        )]))
+        .with_max_capabilities(axp_core::CapabilitySet::new(vec![
+            RuntimeCapability::Tool("read_file".into()),
+            RuntimeCapability::ArtifactRead(None),
+        ]))
+        .with_enforce_artifact_read_grant(true);
+    let state = AppState::with_runtime(runtime).with_policy(policy);
+    let base = spawn_server_with(state).await;
+    let client = Client::new();
+
+    // 1. Omitted params (null / {}) -> receives server defaults + isolated ephemeral workspace.
+    let default_open = rpc(&client, &base, "session.open", Value::Null).await;
+    let default_sid = default_open["result"]["session_id"]
+        .as_str()
+        .expect("default sid")
+        .to_owned();
+    let default_tok = default_open["result"]["cap_token"]
+        .as_str()
+        .expect("default tok")
+        .to_owned();
+
+    let default_idx = rpc(
+        &client,
+        &base,
+        "axp.index",
+        json!({ "session_id": default_sid, "cap_token": default_tok }),
+    )
+    .await;
+    assert_eq!(
+        default_idx["result"]["entries"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(default_idx["result"]["entries"][0]["name"], "read_file");
+
+    // Confirm an isolated per-session subdir was created under root_dir.
+    let subdirs_before: Vec<_> = std::fs::read_dir(root_dir.path())
+        .expect("read_dir")
+        .flatten()
+        .collect();
+    assert_eq!(subdirs_before.len(), 1);
+
+    // 2. Explicit `"capabilities": []` MUST remain zero-privilege (B2 fix).
+    let empty_open = rpc(
+        &client,
+        &base,
+        "session.open",
+        json!({ "capabilities": [] }),
+    )
+    .await;
+    let empty_sid = empty_open["result"]["session_id"]
+        .as_str()
+        .expect("empty sid")
+        .to_owned();
+    let empty_tok = empty_open["result"]["cap_token"]
+        .as_str()
+        .expect("empty tok")
+        .to_owned();
+    let empty_idx = rpc(
+        &client,
+        &base,
+        "axp.index",
+        json!({ "session_id": empty_sid, "cap_token": empty_tok }),
+    )
+    .await;
+    assert!(
+        empty_idx["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "explicit empty capabilities must never receive default_capabilities"
+    );
+
+    // 3. Exceeding max_capabilities ceiling is denied.
+    let over = rpc(
+        &client,
+        &base,
+        "session.open",
+        json!({ "capabilities": ["proc.spawn"] }),
+    )
+    .await;
+    assert_eq!(over["error"]["code"], DENIED);
+
+    // 4. enforce_artifact_read_grant blocks GET without artifact.read, allows with grant (on DiskArtifactBackend).
+    let art_meta: axp_core::ArtifactMeta = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {default_tok}"))
+        .header("x-axp-session-id", &default_sid)
+        .header("content-type", "model/step")
+        .header("x-axp-filename", "part.step")
+        .body(b"secret-cad".as_slice())
+        .send()
+        .await
+        .expect("put artifact")
+        .json()
+        .await
+        .expect("meta");
+    assert_eq!(art_meta.filename.as_deref(), Some("part.step"));
+    let denied_get = client
+        .get(format!("{base}/artifacts/{}", art_meta.id))
+        .header("authorization", format!("Bearer {default_tok}"))
+        .header("x-axp-session-id", &default_sid)
+        .send()
+        .await
+        .expect("denied get");
+    assert_eq!(denied_get.status(), StatusCode::FORBIDDEN);
+
+    let art_open = rpc(
+        &client,
+        &base,
+        "session.open",
+        json!({ "capabilities": [format!("artifact.read({})", art_meta.id)] }),
+    )
+    .await;
+    let art_sid = art_open["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let art_tok = art_open["result"]["cap_token"].as_str().unwrap().to_owned();
+    let ok_get = client
+        .get(format!("{base}/artifacts/{}", art_meta.id))
+        .header("authorization", format!("Bearer {art_tok}"))
+        .header("x-axp-session-id", &art_sid)
+        .send()
+        .await
+        .expect("allowed get");
+    assert_eq!(ok_get.status(), StatusCode::OK);
+    assert_eq!(
+        ok_get
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"part.step\"")
+    );
+    assert_eq!(ok_get.bytes().await.expect("bytes").as_ref(), b"secret-cad");
+
+    // 5. Closing sessions removes all ephemeral subdirs.
+    for (sid, tok) in [
+        (default_sid, default_tok),
+        (empty_sid, empty_tok),
+        (art_sid, art_tok),
+    ] {
+        let _ = rpc(
+            &client,
+            &base,
+            "session.close",
+            json!({ "session_id": sid, "cap_token": tok }),
+        )
+        .await;
+    }
+    let subdirs_after: Vec<_> = std::fs::read_dir(root_dir.path())
+        .expect("read_dir")
+        .flatten()
+        .collect();
+    assert!(
+        subdirs_after.is_empty(),
+        "ephemeral per-session workspaces must be deleted on close"
+    );
+}
+
+#[tokio::test]
+async fn l0_discovery_output_is_identical_with_or_without_server_defaults() {
+    let dir = tempfile::tempdir().expect("dir");
+    let bare_base = spawn_server_with(AppState::new()).await;
+    let configured_policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token("secret-boot-xyz")
+        .expect("boot")
+        .with_default_workspace_per_session(dir.path())
+        .expect("ws")
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_capabilities(axp_core::CapabilitySet::new(vec![RuntimeCapability::Tool(
+            "read_file".into(),
+        )]));
+    let configured_base = spawn_server_with(AppState::new().with_policy(configured_policy)).await;
+    let client = Client::new();
+
+    for accept in ["application/json", "text/markdown", "text/html"] {
+        let bare = client
+            .get(format!("{bare_base}/"))
+            .header("accept", accept)
+            .send()
+            .await
+            .expect("bare")
+            .text()
+            .await
+            .expect("bare text");
+        let configured = client
+            .get(format!("{configured_base}/"))
+            .header("accept", accept)
+            .send()
+            .await
+            .expect("configured")
+            .text()
+            .await
+            .expect("configured text");
+        assert_eq!(
+            bare, configured,
+            "L0 output for {accept} must not leak server defaults or bootstrap posture"
+        );
+    }
+}

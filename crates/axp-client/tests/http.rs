@@ -103,13 +103,11 @@ async fn finished_command_job(command: &str) -> FinishedCommandJob {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest {
+        .open_session(&SessionOpenRequest::new(
             workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![Capability("proc.spawn".to_owned())],
-            protocol_version: None,
-            features: Vec::new(),
-        })
+            EnforcementTier::DevNone,
+            vec![Capability("proc.spawn".to_owned())],
+        ))
         .await
         .expect("open session");
 
@@ -156,16 +154,14 @@ async fn client_drives_session_job_and_attach_over_real_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest {
+        .open_session(&SessionOpenRequest::new(
             workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![
+            EnforcementTier::DevNone,
+            vec![
                 Capability("proc.spawn".to_owned()),
                 Capability("tool:git_diff".to_owned()),
             ],
-            protocol_version: None,
-            features: Vec::new(),
-        })
+        ))
         .await
         .expect("open session");
 
@@ -270,13 +266,11 @@ async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest {
+        .open_session(&SessionOpenRequest::new(
             workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![Capability(format!("tool:{MCP_TOOL}"))],
-            protocol_version: None,
-            features: Vec::new(),
-        })
+            EnforcementTier::DevNone,
+            vec![Capability(format!("tool:{MCP_TOOL}"))],
+        ))
         .await
         .expect("open session");
 
@@ -404,13 +398,11 @@ async fn attach_stream_next_frame_reads_live_running_job() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest {
+        .open_session(&SessionOpenRequest::new(
             workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![Capability("proc.spawn".to_owned())],
-            protocol_version: None,
-            features: Vec::new(),
-        })
+            EnforcementTier::DevNone,
+            vec![Capability("proc.spawn".to_owned())],
+        ))
         .await
         .expect("open session");
 
@@ -767,9 +759,9 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
     // 1. Version & feature negotiation (and incompatible major version rejection).
     let bad_ver = client
         .open_session(&SessionOpenRequest {
-            workspace: workspace.clone(),
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: Vec::new(),
+            workspace: Some(workspace.clone()),
+            sandbox_tier: Some(EnforcementTier::DevNone),
+            capabilities: Some(Vec::new()),
             protocol_version: Some("1.0.0".to_owned()),
             features: Vec::new(),
         })
@@ -779,13 +771,13 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
 
     let session = client
         .open_session(&SessionOpenRequest {
-            workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![
+            workspace: Some(workspace),
+            sandbox_tier: Some(EnforcementTier::DevNone),
+            capabilities: Some(vec![
                 Capability("tool:git_diff".to_owned()),
                 Capability("tool:git_log".to_owned()),
                 Capability("tool:read_file".to_owned()),
-            ],
+            ]),
             protocol_version: Some(PROTOCOL_VERSION.to_owned()),
             features: vec![
                 "state".to_owned(),
@@ -936,13 +928,11 @@ async fn client_start_job_with_wait_ms_returns_inline_status_over_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest {
+        .open_session(&SessionOpenRequest::new(
             workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![Capability("proc.spawn".to_owned())],
-            protocol_version: None,
-            features: Vec::new(),
-        })
+            EnforcementTier::DevNone,
+            vec![Capability("proc.spawn".to_owned())],
+        ))
         .await
         .expect("open session");
 
@@ -998,17 +988,15 @@ async fn client_query_filters_index_and_describe_batch_works_over_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest {
+        .open_session(&SessionOpenRequest::new(
             workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![
+            EnforcementTier::DevNone,
+            vec![
                 Capability("tool:git_diff".to_owned()),
                 Capability("tool:git_log".to_owned()),
                 Capability("tool:read_file".to_owned()),
             ],
-            protocol_version: None,
-            features: Vec::new(),
-        })
+        ))
         .await
         .expect("open session");
 
@@ -1077,13 +1065,11 @@ async fn client_read_state_batch_works_over_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest {
+        .open_session(&SessionOpenRequest::new(
             workspace,
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: Vec::new(),
-            protocol_version: None,
-            features: Vec::new(),
-        })
+            EnforcementTier::DevNone,
+            Vec::new(),
+        ))
         .await
         .expect("open session");
 
@@ -1137,13 +1123,11 @@ async fn client_open_session_with_bootstrap_token_over_http() {
     let base = spawn_server_with_state(axp_transport::AppState::new().with_policy(policy)).await;
     let client = Client::new(&base).expect("client");
     let dir = tempfile::tempdir().expect("tempdir");
-    let req = SessionOpenRequest {
-        workspace: dir.path().to_string_lossy().into_owned(),
-        sandbox_tier: EnforcementTier::DevNone,
-        capabilities: vec![Capability("tool:git_diff".to_owned())],
-        protocol_version: None,
-        features: Vec::new(),
-    };
+    let req = SessionOpenRequest::new(
+        dir.path().to_string_lossy().into_owned(),
+        EnforcementTier::DevNone,
+        vec![Capability("tool:git_diff".to_owned())],
+    );
 
     let missing_err = client
         .open_session(&req)
@@ -1540,13 +1524,11 @@ async fn client_put_get_and_range_artifact_over_http() {
     let dir = tempfile::tempdir().expect("tempdir");
 
     let session = client
-        .open_session(&SessionOpenRequest {
-            workspace: dir.path().to_string_lossy().into_owned(),
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: Vec::new(),
-            protocol_version: None,
-            features: Vec::new(),
-        })
+        .open_session(&SessionOpenRequest::new(
+            dir.path().to_string_lossy().into_owned(),
+            EnforcementTier::DevNone,
+            Vec::new(),
+        ))
         .await
         .expect("open session");
 
@@ -1636,17 +1618,15 @@ async fn client_discovers_and_round_trips_under_base_path() {
 
     let workspace = tempfile::tempdir().expect("tempdir");
     let session = client
-        .open_session(&SessionOpenRequest {
-            workspace: workspace.path().to_string_lossy().into_owned(),
-            sandbox_tier: EnforcementTier::DevNone,
-            capabilities: vec![
+        .open_session(&SessionOpenRequest::new(
+            workspace.path().to_string_lossy().into_owned(),
+            EnforcementTier::DevNone,
+            vec![
                 Capability("tool:read_file".into()),
                 Capability("proc.spawn".into()),
                 Capability("artifact.read(*)".into()),
             ],
-            protocol_version: None,
-            features: Vec::new(),
-        })
+        ))
         .await
         .expect("open_session under /axp");
 
@@ -1742,13 +1722,11 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
     let session = conn
         .client
         .open_session_with_token(
-            &SessionOpenRequest {
-                workspace: workspace.path().to_string_lossy().into_owned(),
-                sandbox_tier: EnforcementTier::DevNone,
-                capabilities: Vec::new(),
-                protocol_version: None,
-                features: Vec::new(),
-            },
+            &SessionOpenRequest::new(
+                workspace.path().to_string_lossy().into_owned(),
+                EnforcementTier::DevNone,
+                Vec::new(),
+            ),
             conn.manifest
                 .bootstrap_token
                 .as_deref()
@@ -1813,4 +1791,64 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
 
     drop(guard);
     assert!(Client::connect_local_in(run_dir.path(), "calibr").is_err());
+}
+
+#[tokio::test]
+async fn client_streaming_artifact_download_verifies_sha256_and_supports_filename() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let policy = axp_transport::ServerPolicy::default()
+        .with_default_workspace_per_session(workspace.path())
+        .expect("default workspace")
+        .with_default_sandbox_tier(EnforcementTier::DevNone);
+    let base = spawn_server_with_state(axp_transport::AppState::new().with_policy(policy)).await;
+    let client = Client::new(&base).expect("client");
+
+    // Zero-install session.open using server defaults (workspace/tier/capabilities all omitted).
+    let session = client
+        .open_session(&SessionOpenRequest::default())
+        .await
+        .expect("default session.open");
+
+    let payload = b"STEP-3D-MODEL-PAYLOAD-0123456789".to_vec();
+    let meta = client
+        .put_artifact_with_filename(
+            &session.session_id,
+            &session.cap_token,
+            "model/step",
+            Some("bracket.step"),
+            payload.clone(),
+        )
+        .await
+        .expect("put_artifact_with_filename");
+    assert_eq!(meta.filename.as_deref(), Some("bracket.step"));
+
+    let mut out = Vec::new();
+    let (ct, len) = client
+        .download_artifact_to_writer(&session.session_id, &session.cap_token, &meta.id, &mut out)
+        .await
+        .expect("download_artifact_to_writer");
+    assert_eq!(ct, "model/step");
+    assert_eq!(len, payload.len() as u64);
+    assert_eq!(out, payload);
+
+    // Reject traversal artifact_id before issuing request.
+    assert!(
+        client
+            .download_artifact_to_writer(
+                &session.session_id,
+                &session.cap_token,
+                "../etc/passwd",
+                &mut out
+            )
+            .await
+            .is_err()
+    );
+
+    client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close");
 }

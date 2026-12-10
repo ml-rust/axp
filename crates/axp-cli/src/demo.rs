@@ -61,16 +61,14 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let total_started_at = Instant::now();
     let (session, session_open_ms) = timed_async(async {
         client
-            .open_session(&axp_proto::SessionOpenRequest {
-                workspace: workspace_path,
-                sandbox_tier: axp_proto::EnforcementTier::DevNone,
-                capabilities: vec![
+            .open_session(&axp_proto::SessionOpenRequest::new(
+                workspace_path,
+                axp_proto::EnforcementTier::DevNone,
+                vec![
                     axp_proto::Capability("proc.spawn".to_owned()),
                     axp_proto::Capability("tool:git_diff".to_owned()),
                 ],
-                protocol_version: None,
-                features: Vec::new(),
-            })
+            ))
             .await
     })
     .await?;

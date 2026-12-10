@@ -8,6 +8,7 @@ mod client;
 mod error;
 mod local;
 mod rpc;
+mod sha256;
 
 pub use client::{AttachJobOptions, AttachedJob, AttachedJobEvents, Client, StateSubscription};
 pub use error::{Error, Result, RpcError};

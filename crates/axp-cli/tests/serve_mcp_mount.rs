@@ -263,13 +263,11 @@ async fn serve_rejects_dev_none_when_allow_dev_none_is_omitted() {
 
     let client = Client::new(format!("http://{addr}")).expect("client");
     let workspace = tempfile::tempdir().expect("tempdir");
-    let request = SessionOpenRequest {
-        workspace: workspace.path().to_string_lossy().into_owned(),
-        sandbox_tier: EnforcementTier::DevNone,
-        capabilities: Vec::new(),
-        protocol_version: None,
-        features: Vec::new(),
-    };
+    let request = SessionOpenRequest::new(
+        workspace.path().to_string_lossy().into_owned(),
+        EnforcementTier::DevNone,
+        Vec::new(),
+    );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -305,16 +303,14 @@ async fn open_session_when_ready(
     workspace: &tempfile::TempDir,
     capabilities: &[&str],
 ) -> SessionOpenResponse {
-    let request = SessionOpenRequest {
-        workspace: workspace.path().to_string_lossy().into_owned(),
-        sandbox_tier: EnforcementTier::DevNone,
-        capabilities: capabilities
+    let request = SessionOpenRequest::new(
+        workspace.path().to_string_lossy().into_owned(),
+        EnforcementTier::DevNone,
+        capabilities
             .iter()
             .map(|cap| Capability((*cap).to_owned()))
             .collect(),
-        protocol_version: None,
-        features: Vec::new(),
-    };
+    );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut last_error = match client.open_session(&request).await {

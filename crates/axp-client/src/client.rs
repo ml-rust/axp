@@ -489,19 +489,33 @@ impl Client {
         media_type: &str,
         data: Vec<u8>,
     ) -> Result<ArtifactMeta> {
+        self.put_artifact_with_filename(session_id, cap_token, media_type, None, data)
+            .await
+    }
+
+    /// Store raw artifact bytes with an optional suggested filename (`x-axp-filename`).
+    pub async fn put_artifact_with_filename(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        media_type: &str,
+        filename: Option<&str>,
+        data: Vec<u8>,
+    ) -> Result<ArtifactMeta> {
         let url = self
             .base_url
             .join("artifacts")
             .map_err(|e| Error::Url(e.to_string()))?;
-        let response = self
+        let mut req = self
             .http
             .put(url)
             .bearer_auth(cap_token)
             .header("x-axp-session-id", session_id.as_str())
-            .header(reqwest::header::CONTENT_TYPE, media_type)
-            .body(data)
-            .send()
-            .await?;
+            .header(reqwest::header::CONTENT_TYPE, media_type);
+        if let Some(name) = filename {
+            req = req.header("x-axp-filename", name);
+        }
+        let response = req.body(data).send().await?;
         let status = response.status();
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
             return Err(Error::HttpStatus(status.as_u16()));
@@ -532,13 +546,22 @@ impl Client {
             .await
     }
 
-    async fn fetch_artifact(
+    /// Stream an artifact directly into `writer` while verifying its SHA-256 digest matches
+    /// `artifact_id` without buffering the full payload in memory.
+    ///
+    /// Returns `(content_type, bytes_written)`.
+    pub async fn download_artifact_to_writer<W: std::io::Write>(
         &self,
         session_id: &SessionId,
         cap_token: &str,
         artifact_id: &str,
-        range: Option<&str>,
-    ) -> Result<(String, Vec<u8>)> {
+        writer: &mut W,
+    ) -> Result<(String, u64)> {
+        if !crate::sha256::is_valid_artifact_id(artifact_id) {
+            return Err(Error::InvalidRpcResponse(format!(
+                "invalid artifact id `{artifact_id}`: expected 64 lowercase hex characters"
+            )));
+        }
         let mut url = self
             .base_url
             .join("artifacts")
@@ -547,6 +570,65 @@ impl Client {
             .map_err(|()| Error::InvalidBaseUrl("base URL cannot be a base".to_owned()))?
             .push(artifact_id);
 
+        let mut response = self
+            .http
+            .get(url)
+            .bearer_auth(cap_token)
+            .header("x-axp-session-id", session_id.as_str())
+            .send()
+            .await?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            return Err(Error::HttpStatus(status.as_u16()));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+
+        let mut hasher = crate::sha256::Sha256Hasher::new();
+        let mut written: u64 = 0;
+        while let Some(chunk) = response.chunk().await? {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| Error::InvalidRpcResponse(format!("write artifact: {e}")))?;
+            hasher.update(&chunk);
+            written = written.saturating_add(chunk.len() as u64);
+        }
+        writer
+            .flush()
+            .map_err(|e| Error::InvalidRpcResponse(format!("flush artifact: {e}")))?;
+
+        let digest = hasher.finish_hex();
+        if digest != artifact_id {
+            return Err(Error::InvalidRpcResponse(format!(
+                "artifact digest mismatch: expected {artifact_id}, got {digest}"
+            )));
+        }
+        Ok((content_type, written))
+    }
+
+    async fn fetch_artifact(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        artifact_id: &str,
+        range: Option<&str>,
+    ) -> Result<(String, Vec<u8>)> {
+        if !crate::sha256::is_valid_artifact_id(artifact_id) {
+            return Err(Error::InvalidRpcResponse(format!(
+                "invalid artifact id `{artifact_id}`: expected 64 lowercase hex characters"
+            )));
+        }
+        let mut url = self
+            .base_url
+            .join("artifacts")
+            .map_err(|e| Error::Url(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|()| Error::InvalidBaseUrl("base URL cannot be a base".to_owned()))?
+            .push(artifact_id);
         let mut request = self
             .http
             .get(url)
