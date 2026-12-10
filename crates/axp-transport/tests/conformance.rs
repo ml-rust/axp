@@ -57,10 +57,10 @@ async fn rpc(client: &Client, base: &str, method: &str, params: Value) -> Value 
         .json(&body)
         .send()
         .await
-        .expect("rpc POST")
+        .unwrap_or_else(|e| panic!("rpc POST `{method}` to {base}: {e}"))
         .json::<Value>()
         .await
-        .expect("rpc JSON decode")
+        .unwrap_or_else(|e| panic!("rpc JSON decode `{method}` from {base}: {e}"))
 }
 
 async fn post_mcp(
