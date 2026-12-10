@@ -24,7 +24,7 @@ use crate::{
     state::AppState,
 };
 
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub(crate) const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

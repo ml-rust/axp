@@ -3,6 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, atomic::AtomicU64};
 
+use crate::TransportError;
+use crate::discovery::{
+    BasePath, DEFAULT_DISCOVERY_SUMMARY, DEFAULT_DISCOVERY_TITLE, MAX_DISCOVERY_SUMMARY_BYTES,
+    MAX_DISCOVERY_TITLE_BYTES, validate_discovery_text,
+};
 use axp_core::{
     AxpRuntime, CapToken, JobEngine, McpBridgeCommand, McpToolDescriptor, McpToolProvider,
     ProviderRegistry, SessionStore, Workspace, builtin_registry,
@@ -37,6 +42,19 @@ pub struct ServerPolicy {
     /// Additional normalized HTTP `Host` values allowed beyond loopback
     /// (`localhost`, `127.0.0.1`, `[::1]`).
     pub allowed_hosts: Vec<String>,
+
+    /// Validated HTTP mount prefix (defaults to `"/"`).
+    pub base_path: BasePath,
+
+    /// Public display title emitted by L0 discovery (defaults to `"AXP Runtime"`).
+    pub title: String,
+
+    /// Public single-line summary emitted by L0 discovery.
+    pub summary: String,
+
+    /// Whether the inbound MCP Streamable HTTP edge (`<base>/mcp`) is mounted
+    /// and advertised in L0 discovery (defaults to `true`).
+    pub mcp_enabled: bool,
 }
 
 impl Default for ServerPolicy {
@@ -46,6 +64,10 @@ impl Default for ServerPolicy {
             allowed_workspace_roots: Vec::new(),
             bootstrap_token: None,
             allowed_hosts: Vec::new(),
+            base_path: BasePath::root(),
+            title: DEFAULT_DISCOVERY_TITLE.to_owned(),
+            summary: DEFAULT_DISCOVERY_SUMMARY.to_owned(),
+            mcp_enabled: true,
         }
     }
 }
@@ -98,6 +120,45 @@ impl ServerPolicy {
             .into_iter()
             .filter_map(|host| normalize_allowed_host(host.as_ref()))
             .collect();
+        self
+    }
+
+    /// Validate and configure the HTTP mount prefix (e.g. `"/axp"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InvalidParams`] if `raw` is not a valid mount path.
+    pub fn with_base_path(mut self, raw: &str) -> Result<Self, TransportError> {
+        self.base_path = BasePath::parse(raw)?;
+        Ok(self)
+    }
+
+    /// Configure the public display title emitted by L0 discovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InvalidParams`] if `title` is empty, exceeds
+    /// [`MAX_DISCOVERY_TITLE_BYTES`], or contains control characters.
+    pub fn with_title(mut self, title: impl AsRef<str>) -> Result<Self, TransportError> {
+        self.title = validate_discovery_text("title", title.as_ref(), MAX_DISCOVERY_TITLE_BYTES)?;
+        Ok(self)
+    }
+
+    /// Configure the public summary emitted by L0 discovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InvalidParams`] if `summary` is empty, exceeds
+    /// [`MAX_DISCOVERY_SUMMARY_BYTES`], or contains control characters.
+    pub fn with_summary(mut self, summary: impl AsRef<str>) -> Result<Self, TransportError> {
+        self.summary =
+            validate_discovery_text("summary", summary.as_ref(), MAX_DISCOVERY_SUMMARY_BYTES)?;
+        Ok(self)
+    }
+
+    /// Enable or disable mounting the inbound MCP edge (`<base>/mcp`).
+    pub fn with_mcp_edge(mut self, enabled: bool) -> Self {
+        self.mcp_enabled = enabled;
         self
     }
 }

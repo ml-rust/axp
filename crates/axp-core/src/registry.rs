@@ -21,9 +21,9 @@ use crate::{
 };
 
 /// Minimum allowed length (in bytes) for a capability description.
-const DESC_MIN_LEN: usize = 10;
+const DESC_MIN_LEN: usize = axp_proto::MIN_CAPABILITY_DESC_LEN;
 /// Maximum allowed length (in bytes) for a capability description.
-const DESC_MAX_LEN: usize = 120;
+const DESC_MAX_LEN: usize = axp_proto::MAX_CAPABILITY_DESC_LEN;
 
 /// Internal catalog entry mapping an exposed name back to its owning provider and local name.
 struct CatalogEntry {

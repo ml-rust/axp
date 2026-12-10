@@ -2793,3 +2793,324 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
         .expect("GET /job/attach structured after close");
     assert_eq!(attach_struct_after.status(), StatusCode::UNAUTHORIZED);
 }
+
+// ── 7. L0 Endpoint Discovery, Base-Path Mounting & MCP Browser Explainer ───────
+
+#[tokio::test]
+async fn l0_discovery_base_path_content_negotiation_and_zero_leak() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secret_tool_name = "secret_internal_solver";
+    let secret_tool_desc = "Internal proprietary solver never leaked on L0";
+
+    let mut registry = axp_core::builtin_registry();
+    let provider = axp_core::InProcessProvider::builder("private_host")
+        .capability(
+            secret_tool_name,
+            secret_tool_desc,
+            "secret_internal_solver(): object",
+            serde_json::json!({"type": "object"}),
+            |_params, _ctx| {
+                Box::pin(async { axp_core::InProcessOutput::json(&json!({"ok": true})) })
+            },
+        )
+        .build()
+        .expect("valid provider");
+    registry.register(Arc::new(provider)).expect("register");
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_base_path("/axp")
+        .expect("base_path")
+        .with_title("Acme <Studio> Runtime")
+        .expect("title")
+        .with_summary("Sandboxed AXP & MCP host")
+        .expect("summary")
+        .with_bootstrap_token("super-secret-bootstrap-token-999")
+        .expect("bootstrap")
+        .with_workspace_roots([dir.path()])
+        .expect("workspace roots");
+    let state = AppState::with_registry(registry).with_policy(policy);
+    let base = spawn_server_with(state).await;
+    let client = Client::new();
+
+    // 1. Default / JSON negotiation on both /axp and /axp/, ignoring untrusted proxy headers.
+    for url in [format!("{base}/axp"), format!("{base}/axp/")] {
+        let resp = client
+            .get(&url)
+            .header("accept", "application/json")
+            .header("x-forwarded-prefix", "/evil-prefix")
+            .header("x-forwarded-host", "evil.example")
+            .send()
+            .await
+            .expect("GET discovery JSON");
+        assert_eq!(resp.status(), StatusCode::OK, "url={url}");
+        assert_eq!(
+            resp.headers()
+                .get("axp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(axp_proto::PROTOCOL_VERSION)
+        );
+        assert_eq!(
+            resp.headers().get("vary").and_then(|v| v.to_str().ok()),
+            Some("Accept")
+        );
+        let json_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag")
+            .to_owned();
+        assert!(json_etag.starts_with("\"json-"), "etag={json_etag}");
+        let body_bytes = resp.bytes().await.expect("bytes");
+        let body_str = std::str::from_utf8(&body_bytes).expect("utf8");
+        let doc: axp_proto::DiscoveryDocument =
+            serde_json::from_slice(&body_bytes).expect("decode DiscoveryDocument");
+        assert_eq!(doc.protocol, "axp");
+        assert_eq!(doc.protocol_version, axp_proto::PROTOCOL_VERSION);
+        assert_eq!(doc.title, "Acme <Studio> Runtime");
+        assert_eq!(doc.endpoints.rpc, "/axp");
+        assert_eq!(doc.endpoints.attach, "/axp/job/attach");
+        assert_eq!(doc.endpoints.artifacts, "/axp/artifacts");
+        assert_eq!(doc.endpoints.artifact, "/axp/artifacts/{id}");
+        assert_eq!(doc.endpoints.mcp.as_deref(), Some("/axp/mcp"));
+
+        // Zero-leak checks: no tool names, workspace paths, secrets, or proxy injection.
+        for forbidden in [
+            secret_tool_name,
+            secret_tool_desc,
+            "private_host",
+            "super-secret-bootstrap-token-999",
+            "evil-prefix",
+            "evil.example",
+            &dir.path().to_string_lossy(),
+        ] {
+            assert!(
+                !body_str.contains(forbidden),
+                "L0 JSON leaked forbidden string {forbidden:?}: {body_str}"
+            );
+        }
+
+        // HEAD parity: exact same headers & Content-Length, empty body.
+        let head_resp = client
+            .head(&url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .expect("HEAD discovery JSON");
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok()),
+            Some(json_etag.as_str())
+        );
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(body_bytes.len().to_string().as_str())
+        );
+        assert!(head_resp.bytes().await.expect("head bytes").is_empty());
+
+        // RFC 9110 If-None-Match weak match, comma list, and wildcard -> 304.
+        for inm in [
+            json_etag.clone(),
+            format!("W/{json_etag}"),
+            format!("\"html-0000\", W/{json_etag}"),
+            "*".to_owned(),
+        ] {
+            let not_mod = client
+                .get(&url)
+                .header("accept", "application/json")
+                .header("if-none-match", &inm)
+                .send()
+                .await
+                .expect("GET If-None-Match");
+            assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED, "inm={inm}");
+            assert!(not_mod.bytes().await.expect("304 bytes").is_empty());
+        }
+    }
+
+    // 2. Markdown & HTML negotiation + distinct ETags + XSS escaping + zero-leak.
+    let md_resp = client
+        .get(format!("{base}/axp"))
+        .header("accept", "text/markdown, text/html;q=0.8")
+        .send()
+        .await
+        .expect("GET markdown");
+    assert_eq!(md_resp.status(), StatusCode::OK);
+    assert!(
+        md_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("text/markdown")
+    );
+    let md_etag = md_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("md etag")
+        .to_owned();
+    assert!(md_etag.starts_with("\"md-"));
+    let md_body = md_resp.text().await.expect("md body");
+    assert!(md_body.contains("POST /axp"));
+    assert!(md_body.contains("session.open"));
+    assert!(!md_body.contains(secret_tool_name));
+
+    let html_resp = client
+        .get(format!("{base}/axp"))
+        .header(
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("if-none-match", &md_etag)
+        .send()
+        .await
+        .expect("GET html with md ETag must not collide");
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert!(
+        html_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("default-src 'none'")
+    );
+    let html_etag = html_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("html etag")
+        .to_owned();
+    assert!(html_etag.starts_with("\"html-"));
+    assert_ne!(html_etag, md_etag);
+    let html_body = html_resp.text().await.expect("html body");
+    assert!(html_body.contains("Acme &lt;Studio&gt; Runtime"));
+    assert!(!html_body.contains("<Studio>"));
+    assert!(!html_body.contains(secret_tool_name));
+
+    // 3. Unsupported Accept -> 406 Not Acceptable with Vary + version header.
+    let not_acc = client
+        .get(format!("{base}/axp"))
+        .header("accept", "image/png")
+        .send()
+        .await
+        .expect("GET 406");
+    assert_eq!(not_acc.status(), StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(
+        not_acc.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept")
+    );
+
+    // 4. Origin header on GET discovery still rejected with 403.
+    let origin_resp = client
+        .get(format!("{base}/axp"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .expect("GET with Origin");
+    assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. MCP edge GET/HEAD: 405 for SSE / JSON / wildcard, 200 HTML for browsers.
+    for accept in ["text/event-stream", "application/json", "*/*"] {
+        let resp = client
+            .get(format!("{base}/axp/mcp"))
+            .header("accept", accept)
+            .send()
+            .await
+            .expect("GET /axp/mcp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "accept={accept}"
+        );
+        assert_eq!(
+            resp.headers().get("allow").and_then(|v| v.to_str().ok()),
+            Some("POST")
+        );
+    }
+    let mcp_browser = client
+        .get(format!("{base}/axp/mcp"))
+        .header(
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .send()
+        .await
+        .expect("GET /axp/mcp browser");
+    assert_eq!(mcp_browser.status(), StatusCode::OK);
+    let mcp_etag = mcp_browser
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp etag")
+        .to_owned();
+    assert!(mcp_etag.starts_with("\"mcp-html-"));
+    let mcp_html = mcp_browser.text().await.expect("mcp html");
+    assert!(mcp_html.contains("Model Context Protocol"));
+    assert!(mcp_html.contains("Served under AXP"));
+    assert!(mcp_html.contains("https://modelcontextprotocol.io/specification"));
+    assert!(mcp_html.contains("href=\"/axp\""));
+    assert!(!mcp_html.contains(secret_tool_name));
+
+    let mcp_head = client
+        .head(format!("{base}/axp/mcp"))
+        .header("accept", "text/html")
+        .header("if-none-match", &mcp_etag)
+        .send()
+        .await
+        .expect("HEAD /axp/mcp 304");
+    assert_eq!(mcp_head.status(), StatusCode::NOT_MODIFIED);
+    assert!(mcp_head.bytes().await.expect("bytes").is_empty());
+
+    // 6. POST /axp enforces Content-Type: application/json.
+    let bad_ct = client
+        .post(format!("{base}/axp"))
+        .header("content-type", "text/plain")
+        .body("{}")
+        .send()
+        .await
+        .expect("POST bad ct");
+    assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn disabling_mcp_edge_unmounts_route_and_omits_mcp_from_discovery() {
+    let policy = axp_transport::ServerPolicy::default()
+        .with_base_path("/axp")
+        .expect("base_path")
+        .with_mcp_edge(false);
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = Client::new();
+
+    let doc: axp_proto::DiscoveryDocument = client
+        .get(format!("{base}/axp"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .expect("GET discovery")
+        .json()
+        .await
+        .expect("decode DiscoveryDocument");
+    assert_eq!(doc.endpoints.mcp, None);
+
+    let mcp_get = client
+        .get(format!("{base}/axp/mcp"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .expect("GET disabled mcp");
+    assert_eq!(mcp_get.status(), StatusCode::NOT_FOUND);
+
+    let mcp_post = client
+        .post(format!("{base}/axp/mcp"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .expect("POST disabled mcp");
+    assert_eq!(mcp_post.status(), StatusCode::NOT_FOUND);
+}

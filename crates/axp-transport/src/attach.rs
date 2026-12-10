@@ -354,6 +354,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -398,6 +399,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -428,6 +430,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .header("last-event-id", "1000000")
                     .body(Body::empty())
                     .expect("request"),
@@ -457,6 +460,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .header("last-event-id", "not-a-number")
                     .body(Body::empty())
                     .expect("request"),
@@ -486,6 +490,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -504,6 +509,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -525,6 +531,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -555,6 +562,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .uri(uri)
+                        .header(header::HOST, "localhost")
                         .body(Body::empty())
                         .expect("request"),
                 )
@@ -579,6 +587,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -649,6 +658,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header("last-event-id", "0")
                     .body(Body::empty())
@@ -677,6 +687,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(uri)
+                    .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
@@ -712,6 +723,7 @@ mod tests {
                         "/job/attach?session_id={}&cap_token=ct_wrong&job_id={}",
                         sid.0, jid.0
                     ))
+                    .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
@@ -727,6 +739,7 @@ mod tests {
                         "/job/attach?session_id={}&cap_token={}&job_id={}",
                         sid.0, token, jid.0
                     ))
+                    .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, "Bearer ct_wrong")
                     .body(Body::empty())
                     .expect("request"),
@@ -749,6 +762,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .uri(&uri)
+                        .header(header::HOST, "localhost")
                         .header(header::AUTHORIZATION, auth_header)
                         .body(Body::empty())
                         .expect("request"),
@@ -775,6 +789,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/job/attach?job_id={}", jid.0))
+                    .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header("x-axp-session-id", format!("  {}  ", sid.0))
                     .body(Body::empty())
@@ -793,6 +808,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0))
+                    .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header("x-axp-session-id", "s_wrong")
                     .body(Body::empty())
@@ -809,6 +825,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .uri(format!("/job/attach?job_id={}", jid.0))
+                        .header(header::HOST, "localhost")
                         .header(header::AUTHORIZATION, format!("Bearer {token}"))
                         .header("x-axp-session-id", bad_hdr)
                         .body(Body::empty())
@@ -824,6 +841,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/job/attach?job_id={}", jid.0))
+                    .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header("x-axp-session-id", &sid.0)
                     .header("x-axp-session-id", &sid.0)

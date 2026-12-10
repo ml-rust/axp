@@ -9,6 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `studio`: desktop apps can share one assistant runtime (activity feed, LLM client, tool loop, and local server) instead of keeping their own copy. Depend on the new `axp-studio` crate and describe your app's tools to it.
+- `discovery`: add unauthenticated L0 endpoint discovery on `GET`/`HEAD <base>` (content-negotiated JSON, Markdown, plain text, and static HTML with representation-scoped `ETag`), configurable `--base-path` mounting (e.g. `/axp`), optional MCP edge toggle (`ServerPolicy::with_mcp_edge`) with browser-friendly HTML notice on `GET <base>/mcp`, and `axp_client::Client::discover()`.
+- `protocol`: export `DiscoveryDocument`, `DiscoveryEndpoints`, `MIN_CAPABILITY_DESC_LEN`, and `MAX_CAPABILITY_DESC_LEN` from `axp-proto`.
+- `runtime`: return immediately from `job.start(wait_ms)` when a job pauses on `AwaitingApproval`.
+- `security`: reject HTTP requests with a missing `Host` header (`403 Forbidden`) in `axp-transport`.
 
 ## [0.1.0] - 2026-12-07
 

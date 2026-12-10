@@ -4,12 +4,13 @@ use std::collections::VecDeque;
 
 use axp_proto::{
     ArtifactMeta, DescribeBatchRequest, DescribeBatchResponse, DescribeRequest, DescribeResponse,
-    IndexRequest, IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse,
-    JobEventFrame, JobRespondRequest, JobRespondResponse, JobStartRequest, JobStartResponse,
-    JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest, SessionAuditResponse,
-    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
-    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateListResponse,
-    StateReadBatchRequest, StateReadBatchResponse, StateReadRequest, StateReadResponse,
+    DiscoveryDocument, IndexRequest, IndexResponse, JobAttachRequest, JobCancelRequest,
+    JobCancelResponse, JobEventFrame, JobRespondRequest, JobRespondResponse, JobStartRequest,
+    JobStartResponse, JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest,
+    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
+    SessionDelegateResponse, SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest,
+    StateListResponse, StateReadBatchRequest, StateReadBatchResponse, StateReadRequest,
+    StateReadResponse,
 };
 
 use crate::{Error, Result, rpc};
@@ -175,6 +176,32 @@ impl Client {
     pub fn with_http_client(base_url: impl AsRef<str>, http: reqwest::Client) -> Result<Self> {
         let base_url = parse_base_url(base_url.as_ref())?;
         Ok(Self { base_url, http })
+    }
+
+    /// Fetch unauthenticated L0 endpoint discovery metadata (`GET <base_url>`).
+    ///
+    /// Requests `Accept: application/json`, verifies `protocol == "axp"`, and returns
+    /// the typed [`DiscoveryDocument`].
+    pub async fn discover(&self) -> Result<DiscoveryDocument> {
+        let response = self
+            .http
+            .get(self.base_url.clone())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::HttpStatus(status.as_u16()));
+        }
+        let bytes = response.bytes().await?;
+        let doc: DiscoveryDocument = serde_json::from_slice(&bytes)?;
+        if doc.protocol != "axp" {
+            return Err(Error::InvalidRpcResponse(format!(
+                "expected discovery protocol \"axp\", got {:?}",
+                doc.protocol
+            )));
+        }
+        Ok(doc)
     }
 
     /// Open a workspace session.

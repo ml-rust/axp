@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
 
+/// Minimum allowed length (in UTF-8 bytes) for a capability description.
+pub const MIN_CAPABILITY_DESC_LEN: usize = 10;
+
+/// Maximum allowed length (in UTF-8 bytes) for a capability description.
+pub const MAX_CAPABILITY_DESC_LEN: usize = 120;
+
 /// One entry in the cheap breadth catalog returned by `axp.index`: name + one-line description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -172,6 +178,57 @@ pub struct DescribeBatchResponse {
     pub capabilities: std::collections::BTreeMap<String, CapabilityDetail>,
 }
 
+/// Origin-relative HTTP endpoint paths advertised by L0 endpoint discovery (`GET <base>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct DiscoveryEndpoints {
+    /// JSON-RPC 2.0 `POST` endpoint path (e.g. `"/"` or `"/axp"`).
+    pub rpc: String,
+    /// Resumable SSE job-attach endpoint path (e.g. `"/job/attach"` or `"/axp/job/attach"`).
+    pub attach: String,
+    /// Content-addressed artifact upload `PUT` path (e.g. `"/artifacts"` or `"/axp/artifacts"`).
+    pub artifacts: String,
+    /// Content-addressed artifact download `GET` template (e.g. `"/artifacts/{id}"`).
+    pub artifact: String,
+    /// Optional inbound MCP Streamable HTTP `POST` path; omitted when the MCP edge is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<String>,
+}
+
+/// Unauthenticated Layer 0 (L0) endpoint discovery document served on `GET <base>`.
+///
+/// Exposes strictly basic AXP protocol metadata so humans and unfamiliar AI agents can
+/// identify the protocol version, specification link, mounted paths, and bootstrap workflow
+/// without leaking user capabilities, runtime features, sandbox policy, or host state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct DiscoveryDocument {
+    /// Protocol identifier; always `"axp"`.
+    pub protocol: String,
+    /// AXP wire protocol version (matches [`crate::PROTOCOL_VERSION`]).
+    pub protocol_version: String,
+    /// Public display title (defaults to `"AXP Runtime"`).
+    pub title: String,
+    /// Concise public summary of the endpoint.
+    pub summary: String,
+    /// Canonical AXP protocol specification / repository URL.
+    pub spec_url: String,
+    /// Canonical AXP Runtime API documentation URL.
+    pub docs_url: String,
+    /// Origin-relative paths mounted by this server.
+    pub endpoints: DiscoveryEndpoints,
+    /// Minimal ordered bootstrap instructions for unfamiliar AI agents.
+    pub quickstart: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +320,37 @@ mod tests {
                 requires_approval: false,
             }
         );
+    }
+
+    #[test]
+    fn discovery_document_round_trips_with_and_without_mcp() {
+        let doc = DiscoveryDocument {
+            protocol: "axp".into(),
+            protocol_version: crate::PROTOCOL_VERSION.into(),
+            title: "AXP Runtime".into(),
+            summary: "Agent Execution Protocol endpoint.".into(),
+            spec_url: "https://github.com/ml-rust/axp".into(),
+            docs_url: "https://github.com/ml-rust/axp/blob/main/docs/RUNTIME-API.md".into(),
+            endpoints: DiscoveryEndpoints {
+                rpc: "/axp".into(),
+                attach: "/axp/job/attach".into(),
+                artifacts: "/axp/artifacts".into(),
+                artifact: "/axp/artifacts/{id}".into(),
+                mcp: Some("/axp/mcp".into()),
+            },
+            quickstart: vec!["POST /axp 'session.open'".into()],
+        };
+        let value = serde_json::to_value(&doc).unwrap();
+        assert_eq!(value["endpoints"]["mcp"], "/axp/mcp");
+        let back: DiscoveryDocument = serde_json::from_value(value).unwrap();
+        assert_eq!(doc, back);
+
+        let mut no_mcp = doc;
+        no_mcp.endpoints.mcp = None;
+        let no_mcp_val = serde_json::to_value(&no_mcp).unwrap();
+        assert!(no_mcp_val["endpoints"].get("mcp").is_none());
+        let no_mcp_back: DiscoveryDocument = serde_json::from_value(no_mcp_val).unwrap();
+        assert_eq!(no_mcp, no_mcp_back);
     }
 
     #[test]

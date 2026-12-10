@@ -40,7 +40,7 @@ mod session;
 mod state_store;
 mod workspace;
 
-pub use artifact::{Artifact, ArtifactMeta, ArtifactStore, DEFAULT_ARTIFACT_MAX_BYTES};
+pub use artifact::{Artifact, ArtifactMeta, ArtifactStore, DEFAULT_ARTIFACT_MAX_BYTES, sha256_hex};
 pub use auth::CapToken;
 pub use builtins::builtin_registry;
 pub use capability::{CapabilitySet, RuntimeCapability};

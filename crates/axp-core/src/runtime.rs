@@ -2352,4 +2352,91 @@ mod tests {
             JobStatus::Exited { code: 0 }
         );
     }
+
+    #[tokio::test]
+    async fn start_job_response_with_wait_ms_returns_early_on_awaiting_approval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut registry = ProviderRegistry::new();
+        let provider = InProcessProvider::builder("hitl")
+            .capability(
+                "needs_ok",
+                "Pauses for approval then returns ok",
+                "needs_ok(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        let emitter = ctx.emitter.expect("emitter must be wired");
+                        let reply = emitter
+                            .request_approval("Approve action", "Applies change", None)
+                            .await?;
+                        InProcessOutput::json(&serde_json::json!({
+                            "approved": reply.decision == axp_proto::ApprovalDecision::Approve
+                        }))
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+        registry.register(Arc::new(provider)).expect("register");
+
+        let runtime = AxpRuntime::with_registry(registry);
+        let (sid, _token) = runtime
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::Tool("needs_ok".into())]),
+                SessionOptions {
+                    allow_in_process_providers: true,
+                },
+            )
+            .expect("open session");
+
+        let started = tokio::time::Instant::now();
+        let resp = runtime
+            .start_job_response(&JobStartRequest {
+                session_id: sid.clone(),
+                cap_token: String::new(),
+                payload: JobPayload::Capability {
+                    name: "needs_ok".into(),
+                    params: serde_json::json!({}),
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+                wait_ms: Some(5_000),
+            })
+            .await
+            .expect("start_job_response");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "wait_ms must return immediately on AwaitingApproval, took {:?}",
+            started.elapsed()
+        );
+        let approval_id = match resp.status {
+            Some(JobStatusProto::AwaitingApproval {
+                approval_id,
+                summary,
+            }) => {
+                assert_eq!(summary, "Approve action");
+                approval_id
+            }
+            other => panic!("expected AwaitingApproval, got {other:?}"),
+        };
+
+        runtime
+            .respond_approval(
+                &sid,
+                &resp.job_id,
+                approval_id,
+                axp_proto::ApprovalDecision::Approve,
+                None,
+            )
+            .expect("respond approval");
+        assert_eq!(
+            wait_for_terminal(&runtime, &resp.job_id).await,
+            JobStatus::Exited { code: 0 }
+        );
+    }
 }
