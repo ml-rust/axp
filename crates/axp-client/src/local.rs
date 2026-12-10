@@ -201,7 +201,8 @@ fn validate_loopback_manifest_url(url: &str) -> Result<()> {
 }
 
 fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
+    // Reject 0 and values > i32::MAX (which would truncate to negative pid_t in `kill -0`).
+    if pid == 0 || i32::try_from(pid).is_err() {
         return false;
     }
     if pid == std::process::id() {

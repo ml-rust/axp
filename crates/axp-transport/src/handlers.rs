@@ -226,19 +226,45 @@ pub(crate) fn open_session_with_policy(
         ));
     }
 
-    let (workspace, ephemeral_dir) = match &req.workspace {
-        Some(raw) => (Workspace::new(raw)?, None),
+    // Validate capabilities and ceiling BEFORE creating any ephemeral directory on disk.
+    let caps = match &req.capabilities {
+        Some(wire_caps) => CapabilitySet::from_wire(wire_caps)?,
+        None => state
+            .policy
+            .default_capabilities
+            .clone()
+            .unwrap_or_default(),
+    };
+    if let Some(max_caps) = &state.policy.max_capabilities {
+        for grant in caps.grants() {
+            if !max_caps.permits(grant) {
+                return Err(TransportError::PolicyDenied(format!(
+                    "capability `{grant}` exceeds server policy ceiling"
+                )));
+            }
+        }
+    }
+
+    struct EphemeralDirGuard(Option<PathBuf>);
+    impl Drop for EphemeralDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    let (workspace, mut ephemeral_guard) = match &req.workspace {
+        Some(raw) => (Workspace::new(raw)?, EphemeralDirGuard(None)),
         None => match &state.policy.default_workspace {
-            Some(crate::DefaultWorkspace::Shared(root)) => (Workspace::new(root)?, None),
+            Some(crate::DefaultWorkspace::Shared(root)) => {
+                (Workspace::new(root)?, EphemeralDirGuard(None))
+            }
             Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
                 let dir_path = create_ephemeral_session_dir(root)?;
-                match Workspace::new(&dir_path) {
-                    Ok(ws) => (ws, Some(dir_path)),
-                    Err(err) => {
-                        let _ = std::fs::remove_dir_all(&dir_path);
-                        return Err(err.into());
-                    }
-                }
+                let guard = EphemeralDirGuard(Some(dir_path.clone()));
+                let ws = Workspace::new(&dir_path)?;
+                (ws, guard)
             }
             None => return Err(TransportError::InvalidParams("missing workspace".into())),
         },
@@ -251,35 +277,10 @@ pub(crate) fn open_session_with_policy(
             .iter()
             .any(|root| workspace.root().starts_with(root))
     {
-        let rejected_path = workspace.root().to_path_buf();
-        if let Some(dir) = ephemeral_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
         return Err(axp_core::Error::WorkspaceViolation {
-            path: rejected_path,
+            path: workspace.root().to_path_buf(),
         }
         .into());
-    }
-
-    let caps = match &req.capabilities {
-        Some(wire_caps) => CapabilitySet::from_wire(wire_caps)?,
-        None => state
-            .policy
-            .default_capabilities
-            .clone()
-            .unwrap_or_default(),
-    };
-    if let Some(max_caps) = &state.policy.max_capabilities {
-        for grant in caps.grants() {
-            if !max_caps.permits(grant) {
-                if let Some(dir) = ephemeral_dir {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-                return Err(TransportError::PolicyDenied(format!(
-                    "capability `{grant}` exceeds server policy ceiling"
-                )));
-            }
-        }
     }
 
     let negotiated_features = negotiate_features(&req.features);
@@ -292,7 +293,7 @@ pub(crate) fn open_session_with_policy(
         protocol_version: Some(PROTOCOL_VERSION.to_owned()),
         features: negotiated_features,
     };
-    let open_res = state.sessions.open_with_options(
+    state.sessions.open_with_options(
         id.clone(),
         workspace,
         sandbox_tier,
@@ -301,14 +302,8 @@ pub(crate) fn open_session_with_policy(
         axp_core::SessionOptions {
             allow_in_process_providers: state.policy.allow_in_process_providers,
         },
-    );
-    if let Err(err) = open_res {
-        if let Some(dir) = ephemeral_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        return Err(err.into());
-    }
-    if let Some(dir) = ephemeral_dir {
+    )?;
+    if let Some(dir) = ephemeral_guard.0.take() {
         state.register_ephemeral_workspace(id, dir);
     }
     Ok(resp)
@@ -785,17 +780,16 @@ pub(crate) async fn get_artifact(
         }
     }
 
-    let Some(artifact) = state.runtime.artifacts().get(&id) else {
-        return artifact_error_response(
-            StatusCode::NOT_FOUND,
-            crate::jsonrpc::NOT_FOUND,
-            &format!("artifact not found: {id}"),
-        );
-    };
-
-    let total_len = artifact.meta.byte_len;
     let mut range_headers = headers.get_all(header::RANGE).iter();
     if let Some(first_range) = range_headers.next() {
+        let Some(meta) = state.runtime.artifacts().meta(&id) else {
+            return artifact_error_response(
+                StatusCode::NOT_FOUND,
+                crate::jsonrpc::NOT_FOUND,
+                &format!("artifact not found: {id}"),
+            );
+        };
+        let total_len = meta.byte_len;
         let valid_single = range_headers.next().is_none();
         let parsed = if valid_single {
             first_range
@@ -812,16 +806,15 @@ pub(crate) async fn get_artifact(
         let Some(end_exclusive) = end.checked_add(1) else {
             return range_not_satisfiable_response(total_len);
         };
-        let Some(slice) = usize::try_from(start)
-            .ok()
-            .zip(usize::try_from(end_exclusive).ok())
-            .filter(|&(s, e)| s <= e && e <= artifact.data.len())
-            .map(|(s, e)| artifact.data.slice(s..e))
+        let Some(slice) = state
+            .runtime
+            .artifacts()
+            .get_range(&id, start, end_exclusive)
         else {
             return range_not_satisfiable_response(total_len);
         };
 
-        let mut out_headers = artifact_headers(&artifact.meta);
+        let mut out_headers = artifact_headers(&meta);
         if let Ok(range_val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
             out_headers.insert(header::CONTENT_RANGE, range_val);
         }
@@ -830,6 +823,14 @@ pub(crate) async fn get_artifact(
         }
         return (StatusCode::PARTIAL_CONTENT, out_headers, Body::from(slice)).into_response();
     }
+
+    let Some(artifact) = state.runtime.artifacts().get(&id) else {
+        return artifact_error_response(
+            StatusCode::NOT_FOUND,
+            crate::jsonrpc::NOT_FOUND,
+            &format!("artifact not found: {id}"),
+        );
+    };
 
     let mut out_headers = artifact_headers(&artifact.meta);
     if let Ok(len_val) = HeaderValue::from_str(&artifact.data.len().to_string()) {

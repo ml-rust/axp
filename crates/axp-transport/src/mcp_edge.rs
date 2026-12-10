@@ -350,6 +350,17 @@ fn verify_mcp_bootstrap_auth(state: &AppState, headers: &HeaderMap) -> Result<()
         }
         Ok(())
     } else if state.policy.allow_unauthenticated_mcp_auto_session {
+        let is_loopback = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_loopback_host_header);
+        if !is_loopback {
+            return Err(Box::new(artifact_error_response(
+                StatusCode::UNAUTHORIZED,
+                UNAUTHORIZED,
+                "unauthorized",
+            )));
+        }
         Ok(())
     } else {
         Err(Box::new(artifact_error_response(
@@ -358,6 +369,21 @@ fn verify_mcp_bootstrap_auth(state: &AppState, headers: &HeaderMap) -> Result<()
             "unauthorized",
         )))
     }
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, _)) = rest.split_once(']') else {
+            return false;
+        };
+        ipv6
+    } else if let Some((h, _)) = trimmed.rsplit_once(':') {
+        h
+    } else {
+        trimmed
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 fn extract_single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -520,12 +546,26 @@ fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), Box<Re
         last_active: now,
         expires_at: now + state.policy.mcp_session_max_ttl,
     };
-    {
+    let inserted = {
         let mut map = state
             .mcp_sessions
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        map.insert(mcp_id.clone(), binding);
+        if map.len() >= state.policy.max_mcp_sessions {
+            false
+        } else {
+            map.insert(mcp_id.clone(), binding);
+            true
+        }
+    };
+    if !inserted {
+        let _ = state.runtime.close_session(&opened.session_id);
+        state.cleanup_ephemeral_workspace(&opened.session_id);
+        return Err(Box::new(artifact_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            DENIED,
+            "maximum concurrent MCP sessions reached",
+        )));
     }
     Ok((opened.session_id, mcp_id))
 }

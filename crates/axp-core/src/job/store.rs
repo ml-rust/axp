@@ -559,4 +559,20 @@ mod tests {
         assert!(store.get(&JobId("j_run".into())).is_some());
         assert!(store.get(&JobId("j_3".into())).is_none());
     }
+
+    #[test]
+    fn remove_for_session_clears_all_session_jobs_and_leaves_others_intact() {
+        let store = JobStore::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        store.insert(make_job("j_a1", "s_a", &ws));
+        store.insert(make_job("j_a2", "s_a", &ws));
+        store.insert(make_job("j_b1", "s_b", &ws));
+
+        assert_eq!(store.remove_for_session(&SessionId("s_a".into())), 2);
+        assert_eq!(store.remove_for_session(&SessionId("s_a".into())), 0);
+        assert!(store.get(&JobId("j_a1".into())).is_none());
+        assert!(store.get(&JobId("j_a2".into())).is_none());
+        assert!(store.get(&JobId("j_b1".into())).is_some());
+    }
 }

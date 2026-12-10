@@ -3741,3 +3741,135 @@ async fn mcp_auto_session_csprng_auth_first_cap_ttl_approval_and_delete() {
         "DELETE /mcp must clean up ephemeral workspace"
     );
 }
+
+#[tokio::test]
+async fn malformed_caps_do_not_leak_ephemeral_dir_and_mcp_idle_ttl_expires_and_enforces_artifact_grants()
+ {
+    let ws_root = tempfile::tempdir().expect("ws_root");
+    let disk_art = tempfile::tempdir().expect("disk_art");
+    let runtime = axp_core::AxpRuntime::new().with_artifacts(
+        axp_core::ArtifactStore::on_disk(disk_art.path(), 1024 * 1024).expect("disk store"),
+    );
+    let meta = runtime
+        .artifacts()
+        .put("text/plain", Bytes::from_static(b"0123456789"))
+        .expect("put");
+    let bootstrap = "ttl-boot-secret";
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("boot")
+        .with_default_workspace_per_session(ws_root.path())
+        .expect("ws")
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_capabilities(CapabilitySet::new(vec![RuntimeCapability::Tool(
+            "read_file".into(),
+        )]))
+        .with_enforce_artifact_read_grant(true)
+        .with_mcp_session_idle_ttl(Duration::from_millis(80));
+    let base = spawn_server_with(AppState::with_runtime(runtime).with_policy(policy)).await;
+    let client = Client::new();
+
+    // 1. Malformed capability string in session.open must NOT leak an ephemeral directory (Finding #5).
+    let bad_open = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": { "capabilities": ["fs.read(/unclosed"] }
+        }))
+        .send()
+        .await
+        .expect("bad open");
+    assert_eq!(bad_open.status(), StatusCode::OK);
+    assert!(
+        std::fs::read_dir(ws_root.path())
+            .expect("read_dir")
+            .next()
+            .is_none(),
+        "failed session.open must not leave orphaned ephemeral workspace dirs"
+    );
+
+    // 2. MCP auto-session resources/read artifact:// enforces artifact.read grant.
+    let init_resp = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}))
+        .send()
+        .await
+        .expect("init");
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp-session-id")
+        .to_owned();
+
+    let art_denied: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-session-id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": format!("artifact://{}", meta.id) }
+        }))
+        .send()
+        .await
+        .expect("resources/read")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(art_denied["error"]["code"], DENIED);
+
+    // 3. Wait past idle TTL (80ms) -> next request returns 404 and ephemeral dir is cleaned up.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let expired = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-session-id", &mcp_sid)
+        .json(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("expired");
+    assert_eq!(expired.status(), StatusCode::NOT_FOUND);
+    assert!(
+        std::fs::read_dir(ws_root.path())
+            .expect("read_dir")
+            .next()
+            .is_none(),
+        "expired MCP session must clean up ephemeral workspace"
+    );
+
+    // 4. Range read on DiskArtifactBackend works over HTTP without full read.
+    let ok_open: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session.open",
+            "params": { "capabilities": ["artifact.read(*)"] }
+        }))
+        .send()
+        .await
+        .expect("ok open")
+        .json()
+        .await
+        .expect("json");
+    let sid = ok_open["result"]["session_id"].as_str().unwrap();
+    let tok = ok_open["result"]["cap_token"].as_str().unwrap();
+    let range_resp = client
+        .get(format!("{base}/artifacts/{}", meta.id))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("x-axp-session-id", sid)
+        .header("range", "bytes=2-5")
+        .send()
+        .await
+        .expect("range get");
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range_resp.bytes().await.expect("bytes").as_ref(), b"2345");
+}

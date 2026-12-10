@@ -71,6 +71,9 @@ pub trait ArtifactBackend: Send + Sync + std::fmt::Debug {
         data: Bytes,
     ) -> Result<ArtifactMeta>;
 
+    /// Fetch metadata for artifact `id` without loading its payload bytes.
+    fn meta(&self, id: &str) -> Option<ArtifactMeta>;
+
     /// Fetch an artifact by content-addressed `id`.
     fn get(&self, id: &str) -> Option<Artifact>;
 
@@ -143,6 +146,12 @@ impl ArtifactStore {
     ) -> Result<ArtifactMeta> {
         let filename = validate_filename(filename)?;
         self.backend.put(media_type.into(), filename, data)
+    }
+
+    /// Fetch metadata for artifact `id` without loading its payload bytes.
+    #[must_use]
+    pub fn meta(&self, id: &str) -> Option<ArtifactMeta> {
+        self.backend.meta(id)
     }
 
     /// Fetch an artifact by id.
@@ -273,6 +282,10 @@ impl ArtifactBackend for InMemoryArtifactBackend {
         inner.order.push_back(id);
         inner.total_bytes += added_bytes;
         Ok(meta)
+    }
+
+    fn meta(&self, id: &str) -> Option<ArtifactMeta> {
+        self.read().entries.get(id).map(|a| a.meta.clone())
     }
 
     fn get(&self, id: &str) -> Option<Artifact> {
@@ -454,7 +467,10 @@ impl ArtifactBackend for DiskArtifactBackend {
         let id = sha256_hex(&data);
         let byte_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
-        if let Some(existing) = self.read_idx().entries.get(&id).cloned() {
+        // Hold the write lock across dedup check, disk writes, and FIFO eviction so concurrent
+        // puts/removals cannot overwrite metadata or unlink freshly re-inserted files.
+        let mut idx = self.write_idx();
+        if let Some(existing) = idx.entries.get(&id).cloned() {
             return Ok(existing);
         }
 
@@ -482,40 +498,37 @@ impl ArtifactBackend for DiskArtifactBackend {
             });
         }
 
-        let mut evicted_ids = Vec::new();
-        {
-            let mut idx = self.write_idx();
-            if let Some(existing) = idx.entries.get(&id).cloned() {
-                return Ok(existing);
+        let limit = self.max_total_bytes - data.len();
+        while idx.total_bytes > limit {
+            let Some(oldest_id) = idx.order.pop_front() else {
+                break;
+            };
+            if let Some(old_meta) = idx.entries.remove(&oldest_id) {
+                let old_len = usize::try_from(old_meta.byte_len).unwrap_or(usize::MAX);
+                idx.total_bytes = idx.total_bytes.saturating_sub(old_len);
+                let _ = fs::remove_file(self.bin_path(&oldest_id));
+                let _ = fs::remove_file(self.meta_path(&oldest_id));
             }
-            let limit = self.max_total_bytes - data.len();
-            while idx.total_bytes > limit {
-                let Some(oldest_id) = idx.order.pop_front() else {
-                    break;
-                };
-                if let Some(old_meta) = idx.entries.remove(&oldest_id) {
-                    let old_len = usize::try_from(old_meta.byte_len).unwrap_or(usize::MAX);
-                    idx.total_bytes = idx.total_bytes.saturating_sub(old_len);
-                    evicted_ids.push(oldest_id);
-                }
-            }
-            idx.entries.insert(id.clone(), meta.clone());
-            idx.order.push_back(id);
-            idx.total_bytes = idx.total_bytes.saturating_add(data.len());
         }
-        for old_id in evicted_ids {
-            let _ = fs::remove_file(self.bin_path(&old_id));
-            let _ = fs::remove_file(self.meta_path(&old_id));
-        }
-
+        idx.entries.insert(id.clone(), meta.clone());
+        idx.order.push_back(id);
+        idx.total_bytes = idx.total_bytes.saturating_add(data.len());
         Ok(meta)
+    }
+
+    fn meta(&self, id: &str) -> Option<ArtifactMeta> {
+        if !is_valid_artifact_id(id) {
+            return None;
+        }
+        self.read_idx().entries.get(id).cloned()
     }
 
     fn get(&self, id: &str) -> Option<Artifact> {
         if !is_valid_artifact_id(id) {
             return None;
         }
-        let meta = self.read_idx().entries.get(id).cloned()?;
+        let idx = self.read_idx();
+        let meta = idx.entries.get(id)?.clone();
         let data = fs::read(self.bin_path(id)).ok()?;
         Some(Artifact {
             meta,
@@ -527,7 +540,8 @@ impl ArtifactBackend for DiskArtifactBackend {
         if !is_valid_artifact_id(id) || start > end_exclusive {
             return None;
         }
-        let byte_len = self.read_idx().entries.get(id)?.byte_len;
+        let idx = self.read_idx();
+        let byte_len = idx.entries.get(id)?.byte_len;
         if end_exclusive > byte_len {
             return None;
         }
@@ -548,21 +562,16 @@ impl ArtifactBackend for DiskArtifactBackend {
         if !is_valid_artifact_id(id) {
             return false;
         }
-        let removed = {
-            let mut idx = self.write_idx();
-            let Some(meta) = idx.entries.remove(id) else {
-                return false;
-            };
-            let len = usize::try_from(meta.byte_len).unwrap_or(usize::MAX);
-            idx.total_bytes = idx.total_bytes.saturating_sub(len);
-            idx.order.retain(|existing| existing != id);
-            true
+        let mut idx = self.write_idx();
+        let Some(meta) = idx.entries.remove(id) else {
+            return false;
         };
-        if removed {
-            let _ = fs::remove_file(self.bin_path(id));
-            let _ = fs::remove_file(self.meta_path(id));
-        }
-        removed
+        let len = usize::try_from(meta.byte_len).unwrap_or(usize::MAX);
+        idx.total_bytes = idx.total_bytes.saturating_sub(len);
+        idx.order.retain(|existing| existing != id);
+        let _ = fs::remove_file(self.bin_path(id));
+        let _ = fs::remove_file(self.meta_path(id));
+        true
     }
 
     fn total_bytes(&self) -> usize {
@@ -575,20 +584,41 @@ impl ArtifactBackend for DiskArtifactBackend {
 }
 
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlinked directory {}", path.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("path is not a directory: {}", path.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(path)?;
+            }
+        }
+        Err(err) => return Err(err),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !path.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(path)?;
-        }
+        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)?;
     }
     Ok(())
 }

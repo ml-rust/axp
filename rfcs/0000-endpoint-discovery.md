@@ -39,10 +39,10 @@ All AXP routes live under that base path:
 - `POST /axp` (and `POST /axp/`) — AXP JSON-RPC 2.0
 - `GET /axp` (and `GET /axp/`) — L0 endpoint discovery (content-negotiated)
 - `GET /axp/job/attach` — resumable SSE job stream (same path used by RFC 0001's `POST /axp/job/attach` and ticketed `GET`)
+- `GET /axp/state/subscribe` — resumable SSE host-state change stream
 - `PUT /axp/artifacts` and `GET /axp/artifacts/{id}` — content-addressed artifacts
-- `POST /axp/mcp` — inbound MCP JSON-RPC 2.0 edge
-- `GET /axp/mcp` — browser HTML explainer (when `Accept` prefers `text/html`), or `405` for MCP/non-HTML clients
-
+- `POST /axp/mcp` and `DELETE /axp/mcp` — inbound MCP Streamable HTTP edge and session teardown
+- `GET /axp/mcp` — browser HTML explainer (when `Accept` explicitly prefers `text/html`), or `405` (`Allow: POST, DELETE`) for MCP/non-HTML clients
 ### One URL for humans, unfamiliar agents, and AXP clients
 
 - **Human opens `https://example.com/axp` in a browser** (`Accept: text/html, ...`):
@@ -68,13 +68,14 @@ All AXP routes live under that base path:
     "attach": "/axp/job/attach",
     "artifacts": "/axp/artifacts",
     "artifact": "/axp/artifacts/{id}",
+    "state_subscribe": "/axp/state/subscribe",
     "mcp": "/axp/mcp"
   },
   "quickstart": [
-    "POST /axp (Content-Type: application/json) JSON-RPC 2.0 'session.open' to obtain session_id and cap_token.",
-    "POST /axp 'axp.index' to list authorized capabilities.",
-    "POST /axp 'axp.describe' to load schemas on demand.",
-    "POST /axp 'job.start' (optional wait_ms for 1-RTT inline result); attach via /axp/job/attach to stream SSE frames."
+    "POST /axp {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{\"workspace\":\"<path>\",\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}} (omit workspace/sandbox_tier/capabilities if server defaults apply)",
+    "POST /axp {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)",
+    "POST /axp {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{\"name\":\"<capability>\"}}",
+    "POST /axp {\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{},\"wait_ms\":10000}} (stream SSE via GET /axp/job/attach)"
   ]
 }
 ```
@@ -120,10 +121,10 @@ An AXP HTTP server has a configured `base_path` defaulting to `"/"`.
 | --- | --- | --- | --- |
 | AXP endpoint | `/` | `/axp` and `/axp/` | `POST` (JSON-RPC), `GET`/`HEAD` (L0 discovery) |
 | Job attach SSE | `/job/attach` | `/axp/job/attach` | `GET` (RFC 0001 adds `POST` on same path) |
+| State subscribe SSE | `/state/subscribe` | `/axp/state/subscribe` | `GET` |
 | Artifact upload | `/artifacts` | `/axp/artifacts` | `PUT` |
 | Artifact fetch | `/artifacts/{id}` | `/axp/artifacts/{id}` | `GET` |
-| MCP edge (optional) | `/mcp` | `/axp/mcp` | `POST` (MCP JSON-RPC), `GET`/`HEAD` (conditional HTML notice / `405`); omitted when disabled |
-
+| MCP edge (optional) | `/mcp` | `/axp/mcp` | `POST` (MCP JSON-RPC), `DELETE` (MCP session teardown), `GET`/`HEAD` (conditional HTML notice / `405`); omitted when disabled |
 **Why both `/axp` and `/axp/` are bound directly:**
 
 - `axp-client`'s `parse_base_url` (`crates/axp-client/src/client.rs`) normalizes base URLs to end with `'/'` (e.g. `https://example.com/axp/`) so `Url::join("job/attach")` resolves under `/axp/job/attach`.
@@ -220,9 +221,9 @@ AXP's inbound MCP edge (`crates/axp-transport/src/mcp_edge.rs`) currently target
 
 To preserve strict MCP client compatibility while eliminating blank browser pages:
 
-- **If `Accept` explicitly lists `text/event-stream` (with `q > 0`), OR does NOT strictly prefer `text/html` over `*/*`:**
-  Return `405 Method Not Allowed` with `Allow: POST` (exact MCP Streamable HTTP behavior; identical to today for `curl`, MCP SDKs, and SSE probes).
-- **If `Accept` explicitly includes `text/html` (with `q > 0`) and does NOT request `text/event-stream` (i.e. normal browser navigation):**
+- **If `Accept` explicitly lists `text/event-stream` (with `q > 0`), OR does NOT explicitly include `text/html` with `q >= application/json` and `q >= */*`:**
+  Return `405 Method Not Allowed` with `Allow: POST, DELETE` (exact MCP Streamable HTTP behavior; identical to `curl`, MCP SDKs, and SSE probes).
+- **If `Accept` explicitly includes `text/html` (with `q > 0`), `q >= application/json` and `q >= */*`, and does NOT request `text/event-stream` (i.e. normal browser navigation):**
   Return `200 OK` with `Content-Type: text/html; charset=utf-8`, `Content-Length`, representation-bound `ETag: "mcp-html-..."` (honoring `If-None-Match` → `304`), `Vary: Accept`, `Cache-Control: public, max-age=300`, `AXP-Protocol-Version: <PROTOCOL_VERSION>`, `X-Content-Type-Options: nosniff`, and strict CSP (`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`). `HEAD` returns the same status and headers with an empty body.
 
 When an embedder disables the MCP edge (`ServerPolicy::with_mcp_edge(false)`), `<base>/mcp` is not mounted and `DiscoveryEndpoints.mcp` is omitted (`None`).
@@ -304,7 +305,7 @@ pub struct LocalEndpointManifest {
   - `HEAD` parity (exact headers + `Content-Length`, empty body), representation-scoped `ETag` uniqueness across JSON/Markdown/plain/HTML, and RFC 9110 `If-None-Match` (`*`, comma list, `W/` weak match → `304`).
   - Optional MCP edge disablement: `with_mcp_edge(false)` omits `endpoints.mcp` and returns `404` on `/mcp`.
   - Zero-leak assertion: mount custom tools, MCP bridges, workspace roots, and bootstrap token; verify none of their names, paths, or auth posture appear in JSON, Markdown, or HTML L0 outputs.
-  - `GET`/`HEAD /mcp` returns `405` (`Allow: POST`) for `Accept: text/event-stream`, `Accept: application/json`, and missing `Accept`, and returns `200 text/html` referencing MCP + AXP for browser `Accept: text/html,application/xhtml+xml,...`.
+  - `GET`/`HEAD /mcp` returns `405` (`Allow: POST, DELETE`) for `Accept: text/event-stream`, `Accept: application/json`, and missing `Accept`, and returns `200 text/html` referencing MCP + AXP for browser `Accept: text/html,application/xhtml+xml,...`.
   - Security regression: `Origin` header still returns `403` on `GET` and `POST`; missing or disallowed `Host` returns `403`; `X-Forwarded-Prefix` / `X-Forwarded-Host` are ignored; HTML escapes `<script>` payloads in `title`/`summary`; `POST /axp` and `POST /axp/` both require `Content-Type: application/json` and execute full RPC lifecycle.
   - `axp-client` round-trip against both `/` and `--base-path /axp` (`discover()` + `open_session()` + `index()` + `attach_job()` + artifact `put`/`get`).
 
