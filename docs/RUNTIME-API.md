@@ -37,9 +37,9 @@ When `AXP_BOOTSTRAP_TOKEN` or `--bootstrap-token-file` is set, `session.open` re
 
 `session.open` returns `session_id` and `cap_token`. Authenticate subsequent calls by route:
 
-- `POST /`: Pass `session_id` and `cap_token` in `params`, or via `x-axp-session-id` and `Authorization: Bearer <cap_token>` headers.
+- `POST <base>`: Pass `session_id` and `cap_token` in `params`, or via `x-axp-session-id` and `Authorization: Bearer <cap_token>` headers.
 - `GET <base>/job/attach` and `GET <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` (or `cap_token` query fallback) and `session_id` (query or `x-axp-session-id` header). Resume with `Last-Event-ID` (`id + 1`) or `from_offset`/`from_seq`.
-- `POST <base>/mcp` and `DELETE <base>/mcp`: Either explicit AXP mode (`Authorization: Bearer <cap_token>` + `x-axp-session-id` on `POST`), or MCP auto-session mode (`Authorization: Bearer <bootstrap_token>` on `initialize` to mint a CSPRNG `Mcp-Session-Id` echoed on follow-up `POST`/`DELETE` calls). Mixing `x-axp-session-id` and `Mcp-Session-Id` returns `400 Bad Request`.
+- `POST <base>/mcp` and `DELETE <base>/mcp`: Either explicit AXP mode (`Authorization: Bearer <cap_token>` + `x-axp-session-id` on `POST`), or MCP auto-session mode (`Authorization: Bearer <bootstrap_token>` required on `initialize` **and** on every follow-up `POST`/`DELETE` alongside `Mcp-Session-Id`, unless loopback-only `allow_unauthenticated_mcp_auto_session` is enabled). Mixing `x-axp-session-id` and `Mcp-Session-Id` returns `400 Bad Request`.
 - `PUT <base>/artifacts` and `GET <base>/artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers (plus `artifact.read(<id>)` or `artifact.read(*)` when `ServerPolicy::with_enforce_artifact_read_grant(true)` is enabled).
 
 An unknown session, expired or closing session, and wrong token return the same `UNAUTHORIZED` error. The error does not reveal whether a session exists.
@@ -154,6 +154,8 @@ With `?format=structured`, `data` holds a `JobEventFrame` tagged by `kind`:
 
 Jobs keep running when the client disconnects. Reattach with the job id and the last `id` value received.
 
+`GET <base>/state/subscribe` streams host-state change notifications (`StateChangeEvent`: `seq`, `uri`, optional `content_type`, `revision`, `kind`: `updated` | `removed`, `ts_millis`) with optional `prefix`, `from_seq`, and `Last-Event-ID` (`id + 1`) resumption, closing automatically when the session closes/expires or the server shuts down.
+
 ## Artifacts and MCP edge
 
 - `PUT <base>/artifacts` stores raw bytes under their lowercase SHA-256 hex digest (optional `x-axp-filename` header) and returns `ArtifactMeta`.
@@ -180,7 +182,7 @@ The audit log does not record file writes, file reads, or network attempts.
 | Code | Name | Meaning |
 | ---- | ---- | ------- |
 | -32700 | `PARSE_ERROR` | The request body is not valid JSON. |
-| -32600 | `INVALID_REQUEST` | The request is not valid JSON-RPC, or it calls `job.attach` through `POST /`. |
+| -32600 | `INVALID_REQUEST` | The request is not valid JSON-RPC, or it calls `job.attach` or `state.subscribe` through `POST <base>`. |
 | -32601 | `METHOD_NOT_FOUND` | The method name is unknown. |
 | -32602 | `INVALID_PARAMS` | The params do not match the method, or the workspace path is invalid. |
 | -32603 | `INTERNAL_ERROR` | The server failed to process a valid request. |

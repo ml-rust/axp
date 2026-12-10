@@ -43,7 +43,7 @@ Session ── bound to ──► Workspace        (isolated filesystem root)
 | --------- | ---------- |
 | **Session** | Stateful execution context identified by `session_id`. Carries the workspace, sandbox tier, capability set, and audit stream. |
 | **Workspace** | Isolated filesystem root the session touches. Default-deny outside it. |
-| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, or `tool:<name>`. A holder can derive a weaker child grant, never a stronger one. |
+| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. A holder can derive a weaker child grant, never a stronger one. |
 | **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
 | **Provider** | Backend supplying capabilities: Native, CodeMode, MCP-Bridge, `McpStdioClientProvider`, or `InProcessProvider`. |
 | **Job** | Structured async execution (`command`, `code`, or `capability`) with an ordered, resumable log stream. |
@@ -55,7 +55,7 @@ Session ── bound to ──► Workspace        (isolated filesystem root)
 
 | Layer | Responsibility | Approach |
 | ----- | -------------- | -------- |
-| **L0 Transport** | Move framed messages | Streamable-HTTP (`POST /`, resumable SSE `GET /job/attach` with `Last-Event-ID`, `POST /mcp`, `/artifacts`). Optional `rkyv` zero-copy types on `axp-proto`. |
+| **L0 Transport** | Move framed messages | Streamable-HTTP (`POST`/`GET`/`HEAD <base>` under configurable `--base-path`, resumable SSE `GET <base>/job/attach` and `GET <base>/state/subscribe` with `Last-Event-ID`, `POST`/`DELETE`/`GET <base>/mcp`, `<base>/artifacts`), plus local run-dir discovery (`LocalEndpointGuard`). Optional `rkyv` zero-copy types on `axp-proto`. |
 | **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, and `session.delegate` attenuation. |
 | **L2 Discovery** | Lazy capability discovery | Compact `axp.index` catalog plus on-demand `axp.describe` and `axp.describe_batch`. Registration runs a description-quality check. |
 | **L3 Execution** | Run jobs, stream logs, reattach | Structured async jobs with durable replay buffer, `wait_ms` inline results, and `job.respond` approvals. |
@@ -163,14 +163,14 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 1. **AXP-alone:** the agent runs against native capabilities, WebAssembly code mode, or CLIs with no MCP involved.
 2. **Static MCP mounts (`axp serve`):** mount static tool descriptors using `--mcp-provider`, `--mcp-tool`, `--mcp-desc`, and `--mcp-bridge`, or load multiple tools via `--mcp-config <path>`.
 3. **Live MCP stdio client (`axp-core`):** `McpStdioClientProvider` spawns an external MCP stdio server and exposes its tools as AXP capabilities.
-4. **Inbound MCP HTTP edge (`axp-transport`):** `POST /mcp` serves `initialize`, `notifications/*`, `tools/list`, and `tools/call`. It also serves `resources/list` and `resources/read`, including `artifact://<id>`.
+4. **Inbound MCP HTTP edge (`axp-transport`):** `POST <base>/mcp` and `DELETE <base>/mcp` serve `initialize`, `notifications/*`, `tools/list`, `tools/call`, `resources/list`, and `resources/read` (including `artifact://<id>`), supporting both explicit `x-axp-session-id` + `cap_token` mode and CSPRNG `Mcp-Session-Id` auto-sessions; `GET <base>/mcp` serves a browser HTML explainer while keeping `405` (`Allow: POST, DELETE`) for MCP/SSE clients.
 
 ---
 
 ## 9. Implementation
 
-- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-transport`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
-- **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-proto` adds optional `rkyv` derives, and `axp-transport` adds optional `sonic` JSON parsing.
+- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-transport`, `axp-studio`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
+- **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-proto` adds optional `rkyv` derives, `axp-transport` adds optional `sonic` JSON parsing, and `axp-client` adds optional `tls` (`reqwest/rustls`, enabled in `axp-cli`).
 - **SDKs:** `axp-client` provides the Rust async HTTP/SSE client. TypeScript, Python, and Go SDKs are planned.
 
 ---

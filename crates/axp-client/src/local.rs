@@ -141,6 +141,11 @@ fn try_load_live_manifest(
     path: &Path,
     expected_app: &str,
 ) -> Result<Option<LocalEndpointManifest>> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Ok(None);
+    }
     let raw = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
