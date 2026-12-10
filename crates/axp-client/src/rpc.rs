@@ -142,6 +142,7 @@ pub(crate) fn parse_sse_frames<T: DeserializeOwned>(body: &[u8]) -> Result<Vec<T
 #[derive(Debug)]
 pub(crate) struct SseFrameDecoder<T = LogEventFrame> {
     pending: Vec<u8>,
+    scan_offset: usize,
     current: Vec<u8>,
     _marker: std::marker::PhantomData<fn() -> T>,
 }
@@ -150,6 +151,7 @@ impl<T> Default for SseFrameDecoder<T> {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
+            scan_offset: 0,
             current: Vec::new(),
             _marker: std::marker::PhantomData,
         }
@@ -162,6 +164,7 @@ impl<T: DeserializeOwned> SseFrameDecoder<T> {
         for slice in bytes.chunks(SSE_PUSH_SLICE_BYTES) {
             if self.pending.len().saturating_add(slice.len()) > MAX_SSE_BUFFER_BYTES {
                 self.pending.clear();
+                self.scan_offset = 0;
                 self.current.clear();
                 return Err(Error::InvalidRpcResponse(format!(
                     "SSE pending buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
@@ -184,6 +187,7 @@ impl<T: DeserializeOwned> SseFrameDecoder<T> {
             }
             self.current.extend_from_slice(&self.pending);
             self.pending.clear();
+            self.scan_offset = 0;
         }
         if !self.current.is_empty() {
             let event = std::mem::take(&mut self.current);
@@ -194,18 +198,22 @@ impl<T: DeserializeOwned> SseFrameDecoder<T> {
 
     fn drain_lines(&mut self, flush_trailing_cr: bool, frames: &mut Vec<T>) -> Result<()> {
         let mut cursor = 0usize;
+        let mut search_from = self.scan_offset;
         let res = loop {
-            let rest = &self.pending[cursor..];
-            let Some(rel_pos) = rest
+            let search_start = search_from.max(cursor);
+            let Some(offset) = self.pending[search_start..]
                 .iter()
                 .position(|byte| *byte == b'\n' || *byte == b'\r')
             else {
+                self.scan_offset = self.pending.len();
                 break Ok(());
             };
-            let consume_len = if rest[rel_pos] == b'\n' {
+            let nl = search_start + offset;
+            let rel_pos = nl - cursor;
+            let consume_len = if self.pending[nl] == b'\n' {
                 rel_pos + 1
-            } else if rel_pos + 1 < rest.len() {
-                if rest[rel_pos + 1] == b'\n' {
+            } else if nl + 1 < self.pending.len() {
+                if self.pending[nl + 1] == b'\n' {
                     rel_pos + 2
                 } else {
                     rel_pos + 1
@@ -213,11 +221,13 @@ impl<T: DeserializeOwned> SseFrameDecoder<T> {
             } else if flush_trailing_cr {
                 rel_pos + 1
             } else {
+                self.scan_offset = nl;
                 break Ok(());
             };
 
             if rel_pos == 0 {
                 cursor += consume_len;
+                search_from = cursor;
                 if !self.current.is_empty() {
                     let event = std::mem::take(&mut self.current);
                     if let Err(err) = decode_sse_event(&event, frames) {
@@ -234,12 +244,14 @@ impl<T: DeserializeOwned> SseFrameDecoder<T> {
                     "SSE event buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
                 )));
             }
-            self.current.extend_from_slice(&rest[..rel_pos]);
+            self.current.extend_from_slice(&self.pending[cursor..nl]);
             self.current.push(b'\n');
             cursor += consume_len;
+            search_from = cursor;
         };
         if cursor > 0 {
             self.pending.drain(..cursor);
+            self.scan_offset = self.scan_offset.saturating_sub(cursor);
         }
         res
     }

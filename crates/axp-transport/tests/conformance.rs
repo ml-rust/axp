@@ -53,6 +53,7 @@ async fn rpc(client: &Client, base: &str, method: &str, params: Value) -> Value 
     });
     client
         .post(format!("{base}/"))
+        .timeout(Duration::from_secs(10))
         .json(&body)
         .send()
         .await
@@ -2244,15 +2245,19 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
             .expect("job_id")
             .to_owned();
 
-        let mut sse = client
-            .get(format!(
-                "{base}/job/attach?session_id={}&job_id={jid}&format=structured",
-                sid.0
-            ))
-            .header("authorization", format!("Bearer {}", tok.expose()))
-            .send()
-            .await
-            .expect("attach structured SSE");
+        let mut sse = tokio::time::timeout(
+            Duration::from_secs(10),
+            client
+                .get(format!(
+                    "{base}/job/attach?session_id={}&job_id={jid}&format=structured",
+                    sid.0
+                ))
+                .header("authorization", format!("Bearer {}", tok.expose()))
+                .send(),
+        )
+        .await
+        .expect("attach structured SSE connect timeout")
+        .expect("attach structured SSE");
         assert_eq!(sse.status(), StatusCode::OK);
         let mut buf = Vec::new();
 
