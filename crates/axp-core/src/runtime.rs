@@ -278,6 +278,7 @@ impl AxpRuntime {
             }
             self.purge_idempotency_for_session(&current_id);
         }
+        self.state.wake_subscribers();
 
         Ok(total_cancelled)
     }
@@ -405,6 +406,25 @@ impl AxpRuntime {
             entries.insert(uri.clone(), entry);
         }
         Ok(StateReadBatchResponse { entries })
+    }
+
+    /// Open a resumable state change stream for an active session, optionally filtered by `prefix`.
+    ///
+    /// Replays buffered [`axp_proto::StateChangeEvent`] entries with `seq >= from_seq`, then
+    /// yields live updates until `session_id` closes/expires or the runtime shuts down.
+    pub fn subscribe_state(
+        &self,
+        session_id: &SessionId,
+        prefix: Option<String>,
+        from_seq: u64,
+    ) -> Result<crate::StateEventStream> {
+        self.active_session(session_id)?;
+        Ok(self.state.subscribe_for_session(
+            self.sessions.clone(),
+            session_id.clone(),
+            prefix,
+            from_seq,
+        ))
     }
 
     /// Describe a single session-visible capability by exposed catalog `name`.
@@ -653,6 +673,7 @@ impl AxpRuntime {
 
     /// Cancel all active jobs across all sessions.
     pub fn shutdown(&self) -> usize {
+        self.state.close_subscribers();
         self.engine.cancel_all()
     }
 }

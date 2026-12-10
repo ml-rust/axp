@@ -11,9 +11,11 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 | `POST <base>/mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). Optional; omitted when disabled via `ServerPolicy::with_mcp_edge(false)`. |
 | `GET` / `HEAD <base>/mcp` | Returns `405 Method Not Allowed` (`Allow: POST`) for MCP/SSE/non-HTML clients, or a static HTML notice referencing MCP and AXP for browsers (`Accept: text/html`). |
 | `GET <base>/job/attach` | Server-Sent Events stream of one job's log or structured frames. |
+| `GET <base>/state/subscribe` | Resumable Server-Sent Events stream of host-state change notifications (`StateChangeEvent`). |
 | `PUT <base>/artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
 | `GET <base>/artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
 
+For local ephemeral-port desktop hosts, `axp_transport::LocalEndpointGuard` writes `0600` manifests to `<run_dir>/<app>/<pid>.json` and `latest.json` (`$AXP_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/axp`), and `axp_client::Client::connect_local("<app>")` discovers and connects to live loopback instances automatically.
 The default address is `127.0.0.1:7300` at base path `/`. Configure with `axp serve --addr <socket-addr> --base-path /axp --title <text> --summary <text>`.
 
 Optional Cargo features: `axp-proto` provides `rkyv` for zero-copy derives, and `axp-transport` provides `sonic` for `sonic-rs` JSON handling.
@@ -33,8 +35,8 @@ When `AXP_BOOTSTRAP_TOKEN` or `--bootstrap-token-file` is set, `session.open` re
 `session.open` returns `session_id` and `cap_token`. Authenticate subsequent calls by route:
 
 - `POST /`: Pass `session_id` and `cap_token` in `params`, or via `x-axp-session-id` and `Authorization: Bearer <cap_token>` headers.
-- `GET /job/attach`: Pass `Authorization: Bearer <cap_token>` (or `cap_token` query fallback) and `session_id` (query or `x-axp-session-id` header).
-- `POST /mcp`, `PUT /artifacts`, and `GET /artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers.
+- `GET <base>/job/attach` and `GET <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` (or `cap_token` query fallback) and `session_id` (query or `x-axp-session-id` header). Resume with `Last-Event-ID` (`id + 1`) or `from_offset`/`from_seq`.
+- `POST <base>/mcp`, `PUT <base>/artifacts`, and `GET <base>/artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers.
 
 An unknown session, expired or closing session, and wrong token return the same `UNAUTHORIZED` error. The error does not reveal whether a session exists.
 

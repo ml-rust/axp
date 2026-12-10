@@ -54,7 +54,7 @@ where
     let router = build_router(state.clone());
     let signal = async move {
         shutdown.await;
-        state.engine.cancel_all();
+        state.runtime.shutdown();
     };
     axum::serve(listener, router)
         .with_graceful_shutdown(signal)
@@ -87,6 +87,10 @@ pub fn build_router(state: AppState) -> axum::Router {
             routing::post(rpc_handler).get(axp_get.clone()),
         )
         .route(&base.attach_path(), routing::get(crate::attach::attach_sse))
+        .route(
+            &base.state_subscribe_path(),
+            routing::get(crate::state_subscribe::state_subscribe_sse),
+        )
         .route(&base.artifacts_path(), routing::put(handlers::put_artifact))
         .route(
             &base.artifact_item_path(),
@@ -385,6 +389,19 @@ pub(crate) async fn dispatch_with_headers(
                     message: format!(
                         "job.attach is a streaming endpoint; connect with GET {} (text/event-stream)",
                         state.policy.base_path.attach_path()
+                    ),
+                    data: None,
+                },
+            );
+        }
+        "state.subscribe" => {
+            return JsonRpcResponse::error(
+                id,
+                JsonRpcError {
+                    code: INVALID_REQUEST,
+                    message: format!(
+                        "state.subscribe is a streaming endpoint; connect with GET {} (text/event-stream)",
+                        state.policy.base_path.state_subscribe_path()
                     ),
                     data: None,
                 },

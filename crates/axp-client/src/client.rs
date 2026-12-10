@@ -8,9 +8,9 @@ use axp_proto::{
     JobCancelResponse, JobEventFrame, JobRespondRequest, JobRespondResponse, JobStartRequest,
     JobStartResponse, JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest,
     SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
-    SessionDelegateResponse, SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest,
-    StateListResponse, StateReadBatchRequest, StateReadBatchResponse, StateReadRequest,
-    StateReadResponse,
+    SessionDelegateResponse, SessionId, SessionOpenRequest, SessionOpenResponse, StateChangeEvent,
+    StateListRequest, StateListResponse, StateReadBatchRequest, StateReadBatchResponse,
+    StateReadRequest, StateReadResponse, StateSubscribeRequest,
 };
 
 use crate::{Error, Result, rpc};
@@ -114,6 +114,24 @@ impl AttachedJobEvents {
     }
 }
 
+/// Open `state.subscribe` SSE response.
+///
+/// Use [`StateSubscription::next_event`] to read [`StateChangeEvent`] notifications until the
+/// stream ends.
+#[derive(Debug)]
+pub struct StateSubscription {
+    stream: SseFrameStream<StateChangeEvent>,
+}
+
+impl StateSubscription {
+    /// Return the next [`StateChangeEvent`] from the state subscription stream.
+    ///
+    /// A return value of `Ok(None)` means the server closed the SSE stream.
+    pub async fn next_event(&mut self) -> Result<Option<StateChangeEvent>> {
+        self.stream.next().await
+    }
+}
+
 fn parse_base_url(base_url: &str) -> Result<reqwest::Url> {
     let mut base_url = reqwest::Url::parse(base_url).map_err(|e| Error::Url(e.to_string()))?;
     match base_url.scheme() {
@@ -176,6 +194,24 @@ impl Client {
     pub fn with_http_client(base_url: impl AsRef<str>, http: reqwest::Client) -> Result<Self> {
         let base_url = parse_base_url(base_url.as_ref())?;
         Ok(Self { base_url, http })
+    }
+
+    /// Discover and connect to a running local AXP instance for `app` under
+    /// [`crate::default_local_run_dir`].
+    pub fn connect_local(app: &str) -> Result<crate::LocalConnection> {
+        let manifest = crate::discover_local(app)?;
+        let client = Self::new(&manifest.url)?;
+        Ok(crate::LocalConnection { client, manifest })
+    }
+
+    /// Discover and connect to a running local AXP instance for `app` inside an explicit `run_dir`.
+    pub fn connect_local_in(
+        run_dir: &std::path::Path,
+        app: &str,
+    ) -> Result<crate::LocalConnection> {
+        let manifest = crate::discover_local_in(run_dir, app)?;
+        let client = Self::new(&manifest.url)?;
+        Ok(crate::LocalConnection { client, manifest })
     }
 
     /// Fetch unauthenticated L0 endpoint discovery metadata (`GET <base_url>`).
@@ -297,6 +333,71 @@ impl Client {
             uris,
         };
         self.rpc("state.read_batch", &request).await
+    }
+
+    /// Open a resumable `state.subscribe` SSE stream for host state changes.
+    pub async fn subscribe_state(
+        &self,
+        request: &StateSubscribeRequest,
+    ) -> Result<StateSubscription> {
+        self.subscribe_state_with_options(request, AttachJobOptions::default())
+            .await
+    }
+
+    /// Open a resumable `state.subscribe` SSE stream with optional `Last-Event-ID` resume header.
+    pub async fn subscribe_state_with_options(
+        &self,
+        request: &StateSubscribeRequest,
+        options: AttachJobOptions,
+    ) -> Result<StateSubscription> {
+        let mut url = self
+            .base_url
+            .join("state/subscribe")
+            .map_err(|e| Error::Url(e.to_string()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("session_id", request.session_id.as_str())
+                .append_pair("from_seq", &request.from_seq.to_string());
+            if let Some(prefix) = &request.prefix {
+                query.append_pair("prefix", prefix);
+            }
+        }
+
+        let mut builder = self
+            .http
+            .get(url)
+            .bearer_auth(&request.cap_token)
+            .header("x-axp-session-id", request.session_id.as_str());
+        if let Some(last_event_id) = options.last_event_id {
+            builder = builder.header("Last-Event-ID", last_event_id.to_string());
+        }
+
+        let response = builder.send().await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.bytes().await?;
+            if let Some(error) = rpc::decode_http_error(&body) {
+                return Err(error.into());
+            }
+            return Err(Error::HttpStatus(status.as_u16()));
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("text/event-stream") {
+            return Err(Error::InvalidRpcResponse(format!(
+                "expected text/event-stream content-type, got {content_type:?}"
+            )));
+        }
+
+        Ok(StateSubscription {
+            stream: SseFrameStream::new(response),
+        })
     }
 
     /// Start a job.

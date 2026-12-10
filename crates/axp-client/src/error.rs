@@ -48,6 +48,9 @@ pub enum Error {
     /// The server response did not match the JSON-RPC 2.0 response contract.
     #[error("invalid JSON-RPC response: {0}")]
     InvalidRpcResponse(String),
+    /// Local run-directory endpoint discovery failed.
+    #[error("local discovery error: {0}")]
+    LocalDiscovery(String),
 }
 
 impl From<reqwest::Error> for Error {

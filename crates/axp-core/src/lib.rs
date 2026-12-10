@@ -65,5 +65,7 @@ pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionOptions, SessionStore,
 };
-pub use state_store::HostStateStore;
+pub use state_store::{
+    DEFAULT_STATE_EVENT_CAPACITY, HostStateStore, StateEventStream, StateProvider,
+};
 pub use workspace::Workspace;

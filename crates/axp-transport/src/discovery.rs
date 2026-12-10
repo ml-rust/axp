@@ -161,6 +161,12 @@ impl BasePath {
         format!("{}/artifacts/{{id}}", self.prefix)
     }
 
+    /// SSE host-state subscription path (`"/state/subscribe"` or `"/axp/state/subscribe"`).
+    #[must_use]
+    pub fn state_subscribe_path(&self) -> String {
+        format!("{}/state/subscribe", self.prefix)
+    }
+
     /// Inbound MCP edge path (`"/mcp"` or `"/axp/mcp"`).
     #[must_use]
     pub fn mcp_path(&self) -> String {
@@ -199,6 +205,7 @@ impl BasePath {
             attach: self.attach_path(),
             artifacts: self.artifacts_path(),
             artifact: self.artifact_item_path(),
+            state_subscribe: Some(self.state_subscribe_path()),
             mcp: mcp_enabled.then(|| self.mcp_path()),
         }
     }
@@ -727,6 +734,12 @@ fn render_markdown(doc: &DiscoveryDocument) -> String {
         "- `PUT {}` / `GET {}` — content-addressed artifacts",
         doc.endpoints.artifacts, doc.endpoints.artifact
     );
+    if let Some(sub) = &doc.endpoints.state_subscribe {
+        let _ = writeln!(
+            out,
+            "- `GET {sub}` — resumable SSE host-state change stream"
+        );
+    }
     if let Some(mcp) = &doc.endpoints.mcp {
         let _ = writeln!(out, "- `POST {mcp}` — inbound MCP Streamable HTTP edge");
     }
@@ -764,6 +777,16 @@ fn render_axp_html(doc: &DiscoveryDocument) -> String {
     let attach = escape_html(&doc.endpoints.attach);
     let artifacts = escape_html(&doc.endpoints.artifacts);
     let artifact = escape_html(&doc.endpoints.artifact);
+    let state_sub_row = doc
+        .endpoints
+        .state_subscribe
+        .as_deref()
+        .map_or_else(String::new, |sub| {
+            let sub = escape_html(sub);
+            format!(
+                "<tr><td><code>GET</code></td><td><code>{sub}</code></td><td>Resumable SSE host-state change stream</td></tr>"
+            )
+        });
 
     let mcp_row = doc.endpoints.mcp.as_deref().map_or_else(String::new, |mcp| {
         let mcp = escape_html(mcp);
@@ -806,6 +829,7 @@ a{{color:#1d4ed8}}\
 <tr><td><code>POST</code></td><td><code>{rpc}</code></td><td>AXP JSON-RPC 2.0 (<code>Content-Type: application/json</code>)</td></tr>\
 <tr><td><code>GET</code></td><td><code>{attach}</code></td><td>Resumable SSE job event stream</td></tr>\
 <tr><td><code>PUT / GET</code></td><td><code>{artifacts}</code> / <code>{artifact}</code></td><td>Content-addressed artifacts</td></tr>\
+{state_sub_row}\
 {mcp_row}\
 </tbody>\
 </table>\

@@ -11,9 +11,11 @@ mod discovery;
 mod error;
 mod handlers;
 mod jsonrpc;
+mod local_discovery;
 mod mcp_edge;
 mod router;
 mod state;
+mod state_subscribe;
 
 pub use discovery::{
     AXP_DOCS_URL, AXP_SPEC_URL, BasePath, DEFAULT_DISCOVERY_SUMMARY, DEFAULT_DISCOVERY_TITLE,
@@ -25,5 +27,6 @@ pub use jsonrpc::{
     JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND, NOT_FOUND, NOT_IMPLEMENTED, PARSE_ERROR,
     UNAUTHORIZED,
 };
+pub use local_discovery::{LocalEndpointGuard, default_local_run_dir, prune_stale_manifests};
 pub use router::{build_router, dispatch, serve, serve_with_shutdown};
 pub use state::{AppState, ServerPolicy};

@@ -13,6 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `protocol`: export `DiscoveryDocument`, `DiscoveryEndpoints`, `MIN_CAPABILITY_DESC_LEN`, and `MAX_CAPABILITY_DESC_LEN` from `axp-proto`.
 - `runtime`: return immediately from `job.start(wait_ms)` when a job pauses on `AwaitingApproval`.
 - `security`: reject HTTP requests with a missing `Host` header (`403 Forbidden`) in `axp-transport`.
+- `state`: implement resumable `GET <base>/state/subscribe` SSE change streams (`Last-Event-ID + 1`, prefix filtering, clean teardown on `session.close` and server shutdown), lazy on-demand `StateProvider` + `HostStateStore::notify_changed`, cooperative `HOST_PRESENCE_URI` (`state://host/presence`) helpers, and `axp_client::Client::subscribe_state()`.
+- `local-discovery`: add cross-OS `LocalEndpointGuard` (`0700`/`0600` atomic `<pid>.json` + `latest.json`, dead-PID pruning, RAII drop cleanup) in `axp-transport` and `Client::connect_local()` / `discover_local()` in `axp-client`.
 
 ## [0.1.0] - 2026-12-07
 
