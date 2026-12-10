@@ -122,8 +122,7 @@ async fn wait_for_terminal_http(
     panic!("job {jid} did not reach terminal state within timeout");
 }
 
-async fn wait_for_terminal_runtime(runtime: &AxpRuntime, jid: &JobId) -> JobStatus {
-    let handle = runtime.jobs().get(jid).expect("job handle exists");
+async fn wait_for_terminal_handle(handle: &Arc<std::sync::RwLock<axp_core::Job>>) -> JobStatus {
     for _ in 0..200 {
         let status = handle
             .read()
@@ -135,7 +134,13 @@ async fn wait_for_terminal_runtime(runtime: &AxpRuntime, jid: &JobId) -> JobStat
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let jid = handle.read().unwrap_or_else(|p| p.into_inner()).id.clone();
     panic!("job {jid:?} did not reach terminal state within timeout");
+}
+
+async fn wait_for_terminal_runtime(runtime: &AxpRuntime, jid: &JobId) -> JobStatus {
+    let handle = runtime.jobs().get(jid).expect("job handle exists");
+    wait_for_terminal_handle(&handle).await
 }
 
 fn assert_masked_error_eq(
@@ -1922,6 +1927,20 @@ async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
     .expect("grandchild progress");
     assert!(matches!(first_gc, JobEventFrame::Progress { seq: 1, .. }));
 
+    // Capture handles and structured event stream before closing root (closing a session
+    // evicts terminal jobs from JobStore once cancelled jobs finish).
+    let child_handle = runtime
+        .jobs()
+        .get(&JobId(child_jid.clone()))
+        .expect("child job handle exists");
+    let grandchild_handle = runtime
+        .jobs()
+        .get(&JobId(grandchild_jid.clone()))
+        .expect("grandchild job handle exists");
+    let mut child_ev_stream = runtime
+        .attach_job_events(&SessionId(child_sid.clone()), &JobId(child_jid.clone()), 0)
+        .expect("attach child structured events");
+
     // Close root parent over HTTP -> kills child + grandchild jobs and revokes all tokens.
     let close_root = rpc(
         &client,
@@ -1954,17 +1973,13 @@ async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
     ));
 
     assert_eq!(
-        wait_for_terminal_runtime(&runtime, &JobId(child_jid.clone())).await,
+        wait_for_terminal_handle(&child_handle).await,
         JobStatus::Killed
     );
     assert_eq!(
-        wait_for_terminal_runtime(&runtime, &JobId(grandchild_jid.clone())).await,
+        wait_for_terminal_handle(&grandchild_handle).await,
         JobStatus::Killed
     );
-
-    let mut child_ev_stream = runtime
-        .attach_job_events(&SessionId(child_sid.clone()), &JobId(child_jid.clone()), 0)
-        .expect("attach child structured events");
     let mut child_ev_frames = Vec::new();
     while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), child_ev_stream.next())
         .await
@@ -2530,20 +2545,24 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
         .expect("awaiting frame");
     assert!(matches!(first_apr, JobEventFrame::AwaitingApproval { .. }));
 
+    let rt_cmd_handle = runtime.jobs().get(&rt_cmd_jid).expect("rt_cmd handle");
+    let rt_hold_handle = runtime.jobs().get(&rt_hold_jid).expect("rt_hold handle");
+    let rt_apr_handle = runtime.jobs().get(&rt_apr_jid).expect("rt_apr handle");
+
     let cancelled_count = runtime
         .close_session(&rt_sid)
         .expect("close runtime session");
     assert_eq!(cancelled_count, 3);
     assert_eq!(
-        wait_for_terminal_runtime(&runtime, &rt_cmd_jid).await,
+        wait_for_terminal_handle(&rt_cmd_handle).await,
         JobStatus::Killed
     );
     assert_eq!(
-        wait_for_terminal_runtime(&runtime, &rt_hold_jid).await,
+        wait_for_terminal_handle(&rt_hold_handle).await,
         JobStatus::Killed
     );
     assert_eq!(
-        wait_for_terminal_runtime(&runtime, &rt_apr_jid).await,
+        wait_for_terminal_handle(&rt_apr_handle).await,
         JobStatus::Killed
     );
 
@@ -2682,6 +2701,15 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
     }
     assert_eq!(hold_count.load(Ordering::Acquire), 2);
 
+    let http_cmd_handle = runtime
+        .jobs()
+        .get(&JobId(http_cmd_jid.clone()))
+        .expect("http_cmd handle");
+    let http_hold_handle = runtime
+        .jobs()
+        .get(&JobId(http_hold_jid.clone()))
+        .expect("http_hold handle");
+
     let close_resp = rpc(
         &client,
         &base,
@@ -2708,11 +2736,11 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
     ));
 
     assert_eq!(
-        wait_for_terminal_runtime(&runtime, &JobId(http_cmd_jid.clone())).await,
+        wait_for_terminal_handle(&http_cmd_handle).await,
         JobStatus::Killed
     );
     assert_eq!(
-        wait_for_terminal_runtime(&runtime, &JobId(http_hold_jid.clone())).await,
+        wait_for_terminal_handle(&http_hold_handle).await,
         JobStatus::Killed
     );
 
