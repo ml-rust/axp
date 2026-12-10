@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `security`: reject HTTP requests with a missing `Host` header (`403 Forbidden`) in `axp-transport`.
 - `state`: implement resumable `GET <base>/state/subscribe` SSE change streams (`Last-Event-ID + 1`, prefix filtering, clean teardown on `session.close` and server shutdown), lazy on-demand `StateProvider` + `HostStateStore::notify_changed`, cooperative `HOST_PRESENCE_URI` (`state://host/presence`) helpers, and `axp_client::Client::subscribe_state()`.
 - `local-discovery`: add cross-OS `LocalEndpointGuard` (`0700`/`0600` atomic `<pid>.json` + `latest.json`, dead-PID pruning, RAII drop cleanup) in `axp-transport` and `Client::connect_local()` / `discover_local()` in `axp-client`.
+- `artifacts`: add pluggable `ArtifactBackend` trait with `InMemoryArtifactBackend` and restart-persistent `DiskArtifactBackend` (`0700`/`0600`, `seek`/`take` byte ranges), optional `filename` on `ArtifactMeta`/`ArtifactRef` (`x-axp-filename` + `Content-Disposition`), `RuntimeCapability::ArtifactRead` enforcement (`ServerPolicy::with_enforce_artifact_read_grant`), and streaming SHA-256-verified `Client::download_artifact_to_writer`.
+- `policy`: add `ServerPolicy` defaults/ceilings (`DefaultWorkspace::{PerSessionSubdir, Shared}`, `default_capabilities`, `max_capabilities`, `default_sandbox_tier`, `allow_in_process_providers`) and `Option` fields on `SessionOpenRequest` (`None` = default, `Some([])` = explicit zero grants), plus `JobStore::remove_for_session` cleanup on `session.close`.
+- `mcp`: add hardened `POST`/`DELETE <base>/mcp` auto-sessions (256-bit CSPRNG `Mcp-Session-Id`, auth-first bootstrap verification, concurrency cap & TTL eviction, `MCP-Protocol-Version` negotiation, `Accept` `406` check, non-hanging `AwaitingApproval` handling, and `mcp_expose_resources` toggle).
+- `cli`: enable opt-in `tls` (`reqwest/rustls`) on `axp-client` and add `axp connect`, `axp index`, `axp describe`, `axp run`, `axp artifact get`, and `axp disconnect` subcommands (atomic `0600` profile without persisting `bootstrap_token`, single-threaded Tokio runtime).
 
 ## [0.1.0] - 2026-12-07
 

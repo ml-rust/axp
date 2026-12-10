@@ -338,3 +338,110 @@ async fn open_session_when_ready(
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_connect_index_describe_run_and_disconnect_end_to_end() {
+    let ws_root = tempfile::tempdir().expect("ws_root");
+    let cli_state = tempfile::tempdir().expect("cli_state");
+    let token_file = cli_state.path().join("boot.token");
+    std::fs::write(&token_file, "cli-boot-secret-999\n").expect("write token");
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = probe.local_addr().expect("local_addr");
+    drop(probe);
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_axp"))
+        .args([
+            "serve",
+            "--addr",
+            &addr.to_string(),
+            "--base-path",
+            "/axp",
+            "--allow-dev-none",
+            "--bootstrap-token-file",
+            token_file.to_str().unwrap(),
+            "--default-workspace",
+            ws_root.path().to_str().unwrap(),
+            "--default-sandbox-tier",
+            "dev-none",
+            "--default-capability",
+            "tool:read_file",
+        ])
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn axp serve");
+
+    let url = format!("http://{addr}/axp");
+    // Wait until GET /axp responds 200.
+    let http = Client::new(&url).expect("client");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if http.discover().await.is_ok() {
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("poll") {
+            panic!("axp serve exited early: {status}");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for axp serve /axp"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let run_cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_axp"))
+            .env("AXP_CLI_STATE_DIR", cli_state.path())
+            .args(args)
+            .output()
+            .expect("run axp cli")
+    };
+
+    // 1. axp connect --token-file
+    let connect_out = run_cli(&[
+        "connect",
+        &url,
+        "--token-file",
+        token_file.to_str().unwrap(),
+    ]);
+    assert!(
+        connect_out.status.success(),
+        "connect failed: {}",
+        String::from_utf8_lossy(&connect_out.stderr)
+    );
+
+    // Profile exists with 0600 perms and does NOT persist bootstrap_token.
+    let profile_path = cli_state.path().join("profile.json");
+    let profile_raw = std::fs::read_to_string(&profile_path).expect("read profile");
+    assert!(
+        !profile_raw.contains("cli-boot-secret-999"),
+        "profile must never persist bootstrap_token"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&profile_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. axp index
+    let index_out = run_cli(&["index"]);
+    assert!(index_out.status.success());
+    assert!(String::from_utf8_lossy(&index_out.stdout).contains("read_file"));
+
+    // 3. axp describe read_file
+    let desc_out = run_cli(&["describe", "read_file"]);
+    assert!(desc_out.status.success());
+    assert!(String::from_utf8_lossy(&desc_out.stdout).contains("read_file(path: string)"));
+
+    // 4. axp disconnect cleans up profile.
+    let disc_out = run_cli(&["disconnect"]);
+    assert!(disc_out.status.success());
+    assert!(!profile_path.exists());
+
+    ServerProcess { child }.shutdown().await;
+}

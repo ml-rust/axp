@@ -4,12 +4,15 @@
 //! `tools/list`, `tools/call`, `resources/list`, `resources/read`) onto an
 //! authorized AXP session via [`AppState::runtime`].
 
+use std::time::Instant;
+
 use axp_proto::{
     JobEventFrame, JobPayload, JobStartRequest, JobStatusProto, PROTOCOL_VERSION, SessionId,
+    SessionOpenRequest,
 };
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -17,15 +20,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     TransportError,
-    handlers::{artifact_error_response, require_header_session},
+    handlers::{artifact_error_response, open_session_with_policy, require_header_session},
     jsonrpc::{
-        JsonRpcError, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND, PARSE_ERROR, UNAUTHORIZED,
+        DENIED, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+        METHOD_NOT_FOUND, NOT_FOUND, PARSE_ERROR, UNAUTHORIZED,
     },
-    state::AppState,
+    state::{AppState, McpSessionBinding},
 };
 
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-
+const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26"];
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct McpToolAnnotations {
@@ -106,20 +110,77 @@ struct McpReadResourceResult {
     contents: Vec<McpResourceContent>,
 }
 
-/// Axum handler for `POST /mcp`.
+/// Axum handler for `POST <base>/mcp`.
 ///
-/// Authenticates the caller via `Authorization: Bearer <token>` and
-/// `x-axp-session-id`, validates the JSON-RPC 2.0 envelope, handles MCP
-/// notifications with `202 Accepted`, and dispatches MCP methods onto AXP
-/// runtime capabilities and host state.
+/// Supports two strictly disjoint authentication modes:
+/// 1. Explicit AXP mode (`x-axp-session-id` + `Authorization: Bearer <cap_token>`).
+/// 2. MCP auto-session mode (`Authorization: Bearer <bootstrap_token>` + `Mcp-Session-Id`
+///    minted as a 256-bit CSPRNG token on `initialize` when server defaults are configured).
 pub(crate) async fn mcp_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let session_id = match require_header_session(&state, &headers) {
-        Ok(id) => id,
-        Err(status) => return artifact_error_response(status, UNAUTHORIZED, "unauthorized"),
+    if !accept_allows_json(&headers) {
+        return (
+            StatusCode::NOT_ACCEPTABLE,
+            [(header::VARY, HeaderValue::from_static("Accept"))],
+        )
+            .into_response();
+    }
+
+    let has_axp_session = headers.contains_key("x-axp-session-id");
+    let has_mcp_session = headers.contains_key("mcp-session-id");
+    if has_axp_session && has_mcp_session {
+        return artifact_error_response(
+            StatusCode::BAD_REQUEST,
+            INVALID_REQUEST,
+            "cannot combine x-axp-session-id and Mcp-Session-Id",
+        );
+    }
+
+    if let Some(err_resp) = validate_mcp_protocol_version_header(&headers) {
+        return err_resp;
+    }
+
+    // Authenticate BEFORE parsing body or looking up Mcp-Session-Id (zero existence oracle).
+    enum McpAuthMode {
+        ExplicitAxp(SessionId),
+        AutoExisting(SessionId),
+        AutoInitPending,
+    }
+
+    let auth_mode = if has_axp_session {
+        match require_header_session(&state, &headers) {
+            Ok(id) => McpAuthMode::ExplicitAxp(id),
+            Err(status) => return artifact_error_response(status, UNAUTHORIZED, "unauthorized"),
+        }
+    } else {
+        if let Err(resp) = verify_mcp_bootstrap_auth(&state, &headers) {
+            return *resp;
+        }
+        if has_mcp_session {
+            let Some(mcp_id) = extract_single_header(&headers, "mcp-session-id") else {
+                return artifact_error_response(
+                    StatusCode::BAD_REQUEST,
+                    INVALID_PARAMS,
+                    "invalid or duplicate Mcp-Session-Id header",
+                );
+            };
+            state.sweep_expired_mcp_sessions();
+            match lookup_and_touch_mcp_session(&state, mcp_id) {
+                Some(axp_sid) => McpAuthMode::AutoExisting(axp_sid),
+                None => {
+                    return artifact_error_response(
+                        StatusCode::NOT_FOUND,
+                        NOT_FOUND,
+                        "unknown or expired MCP session",
+                    );
+                }
+            }
+        } else {
+            McpAuthMode::AutoInitPending
+        }
     };
 
     let value: serde_json::Value = match crate::codec::from_slice(&body) {
@@ -144,15 +205,64 @@ pub(crate) async fn mcp_handler(
         }
     };
 
-    if req.method == "notifications/initialized"
-        || (req.id.is_none() && req.method.starts_with("notifications/"))
-    {
+    if req.jsonrpc != "2.0" {
+        let id = req.id.unwrap_or(serde_json::Value::Null);
+        return crate::codec::json_response(
+            StatusCode::OK,
+            &JsonRpcResponse::error(
+                id,
+                JsonRpcError {
+                    code: INVALID_REQUEST,
+                    message: format!("unsupported jsonrpc version: {:?}", req.jsonrpc),
+                    data: None,
+                },
+            ),
+        );
+    }
+    if !matches!(
+        req.id,
+        None | Some(
+            serde_json::Value::Null | serde_json::Value::Number(_) | serde_json::Value::String(_)
+        )
+    ) {
+        return crate::codec::json_response(
+            StatusCode::OK,
+            &JsonRpcResponse::error(
+                serde_json::Value::Null,
+                JsonRpcError {
+                    code: INVALID_REQUEST,
+                    message: "id must be a string, number, or null".into(),
+                    data: None,
+                },
+            ),
+        );
+    }
+
+    let (session_id, minted_mcp_session_id) = match auth_mode {
+        McpAuthMode::ExplicitAxp(sid) => (sid, None),
+        McpAuthMode::AutoExisting(axp_session_id) => (axp_session_id, None),
+        McpAuthMode::AutoInitPending => {
+            if req.method != "initialize" {
+                return artifact_error_response(
+                    StatusCode::BAD_REQUEST,
+                    INVALID_REQUEST,
+                    "Mcp-Session-Id header is required for non-initialize requests",
+                );
+            }
+            match open_mcp_auto_session(&state) {
+                Ok((sid, mcp_id)) => (sid, Some(mcp_id)),
+                Err(resp) => return *resp,
+            }
+        }
+    };
+
+    if req.id.is_none() && req.method.starts_with("notifications/") {
         return StatusCode::ACCEPTED.into_response();
     }
 
     let id = req.id.unwrap_or(serde_json::Value::Null);
     let result = match req.method.as_str() {
-        "initialize" => Ok(handle_initialize()),
+        "initialize" => Ok(handle_initialize(&state, &req.params)),
         "tools/list" => handle_tools_list(&state, &session_id),
         "tools/call" => handle_tools_call(&state, &session_id, req.params).await,
         "resources/list" => handle_resources_list(&state, &session_id),
@@ -172,20 +282,268 @@ pub(crate) async fn mcp_handler(
         }
     };
 
-    let resp = match result {
+    let rpc_resp = match result {
         Ok(v) => JsonRpcResponse::success(id, v),
         Err(te) => JsonRpcResponse::error(id, te.to_jsonrpc_error()),
     };
-    crate::codec::json_response(StatusCode::OK, &resp)
+    let mut resp = crate::codec::json_response(StatusCode::OK, &rpc_resp);
+    if let Some(mcp_id) = minted_mcp_session_id
+        && let Ok(val) = HeaderValue::from_str(&mcp_id)
+    {
+        resp.headers_mut().insert("mcp-session-id", val);
+    }
+    resp
 }
 
-fn handle_initialize() -> serde_json::Value {
+/// Axum handler for `DELETE <base>/mcp`: terminate an auto-opened MCP session.
+pub(crate) async fn mcp_delete_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if headers.contains_key("x-axp-session-id") {
+        return artifact_error_response(
+            StatusCode::BAD_REQUEST,
+            INVALID_REQUEST,
+            "DELETE /mcp manages Mcp-Session-Id sessions; use session.close for x-axp-session-id",
+        );
+    }
+    if let Err(resp) = verify_mcp_bootstrap_auth(&state, &headers) {
+        return *resp;
+    }
+    let Some(mcp_id) = extract_single_header(&headers, "mcp-session-id") else {
+        return artifact_error_response(
+            StatusCode::BAD_REQUEST,
+            INVALID_PARAMS,
+            "missing or duplicate Mcp-Session-Id header",
+        );
+    };
+
+    state.sweep_expired_mcp_sessions();
+    let binding = {
+        let mut map = state
+            .mcp_sessions
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        map.remove(mcp_id)
+    };
+    let Some(binding) = binding else {
+        return artifact_error_response(
+            StatusCode::NOT_FOUND,
+            NOT_FOUND,
+            "unknown or expired MCP session",
+        );
+    };
+    let _ = state.runtime.close_session(&binding.axp_session_id);
+    state.cleanup_ephemeral_workspace(&binding.axp_session_id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn verify_mcp_bootstrap_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>> {
+    if let Some(expected) = &state.policy.bootstrap_token {
+        let bearer = crate::router::extract_bearer_token(headers);
+        if !bearer.is_some_and(|token| expected.verify(token)) {
+            return Err(Box::new(artifact_error_response(
+                StatusCode::UNAUTHORIZED,
+                UNAUTHORIZED,
+                "unauthorized",
+            )));
+        }
+        Ok(())
+    } else if state.policy.allow_unauthenticated_mcp_auto_session {
+        Ok(())
+    } else {
+        Err(Box::new(artifact_error_response(
+            StatusCode::UNAUTHORIZED,
+            UNAUTHORIZED,
+            "unauthorized",
+        )))
+    }
+}
+
+fn extract_single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let trimmed = first.to_str().ok()?.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn validate_mcp_protocol_version_header(headers: &HeaderMap) -> Option<Response> {
+    let mut values = headers.get_all("mcp-protocol-version").iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some(artifact_error_response(
+            StatusCode::BAD_REQUEST,
+            INVALID_PARAMS,
+            "duplicate MCP-Protocol-Version header",
+        ));
+    }
+    let Ok(ver) = first.to_str().map(str::trim) else {
+        return Some(artifact_error_response(
+            StatusCode::BAD_REQUEST,
+            INVALID_PARAMS,
+            "invalid MCP-Protocol-Version header",
+        ));
+    };
+    if !SUPPORTED_MCP_VERSIONS.contains(&ver) {
+        return Some(artifact_error_response(
+            StatusCode::BAD_REQUEST,
+            INVALID_PARAMS,
+            &format!("unsupported MCP-Protocol-Version: {ver}"),
+        ));
+    }
+    None
+}
+
+fn accept_allows_json(headers: &HeaderMap) -> bool {
+    let mut saw_any = false;
+    let mut explicit_json_q: Option<f32> = None;
+    let mut app_wild_q: Option<f32> = None;
+    let mut any_wild_q: Option<f32> = None;
+
+    for value in headers.get_all(header::ACCEPT) {
+        saw_any = true;
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let mut parts = item.split(';');
+            let Some(media) = parts.next().map(str::trim) else {
+                continue;
+            };
+            let Some((ty, sub)) = media.split_once('/') else {
+                continue;
+            };
+            let ty = ty.trim();
+            let sub = sub.trim();
+            let mut q = 1.0_f32;
+            for param in parts {
+                if let Some((k, v)) = param.trim().split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                    && let Ok(parsed) = v.trim().parse::<f32>()
+                {
+                    q = parsed;
+                }
+            }
+            if ty.eq_ignore_ascii_case("application") && sub.eq_ignore_ascii_case("json") {
+                explicit_json_q = Some(explicit_json_q.map_or(q, |p| p.max(q)));
+            } else if ty.eq_ignore_ascii_case("application") && sub == "*" {
+                app_wild_q = Some(app_wild_q.map_or(q, |p| p.max(q)));
+            } else if ty == "*" && sub == "*" {
+                any_wild_q = Some(any_wild_q.map_or(q, |p| p.max(q)));
+            }
+        }
+    }
+    if !saw_any {
+        return true;
+    }
+    explicit_json_q
+        .or(app_wild_q)
+        .or(any_wild_q)
+        .is_some_and(|q| q > 0.0)
+}
+
+fn lookup_and_touch_mcp_session(state: &AppState, mcp_id: &str) -> Option<SessionId> {
+    let now = Instant::now();
+    let idle_ttl = state.policy.mcp_session_idle_ttl;
+    let mut map = state
+        .mcp_sessions
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    let binding = map.get_mut(mcp_id)?;
+    if now >= binding.expires_at
+        || now.saturating_duration_since(binding.last_active) >= idle_ttl
+        || state.sessions.get(&binding.axp_session_id).is_none()
+    {
+        return None;
+    }
+    binding.last_active = now;
+    Some(binding.axp_session_id.clone())
+}
+
+fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), Box<Response>> {
+    if state.policy.default_workspace.is_none()
+        || state.policy.default_capabilities.is_none()
+        || state.policy.default_sandbox_tier.is_none()
+    {
+        return Err(Box::new(artifact_error_response(
+            StatusCode::FORBIDDEN,
+            DENIED,
+            "MCP auto-session requires default_workspace, default_capabilities, and default_sandbox_tier",
+        )));
+    }
+
+    state.sweep_expired_mcp_sessions();
+    {
+        let map = state.mcp_sessions.read().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= state.policy.max_mcp_sessions {
+            return Err(Box::new(artifact_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                DENIED,
+                "maximum concurrent MCP sessions reached",
+            )));
+        }
+    }
+
+    let opened =
+        open_session_with_policy(state, &SessionOpenRequest::default()).map_err(|err| {
+            let rpc = err.to_jsonrpc_error();
+            let status = match rpc.code {
+                UNAUTHORIZED => StatusCode::UNAUTHORIZED,
+                DENIED => StatusCode::FORBIDDEN,
+                INVALID_PARAMS => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Box::new(artifact_error_response(status, rpc.code, &rpc.message))
+        })?;
+
+    // Mint a 256-bit CSPRNG Mcp-Session-Id (never expose monotonic s_N IDs).
+    let token = axp_core::CapToken::generate().map_err(|e| {
+        let _ = state.runtime.close_session(&opened.session_id);
+        state.cleanup_ephemeral_workspace(&opened.session_id);
+        Box::new(artifact_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::jsonrpc::INTERNAL_ERROR,
+            &e.to_string(),
+        ))
+    })?;
+    let mcp_id = format!("mcp_{}", token.expose());
+    let now = Instant::now();
+    let binding = McpSessionBinding {
+        axp_session_id: opened.session_id.clone(),
+        last_active: now,
+        expires_at: now + state.policy.mcp_session_max_ttl,
+    };
+    {
+        let mut map = state
+            .mcp_sessions
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        map.insert(mcp_id.clone(), binding);
+    }
+    Ok((opened.session_id, mcp_id))
+}
+
+fn handle_initialize(state: &AppState, params: &serde_json::Value) -> serde_json::Value {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(|v| v.as_str())
+        .filter(|v| SUPPORTED_MCP_VERSIONS.contains(v))
+        .unwrap_or(MCP_PROTOCOL_VERSION);
+    let capabilities = if state.policy.mcp_expose_resources {
+        serde_json::json!({ "tools": {}, "resources": {} })
+    } else {
+        serde_json::json!({ "tools": {} })
+    };
     serde_json::json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
-        "capabilities": {
-            "tools": {},
-            "resources": {}
-        },
+        "protocolVersion": requested,
+        "capabilities": capabilities,
         "serverInfo": {
             "name": "axp",
             "version": PROTOCOL_VERSION
@@ -267,9 +625,24 @@ async fn handle_tools_call(
                 terminal_status = Some(status);
                 break;
             }
-            JobEventFrame::Progress { .. }
-            | JobEventFrame::Artifact { .. }
-            | JobEventFrame::AwaitingApproval { .. } => {}
+            JobEventFrame::AwaitingApproval {
+                approval_id,
+                summary,
+                ..
+            } => {
+                let _ = state.runtime.cancel_job(session_id, &job_id);
+                return to_json_value(CallToolResult {
+                    content: vec![CallToolTextContent {
+                        kind: "text",
+                        text: format!(
+                            "tool requires interactive approval (approval_id={approval_id}): {summary}"
+                        ),
+                    }],
+                    is_error: true,
+                    structured_content: None,
+                });
+            }
+            JobEventFrame::Progress { .. } | JobEventFrame::Artifact { .. } => {}
         }
     }
 
@@ -301,6 +674,11 @@ fn handle_resources_list(
     state: &AppState,
     session_id: &SessionId,
 ) -> Result<serde_json::Value, TransportError> {
+    if !state.policy.mcp_expose_resources {
+        return Err(TransportError::PolicyDenied(
+            "MCP resources are disabled by server policy".into(),
+        ));
+    }
     let resp = state.runtime.list_state(session_id, None)?;
     let resources = resp
         .entries
@@ -319,9 +697,31 @@ fn handle_resources_read(
     session_id: &SessionId,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    if !state.policy.mcp_expose_resources {
+        return Err(TransportError::PolicyDenied(
+            "MCP resources are disabled by server policy".into(),
+        ));
+    }
     let read_params: ReadResourceParams =
         serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
     if let Some(artifact_id) = read_params.uri.strip_prefix("artifact://") {
+        if !axp_core::is_valid_artifact_id(artifact_id) {
+            return Err(TransportError::Runtime(axp_core::Error::StateNotFound {
+                uri: read_params.uri,
+            }));
+        }
+        if state.policy.enforce_artifact_read_grant {
+            let required = axp_core::RuntimeCapability::ArtifactRead(Some(artifact_id.to_owned()));
+            let permitted = state.sessions.get(session_id).is_some_and(|handle| {
+                let session = handle.read().unwrap_or_else(|p| p.into_inner());
+                session.capabilities.permits(&required)
+            });
+            if !permitted {
+                return Err(TransportError::PolicyDenied(format!(
+                    "capability denied: requires `artifact.read({artifact_id})`"
+                )));
+            }
+        }
         let Some(artifact) = state.runtime.artifacts().get(artifact_id) else {
             return Err(TransportError::Runtime(axp_core::Error::StateNotFound {
                 uri: read_params.uri,

@@ -1,0 +1,839 @@
+//! CLI client subcommands (`connect`, `index`, `describe`, `run`, `artifact`, `disconnect`).
+//!
+//! Persists the active session profile atomically with `0700`/`0600` permissions (never storing
+//! long-lived `bootstrap_token`s on disk) and runs on a single-threaded Tokio runtime.
+
+use std::fs;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axp_client::Client;
+use axp_proto::{
+    Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest, JobEventFrame,
+    JobPayload, JobStartRequest, JobStatusProto, SessionCloseRequest, SessionId,
+    SessionOpenRequest,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+
+static PROFILE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Arguments for `axp connect`.
+#[derive(Debug, clap::Args)]
+pub struct ConnectArgs {
+    /// Remote or loopback AXP endpoint URL (e.g. `https://example.com/axp`).
+    #[arg(value_name = "URL", conflicts_with = "local")]
+    pub url: Option<String>,
+
+    /// Discover and connect to a running local AXP app from the run directory.
+    #[arg(long = "local", value_name = "APP", conflicts_with = "url")]
+    pub local: Option<String>,
+
+    /// Path to a file containing the bootstrap bearer token (avoids leaking secrets in argv).
+    #[arg(
+        long = "token-file",
+        value_name = "PATH",
+        conflicts_with = "token_stdin"
+    )]
+    pub token_file: Option<PathBuf>,
+
+    /// Read the bootstrap bearer token from stdin.
+    #[arg(long = "token-stdin", conflicts_with = "token_file")]
+    pub token_stdin: bool,
+
+    /// Optional workspace path to request in `session.open` (omit to use server default).
+    #[arg(long = "workspace", value_name = "PATH")]
+    pub workspace: Option<String>,
+
+    /// Optional sandbox tier to request (`kernel-lsm`, `container`, `process-token`, `dev-none`).
+    #[arg(long = "sandbox-tier", value_name = "TIER")]
+    pub sandbox_tier: Option<String>,
+
+    /// Capability grant to request in `session.open` (repeatable; omit to use server defaults).
+    #[arg(long = "capability", value_name = "CAP")]
+    pub capabilities: Vec<String>,
+
+    /// Explicit opt-in to allow cleartext `http://` for non-loopback hosts.
+    #[arg(long = "allow-insecure-http")]
+    pub allow_insecure_http: bool,
+
+    /// Emit JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `axp index`.
+#[derive(Debug, clap::Args)]
+pub struct IndexArgs {
+    /// Optional provider namespace filter.
+    #[arg(long)]
+    pub namespace: Option<String>,
+
+    /// Optional case-insensitive substring query.
+    #[arg(long)]
+    pub query: Option<String>,
+
+    /// Maximum entries to return.
+    #[arg(long)]
+    pub limit: Option<usize>,
+
+    /// Pagination cursor from a previous `axp index` call.
+    #[arg(long)]
+    pub cursor: Option<String>,
+
+    /// Emit raw JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `axp describe`.
+#[derive(Debug, clap::Args)]
+pub struct DescribeArgs {
+    /// Capability name to inspect.
+    pub name: String,
+}
+
+/// Arguments for `axp run`.
+#[derive(Debug, clap::Args)]
+pub struct RunArgs {
+    /// Capability name to execute.
+    pub capability: String,
+
+    /// JSON object of capability parameters (default `{}`).
+    #[arg(long = "params", default_value = "{}")]
+    pub params: String,
+
+    /// Initial inline wait window in milliseconds (default 10000; streams SSE if still running).
+    #[arg(long = "wait-ms", default_value_t = 10_000)]
+    pub wait_ms: u64,
+
+    /// Emit raw JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Subcommands under `axp artifact`.
+#[derive(Debug, clap::Subcommand)]
+pub enum ArtifactCommand {
+    /// Stream an artifact by SHA-256 ID with end-to-end digest verification.
+    Get(ArtifactGetArgs),
+}
+
+/// Arguments for `axp artifact get`.
+#[derive(Debug, clap::Args)]
+pub struct ArtifactGetArgs {
+    /// Content-addressed 64-character lowercase SHA-256 hex artifact ID.
+    pub id: String,
+
+    /// Output file path (writes atomically; refuses directories and symlinks).
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Allow overwriting an existing `-o` file or writing binary bytes to a TTY stdout.
+    #[arg(long = "force")]
+    pub force: bool,
+}
+
+/// Arguments for `axp disconnect`.
+#[derive(Debug, clap::Args)]
+pub struct DisconnectArgs {
+    /// Suppress output.
+    #[arg(long = "quiet")]
+    pub quiet: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedProfile {
+    url: String,
+    session_id: String,
+    cap_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_tier: Option<EnforcementTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capabilities: Option<Vec<Capability>>,
+}
+
+pub(crate) fn parse_enforcement_tier(raw: &str) -> Result<EnforcementTier, String> {
+    match raw.trim() {
+        "kernel-lsm" => Ok(EnforcementTier::KernelLsm),
+        "container" => Ok(EnforcementTier::Container),
+        "process-token" => Ok(EnforcementTier::ProcessToken),
+        "dev-none" => Ok(EnforcementTier::DevNone),
+        other => Err(format!(
+            "unknown sandbox tier `{other}` (expected kernel-lsm, container, process-token, or dev-none)"
+        )),
+    }
+}
+
+pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("AXP_CLI_STATE_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir).join("profile.json"));
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("axp").join("profile.json"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "neither AXP_CLI_STATE_DIR, XDG_STATE_HOME, nor HOME is set",
+                )
+            })?;
+        #[cfg(target_os = "macos")]
+        {
+            Ok(PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("axp")
+                .join("profile.json"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("axp")
+                .join("profile.json"))
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "neither AXP_CLI_STATE_DIR nor LOCALAPPDATA is set",
+                )
+            })?;
+        Ok(PathBuf::from(local_app_data)
+            .join("axp")
+            .join("profile.json"))
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !path.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to write through symlink {}", target.display()),
+        ));
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "profile path has no parent"))?;
+    ensure_private_dir(parent)?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+    let nonce = PROFILE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn save_profile(profile: &SavedProfile) -> io::Result<PathBuf> {
+    let path = default_profile_path()?;
+    let bytes = serde_json::to_vec_pretty(profile)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    atomic_write_private(&path, &bytes)?;
+    Ok(path)
+}
+
+fn load_profile() -> Result<SavedProfile, Box<dyn std::error::Error>> {
+    let path = default_profile_path()?;
+    let raw = fs::read(&path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no active AXP connection; run `axp connect <url>` or `axp connect --local <app>` first",
+            )
+        } else {
+            e
+        }
+    })?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+fn check_transport_security(url: &str, allow_insecure_http: bool) -> Result<(), String> {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        let _ = r;
+        return Ok(());
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else {
+        return Err("URL must use https:// or http://".to_owned());
+    };
+    if allow_insecure_http {
+        return Ok(());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open.split_once(']').map_or("", |(ipv6, _)| ipv6)
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
+        return Err(
+            "refusing cleartext http:// for non-loopback host (use https:// or pass --allow-insecure-http)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn resolve_connect_token(args: &ConnectArgs) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if let Some(path) = &args.token_file {
+        let raw = fs::read_to_string(path)?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("--token-file is empty".into());
+        }
+        return Ok(Some(trimmed));
+    }
+    if args.token_stdin {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("stdin token is empty".into());
+        }
+        return Ok(Some(trimmed));
+    }
+    for env_key in ["AXP_TOKEN", "AXP_BOOTSTRAP_TOKEN"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim().to_owned();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Execute `axp connect`.
+pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let tier = args
+        .sandbox_tier
+        .as_deref()
+        .map(parse_enforcement_tier)
+        .transpose()?;
+    let caps = if args.capabilities.is_empty() {
+        None
+    } else {
+        Some(args.capabilities.iter().cloned().map(Capability).collect())
+    };
+
+    let (client, url, bootstrap_token, local_app) = if let Some(app) = &args.local {
+        let conn = Client::connect_local(app)?;
+        (
+            conn.client,
+            conn.manifest.url.clone(),
+            conn.manifest.bootstrap_token,
+            Some(app.clone()),
+        )
+    } else if let Some(url) = &args.url {
+        check_transport_security(url, args.allow_insecure_http)?;
+        let token = resolve_connect_token(&args)?;
+        (Client::new(url)?, url.clone(), token, None)
+    } else {
+        return Err("provide either <URL> or --local <APP>".into());
+    };
+
+    let discovery = client.discover().await?;
+    let open_req = SessionOpenRequest {
+        workspace: args.workspace.clone(),
+        sandbox_tier: tier,
+        capabilities: caps.clone(),
+        protocol_version: None,
+        features: Vec::new(),
+    };
+    let session = match bootstrap_token.as_deref() {
+        Some(tok) => client.open_session_with_token(&open_req, tok).await?,
+        None => client.open_session(&open_req).await?,
+    };
+
+    let profile = SavedProfile {
+        url: url.clone(),
+        session_id: session.session_id.0.clone(),
+        cap_token: session.cap_token.clone(),
+        local_app,
+        workspace: args.workspace,
+        sandbox_tier: tier,
+        capabilities: caps,
+    };
+    save_profile(&profile)?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "url": url,
+                "title": discovery.title,
+                "protocol_version": discovery.protocol_version,
+                "session_id": session.session_id,
+                "granted_tier": session.granted_tier,
+            }))?
+        );
+    } else {
+        println!(
+            "Connected to {} (AXP {}) at {} — session {} ({:?})",
+            discovery.title,
+            discovery.protocol_version,
+            url,
+            session.session_id.0,
+            session.granted_tier
+        );
+    }
+    Ok(())
+}
+
+async fn try_reopen_local_profile(
+    profile: &SavedProfile,
+) -> Result<Option<(Client, SavedProfile)>, Box<dyn std::error::Error>> {
+    let Some(app) = &profile.local_app else {
+        return Ok(None);
+    };
+    let conn = Client::connect_local(app)?;
+    let open_req = SessionOpenRequest {
+        workspace: profile.workspace.clone(),
+        sandbox_tier: profile.sandbox_tier,
+        capabilities: profile.capabilities.clone(),
+        protocol_version: None,
+        features: Vec::new(),
+    };
+    let session = match conn.manifest.bootstrap_token.as_deref() {
+        Some(tok) => conn.client.open_session_with_token(&open_req, tok).await?,
+        None => conn.client.open_session(&open_req).await?,
+    };
+    let updated = SavedProfile {
+        url: conn.manifest.url,
+        session_id: session.session_id.0,
+        cap_token: session.cap_token,
+        local_app: profile.local_app.clone(),
+        workspace: profile.workspace.clone(),
+        sandbox_tier: profile.sandbox_tier,
+        capabilities: profile.capabilities.clone(),
+    };
+    save_profile(&updated)?;
+    Ok(Some((conn.client, updated)))
+}
+
+fn is_unauthorized(err: &axp_client::Error) -> bool {
+    matches!(
+        err,
+        axp_client::Error::HttpStatus(401)
+            | axp_client::Error::Rpc {
+                code: axp_transport::UNAUTHORIZED,
+                ..
+            }
+    )
+}
+
+/// Execute `axp index`.
+pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut profile = load_profile()?;
+    let mut client = Client::new(&profile.url)?;
+
+    let make_req = |p: &SavedProfile| IndexRequest {
+        session_id: SessionId(p.session_id.clone()),
+        cap_token: p.cap_token.clone(),
+        namespace: args.namespace.clone(),
+        query: args.query.clone(),
+        limit: args.limit,
+        cursor: args.cursor.clone(),
+    };
+
+    let resp = match client.index(&make_req(&profile)).await {
+        Ok(r) => r,
+        Err(err) if is_unauthorized(&err) => {
+            if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+                client = new_client;
+                profile = new_profile;
+                client.index(&make_req(&profile)).await?
+            } else {
+                return Err(format!(
+                    "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
+                )
+                .into());
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else if resp.entries.is_empty() {
+        println!("(no authorized capabilities)");
+    } else {
+        for entry in &resp.entries {
+            println!("{}: {}", entry.name, entry.desc);
+        }
+        if let Some(cursor) = &resp.next_cursor {
+            println!("next_cursor: {cursor}");
+        }
+    }
+    Ok(())
+}
+
+/// Execute `axp describe`.
+pub async fn describe(args: DescribeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut profile = load_profile()?;
+    let mut client = Client::new(&profile.url)?;
+
+    let make_req = |p: &SavedProfile| DescribeRequest {
+        session_id: SessionId(p.session_id.clone()),
+        cap_token: p.cap_token.clone(),
+        name: args.name.clone(),
+    };
+
+    let detail = match client.describe(&make_req(&profile)).await {
+        Ok(d) => d,
+        Err(err) if is_unauthorized(&err) => {
+            if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+                client = new_client;
+                profile = new_profile;
+                client.describe(&make_req(&profile)).await?
+            } else {
+                return Err(format!(
+                    "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
+                )
+                .into());
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    println!("{}", serde_json::to_string_pretty(&detail)?);
+    Ok(())
+}
+
+/// Execute `axp run`.
+pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let params_val: serde_json::Value = serde_json::from_str(&args.params)?;
+    if !params_val.is_object() {
+        return Err("--params must be a JSON object".into());
+    }
+
+    let mut profile = load_profile()?;
+    let mut client = Client::new(&profile.url)?;
+
+    let make_req = |p: &SavedProfile| JobStartRequest {
+        session_id: SessionId(p.session_id.clone()),
+        cap_token: p.cap_token.clone(),
+        payload: JobPayload::Capability {
+            name: args.capability.clone(),
+            params: params_val.clone(),
+        },
+        cwd: None,
+        capabilities: Vec::new(),
+        idempotency_key: None,
+        dry_run: false,
+        expected_revision: None,
+        wait_ms: Some(args.wait_ms),
+    };
+
+    let started = match client.start_job(&make_req(&profile)).await {
+        Ok(r) => r,
+        Err(err) if is_unauthorized(&err) => {
+            if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+                client = new_client;
+                profile = new_profile;
+                client.start_job(&make_req(&profile)).await?
+            } else {
+                return Err(format!(
+                    "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
+                )
+                .into());
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut final_status = started.status.clone();
+    let mut result_value = started.result.clone();
+    let mut artifacts = started.artifacts.clone();
+    let mut logs = Vec::new();
+
+    if final_status.is_none() {
+        let mut stream = client
+            .attach_job_events_stream(&JobAttachRequest {
+                session_id: SessionId(profile.session_id.clone()),
+                cap_token: profile.cap_token.clone(),
+                job_id: started.job_id.clone(),
+                from_offset: 0,
+            })
+            .await?;
+        while let Some(frame) = stream.next_event().await? {
+            match frame {
+                JobEventFrame::Log { data, .. } => {
+                    if let Ok(bytes) = STANDARD.decode(&data) {
+                        logs.extend_from_slice(&bytes);
+                    }
+                }
+                JobEventFrame::Result { value, .. } => {
+                    result_value = Some(value);
+                }
+                JobEventFrame::Artifact {
+                    artifact_id,
+                    media_type,
+                    byte_len,
+                    ..
+                } => {
+                    artifacts.push(axp_proto::ArtifactRef {
+                        artifact_id,
+                        media_type,
+                        byte_len,
+                        filename: None,
+                    });
+                }
+                JobEventFrame::AwaitingApproval {
+                    approval_id,
+                    summary,
+                    ..
+                } => {
+                    final_status = Some(JobStatusProto::AwaitingApproval {
+                        approval_id,
+                        summary,
+                    });
+                    break;
+                }
+                JobEventFrame::Terminal { status, .. } => {
+                    final_status = Some(status);
+                    break;
+                }
+                JobEventFrame::Progress { .. } => {}
+            }
+        }
+    }
+
+    if let Some(JobStatusProto::AwaitingApproval {
+        approval_id,
+        summary,
+    }) = &final_status
+    {
+        return Err(format!(
+            "job {} paused awaiting approval (approval_id={approval_id}): {summary}",
+            started.job_id.0
+        )
+        .into());
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "job_id": started.job_id,
+                "status": final_status,
+                "result": result_value,
+                "artifacts": artifacts,
+                "logs": String::from_utf8_lossy(&logs),
+            }))?
+        );
+    } else {
+        if !logs.is_empty() {
+            print!("{}", String::from_utf8_lossy(&logs));
+        }
+        if let Some(val) = &result_value {
+            println!("{}", serde_json::to_string_pretty(val)?);
+        }
+        for art in &artifacts {
+            println!(
+                "artifact: {} ({}, {} bytes)",
+                art.artifact_id, art.media_type, art.byte_len
+            );
+        }
+    }
+
+    match final_status {
+        Some(JobStatusProto::Exited { code: 0 }) => Ok(()),
+        Some(JobStatusProto::Exited { code }) => {
+            Err(format!("job {} exited with code {code}", started.job_id.0).into())
+        }
+        Some(JobStatusProto::Failed { reason }) => {
+            Err(format!("job {} failed: {reason}", started.job_id.0).into())
+        }
+        Some(JobStatusProto::Killed) => Err(format!("job {} was killed", started.job_id.0).into()),
+        other => Err(format!(
+            "job {} ended in unexpected state: {other:?}",
+            started.job_id.0
+        )
+        .into()),
+    }
+}
+
+/// Execute `axp artifact get`.
+pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.id.len() != 64
+        || !args
+            .id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("artifact ID must be a 64-character lowercase SHA-256 hex digest".into());
+    }
+
+    let profile = load_profile()?;
+    let client = Client::new(&profile.url)?;
+    let sid = SessionId(profile.session_id);
+
+    if let Some(out_path) = &args.output {
+        if let Ok(meta) = fs::symlink_metadata(out_path) {
+            if meta.file_type().is_symlink() {
+                return Err(
+                    format!("refusing to write through symlink {}", out_path.display()).into(),
+                );
+            }
+            if meta.is_dir() {
+                return Err(format!("output path {} is a directory", out_path.display()).into());
+            }
+            if !args.force {
+                return Err(format!(
+                    "output path {} already exists (pass --force to overwrite)",
+                    out_path.display()
+                )
+                .into());
+            }
+        }
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("invalid output filename")?;
+        let nonce = PROFILE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path)?;
+        let dl_res = client
+            .download_artifact_to_writer(&sid, &profile.cap_token, &args.id, &mut tmp_file)
+            .await;
+        match dl_res {
+            Ok((ct, len)) => {
+                tmp_file.sync_all()?;
+                drop(tmp_file);
+                if let Err(err) = fs::rename(&tmp_path, out_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err.into());
+                }
+                eprintln!(
+                    "Saved {} ({ct}, {len} bytes, sha256 verified)",
+                    out_path.display()
+                );
+                Ok(())
+            }
+            Err(err) => {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                Err(err.into())
+            }
+        }
+    } else {
+        if io::stdout().is_terminal() && !args.force {
+            return Err(
+                "refusing to write raw artifact bytes to a terminal (pass -o <PATH> or --force)"
+                    .into(),
+            );
+        }
+        let mut stdout = io::stdout().lock();
+        client
+            .download_artifact_to_writer(&sid, &profile.cap_token, &args.id, &mut stdout)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Execute `axp disconnect`.
+pub async fn disconnect(args: DisconnectArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let path = default_profile_path()?;
+    if let Ok(raw) = fs::read(&path)
+        && let Ok(profile) = serde_json::from_slice::<SavedProfile>(&raw)
+        && let Ok(client) = Client::new(&profile.url)
+    {
+        let _ = client
+            .close_session(&SessionCloseRequest {
+                session_id: SessionId(profile.session_id),
+                cap_token: profile.cap_token,
+            })
+            .await;
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    if !args.quiet {
+        println!("Disconnected.");
+    }
+    Ok(())
+}
