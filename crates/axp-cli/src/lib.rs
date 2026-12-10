@@ -2,9 +2,9 @@
 //!
 //! All logic lives here; `main.rs` is a one-liner that delegates to [`run`].
 
+mod client_cmd;
 mod demo;
 mod mcp_config;
-
 use clap::Parser;
 
 /// AXP — Agent Execution Protocol runtime.
@@ -20,6 +20,21 @@ pub struct Cli {
 pub enum Command {
     /// Run the AXP runtime as an HTTP (JSON-RPC + SSE) server.
     Serve(Box<ServeArgs>),
+    /// Connect to a local or remote AXP server and persist the active session profile.
+    Connect(Box<client_cmd::ConnectArgs>),
+    /// List authorized capabilities on the active AXP session.
+    Index(client_cmd::IndexArgs),
+    /// Show the signature and schema for one capability on the active AXP session.
+    Describe(client_cmd::DescribeArgs),
+    /// Run a capability on the active AXP session (waits inline or streams SSE).
+    Run(client_cmd::RunArgs),
+    /// Download artifacts from the active AXP session.
+    Artifact {
+        #[command(subcommand)]
+        command: client_cmd::ArtifactCommand,
+    },
+    /// Close the active AXP session and remove the saved local profile.
+    Disconnect(client_cmd::DisconnectArgs),
     /// Run demos against an existing AXP runtime.
     Demo(demo::DemoArgs),
 }
@@ -62,6 +77,18 @@ pub struct ServeArgs {
     /// Optional public single-line summary emitted by L0 endpoint discovery.
     #[arg(long = "summary", value_name = "TEXT")]
     pub summary: Option<String>,
+
+    /// Default per-session workspace root for sessions omitting `workspace` (enables remote turn-1 and MCP auto-sessions).
+    #[arg(long = "default-workspace", value_name = "PATH")]
+    pub default_workspace: Option<std::path::PathBuf>,
+
+    /// Default sandbox tier for sessions omitting `sandbox_tier` (`kernel-lsm`, `container`, `process-token`, `dev-none`).
+    #[arg(long = "default-sandbox-tier", value_name = "TIER")]
+    pub default_sandbox_tier: Option<String>,
+
+    /// Default capability granted to sessions omitting `capabilities` (repeatable).
+    #[arg(long = "default-capability", value_name = "CAP")]
+    pub default_capabilities: Vec<String>,
 
     /// Static MCP provider id to expose through the served runtime.
     #[arg(long = "mcp-provider")]
@@ -111,16 +138,58 @@ pub fn run() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Some(Command::Serve(args)) => run_async("server error", serve(*args)),
+        Some(Command::Connect(args)) => {
+            run_current_thread("connect error", client_cmd::connect(*args))
+        }
+        Some(Command::Index(args)) => run_current_thread("index error", client_cmd::index(args)),
+        Some(Command::Describe(args)) => {
+            run_current_thread("describe error", client_cmd::describe(args))
+        }
+        Some(Command::Run(args)) => {
+            run_current_thread("run error", client_cmd::run_capability(args))
+        }
+        Some(Command::Artifact { command }) => match command {
+            client_cmd::ArtifactCommand::Get(args) => {
+                run_current_thread("artifact error", client_cmd::artifact_get(args))
+            }
+        },
+        Some(Command::Disconnect(args)) => {
+            run_current_thread("disconnect error", client_cmd::disconnect(args))
+        }
         Some(Command::Demo(args)) => run_async("demo error", demo::run(args)),
     }
 }
 
 fn run_async<F, E>(err_prefix: &str, fut: F) -> std::process::ExitCode
 where
-    F: std::future::Future<Output = Result<(), E>>,
+    F: Future<Output = Result<(), E>>,
     E: std::fmt::Display,
 {
     let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to start async runtime: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(fut) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{err_prefix}: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_current_thread<F, E>(err_prefix: &str, fut: F) -> std::process::ExitCode
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("failed to start async runtime: {e}");
@@ -231,6 +300,31 @@ fn build_server_policy_with_env(
     }
     if let Some(token) = bootstrap_token {
         policy = policy.with_bootstrap_token(&token).map_err(invalid_input)?;
+    }
+    if let Some(default_ws) = &args.default_workspace {
+        policy = policy
+            .with_default_workspace_per_session(default_ws)
+            .map_err(invalid_input)?;
+    }
+    if let Some(raw_tier) = &args.default_sandbox_tier {
+        let tier = client_cmd::parse_enforcement_tier(raw_tier).map_err(invalid_input)?;
+        if tier == axp_proto::EnforcementTier::DevNone && !args.allow_dev_none {
+            return Err(invalid_input(
+                "--default-sandbox-tier dev-none requires --allow-dev-none",
+            ));
+        }
+        policy = policy.with_default_sandbox_tier(tier);
+    }
+    if !args.default_capabilities.is_empty() {
+        let wire: Vec<axp_proto::Capability> = args
+            .default_capabilities
+            .iter()
+            .cloned()
+            .map(axp_proto::Capability)
+            .collect();
+        policy = policy
+            .with_default_capabilities_wire(&wire)
+            .map_err(invalid_input)?;
     }
 
     Ok(policy)

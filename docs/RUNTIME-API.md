@@ -8,15 +8,18 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 | -------- | ------- |
 | `POST <base>` | JSON-RPC 2.0 requests and responses (default `<base>` is `/`; non-root mounts such as `--base-path /axp` also accept `<base>/`). |
 | `GET` / `HEAD <base>` | Unauthenticated L0 endpoint discovery (`application/json`, `text/markdown`, `text/plain`, or `text/html` via `Accept`, with `Vary: Accept` and representation-scoped `ETag`). |
-| `POST <base>/mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). Optional; omitted when disabled via `ServerPolicy::with_mcp_edge(false)`. |
-| `GET` / `HEAD <base>/mcp` | Returns `405 Method Not Allowed` (`Allow: POST`) for MCP/SSE/non-HTML clients, or a static HTML notice referencing MCP and AXP for browsers (`Accept: text/html`). |
+| `POST <base>/mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). Supports explicit `x-axp-session-id` + `cap_token` mode or auto-opened CSPRNG `Mcp-Session-Id` sessions on `initialize` (when server defaults are configured). Optional; omitted when disabled via `ServerPolicy::with_mcp_edge(false)`. |
+| `DELETE <base>/mcp` | Terminate an auto-opened `Mcp-Session-Id` session and reclaim its ephemeral workspace (`204 No Content`). |
+| `GET` / `HEAD <base>/mcp` | Returns `405 Method Not Allowed` (`Allow: POST, DELETE`) for MCP/SSE/non-HTML clients, or a static HTML notice referencing MCP and AXP for browsers (`Accept: text/html`). |
 | `GET <base>/job/attach` | Server-Sent Events stream of one job's log or structured frames. |
 | `GET <base>/state/subscribe` | Resumable Server-Sent Events stream of host-state change notifications (`StateChangeEvent`). |
 | `PUT <base>/artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
 | `GET <base>/artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
 
 For local ephemeral-port desktop hosts, `axp_transport::LocalEndpointGuard` writes `0600` manifests to `<run_dir>/<app>/<pid>.json` and `latest.json` (`$AXP_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/axp`), and `axp_client::Client::connect_local("<app>")` discovers and connects to live loopback instances automatically.
-The default address is `127.0.0.1:7300` at base path `/`. Configure with `axp serve --addr <socket-addr> --base-path /axp --title <text> --summary <text>`.
+The default address is `127.0.0.1:7300` at base path `/`. Configure with `axp serve --addr <socket-addr> --base-path /axp --default-workspace <dir> --default-sandbox-tier <tier> --default-capability <cap>`.
+
+For terminal agents and interactive use, `axp` ships first-party CLI client commands: `axp connect <url> [--token-file <path> | --token-stdin]` (or `axp connect --local <app>`), `axp index`, `axp describe <name>`, `axp run <capability> [--params <json>]`, `axp artifact get <id> [-o <path>]`, and `axp disconnect`.
 
 Optional Cargo features: `axp-proto` provides `rkyv` for zero-copy derives, and `axp-transport` provides `sonic` for `sonic-rs` JSON handling.
 

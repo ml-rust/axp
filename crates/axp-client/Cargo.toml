@@ -18,6 +18,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+default = []
+tls = ["reqwest/rustls"]
+
 [dev-dependencies]
 axp-transport = { workspace = true }
 tempfile = { workspace = true }

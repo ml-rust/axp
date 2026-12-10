@@ -451,7 +451,7 @@ fn not_acceptable_response() -> Response {
 
 fn mcp_method_not_allowed_response() -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::ALLOW, HeaderValue::from_static("POST"));
+    headers.insert(header::ALLOW, HeaderValue::from_static("POST, DELETE"));
     headers.insert(header::VARY, HeaderValue::from_static("Accept"));
     headers.insert(
         HEADER_AXP_PROTOCOL_VERSION,

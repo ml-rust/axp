@@ -54,6 +54,7 @@ where
     let router = build_router(state.clone());
     let signal = async move {
         shutdown.await;
+        state.close_all_mcp_sessions();
         state.runtime.shutdown();
         state.cleanup_all_ephemeral_workspaces();
     };
@@ -112,7 +113,9 @@ pub fn build_router(state: AppState) -> axum::Router {
         };
         router = router.route(
             &base.mcp_path(),
-            routing::post(crate::mcp_edge::mcp_handler).get(mcp_get),
+            routing::post(crate::mcp_edge::mcp_handler)
+                .get(mcp_get)
+                .delete(crate::mcp_edge::mcp_delete_handler),
         );
     }
 

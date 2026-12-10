@@ -19,8 +19,9 @@ name = "axp"
 path = "src/main.rs"
 
 [dependencies]
-axp-client = { workspace = true }
+axp-client = { workspace = true, features = ["tls"] }
 axp-proto = { workspace = true }
+base64 = { workspace = true }
 axp-transport = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }

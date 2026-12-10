@@ -3033,7 +3033,7 @@ async fn l0_discovery_base_path_content_negotiation_and_zero_leak() {
         );
         assert_eq!(
             resp.headers().get("allow").and_then(|v| v.to_str().ok()),
-            Some("POST")
+            Some("POST, DELETE")
         );
     }
     let mcp_browser = client
@@ -3500,4 +3500,244 @@ async fn l0_discovery_output_is_identical_with_or_without_server_defaults() {
             "L0 output for {accept} must not leak server defaults or bootstrap posture"
         );
     }
+}
+
+// ── 10. Hardened MCP Auto-Sessions, DELETE /mcp & Protocol Compliance ──────────
+
+#[tokio::test]
+async fn mcp_auto_session_csprng_auth_first_cap_ttl_approval_and_delete() {
+    let ws_root = tempfile::tempdir().expect("ws_root");
+    let mut registry = axp_core::builtin_registry();
+    let provider = InProcessProvider::builder("cad")
+        .capability(
+            "extrude",
+            "Extrude a sketch into a 3D solid body",
+            "extrude(): object",
+            json!({"type": "object"}),
+            |_params, _ctx| Box::pin(async { InProcessOutput::json(&json!({"volume": 42})) }),
+        )
+        .capability(
+            "confirm_delete",
+            "Destructive action requiring interactive approval",
+            "confirm_delete(): object",
+            json!({"type": "object"}),
+            |_params, ctx| {
+                Box::pin(async move {
+                    let emitter = ctx.emitter.expect("emitter");
+                    let _ = emitter
+                        .request_approval("Delete part", "Removes mesh", None)
+                        .await?;
+                    InProcessOutput::json(&json!({"deleted": true}))
+                })
+            },
+        )
+        .build()
+        .expect("provider");
+    registry.register(Arc::new(provider)).expect("register");
+
+    let bootstrap = "mcp-boot-secret-777";
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("boot")
+        .with_default_workspace_per_session(ws_root.path())
+        .expect("ws")
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_capabilities(CapabilitySet::new(vec![
+            RuntimeCapability::Tool("extrude".into()),
+            RuntimeCapability::Tool("confirm_delete".into()),
+        ]))
+        .with_allow_in_process_providers(true)
+        .with_mcp_expose_resources(false)
+        .with_max_mcp_sessions(1)
+        .with_mcp_session_idle_ttl(Duration::from_secs(30));
+    let base = spawn_server_with(AppState::with_registry(registry).with_policy(policy)).await;
+    let client = Client::new();
+
+    // 1. Auth-first: wrong/missing bootstrap token -> 401 even with fake Mcp-Session-Id (zero oracle).
+    let unauth = client
+        .post(format!("{base}/mcp"))
+        .header("mcp-session-id", "mcp_does_not_exist")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("unauth mcp");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Valid bootstrap + unknown Mcp-Session-Id -> 404 Not Found per MCP spec.
+    let unknown_sid = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-session-id", "mcp_does_not_exist")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("unknown mcp sid");
+    assert_eq!(unknown_sid.status(), StatusCode::NOT_FOUND);
+
+    // 3. Mixed x-axp-session-id + Mcp-Session-Id -> 400 Bad Request.
+    let mixed = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("x-axp-session-id", "s_1")
+        .header("mcp-session-id", "mcp_abc")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("mixed headers");
+    assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Accept excluding application/json -> 406 Not Acceptable; unsupported MCP-Protocol-Version -> 400.
+    let bad_accept = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("accept", "text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        .send()
+        .await
+        .expect("bad accept");
+    assert_eq!(bad_accept.status(), StatusCode::NOT_ACCEPTABLE);
+
+    let bad_ver = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-protocol-version", "1999-01-01")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        .send()
+        .await
+        .expect("bad ver");
+    assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+
+    // 5. initialize auto-opens a scoped session and mints a CSPRNG mcp_... session ID (never s_N).
+    let init_resp = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18" }
+        }))
+        .send()
+        .await
+        .expect("initialize");
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header")
+        .to_owned();
+    assert!(
+        mcp_sid.starts_with("mcp_") && mcp_sid.len() >= 40,
+        "mcp_sid={mcp_sid}"
+    );
+    let init_json: Value = init_resp.json().await.expect("init json");
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-06-18");
+    assert!(
+        init_json["result"]["capabilities"]
+            .get("resources")
+            .is_none(),
+        "mcp_expose_resources=false must omit resources capability"
+    );
+
+    // 6. Second concurrent initialize hits max_mcp_sessions(1) -> 429 Too Many Requests.
+    let cap_hit = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}))
+        .send()
+        .await
+        .expect("cap hit");
+    assert_eq!(cap_hit.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 7. Follow-up tools/call executes in-process provider, and AwaitingApproval fails cleanly without hanging.
+    let call_ok: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-session-id", &mcp_sid)
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "extrude", "arguments": {} }
+        }))
+        .send()
+        .await
+        .expect("tools/call extrude")
+        .json()
+        .await
+        .expect("call json");
+    assert_eq!(call_ok["result"]["isError"], false);
+    assert_eq!(call_ok["result"]["structuredContent"]["volume"], 42);
+
+    let call_approval: Value = tokio::time::timeout(
+        Duration::from_secs(3),
+        client
+            .post(format!("{base}/mcp"))
+            .header("authorization", format!("Bearer {bootstrap}"))
+            .header("mcp-session-id", &mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "confirm_delete", "arguments": {} }
+            }))
+            .send(),
+    )
+    .await
+    .expect("AwaitingApproval must not hang")
+    .expect("approval resp")
+    .json()
+    .await
+    .expect("approval json");
+    assert_eq!(call_approval["result"]["isError"], true);
+    assert!(
+        call_approval["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("interactive approval")
+    );
+
+    // 8. resources/list is denied when mcp_expose_resources=false.
+    let res_denied: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-session-id", &mcp_sid)
+        .json(&json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"}))
+        .send()
+        .await
+        .expect("resources/list")
+        .json()
+        .await
+        .expect("resources json");
+    assert_eq!(res_denied["error"]["code"], DENIED);
+
+    // 9. DELETE /mcp closes session, deletes ephemeral workspace, and subsequent use returns 404.
+    let del = client
+        .delete(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-session-id", &mcp_sid)
+        .send()
+        .await
+        .expect("DELETE /mcp");
+    assert_eq!(del.status(), StatusCode::NO_CONTENT);
+
+    let after_del = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .header("mcp-session-id", &mcp_sid)
+        .json(&json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}))
+        .send()
+        .await
+        .expect("after DELETE");
+    assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    assert!(
+        std::fs::read_dir(ws_root.path())
+            .expect("read_dir")
+            .next()
+            .is_none(),
+        "DELETE /mcp must clean up ephemeral workspace"
+    );
 }

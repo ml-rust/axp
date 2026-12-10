@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
+use std::time::{Duration, Instant};
 
 use crate::TransportError;
 use crate::discovery::{
@@ -94,6 +95,19 @@ pub struct ServerPolicy {
 
     /// Whether the MCP edge exposes `resources/list` and `resources/read` (defaults to `true`).
     pub mcp_expose_resources: bool,
+
+    /// Maximum number of concurrent MCP auto-opened sessions (default `64`).
+    pub max_mcp_sessions: usize,
+
+    /// Idle TTL for MCP auto-opened sessions (default 30 minutes).
+    pub mcp_session_idle_ttl: Duration,
+
+    /// Absolute maximum TTL for MCP auto-opened sessions (default 24 hours).
+    pub mcp_session_max_ttl: Duration,
+
+    /// Explicit loopback-only opt-in allowing MCP auto-session `initialize` when `bootstrap_token`
+    /// is `None` (default `false`; fail closed).
+    pub allow_unauthenticated_mcp_auto_session: bool,
 }
 
 impl Default for ServerPolicy {
@@ -114,6 +128,10 @@ impl Default for ServerPolicy {
             allow_in_process_providers: false,
             enforce_artifact_read_grant: false,
             mcp_expose_resources: true,
+            max_mcp_sessions: 64,
+            mcp_session_idle_ttl: Duration::from_secs(30 * 60),
+            mcp_session_max_ttl: Duration::from_secs(24 * 60 * 60),
+            allow_unauthenticated_mcp_auto_session: false,
         }
     }
 }
@@ -264,6 +282,41 @@ impl ServerPolicy {
         self.mcp_expose_resources = expose;
         self
     }
+
+    /// Configure the maximum number of concurrent MCP auto-opened sessions.
+    pub fn with_max_mcp_sessions(mut self, max: usize) -> Self {
+        self.max_mcp_sessions = max;
+        self
+    }
+
+    /// Configure the idle TTL for MCP auto-opened sessions.
+    pub fn with_mcp_session_idle_ttl(mut self, ttl: Duration) -> Self {
+        self.mcp_session_idle_ttl = ttl;
+        self
+    }
+
+    /// Configure the absolute maximum TTL for MCP auto-opened sessions.
+    pub fn with_mcp_session_max_ttl(mut self, ttl: Duration) -> Self {
+        self.mcp_session_max_ttl = ttl;
+        self
+    }
+
+    /// Explicitly allow unauthenticated MCP auto-sessions when `bootstrap_token` is `None`.
+    ///
+    /// Intended only for local loopback development; never enable on non-loopback bindings.
+    pub fn with_allow_unauthenticated_mcp_auto_session(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated_mcp_auto_session = allow;
+        self
+    }
+
+    /// Parse wire-format capability strings and configure default session capabilities.
+    pub fn with_default_capabilities_wire(
+        mut self,
+        caps: &[axp_proto::Capability],
+    ) -> Result<Self, TransportError> {
+        self.default_capabilities = Some(CapabilitySet::from_wire(caps)?);
+        Ok(self)
+    }
 }
 
 fn normalize_allowed_host(raw: &str) -> Option<String> {
@@ -276,6 +329,14 @@ fn normalize_allowed_host(raw: &str) -> Option<String> {
         return Some(format!("[{lower}]"));
     }
     Some(lower)
+}
+
+/// Binding between a 256-bit CSPRNG `Mcp-Session-Id` and its scoped AXP session.
+#[derive(Debug, Clone)]
+pub(crate) struct McpSessionBinding {
+    pub(crate) axp_session_id: SessionId,
+    pub(crate) last_active: Instant,
+    pub(crate) expires_at: Instant,
 }
 
 /// Shared state for all axum request handlers.
@@ -313,6 +374,9 @@ pub struct AppState {
     /// Ephemeral per-session workspace directories created under `DefaultWorkspace::PerSessionSubdir`,
     /// removed when the owning session closes.
     pub(crate) ephemeral_workspaces: Arc<Mutex<HashMap<SessionId, PathBuf>>>,
+
+    /// Active MCP auto-opened session bindings keyed by CSPRNG `mcp_<64 hex>` IDs.
+    pub(crate) mcp_sessions: Arc<RwLock<HashMap<String, McpSessionBinding>>>,
 }
 
 impl AppState {
@@ -349,6 +413,7 @@ impl AppState {
             session_counter,
             policy: ServerPolicy::default(),
             ephemeral_workspaces: Arc::new(Mutex::new(HashMap::new())),
+            mcp_sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -389,6 +454,42 @@ impl AppState {
         };
         for dir in dirs {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Remove expired MCP auto-sessions, closing their AXP sessions and cleaning ephemeral dirs.
+    pub(crate) fn sweep_expired_mcp_sessions(&self) {
+        let now = Instant::now();
+        let idle_ttl = self.policy.mcp_session_idle_ttl;
+        let expired: Vec<SessionId> = {
+            let mut map = self.mcp_sessions.write().unwrap_or_else(|p| p.into_inner());
+            let mut expired = Vec::new();
+            map.retain(|_, binding| {
+                let alive = now < binding.expires_at
+                    && now.saturating_duration_since(binding.last_active) < idle_ttl
+                    && self.sessions.get(&binding.axp_session_id).is_some();
+                if !alive {
+                    expired.push(binding.axp_session_id.clone());
+                }
+                alive
+            });
+            expired
+        };
+        for sid in expired {
+            let _ = self.runtime.close_session(&sid);
+            self.cleanup_ephemeral_workspace(&sid);
+        }
+    }
+
+    /// Close all active MCP auto-sessions (called on server shutdown).
+    pub(crate) fn close_all_mcp_sessions(&self) {
+        let sessions: Vec<SessionId> = {
+            let mut map = self.mcp_sessions.write().unwrap_or_else(|p| p.into_inner());
+            map.drain().map(|(_, b)| b.axp_session_id).collect()
+        };
+        for sid in sessions {
+            let _ = self.runtime.close_session(&sid);
+            self.cleanup_ephemeral_workspace(&sid);
         }
     }
 
