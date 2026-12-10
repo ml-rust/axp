@@ -2,7 +2,7 @@
 # the tag and runs the full suite. Then run this workflow with that tag.
 #
 # Stages:
-#   publish_crate   -> crates.io: all 7 crates in topological order, waiting for
+#   publish_crate   -> crates.io: all 8 crates in topological order, waiting for
 #                      each crate in the sparse index before the next
 #   github_release  -> GitHub Release, with the changelog section as the body
 #
@@ -25,7 +25,7 @@ on:
         required: true
         type: string
       publish_crate:
-        description: "Publish all 7 axp crates to crates.io"
+        description: "Publish all 8 axp crates to crates.io"
         type: boolean
         default: true
       github_release:
@@ -74,7 +74,7 @@ jobs:
 
       # Each crate is skipped when its version is already published, so a
       # partial run resumes cleanly at the first unpublished crate.
-      - name: Publish all 7 crates in topological order
+      - name: Publish all 8 crates in topological order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |

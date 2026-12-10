@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
 ### Added
 
 - `studio`: desktop apps can share one assistant runtime (activity feed, LLM client, tool loop, and local server) instead of keeping their own copy. Depend on the new `axp-studio` crate and describe your app's tools to it.
@@ -25,6 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - `runtime`: return immediately from `job.start(wait_ms)` when a job pauses on `AwaitingApproval`, and reclaim closed sessions' jobs via `evict_terminal_for_session(0)` in `close_session` and `finish_job`.
+- `client`: track `scan_offset` in `SseFrameDecoder` so large multi-chunk SSE lines decode in `O(N)` instead of `O(N^2)`.
 
 ### Security
 

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -36,13 +36,13 @@ rkyv = { version = "0.8", features = ["bytecheck"] }
 sonic-rs = "0.5"
 
 # Internal
-axp-proto = { path = "crates/axp-proto", version = "0.1.0" }
-axp-core = { path = "crates/axp-core", version = "0.1.0" }
-axp-sandbox = { path = "crates/axp-sandbox", version = "0.1.0" }
-axp-transport = { path = "crates/axp-transport", version = "0.1.0" }
-axp-codemode = { path = "crates/axp-codemode", version = "0.1.0" }
-axp-client = { path = "crates/axp-client", version = "0.1.0" }
-axp-studio = { path = "crates/axp-studio", version = "0.1.0" }
+axp-proto = { path = "crates/axp-proto", version = "0.2.0" }
+axp-core = { path = "crates/axp-core", version = "0.2.0" }
+axp-sandbox = { path = "crates/axp-sandbox", version = "0.2.0" }
+axp-transport = { path = "crates/axp-transport", version = "0.2.0" }
+axp-codemode = { path = "crates/axp-codemode", version = "0.2.0" }
+axp-client = { path = "crates/axp-client", version = "0.2.0" }
+axp-studio = { path = "crates/axp-studio", version = "0.2.0" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
