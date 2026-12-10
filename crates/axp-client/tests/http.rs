@@ -1709,3 +1709,108 @@ async fn client_discovers_and_round_trips_under_base_path() {
     let out: Vec<u8> = frames.into_iter().flat_map(|f| f.data).collect();
     assert!(String::from_utf8_lossy(&out).contains("base-path-ok"));
 }
+
+#[tokio::test]
+async fn client_connect_local_and_subscribe_state_with_presence() {
+    let run_dir = tempfile::tempdir().expect("run_dir");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let bootstrap = "local-boot-token-42";
+    let policy = axp_transport::ServerPolicy::default()
+        .with_base_path("/axp")
+        .expect("base_path")
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap")
+        .with_title("Calibr Local")
+        .expect("title");
+    let state = axp_transport::AppState::new().with_policy(policy);
+    let runtime = state.runtime.clone();
+    let base = spawn_server_with_state(state).await;
+
+    let guard = axp_transport::LocalEndpointGuard::publish_in(
+        run_dir.path(),
+        "calibr",
+        format!("{base}/axp"),
+        Some(bootstrap.to_owned()),
+        Some("Calibr Local".to_owned()),
+    )
+    .expect("publish local manifest");
+
+    let conn = Client::connect_local_in(run_dir.path(), "calibr").expect("connect_local_in");
+    assert_eq!(conn.manifest.app, "calibr");
+    assert_eq!(conn.manifest.bootstrap_token.as_deref(), Some(bootstrap));
+
+    let session = conn
+        .client
+        .open_session_with_token(
+            &SessionOpenRequest {
+                workspace: workspace.path().to_string_lossy().into_owned(),
+                sandbox_tier: EnforcementTier::DevNone,
+                capabilities: Vec::new(),
+                protocol_version: None,
+                features: Vec::new(),
+            },
+            conn.manifest
+                .bootstrap_token
+                .as_deref()
+                .expect("bootstrap_token"),
+        )
+        .await
+        .expect("open_session_with_token");
+
+    let mut sub = conn
+        .client
+        .subscribe_state(&axp_proto::StateSubscribeRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            prefix: Some("state://host/".into()),
+            from_seq: 0,
+        })
+        .await
+        .expect("subscribe_state");
+
+    runtime.state().set_presence(&axp_proto::HostPresence {
+        actor: axp_proto::HostActor::Human,
+        busy: true,
+        updated_at_millis: 1_733_520_000_001,
+        reason: Some("dragging curve".into()),
+    });
+
+    let evt = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("event within timeout")
+        .expect("sse ok")
+        .expect("event present");
+    assert_eq!(evt.uri, axp_proto::HOST_PRESENCE_URI);
+    assert_eq!(evt.kind, axp_proto::StateChangeKind::Updated);
+    assert_eq!(evt.revision, 1);
+
+    let presence_entry = conn
+        .client
+        .read_state(&StateReadRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            uri: axp_proto::HOST_PRESENCE_URI.into(),
+        })
+        .await
+        .expect("read presence");
+    assert_eq!(presence_entry.value["actor"], "human");
+    assert_eq!(presence_entry.value["busy"], true);
+
+    conn.client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close session");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+            .await
+            .expect("stream closes on session.close")
+            .expect("sse ok"),
+        None
+    );
+
+    drop(guard);
+    assert!(Client::connect_local_in(run_dir.path(), "calibr").is_err());
+}

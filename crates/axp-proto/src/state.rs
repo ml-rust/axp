@@ -1,7 +1,14 @@
-//! Read-only host state request and response types (`state.list`, `state.read`, `state.read_batch`).
+//! Read-only host state request, response, subscription, and presence types
+//! (`state.list`, `state.read`, `state.read_batch`, `state.subscribe`).
 use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
+
+/// Well-known host state URI for cooperative desktop/UI presence.
+///
+/// Hosts publish a [`HostPresence`] JSON payload here so agents can observe
+/// when a human is actively interacting with the shared UI and yield writes.
+pub const HOST_PRESENCE_URI: &str = "state://host/presence";
 
 /// Metadata summary for one host state resource returned by `state.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +140,114 @@ pub struct StateReadBatchResponse {
     pub entries: std::collections::BTreeMap<String, StateReadResponse>,
 }
 
+/// Active actor reported on [`HOST_PRESENCE_URI`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HostActor {
+    /// A human user is actively interacting with the host application.
+    Human,
+    /// An agent is executing a foreground action on the host application.
+    Agent,
+    /// Neither a human nor an agent is actively manipulating the host.
+    Idle,
+}
+
+/// Cooperative host presence snapshot stored at [`HOST_PRESENCE_URI`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct HostPresence {
+    /// Currently active actor (`human`, `agent`, or `idle`).
+    pub actor: HostActor,
+    /// Whether the host is currently busy with an active interaction.
+    pub busy: bool,
+    /// Milliseconds since the Unix epoch when presence last changed.
+    pub updated_at_millis: u64,
+    /// Optional short human-readable reason (e.g. `"dragging slider"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Kind of mutation emitted on a `state.subscribe` SSE stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StateChangeKind {
+    /// A state URI was inserted or updated.
+    Updated,
+    /// A state URI was removed.
+    Removed,
+}
+
+/// Monotonically sequenced state change notification emitted on `GET <base>/state/subscribe`.
+///
+/// Carries metadata (`seq`, `uri`, `revision`, `kind`) rather than full state payloads so
+/// streams remain compact; subscribers pull full values on demand via `state.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct StateChangeEvent {
+    /// Strictly monotonic per-runtime sequence number (also sent as SSE `id:`).
+    pub seq: u64,
+    /// Resource URI that changed.
+    pub uri: String,
+    /// Media type of the updated resource (`None` when `kind == Removed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Per-URI revision after this change.
+    pub revision: u64,
+    /// Whether the resource was updated or removed.
+    pub kind: StateChangeKind,
+    /// Milliseconds since the Unix epoch when the change occurred.
+    pub ts_millis: u64,
+}
+
+/// `state.subscribe` SSE request parameters — session-scoped, optionally filtered by URI prefix.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct StateSubscribeRequest {
+    /// The session authorizing the subscription.
+    pub session_id: SessionId,
+    /// Opaque capability token proving authority over the session (from `session.open`).
+    pub cap_token: String,
+    /// Optional URI prefix filter; when absent, all state changes are streamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Inclusive sequence cursor to resume from (defaults to `0`, i.e. replay buffered events).
+    #[serde(default)]
+    pub from_seq: u64,
+}
+
+impl std::fmt::Debug for StateSubscribeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateSubscribeRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("prefix", &self.prefix)
+            .field("from_seq", &self.from_seq)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +256,45 @@ mod tests {
         let dbg = format!("{val:?}");
         assert!(dbg.contains("[REDACTED]"), "missing [REDACTED] in: {dbg}");
         assert!(!dbg.contains(raw_token), "raw token leaked in: {dbg}");
+    }
+
+    #[test]
+    fn state_change_event_subscribe_and_presence_round_trip() {
+        let evt = StateChangeEvent {
+            seq: 42,
+            uri: HOST_PRESENCE_URI.into(),
+            content_type: Some("application/json".into()),
+            revision: 3,
+            kind: StateChangeKind::Updated,
+            ts_millis: 1_733_520_000_000,
+        };
+        let val = serde_json::to_value(&evt).unwrap();
+        assert_eq!(val["kind"], "updated");
+        assert_eq!(val["seq"], 42);
+        let back: StateChangeEvent = serde_json::from_value(val).unwrap();
+        assert_eq!(evt, back);
+
+        let req = StateSubscribeRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "ct_super_secret".into(),
+            prefix: Some("state://".into()),
+            from_seq: 10,
+        };
+        assert_debug_redacts_token(&req, "ct_super_secret");
+        let req_back: StateSubscribeRequest =
+            serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+        assert_eq!(req, req_back);
+
+        let presence = HostPresence {
+            actor: HostActor::Human,
+            busy: true,
+            updated_at_millis: 1_733_520_000_123,
+            reason: Some("dragging slider".into()),
+        };
+        let p_val = serde_json::to_value(&presence).unwrap();
+        assert_eq!(p_val["actor"], "human");
+        let p_back: HostPresence = serde_json::from_value(p_val).unwrap();
+        assert_eq!(presence, p_back);
     }
 
     #[test]

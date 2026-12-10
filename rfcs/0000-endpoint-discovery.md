@@ -151,6 +151,8 @@ pub struct DiscoveryEndpoints {
     pub artifacts: String,
     pub artifact: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_subscribe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<String>,
 }
 
@@ -247,9 +249,56 @@ Validation rules (fail fast at startup):
 - `summary`: 1..=240 UTF-8 bytes, single line (no `\r`, `\n`, or ASCII control characters).
 - `spec_url` and `docs_url` remain fixed to canonical AXP links in the initial revision (preventing arbitrary link injection in HTML/Link headers).
 
-### 7. Client API and conformance requirements
+### 7. Part 2 — Local run-directory endpoint discovery
 
-- **`axp-client`:** Add `Client::discover(&self) -> Result<DiscoveryDocument>`, issuing `GET <base_url>` with `Accept: application/json`, validating `protocol == "axp"`, and decoding `DiscoveryDocument`.
+HTTP L0 discovery solves known-URL endpoints (`https://example.com/axp`). Local desktop and
+embedded hosts (e.g. `127.0.0.1:0` ephemeral ports) also need zero-configuration local
+discovery without hardcoding ports.
+
+**Directory layout and permissions:**
+
+- Default run directory (`default_local_run_dir`):
+  1. `$AXP_RUNTIME_DIR` when set and non-empty,
+  2. Unix: `$XDG_RUNTIME_DIR/axp`, else macOS `$HOME/Library/Application Support/axp/run`,
+     else `$HOME/.local/state/axp/run`,
+  3. Windows: `%LOCALAPPDATA%\axp\run`.
+- Per-application directory: `<run_dir>/<app>/`, where `<app>` MUST match
+  `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (`axp_proto::validate_local_app_name`).
+- On Unix, `<run_dir>` and `<run_dir>/<app>` MUST be `0700`, and manifest files MUST be written
+  atomically (temp file + `sync_all` + `rename`) with `0600` permissions.
+
+**Manifest schema (`axp_proto::LocalEndpointManifest`):**
+
+```rust
+pub struct LocalEndpointManifest {
+    pub protocol: String,          // "axp"
+    pub protocol_version: String,  // PROTOCOL_VERSION ("0.1.0")
+    pub app: String,               // validated app slug
+    pub pid: u32,                  // owning OS process ID
+    pub started_at_millis: u64,    // epoch ms
+    pub url: String,               // loopback HTTP(S) URL only
+    pub bootstrap_token: Option<String>, // redacted in Debug; protected by 0600 mode
+    pub title: Option<String>,
+}
+```
+
+**Lifecycle and safety invariants:**
+
+- On publish (`LocalEndpointGuard::publish` / `publish_in`), the host prunes dead-PID
+  `<pid>.json` files and writes both `<pid>.json` and `latest.json` atomically.
+- On `Drop`, `LocalEndpointGuard` removes `<pid>.json` and removes `latest.json` only if
+  `latest.json` still references its own `pid`.
+- Both publisher and client (`axp_client::Client::connect_local` / `discover_local_in`) MUST
+  reject non-loopback URLs and URLs carrying embedded credentials so a tampered manifest cannot
+  redirect bootstrap tokens to a remote host.
+- Client discovery checks `latest.json` first, falling back to the newest live `<pid>.json`
+  when `latest.json` is absent or points to a dead PID.
+
+### 8. Client API and conformance requirements
+
+- **`axp-client`:**
+  - `Client::discover(&self) -> Result<DiscoveryDocument>`, issuing `GET <base_url>` with `Accept: application/json`, validating `protocol == "axp"`, and decoding `DiscoveryDocument`.
+  - `Client::connect_local(app)` / `Client::connect_local_in(run_dir, app)` returning `LocalConnection { client, manifest }`.
 - **Conformance suite (`crates/axp-transport/tests/conformance.rs`):**
   - `GET /` and `GET /axp` / `GET /axp/` content negotiation across `application/json`, `text/markdown`, `text/plain`, `text/html`, `*/*`, missing `Accept`, and unsupported `Accept` (`406`).
   - `HEAD` parity (exact headers + `Content-Length`, empty body), representation-scoped `ETag` uniqueness across JSON/Markdown/plain/HTML, and RFC 9110 `If-None-Match` (`*`, comma list, `W/` weak match → `304`).
@@ -265,6 +314,7 @@ Validation rules (fail fast at startup):
 - **Local daemon anti-fingerprinting (`Origin` check kept strict):** Unlike cloud-only Server Cards that recommend `Access-Control-Allow-Origin: *`, AXP runs on `127.0.0.1:7300` by default. Allowing cross-origin `GET` by default would let arbitrary websites probe localhost ports to detect local AXP daemons. Keeping `security_middleware`'s `Origin` rejection active on `GET` blocks browser cross-origin reads while still allowing top-level human navigation (browsers do not send `Origin` on top-level `GET`).
 - **DNS rebinding and proxy-header spoofing protection:** `Host` header validation in `security_middleware` rejects missing, duplicate, malformed, or disallowed `Host` values (`403 Forbidden`) on every route. Untrusted `X-Forwarded-Prefix` / `X-Forwarded-Host` headers are never used to construct `endpoints.*` or HTML links.
 - **XSS and injection hardening:** HTML responses are static, script-free, escaped for all interpolated fields, and guarded by `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'` and `X-Content-Type-Options: nosniff`.
+- **Local manifest credential containment:** `LocalEndpointManifest` may hold a local `bootstrap_token`, so manifests MUST reside in `0700` per-user directories with `0600` file permissions, redact `bootstrap_token` in `Debug`, and allow loopback URLs only.
 - **Honest limit:** Any party with network reachability to the bound address and a valid `Host` header can learn that an AXP `0.1.0` endpoint exists at that path. Operators running private runtimes should rely on UDS (`0600`), loopback binding, or network/proxy access controls.
 
 ## Backward compatibility

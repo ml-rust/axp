@@ -2871,6 +2871,10 @@ async fn l0_discovery_base_path_content_negotiation_and_zero_leak() {
         assert_eq!(doc.endpoints.attach, "/axp/job/attach");
         assert_eq!(doc.endpoints.artifacts, "/axp/artifacts");
         assert_eq!(doc.endpoints.artifact, "/axp/artifacts/{id}");
+        assert_eq!(
+            doc.endpoints.state_subscribe.as_deref(),
+            Some("/axp/state/subscribe")
+        );
         assert_eq!(doc.endpoints.mcp.as_deref(), Some("/axp/mcp"));
 
         // Zero-leak checks: no tool names, workspace paths, secrets, or proxy injection.
@@ -3113,4 +3117,169 @@ async fn disabling_mcp_edge_unmounts_route_and_omits_mcp_from_discovery() {
         .await
         .expect("POST disabled mcp");
     assert_eq!(mcp_post.status(), StatusCode::NOT_FOUND);
+}
+
+// ── 8. Host State Subscriptions (SSE) & Lazy StateProvider ─────────────────────
+
+struct LazySceneProvider {
+    reads: Arc<AtomicUsize>,
+}
+
+impl axp_core::StateProvider for LazySceneProvider {
+    fn list(&self, prefix: Option<&str>) -> Vec<axp_proto::StateSummary> {
+        let s = axp_proto::StateSummary {
+            uri: "state://scene/viewport".into(),
+            content_type: "application/json".into(),
+            revision: 4,
+        };
+        if prefix.is_none_or(|p| s.uri.starts_with(p)) {
+            vec![s]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn read(&self, uri: &str) -> Option<axp_proto::StateEntry> {
+        if uri != "state://scene/viewport" {
+            return None;
+        }
+        let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(axp_proto::StateEntry {
+            uri: uri.to_owned(),
+            content_type: "application/json".into(),
+            revision: 4,
+            value: json!({ "materialized_reads": n }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn state_subscribe_sse_replays_resumes_filters_and_closes_on_session_close() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let state = AppState::new();
+    state.runtime.state().register_provider(
+        "scene",
+        Arc::new(LazySceneProvider {
+            reads: Arc::clone(&reads),
+        }),
+    );
+    let runtime = state.runtime.clone();
+    let base = spawn_server_with(state).await;
+    let client = Client::new();
+
+    // Open session.
+    let open = rpc(
+        &client,
+        &base,
+        "session.open",
+        json!({
+            "workspace": dir.path().to_string_lossy(),
+            "sandbox_tier": "dev-none",
+            "capabilities": []
+        }),
+    )
+    .await;
+    let sid = open["result"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let token = open["result"]["cap_token"]
+        .as_str()
+        .expect("cap_token")
+        .to_owned();
+
+    // POST state.subscribe returns INVALID_REQUEST pointing to GET /state/subscribe.
+    let rpc_sub = rpc(&client, &base, "state.subscribe", json!({})).await;
+    assert_eq!(rpc_sub["error"]["code"], axp_transport::INVALID_REQUEST);
+    assert!(
+        rpc_sub["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GET /state/subscribe")
+    );
+
+    // Unknown session / bad token -> 401 Unauthorized (no existence oracle).
+    let unauth = client
+        .get(format!("{base}/state/subscribe?session_id={sid}"))
+        .header("authorization", "Bearer ct_wrong")
+        .send()
+        .await
+        .expect("unauth subscribe");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Lazy provider listed without materializing value; notify_changed emits event without reading.
+    let listed = rpc(
+        &client,
+        &base,
+        "state.list",
+        json!({ "session_id": sid, "cap_token": token, "prefix": "state://scene/" }),
+    )
+    .await;
+    assert_eq!(
+        listed["result"]["entries"][0]["uri"],
+        "state://scene/viewport"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    runtime
+        .state()
+        .set("state://scene/other", "application/json", json!({"v": 1}));
+    runtime
+        .state()
+        .set("state://ignored/x", "application/json", json!({"v": 2}));
+    runtime
+        .state()
+        .notify_changed("state://scene/viewport", "application/json", 4);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // Close session shortly after subscribing so SSE stream terminates cleanly after replay.
+    let client_close = client.clone();
+    let base_close = base.clone();
+    let sid_close = sid.clone();
+    let token_close = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = rpc(
+            &client_close,
+            &base_close,
+            "session.close",
+            json!({ "session_id": sid_close, "cap_token": token_close }),
+        )
+        .await;
+    });
+
+    // Subscribe with Last-Event-ID: 1 so seq 1 ("state://scene/other") is skipped,
+    // seq 2 ("state://ignored/x") is filtered out, and seq 3 ("state://scene/viewport") arrives.
+    let sse_resp = client
+        .get(format!(
+            "{base}/state/subscribe?session_id={sid}&prefix=state%3A%2F%2Fscene%2F"
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .header("last-event-id", "1")
+        .send()
+        .await
+        .expect("GET /state/subscribe");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    let sse_text = sse_resp.text().await.expect("sse text");
+    assert!(sse_text.contains("id: 3"), "expected seq 3 in: {sse_text}");
+    assert!(
+        sse_text.contains("state://scene/viewport"),
+        "expected viewport event in: {sse_text}"
+    );
+    assert!(
+        !sse_text.contains("state://scene/other"),
+        "Last-Event-ID: 1 must skip seq 1: {sse_text}"
+    );
+    assert!(
+        !sse_text.contains("state://ignored/x"),
+        "prefix filter must exclude unrelated URI: {sse_text}"
+    );
 }

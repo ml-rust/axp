@@ -6,7 +6,9 @@
 
 mod client;
 mod error;
+mod local;
 mod rpc;
 
-pub use client::{AttachJobOptions, AttachedJob, AttachedJobEvents, Client};
+pub use client::{AttachJobOptions, AttachedJob, AttachedJobEvents, Client, StateSubscription};
 pub use error::{Error, Result, RpcError};
+pub use local::{LocalConnection, default_local_run_dir, discover_local, discover_local_in};

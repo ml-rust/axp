@@ -194,6 +194,9 @@ pub struct DiscoveryEndpoints {
     pub artifacts: String,
     /// Content-addressed artifact download `GET` template (e.g. `"/artifacts/{id}"`).
     pub artifact: String,
+    /// Resumable SSE host-state change stream path (e.g. `"/state/subscribe"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_subscribe: Option<String>,
     /// Optional inbound MCP Streamable HTTP `POST` path; omitted when the MCP edge is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<String>,
@@ -227,6 +230,75 @@ pub struct DiscoveryDocument {
     pub endpoints: DiscoveryEndpoints,
     /// Minimal ordered bootstrap instructions for unfamiliar AI agents.
     pub quickstart: Vec<String>,
+}
+
+/// Local run-directory endpoint discovery manifest written to
+/// `<run_dir>/<app>/<pid>.json` (and `latest.json`) with `0600` permissions.
+///
+/// Allows local CLI tools and agents to discover ephemeral-port desktop or
+/// background AXP runtimes (e.g. `127.0.0.1:0`) without hardcoding ports.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct LocalEndpointManifest {
+    /// Protocol identifier; always `"axp"`.
+    pub protocol: String,
+    /// AXP wire protocol version (matches [`crate::PROTOCOL_VERSION`]).
+    pub protocol_version: String,
+    /// Validated application identifier (ASCII `[A-Za-z0-9._-]`, 1..=64 bytes).
+    pub app: String,
+    /// OS process ID of the hosting runtime.
+    pub pid: u32,
+    /// Milliseconds since the Unix epoch when the endpoint started.
+    pub started_at_millis: u64,
+    /// Loopback HTTP base URL for the endpoint (e.g. `"http://127.0.0.1:54321/"`).
+    pub url: String,
+    /// Optional bootstrap bearer token required for `session.open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_token: Option<String>,
+    /// Optional public display title of the host instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl std::fmt::Debug for LocalEndpointManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalEndpointManifest")
+            .field("protocol", &self.protocol)
+            .field("protocol_version", &self.protocol_version)
+            .field("app", &self.app)
+            .field("pid", &self.pid)
+            .field("started_at_millis", &self.started_at_millis)
+            .field("url", &self.url)
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("title", &self.title)
+            .finish()
+    }
+}
+
+/// Validate a local run-directory application slug (`[A-Za-z0-9._-]`, 1..=64 bytes,
+/// not `.` or `..`, starting with ASCII alphanumeric).
+pub fn validate_local_app_name(app: &str) -> Result<(), &'static str> {
+    if app.is_empty() || app.len() > 64 {
+        return Err("app name must be 1..=64 ASCII bytes");
+    }
+    let bytes = app.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("app name must start with an ASCII alphanumeric character");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("app name may only contain ASCII letters, digits, '.', '_', or '-'");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -336,6 +408,7 @@ mod tests {
                 attach: "/axp/job/attach".into(),
                 artifacts: "/axp/artifacts".into(),
                 artifact: "/axp/artifacts/{id}".into(),
+                state_subscribe: Some("/axp/state/subscribe".into()),
                 mcp: Some("/axp/mcp".into()),
             },
             quickstart: vec!["POST /axp 'session.open'".into()],
@@ -351,6 +424,32 @@ mod tests {
         assert!(no_mcp_val["endpoints"].get("mcp").is_none());
         let no_mcp_back: DiscoveryDocument = serde_json::from_value(no_mcp_val).unwrap();
         assert_eq!(no_mcp, no_mcp_back);
+    }
+
+    #[test]
+    fn local_endpoint_manifest_round_trips_and_redacts_token() {
+        let m = LocalEndpointManifest {
+            protocol: "axp".into(),
+            protocol_version: crate::PROTOCOL_VERSION.into(),
+            app: "calibr".into(),
+            pid: 4242,
+            started_at_millis: 1_733_520_000_000,
+            url: "http://127.0.0.1:54321/".into(),
+            bootstrap_token: Some("boot-secret-xyz".into()),
+            title: Some("Calibr Studio".into()),
+        };
+        let dbg = format!("{m:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("boot-secret-xyz"));
+        let back: LocalEndpointManifest =
+            serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+        assert_eq!(m, back);
+
+        assert!(validate_local_app_name("calibr").is_ok());
+        assert!(validate_local_app_name("my.app_v1-beta").is_ok());
+        for bad in ["", ".", "..", "../calibr", "a/b", "-lead", "bad space"] {
+            assert!(validate_local_app_name(bad).is_err(), "bad={bad:?}");
+        }
     }
 
     #[test]

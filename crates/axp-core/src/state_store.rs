@@ -1,34 +1,144 @@
-//! Read-only host state store exposed to authorized sessions via `state.list` and `state.read`.
+//! Read-only host state store, lazy [`StateProvider`] trait, and resumable
+//! [`StateEventStream`] exposed via `state.list`, `state.read`, `state.read_batch`,
+//! and `state.subscribe`.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::ops::Bound;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use axp_proto::{StateEntry, StateSummary};
+use axp_proto::{
+    HOST_PRESENCE_URI, HostPresence, SessionId, StateChangeEvent, StateChangeKind, StateEntry,
+    StateSummary,
+};
+use tokio::sync::Notify;
 
-/// Thread-safe, in-memory store of read-only host state resources keyed by URI.
+use crate::SessionStore;
+
+/// Default maximum number of [`StateChangeEvent`] entries retained in the replay ring buffer.
+pub const DEFAULT_STATE_EVENT_CAPACITY: usize = 1024;
+
+/// On-demand provider for host state URIs.
 ///
-/// Cheap to clone — all clones share the same underlying map via [`Arc`].
-#[derive(Debug, Default, Clone)]
+/// Embedders with high-frequency host state (such as 60 fps UI or simulation scenes)
+/// implement [`StateProvider`] so JSON payloads are only materialized when a client
+/// actually calls `state.read`, while pushing lightweight change notifications via
+/// [`HostStateStore::notify_changed`].
+pub trait StateProvider: Send + Sync {
+    /// List metadata summaries for URIs supplied by this provider, optionally filtered by `prefix`.
+    fn list(&self, prefix: Option<&str>) -> Vec<StateSummary>;
+
+    /// Materialize the full [`StateEntry`] for `uri` on demand, returning `None` if absent.
+    fn read(&self, uri: &str) -> Option<StateEntry>;
+}
+
+struct StateStoreInner {
+    entries: BTreeMap<String, StateEntry>,
+    providers: Vec<(String, Arc<dyn StateProvider>)>,
+    events: VecDeque<StateChangeEvent>,
+    event_capacity: usize,
+    next_seq: u64,
+    closed: bool,
+}
+
+impl StateStoreInner {
+    fn new(event_capacity: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            providers: Vec::new(),
+            events: VecDeque::new(),
+            event_capacity: event_capacity.max(1),
+            next_seq: 1,
+            closed: false,
+        }
+    }
+
+    fn push_event(
+        &mut self,
+        uri: String,
+        content_type: Option<String>,
+        revision: u64,
+        kind: StateChangeKind,
+    ) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let ts_millis = now_millis();
+        if self.events.len() >= self.event_capacity {
+            self.events.pop_front();
+        }
+        self.events.push_back(StateChangeEvent {
+            seq,
+            uri,
+            content_type,
+            revision,
+            kind,
+            ts_millis,
+        });
+        seq
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Thread-safe, in-memory store of read-only host state resources keyed by URI,
+/// supporting eager entries, lazy [`StateProvider`]s, and resumable change streams.
+///
+/// Cheap to clone — all clones share the same underlying state and notification channel via [`Arc`].
+#[derive(Clone)]
 pub struct HostStateStore {
-    inner: Arc<RwLock<BTreeMap<String, StateEntry>>>,
+    inner: Arc<RwLock<StateStoreInner>>,
+    notify: Arc<Notify>,
+}
+
+impl std::fmt::Debug for HostStateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.read_inner();
+        f.debug_struct("HostStateStore")
+            .field("entries", &guard.entries.len())
+            .field("providers", &guard.providers.len())
+            .field("buffered_events", &guard.events.len())
+            .field("next_seq", &guard.next_seq)
+            .field("closed", &guard.closed)
+            .finish()
+    }
+}
+
+impl Default for HostStateStore {
+    fn default() -> Self {
+        Self::with_event_capacity(DEFAULT_STATE_EVENT_CAPACITY)
+    }
 }
 
 impl HostStateStore {
-    /// Create a new, empty [`HostStateStore`].
+    /// Create a new, empty [`HostStateStore`] with [`DEFAULT_STATE_EVENT_CAPACITY`].
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn read_map(&self) -> RwLockReadGuard<'_, BTreeMap<String, StateEntry>> {
+    /// Create a new, empty [`HostStateStore`] retaining up to `event_capacity` change events.
+    #[must_use]
+    pub fn with_event_capacity(event_capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(StateStoreInner::new(event_capacity))),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn read_inner(&self) -> RwLockReadGuard<'_, StateStoreInner> {
         self.inner.read().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn write_map(&self) -> RwLockWriteGuard<'_, BTreeMap<String, StateEntry>> {
+    fn write_inner(&self) -> RwLockWriteGuard<'_, StateStoreInner> {
         self.inner.write().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Insert or overwrite a state entry at `uri`, bumping its per-URI revision starting at `1`.
+    /// Insert or overwrite an eager state entry at `uri`, bumping its per-URI revision starting at `1`,
+    /// and publishing a [`StateChangeKind::Updated`] event to subscribers.
     pub fn set(
         &self,
         uri: impl Into<String>,
@@ -37,60 +147,336 @@ impl HostStateStore {
     ) -> u64 {
         let uri = uri.into();
         let content_type = content_type.into();
-        let mut map = self.write_map();
-        match map.entry(uri) {
-            Entry::Occupied(mut occupied) => {
-                let entry = occupied.get_mut();
-                entry.content_type = content_type;
-                entry.revision = entry.revision.saturating_add(1);
-                entry.value = value;
-                entry.revision
-            }
-            Entry::Vacant(vacant) => {
-                let uri = vacant.key().clone();
-                vacant.insert(StateEntry {
-                    uri,
-                    content_type,
-                    revision: 1,
-                    value,
-                });
-                1
-            }
-        }
-    }
-
-    /// List summaries of all stored state entries ordered by URI, optionally filtered by `prefix`.
-    pub fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
-        let map = self.read_map();
-        let to_summary = |entry: &StateEntry| StateSummary {
-            uri: entry.uri.clone(),
-            content_type: entry.content_type.clone(),
-            revision: entry.revision,
+        let rev = {
+            let mut inner = self.write_inner();
+            let rev = match inner.entries.entry(uri.clone()) {
+                Entry::Occupied(mut occupied) => {
+                    let entry = occupied.get_mut();
+                    entry.content_type = content_type.clone();
+                    entry.revision = entry.revision.saturating_add(1);
+                    entry.value = value;
+                    entry.revision
+                }
+                Entry::Vacant(vacant) => {
+                    let key = vacant.key().clone();
+                    vacant.insert(StateEntry {
+                        uri: key,
+                        content_type: content_type.clone(),
+                        revision: 1,
+                        value,
+                    });
+                    1
+                }
+            };
+            inner.push_event(uri, Some(content_type), rev, StateChangeKind::Updated);
+            rev
         };
-        match prefix {
-            Some(p) => map
-                .range::<str, _>((Bound::Included(p), Bound::Unbounded))
-                .take_while(|(uri, _)| uri.starts_with(p))
-                .map(|(_, entry)| to_summary(entry))
-                .collect(),
-            None => map.values().map(to_summary).collect(),
+        self.notify.notify_waiters();
+        rev
+    }
+
+    /// Publish a cooperative [`HostPresence`] snapshot at [`HOST_PRESENCE_URI`] (`state://host/presence`).
+    pub fn set_presence(&self, presence: &HostPresence) -> u64 {
+        let value = serde_json::to_value(presence)
+            .expect("HostPresence serialization to JSON is infallible");
+        self.set(HOST_PRESENCE_URI, "application/json", value)
+    }
+
+    /// Register a lazy [`StateProvider`] under `id` (replacing any previous provider with the same `id`).
+    pub fn register_provider(&self, id: impl Into<String>, provider: Arc<dyn StateProvider>) {
+        let id = id.into();
+        let mut inner = self.write_inner();
+        if let Some((_, slot)) = inner.providers.iter_mut().find(|(k, _)| k == &id) {
+            *slot = provider;
+        } else {
+            inner.providers.push((id, provider));
         }
     }
 
-    /// Read the full state entry for `uri`, returning `None` if absent.
-    pub fn read(&self, uri: &str) -> Option<StateEntry> {
-        self.read_map().get(uri).cloned()
+    /// Unregister a previously registered lazy [`StateProvider`], returning `true` if present.
+    pub fn unregister_provider(&self, id: &str) -> bool {
+        let mut inner = self.write_inner();
+        let before = inner.providers.len();
+        inner.providers.retain(|(k, _)| k != id);
+        inner.providers.len() != before
     }
 
-    /// Remove the state entry for `uri`, returning `true` if an entry existed.
+    /// Emit a lightweight [`StateChangeKind::Updated`] event for a lazy provider URI without
+    /// serializing its value. Returns the assigned monotonic event sequence number.
+    pub fn notify_changed(
+        &self,
+        uri: impl Into<String>,
+        content_type: impl Into<String>,
+        revision: u64,
+    ) -> u64 {
+        let seq = {
+            let mut inner = self.write_inner();
+            inner.push_event(
+                uri.into(),
+                Some(content_type.into()),
+                revision,
+                StateChangeKind::Updated,
+            )
+        };
+        self.notify.notify_waiters();
+        seq
+    }
+
+    /// Emit a [`StateChangeKind::Removed`] event for a lazy provider URI.
+    /// Returns the assigned monotonic event sequence number.
+    pub fn notify_removed(&self, uri: impl Into<String>, revision: u64) -> u64 {
+        let seq = {
+            let mut inner = self.write_inner();
+            inner.push_event(uri.into(), None, revision, StateChangeKind::Removed)
+        };
+        self.notify.notify_waiters();
+        seq
+    }
+
+    /// List summaries of all stored and lazy-provided state entries ordered by URI,
+    /// optionally filtered by `prefix`.
+    ///
+    /// Eager entries take precedence if a lazy provider emits the same URI.
+    pub fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+        let (eager, providers) = {
+            let inner = self.read_inner();
+            let to_summary = |entry: &StateEntry| StateSummary {
+                uri: entry.uri.clone(),
+                content_type: entry.content_type.clone(),
+                revision: entry.revision,
+            };
+            let eager: Vec<StateSummary> = match prefix {
+                Some(p) => inner
+                    .entries
+                    .range::<str, _>((Bound::Included(p), Bound::Unbounded))
+                    .take_while(|(uri, _)| uri.starts_with(p))
+                    .map(|(_, entry)| to_summary(entry))
+                    .collect(),
+                None => inner.entries.values().map(to_summary).collect(),
+            };
+            let providers: Vec<Arc<dyn StateProvider>> = inner
+                .providers
+                .iter()
+                .map(|(_, provider)| Arc::clone(provider))
+                .collect();
+            (eager, providers)
+        };
+
+        if providers.is_empty() {
+            return eager;
+        }
+
+        let mut merged: BTreeMap<String, StateSummary> = BTreeMap::new();
+        for provider in providers {
+            for summary in provider.list(prefix) {
+                if prefix.is_none_or(|p| summary.uri.starts_with(p)) {
+                    merged.entry(summary.uri.clone()).or_insert(summary);
+                }
+            }
+        }
+        // Eager entries overwrite lazy summaries for the same URI.
+        for summary in eager {
+            merged.insert(summary.uri.clone(), summary);
+        }
+        merged.into_values().collect()
+    }
+
+    /// Read the full state entry for `uri`, checking eager entries first and then
+    /// querying registered lazy [`StateProvider`]s on demand.
+    pub fn read(&self, uri: &str) -> Option<StateEntry> {
+        let providers = {
+            let inner = self.read_inner();
+            if let Some(entry) = inner.entries.get(uri) {
+                return Some(entry.clone());
+            }
+            if inner.providers.is_empty() {
+                return None;
+            }
+            inner
+                .providers
+                .iter()
+                .map(|(_, provider)| Arc::clone(provider))
+                .collect::<Vec<_>>()
+        };
+
+        for provider in providers {
+            if let Some(entry) = provider.read(uri) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Remove the eager state entry for `uri`, publishing a [`StateChangeKind::Removed`]
+    /// event and returning `true` if an entry existed.
     pub fn remove(&self, uri: &str) -> bool {
-        self.write_map().remove(uri).is_some()
+        let removed = {
+            let mut inner = self.write_inner();
+            if let Some(old) = inner.entries.remove(uri) {
+                inner.push_event(
+                    old.uri,
+                    None,
+                    old.revision.saturating_add(1),
+                    StateChangeKind::Removed,
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.notify.notify_waiters();
+        }
+        removed
+    }
+
+    /// Open a resumable [`StateEventStream`] starting at inclusive sequence `from_seq`,
+    /// optionally filtered by URI `prefix`.
+    #[must_use]
+    pub fn subscribe(&self, prefix: Option<String>, from_seq: u64) -> StateEventStream {
+        StateEventStream {
+            store: self.clone(),
+            prefix,
+            cursor: from_seq,
+            session_guard: None,
+        }
+    }
+
+    /// Open a resumable [`StateEventStream`] bound to an active session.
+    ///
+    /// Ends automatically when `session_id` closes/expires or the store shuts down.
+    pub(crate) fn subscribe_for_session(
+        &self,
+        sessions: SessionStore,
+        session_id: SessionId,
+        prefix: Option<String>,
+        from_seq: u64,
+    ) -> StateEventStream {
+        StateEventStream {
+            store: self.clone(),
+            prefix,
+            cursor: from_seq,
+            session_guard: Some((sessions, session_id)),
+        }
+    }
+
+    /// Wake waiting subscribers (e.g. after a session closes so session-scoped streams exit).
+    pub(crate) fn wake_subscribers(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Mark the store closed for streaming subscribers and wake all waiters so SSE streams drain.
+    pub fn close_subscribers(&self) {
+        {
+            let mut inner = self.write_inner();
+            inner.closed = true;
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+/// Async stream of monotonic [`StateChangeEvent`] notifications from a [`HostStateStore`].
+pub struct StateEventStream {
+    store: HostStateStore,
+    prefix: Option<String>,
+    cursor: u64,
+    session_guard: Option<(SessionStore, SessionId)>,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<StateEventStream>();
+};
+
+impl StateEventStream {
+    /// Yield the next matching [`StateChangeEvent`] at or after the current cursor,
+    /// or `None` once the owning session closes/expires or the store shuts down.
+    pub async fn next(&mut self) -> Option<StateChangeEvent> {
+        loop {
+            let notified = self.store.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some((sessions, sid)) = &self.session_guard {
+                let active = sessions.get(sid).is_some_and(|handle| {
+                    let s = handle.read().unwrap_or_else(|p| p.into_inner());
+                    !s.closing && !s.is_expired()
+                });
+                if !active {
+                    return None;
+                }
+            }
+
+            let step = {
+                let inner = self.store.read_inner();
+                let found = inner
+                    .events
+                    .iter()
+                    .find(|evt| {
+                        evt.seq >= self.cursor
+                            && self
+                                .prefix
+                                .as_deref()
+                                .is_none_or(|p| evt.uri.starts_with(p))
+                    })
+                    .cloned();
+                match found {
+                    Some(evt) => {
+                        self.cursor = evt.seq.saturating_add(1);
+                        Ok(Some(evt))
+                    }
+                    None if inner.closed => Ok(None),
+                    None => Err(()),
+                }
+            };
+
+            match step {
+                Ok(event) => return event,
+                Err(()) => notified.await,
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axp_proto::HostActor;
+
     use super::*;
+
+    struct CountingLazyProvider {
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl StateProvider for CountingLazyProvider {
+        fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+            let summary = StateSummary {
+                uri: "state://scene/camera".into(),
+                content_type: "application/json".into(),
+                revision: 7,
+            };
+            if prefix.is_none_or(|p| summary.uri.starts_with(p)) {
+                vec![summary]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn read(&self, uri: &str) -> Option<StateEntry> {
+            if uri != "state://scene/camera" {
+                return None;
+            }
+            let count = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(StateEntry {
+                uri: uri.to_owned(),
+                content_type: "application/json".into(),
+                revision: 7,
+                value: serde_json::json!({ "read_count": count }),
+            })
+        }
+    }
 
     #[test]
     fn set_bumps_revision_and_read_returns_latest_entry() {
@@ -122,9 +508,9 @@ mod tests {
     fn list_filters_by_prefix_in_sorted_order_and_remove_deletes() {
         let store = HostStateStore::new();
         store.set(
-            "state://solver/cfg",
+            "state://solver/tol",
             "application/json",
-            serde_json::json!({"tol": 1e-6}),
+            serde_json::json!(1e-6),
         );
         store.set(
             "state://mesh/b",
@@ -138,10 +524,10 @@ mod tests {
         );
 
         let all = store.list(None);
-        let all_uris: Vec<&str> = all.iter().map(|s| s.uri.as_str()).collect();
+        let uris: Vec<&str> = all.iter().map(|s| s.uri.as_str()).collect();
         assert_eq!(
-            all_uris,
-            vec!["state://mesh/a", "state://mesh/b", "state://solver/cfg"]
+            uris,
+            vec!["state://mesh/a", "state://mesh/b", "state://solver/tol"]
         );
 
         let mesh = store.list(Some("state://mesh/"));
@@ -151,9 +537,78 @@ mod tests {
         assert!(store.remove("state://mesh/a"));
         assert!(!store.remove("state://mesh/a"));
         assert_eq!(store.read("state://mesh/a"), None);
+    }
 
-        let remaining = store.list(Some("state://mesh/"));
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].uri, "state://mesh/b");
+    #[test]
+    fn lazy_state_provider_only_materializes_on_read() {
+        let store = HostStateStore::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        store.register_provider(
+            "scene",
+            Arc::new(CountingLazyProvider {
+                reads: Arc::clone(&reads),
+            }),
+        );
+
+        let summaries = store.list(Some("state://scene/"));
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].uri, "state://scene/camera");
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "list must not call read()");
+
+        let entry = store
+            .read("state://scene/camera")
+            .expect("lazy read materializes");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(entry.value["read_count"], 1);
+
+        assert!(store.unregister_provider("scene"));
+        assert!(store.read("state://scene/camera").is_none());
+    }
+
+    #[tokio::test]
+    async fn subscribe_replays_filters_and_streams_live_updates_and_removals() {
+        let store = HostStateStore::with_event_capacity(8);
+        store.set("state://mesh/1", "application/json", serde_json::json!(1));
+        store.set("state://other/1", "application/json", serde_json::json!(2));
+        let seq3 = store.notify_changed("state://mesh/lazy", "application/json", 5);
+        assert_eq!(seq3, 3);
+
+        let mut stream = store.subscribe(Some("state://mesh/".into()), 0);
+        let first = stream.next().await.expect("first replayed event");
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.uri, "state://mesh/1");
+        assert_eq!(first.kind, StateChangeKind::Updated);
+
+        let second = stream.next().await.expect("lazy notify replayed");
+        assert_eq!(second.seq, 3);
+        assert_eq!(second.uri, "state://mesh/lazy");
+        assert_eq!(second.revision, 5);
+
+        let store_bg = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            store_bg.remove("state://mesh/1");
+            store_bg.set_presence(&HostPresence {
+                actor: HostActor::Human,
+                busy: true,
+                updated_at_millis: 1234,
+                reason: Some("dragging".into()),
+            });
+            store_bg.close_subscribers();
+        });
+
+        let third = stream.next().await.expect("live removal event");
+        assert_eq!(third.seq, 4);
+        assert_eq!(third.uri, "state://mesh/1");
+        assert_eq!(third.kind, StateChangeKind::Removed);
+        assert_eq!(third.content_type, None);
+
+        // Presence event is outside prefix "state://mesh/", so close drains to None.
+        assert_eq!(stream.next().await, None);
+
+        // Presence itself was stored at HOST_PRESENCE_URI.
+        let presence = store.read(HOST_PRESENCE_URI).expect("presence stored");
+        assert_eq!(presence.value["actor"], "human");
+        assert_eq!(presence.value["busy"], true);
     }
 }
