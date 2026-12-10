@@ -217,7 +217,7 @@ Parse media ranges and quality values (`q`, default `1.0`, ignoring `q=0`). Sele
 
 ### 5. MCP edge browser explainer (`GET` / `HEAD` on `<base>/mcp`)
 
-AXP's inbound MCP edge (`crates/axp-transport/src/mcp_edge.rs`) currently targets MCP protocol version `2025-03-26` (and future revisions up to `2026-07-28`). Per MCP Streamable HTTP `2025-03-26`, clients probing for an unsolicited server-to-client SSE stream send `GET /mcp` with `Accept: text/event-stream` and expect `405 Method Not Allowed` when SSE `GET` is unsupported.
+AXP's inbound MCP edge (`crates/axp-transport/src/mcp_edge.rs`) negotiates MCP protocol versions `2025-06-18` and `2025-03-26` (defaulting to `2025-03-26` when omitted). Per MCP Streamable HTTP `2025-03-26`, clients probing for an unsolicited server-to-client SSE stream send `GET /mcp` with `Accept: text/event-stream` and expect `405 Method Not Allowed` when SSE `GET` is unsupported.
 
 To preserve strict MCP client compatibility while eliminating blank browser pages:
 

@@ -811,6 +811,13 @@ pub(crate) async fn get_artifact(
             .artifacts()
             .get_range(&id, start, end_exclusive)
         else {
+            if state.runtime.artifacts().meta(&id).is_none() {
+                return artifact_error_response(
+                    StatusCode::NOT_FOUND,
+                    crate::jsonrpc::NOT_FOUND,
+                    &format!("artifact not found: {id}"),
+                );
+            }
             return range_not_satisfiable_response(total_len);
         };
 
