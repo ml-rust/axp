@@ -143,7 +143,7 @@ pub struct DisconnectArgs {
     pub quiet: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SavedProfile {
     url: String,
     session_id: String,
@@ -156,6 +156,20 @@ struct SavedProfile {
     sandbox_tier: Option<EnforcementTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     capabilities: Option<Vec<Capability>>,
+}
+
+impl std::fmt::Debug for SavedProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedProfile")
+            .field("url", &self.url)
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("local_app", &self.local_app)
+            .field("workspace", &self.workspace)
+            .field("sandbox_tier", &self.sandbox_tier)
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
 }
 
 pub(crate) fn parse_enforcement_tier(raw: &str) -> Result<EnforcementTier, String> {
@@ -227,20 +241,41 @@ pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlinked directory {}", path.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path is not a directory: {}", path.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(path)?;
+            }
+        }
+        Err(err) => return Err(err),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !path.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(path)?;
-        }
+        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)?;
     }
     Ok(())
 }
@@ -616,7 +651,10 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     let mut artifacts = started.artifacts.clone();
     let mut logs = Vec::new();
 
-    if final_status.is_none() {
+    let needs_stream = final_status.is_none()
+        || (result_value.is_none()
+            && !matches!(final_status, Some(JobStatusProto::AwaitingApproval { .. })));
+    if needs_stream {
         let mut stream = client
             .attach_job_events_stream(&JobAttachRequest {
                 session_id: SessionId(profile.session_id.clone()),
@@ -641,12 +679,14 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
                     byte_len,
                     ..
                 } => {
-                    artifacts.push(axp_proto::ArtifactRef {
-                        artifact_id,
-                        media_type,
-                        byte_len,
-                        filename: None,
-                    });
+                    if !artifacts.iter().any(|a| a.artifact_id == artifact_id) {
+                        artifacts.push(axp_proto::ArtifactRef {
+                            artifact_id,
+                            media_type,
+                            byte_len,
+                            filename: None,
+                        });
+                    }
                 }
                 JobEventFrame::AwaitingApproval {
                     approval_id,
@@ -734,9 +774,8 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
         return Err("artifact ID must be a 64-character lowercase SHA-256 hex digest".into());
     }
 
-    let profile = load_profile()?;
-    let client = Client::new(&profile.url)?;
-    let sid = SessionId(profile.session_id);
+    let mut profile = load_profile()?;
+    let mut client = Client::new(&profile.url)?;
 
     if let Some(out_path) = &args.output {
         if let Ok(meta) = fs::symlink_metadata(out_path) {
@@ -767,17 +806,53 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
         let nonce = PROFILE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
 
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut tmp_file = opts.open(&tmp_path)?;
-        let dl_res = client
-            .download_artifact_to_writer(&sid, &profile.cap_token, &args.id, &mut tmp_file)
+        let open_tmp = || -> io::Result<fs::File> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp_path)
+        };
+
+        let mut tmp_file = open_tmp()?;
+        let first_res = client
+            .download_artifact_to_writer(
+                &SessionId(profile.session_id.clone()),
+                &profile.cap_token,
+                &args.id,
+                &mut tmp_file,
+            )
             .await;
+        let dl_res = match first_res {
+            Ok(ok) => Ok(ok),
+            Err(err) if is_unauthorized(&err) => {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+                    client = new_client;
+                    profile = new_profile;
+                    tmp_file = open_tmp()?;
+                    client
+                        .download_artifact_to_writer(
+                            &SessionId(profile.session_id.clone()),
+                            &profile.cap_token,
+                            &args.id,
+                            &mut tmp_file,
+                        )
+                        .await
+                } else {
+                    return Err(format!(
+                        "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
+                    )
+                    .into());
+                }
+            }
+            Err(err) => Err(err),
+        };
+
         match dl_res {
             Ok((ct, len)) => {
                 tmp_file.sync_all()?;
@@ -806,10 +881,38 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
             );
         }
         let mut stdout = io::stdout().lock();
-        client
-            .download_artifact_to_writer(&sid, &profile.cap_token, &args.id, &mut stdout)
-            .await?;
-        Ok(())
+        match client
+            .download_artifact_to_writer(
+                &SessionId(profile.session_id.clone()),
+                &profile.cap_token,
+                &args.id,
+                &mut stdout,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_unauthorized(&err) => {
+                if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+                    client = new_client;
+                    profile = new_profile;
+                    client
+                        .download_artifact_to_writer(
+                            &SessionId(profile.session_id),
+                            &profile.cap_token,
+                            &args.id,
+                            &mut stdout,
+                        )
+                        .await?;
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
+                    )
+                    .into())
+                }
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 }
 

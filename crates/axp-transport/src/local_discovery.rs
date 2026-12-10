@@ -187,7 +187,10 @@ impl LocalEndpointGuard {
 impl Drop for LocalEndpointGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.pid_path);
-        if let Ok(raw) = fs::read(&self.latest_path)
+        let is_symlink =
+            fs::symlink_metadata(&self.latest_path).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_symlink
+            && let Ok(raw) = fs::read(&self.latest_path)
             && let Ok(latest) = serde_json::from_slice::<LocalEndpointManifest>(&raw)
             && latest.pid == self.manifest.pid
         {
@@ -213,7 +216,9 @@ pub fn prune_stale_manifests(app_dir: &Path) -> usize {
         }
         let stem = &name[..name.len() - 5];
         if stem == "latest" {
-            if let Ok(raw) = fs::read(&path)
+            let is_symlink = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+            if !is_symlink
+                && let Ok(raw) = fs::read(&path)
                 && let Ok(manifest) = serde_json::from_slice::<LocalEndpointManifest>(&raw)
                 && !pid_is_alive(manifest.pid)
                 && fs::remove_file(&path).is_ok()
@@ -255,22 +260,60 @@ fn validate_loopback_url(url: &str) -> io::Result<()> {
             )
         })?;
     let authority = rest.split('/').next().unwrap_or("");
-    if authority.contains('@') || authority.is_empty() {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('\\')
+        || authority.chars().any(char::is_whitespace)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "local endpoint URL must not include credentials and must have a host",
+            "local endpoint URL authority is empty or contains forbidden characters",
         ));
     }
+    let check_port = |port_str: &str| -> io::Result<()> {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed port in local endpoint URL",
+            ));
+        }
+        port_str.parse::<u16>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "out-of-range port in local endpoint URL",
+            )
+        })?;
+        Ok(())
+    };
     let host = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ipv6, _)) = after_open.split_once(']') else {
+        let Some((ipv6, suffix)) = after_open.split_once(']') else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "malformed IPv6 host in local endpoint URL",
             ));
         };
+        if let Some(port) = suffix.strip_prefix(':') {
+            check_port(port)?;
+        } else if !suffix.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected suffix after IPv6 literal in local endpoint URL",
+            ));
+        }
         ipv6
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unbracketed IPv6 literal in local endpoint URL",
+            ));
+        }
+        check_port(port)?;
+        h
     } else {
-        authority.split(':').next().unwrap_or("")
+        authority
     };
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host
@@ -286,20 +329,41 @@ fn validate_loopback_url(url: &str) -> io::Result<()> {
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlinked directory {}", path.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path is not a directory: {}", path.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(path)?;
+            }
+        }
+        Err(err) => return Err(err),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !path.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(path)?;
-        }
+        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)?;
     }
     Ok(())
 }
@@ -343,7 +407,8 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Safe, zero-`unsafe` check whether OS process `pid` is currently alive.
 pub(crate) fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
+    // Reject 0 and values > i32::MAX (which would truncate to negative pid_t in `kill -0`).
+    if pid == 0 || i32::try_from(pid).is_err() {
         return false;
     }
     if pid == std::process::id() {
@@ -402,8 +467,12 @@ mod tests {
         let app_dir = dir.path().join("calibr");
         fs::create_dir_all(&app_dir).expect("mkdir");
 
-        // Plant a stale dead-PID manifest (u32::MAX is never a live PID).
-        let stale_pid = u32::MAX;
+        // Verify overflow PIDs never wrap to kill(-1, 0) on macOS/BSD.
+        assert!(!pid_is_alive(u32::MAX));
+        assert!(!pid_is_alive(0));
+
+        // Plant a stale dead positive i32 PID manifest.
+        let stale_pid = i32::MAX as u32;
         let stale_manifest = LocalEndpointManifest {
             protocol: "axp".into(),
             protocol_version: PROTOCOL_VERSION.into(),
@@ -477,5 +546,16 @@ mod tests {
             )
             .is_err()
         );
+        for bad_url in [
+            "http://[::1]evil.com/",
+            "http://localhost:bad/",
+            "http://localhost:80?x=1",
+            "http://127.0.0.1:99999/",
+        ] {
+            assert!(
+                LocalEndpointGuard::publish_in(dir.path(), "calibr", bad_url, None, None).is_err(),
+                "expected malformed URL {bad_url:?} to be rejected"
+            );
+        }
     }
 }

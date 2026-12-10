@@ -438,10 +438,55 @@ async fn cli_connect_index_describe_run_and_disconnect_end_to_end() {
     assert!(desc_out.status.success());
     assert!(String::from_utf8_lossy(&desc_out.stdout).contains("read_file(path: string)"));
 
-    // 4. axp disconnect cleans up profile.
+    // 4. axp run read_file on a file in the session's ephemeral workspace prints stdout (Finding #1).
+    let sess_dir = std::fs::read_dir(ws_root.path())
+        .expect("read_dir")
+        .flatten()
+        .next()
+        .expect("ephemeral session workspace created")
+        .path();
+    std::fs::write(sess_dir.join("hello.txt"), "hello-from-axp-run\n").expect("write sample");
+    let run_out = run_cli(&["run", "read_file", "--params", r#"{"path":"hello.txt"}"#]);
+    assert!(
+        run_out.status.success(),
+        "axp run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run_out.stdout).contains("hello-from-axp-run"),
+        "axp run must print stdout for inline-completing capabilities, got: {:?}",
+        String::from_utf8_lossy(&run_out.stdout)
+    );
+
+    // 5. axp artifact get -o streams & verifies SHA-256.
+    let profile_val: serde_json::Value = serde_json::from_str(&profile_raw).expect("parse profile");
+    let sid = axp_proto::SessionId(profile_val["session_id"].as_str().unwrap().to_owned());
+    let cap_tok = profile_val["cap_token"].as_str().unwrap();
+    let art_meta = http
+        .put_artifact(&sid, cap_tok, "text/plain", b"cli-artifact-bytes".to_vec())
+        .await
+        .expect("put_artifact");
+    let dl_path = cli_state.path().join("downloaded.bin");
+    let art_out = run_cli(&[
+        "artifact",
+        "get",
+        &art_meta.id,
+        "-o",
+        dl_path.to_str().unwrap(),
+    ]);
+    assert!(
+        art_out.status.success(),
+        "axp artifact get failed: {}",
+        String::from_utf8_lossy(&art_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&dl_path).expect("read"),
+        b"cli-artifact-bytes"
+    );
+
+    // 6. axp disconnect cleans up profile.
     let disc_out = run_cli(&["disconnect"]);
     assert!(disc_out.status.success());
     assert!(!profile_path.exists());
-
     ServerProcess { child }.shutdown().await;
 }

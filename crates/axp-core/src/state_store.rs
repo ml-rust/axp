@@ -397,13 +397,20 @@ impl StateEventStream {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            let mut wait_budget: Option<std::time::Duration> = None;
             if let Some((sessions, sid)) = &self.session_guard {
-                let active = sessions.get(sid).is_some_and(|handle| {
+                let status = sessions.get(sid).map(|handle| {
                     let s = handle.read().unwrap_or_else(|p| p.into_inner());
-                    !s.closing && !s.is_expired()
+                    (!s.closing && !s.is_expired(), s.expires_at)
                 });
-                if !active {
+                let Some((true, expires_at)) = status else {
                     return None;
+                };
+                if let Some(exp) = expires_at {
+                    match exp.duration_since(SystemTime::now()) {
+                        Ok(rem) if !rem.is_zero() => wait_budget = Some(rem),
+                        _ => return None,
+                    }
                 }
             }
 
@@ -432,7 +439,12 @@ impl StateEventStream {
 
             match step {
                 Ok(event) => return event,
-                Err(()) => notified.await,
+                Err(()) => match wait_budget {
+                    Some(rem) => {
+                        let _ = tokio::time::timeout(rem, notified).await;
+                    }
+                    None => notified.await,
+                },
             }
         }
     }
