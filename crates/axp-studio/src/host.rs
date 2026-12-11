@@ -2,13 +2,15 @@
 //! (`find_tools`, `inspect_tools`, `read_state`, `run_tool`, `approve_job`,
 //! `read_artifact`) over an in-process [`AxpRuntime`].
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
 use axp_core::{AxpRuntime, CapToken, CapabilitySet, RuntimeCapability, SessionOptions, Workspace};
 use axp_proto::{
     ApprovalDecision, Capability, DescribeBatchResponse, EnforcementTier, IndexResponse, JobId,
-    JobPayload, JobRespondResponse, JobStartRequest, JobStartResponse, SessionId,
+    JobPayload, JobRespondResponse, JobStartRequest, JobStartResponse, NegotiatedProfile,
+    PROFILE_ARTIFACT, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE, PROTOCOL_VERSION, SessionId,
     StateListResponse, StateReadBatchResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -115,12 +117,29 @@ impl StudioHost {
         tier: EnforcementTier,
         capabilities: CapabilitySet,
     ) -> Result<(SessionId, CapToken)> {
+        let mut negotiated_profiles = BTreeMap::new();
+        for profile in [
+            PROFILE_CORE,
+            PROFILE_EXECUTION,
+            PROFILE_STATE,
+            PROFILE_ARTIFACT,
+        ] {
+            negotiated_profiles.insert(
+                profile.to_owned(),
+                NegotiatedProfile {
+                    version: "0.2".to_owned(),
+                    optional: Vec::new(),
+                },
+            );
+        }
         Ok(self.runtime.open_session(
             Some(Workspace::new(workspace)?),
             tier,
             capabilities,
             SessionOptions {
                 allow_in_process_providers: true,
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                negotiated_profiles,
                 ..SessionOptions::default()
             },
         )?)

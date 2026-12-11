@@ -244,8 +244,17 @@ fn negotiate_profiles(
         },
     );
 
+    let is_vendor_profile = |name: &str| -> bool {
+        name.starts_with("x-")
+            && name.len() > 2
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+
     let insert_supported = |negotiated: &mut BTreeMap<String, NegotiatedProfile>, name: &str| {
-        if name == PROFILE_CORE || !SUPPORTED_PROFILES.contains(&name) {
+        if name == PROFILE_CORE || (!SUPPORTED_PROFILES.contains(&name) && !is_vendor_profile(name))
+        {
             return;
         }
         let optional = if name == PROFILE_EXECUTION {
