@@ -818,6 +818,7 @@ impl JobEngine {
                     Ok(()) => JobStatus::Exited { code: 0 },
                     Err(err) => JobStatus::Failed {
                         reason: err.to_string(),
+                        detail: None,
                     },
                 }
             }
@@ -825,11 +826,17 @@ impl JobEngine {
             InProcessGuardOutcome::Completed(Err(err)) => {
                 let reason = err.to_string();
                 let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
-                JobStatus::Failed { reason }
+                JobStatus::Failed {
+                    reason,
+                    detail: None,
+                }
             }
             InProcessGuardOutcome::Panicked(reason) => {
                 let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
-                JobStatus::Failed { reason }
+                JobStatus::Failed {
+                    reason,
+                    detail: None,
+                }
             }
             InProcessGuardOutcome::Cancelled(maybe_res) => {
                 if let Some(Ok(output)) = maybe_res {
@@ -843,10 +850,18 @@ impl JobEngine {
                 }
                 JobStatus::Failed {
                     reason: "job timed out".into(),
+                    detail: Some(axp_proto::ErrorDetail {
+                        kind: axp_proto::ErrorKind::Timeout,
+                        retryable: true,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: None,
+                    }),
                 }
             }
             InProcessGuardOutcome::SemaphoreClosed => JobStatus::Failed {
                 reason: "in-process concurrency semaphore closed".into(),
+                detail: None,
             },
         };
 
@@ -934,6 +949,13 @@ impl JobEngine {
                 let _ = run.await;
                 JobStatus::Failed {
                     reason: "job timed out".into(),
+                    detail: Some(axp_proto::ErrorDetail {
+                        kind: axp_proto::ErrorKind::Timeout,
+                        retryable: true,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: None,
+                    }),
                 }
             }
 
@@ -949,6 +971,7 @@ impl JobEngine {
                                 Ok(()) => JobStatus::Exited { code: 0 },
                                 Err(e) => JobStatus::Failed {
                                     reason: e.to_string(),
+                                    detail: None,
                                 },
                             },
                             None => {
@@ -958,12 +981,12 @@ impl JobEngine {
                     }
                     Ok(Err(reason)) => {
                         let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
-                        JobStatus::Failed { reason }
+                        JobStatus::Failed { reason, detail: None }
                     }
                     Err(e) => {
                         let reason = e.to_string();
                         let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
-                        JobStatus::Failed { reason }
+                        JobStatus::Failed { reason, detail: None }
                     }
                 }
             }
@@ -1101,10 +1124,18 @@ impl JobEngine {
         let final_status = if overflowed {
             JobStatus::Failed {
                 reason: "log buffer overflow".into(),
+                detail: None,
             }
         } else if timed_out {
             JobStatus::Failed {
                 reason: "job timed out".into(),
+                detail: Some(axp_proto::ErrorDetail {
+                    kind: axp_proto::ErrorKind::Timeout,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                }),
             }
         } else if cancelled {
             JobStatus::Killed
@@ -1116,9 +1147,17 @@ impl JobEngine {
                 },
                 Ok(Err(e)) => JobStatus::Failed {
                     reason: e.to_string(),
+                    detail: None,
                 },
                 Err(_) => JobStatus::Failed {
                     reason: "timed out waiting for child exit".into(),
+                    detail: Some(axp_proto::ErrorDetail {
+                        kind: axp_proto::ErrorKind::Timeout,
+                        retryable: true,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: None,
+                    }),
                 },
             }
         };
@@ -3177,7 +3216,7 @@ mod tests {
         let denied_id = h.engine.start(&denied_req).await.expect("start");
         let denied_status = poll_terminal(&h.engine, &denied_id).await;
         assert!(
-            matches!(denied_status, JobStatus::Failed { ref reason } if reason.contains("tool:say_hi")),
+            matches!(denied_status, JobStatus::Failed { ref reason, .. } if reason.contains("tool:say_hi")),
             "expected Failed(capability denied: requires `tool:say_hi`), got {denied_status:?}"
         );
 
@@ -3204,7 +3243,7 @@ mod tests {
         let id = h.engine.start(&code_req).await.expect("start");
         let status = poll_terminal(&h.engine, &id).await;
         assert!(
-            matches!(status, JobStatus::Failed { ref reason } if reason.contains("tool:say_hi")),
+            matches!(status, JobStatus::Failed { ref reason, .. } if reason.contains("tool:say_hi")),
             "expected Failed(capability denied: requires `tool:say_hi`), got {status:?}"
         );
     }
@@ -3407,7 +3446,7 @@ mod tests {
         let id = h.engine.start(&req).await.expect("start");
         let status = poll_terminal(&h.engine, &id).await;
         assert!(
-            matches!(status, JobStatus::Failed { ref reason } if reason.contains("fs.read(")),
+            matches!(status, JobStatus::Failed { ref reason, .. } if reason.contains("fs.read(")),
             "expected Failed(capability denied: requires fs.read), got {status:?}"
         );
     }
@@ -3421,7 +3460,7 @@ mod tests {
         let id = h.engine.start(&req).await.expect("start");
         let status = poll_terminal(&h.engine, &id).await;
         assert!(
-            matches!(status, JobStatus::Failed { ref reason } if reason.contains("overflow")),
+            matches!(status, JobStatus::Failed { ref reason, .. } if reason.contains("overflow")),
             "expected Failed(log buffer overflow), got {status:?}"
         );
     }
@@ -3973,7 +4012,14 @@ mod tests {
         assert_eq!(
             status,
             JobStatus::Failed {
-                reason: "job timed out".into()
+                reason: "job timed out".into(),
+                detail: Some(axp_proto::ErrorDetail {
+                    kind: axp_proto::ErrorKind::Timeout,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                }),
             }
         );
     }
@@ -3993,7 +4039,14 @@ mod tests {
         assert_eq!(
             status,
             JobStatus::Failed {
-                reason: "job timed out".into()
+                reason: "job timed out".into(),
+                detail: Some(axp_proto::ErrorDetail {
+                    kind: axp_proto::ErrorKind::Timeout,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                }),
             }
         );
     }
@@ -4011,7 +4064,14 @@ mod tests {
         assert_eq!(
             status,
             JobStatus::Failed {
-                reason: "job timed out".into()
+                reason: "job timed out".into(),
+                detail: Some(axp_proto::ErrorDetail {
+                    kind: axp_proto::ErrorKind::Timeout,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                }),
             }
         );
     }
@@ -4028,7 +4088,7 @@ mod tests {
         let id = h.engine.start(&req).await.expect("start");
         let status = poll_terminal(&h.engine, &id).await;
         match status {
-            JobStatus::Failed { reason } => {
+            JobStatus::Failed { reason, .. } => {
                 assert!(
                     !reason.contains(secret),
                     "error reason leaked secret params: {reason}"
@@ -4419,7 +4479,7 @@ mod tests {
             .expect("boom job starts");
         let boom_status = poll_terminal(&h.engine, &boom_id).await;
         assert!(
-            matches!(boom_status, JobStatus::Failed { ref reason } if reason.contains("solver exploded")),
+            matches!(boom_status, JobStatus::Failed { ref reason, .. } if reason.contains("solver exploded")),
             "expected Failed containing panic message, got {boom_status:?}"
         );
 
@@ -4522,7 +4582,14 @@ mod tests {
         assert_eq!(
             timeout_status,
             JobStatus::Failed {
-                reason: "job timed out".into()
+                reason: "job timed out".into(),
+                detail: Some(axp_proto::ErrorDetail {
+                    kind: axp_proto::ErrorKind::Timeout,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                }),
             }
         );
     }
@@ -4629,7 +4696,7 @@ mod tests {
             .expect("start denied");
         let denied_status = poll_terminal(&h_denied.engine, &denied_id).await;
         assert!(
-            matches!(denied_status, JobStatus::Failed { ref reason } if reason.contains("in_process:in_proc_echo")),
+            matches!(denied_status, JobStatus::Failed { ref reason, .. } if reason.contains("in_process:in_proc_echo")),
             "expected Failed mentioning in_process:in_proc_echo, got {denied_status:?}"
         );
 

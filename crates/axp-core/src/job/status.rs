@@ -7,7 +7,7 @@ use axp_proto::JobStatusProto;
 /// This type lives in the core crate and is the authoritative in-process
 /// representation of a job's lifecycle state.  It converts losslessly to and
 /// from [`JobStatusProto`] for serialisation on the wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum JobStatus {
     /// Created, not yet started.
     Pending,
@@ -25,7 +25,10 @@ pub enum JobStatus {
     /// Process was killed (signal/cancel).
     Killed,
     /// Job failed before/around execution (capability denial, spawn error, buffer overflow, …).
-    Failed { reason: String },
+    Failed {
+        reason: String,
+        detail: Option<axp_proto::ErrorDetail>,
+    },
 }
 
 impl JobStatus {
@@ -52,7 +55,7 @@ impl From<JobStatus> for JobStatusProto {
             },
             JobStatus::Exited { code } => JobStatusProto::Exited { code },
             JobStatus::Killed => JobStatusProto::Killed,
-            JobStatus::Failed { reason } => JobStatusProto::Failed { reason },
+            JobStatus::Failed { reason, detail } => JobStatusProto::Failed { reason, detail },
         }
     }
 }
@@ -71,7 +74,7 @@ impl From<JobStatusProto> for JobStatus {
             },
             JobStatusProto::Exited { code } => JobStatus::Exited { code },
             JobStatusProto::Killed => JobStatus::Killed,
-            JobStatusProto::Failed { reason } => JobStatus::Failed { reason },
+            JobStatusProto::Failed { reason, detail } => JobStatus::Failed { reason, detail },
         }
     }
 }
@@ -117,7 +120,8 @@ mod tests {
     fn failed_is_terminal() {
         assert!(
             JobStatus::Failed {
-                reason: "oops".into()
+                reason: "oops".into(),
+                detail: None,
             }
             .is_terminal()
         );
@@ -164,6 +168,22 @@ mod tests {
     fn failed_round_trips() {
         let orig = JobStatus::Failed {
             reason: "bad".into(),
+            detail: None,
+        };
+        assert_eq!(round_trip(orig.clone()), orig);
+    }
+
+    #[test]
+    fn failed_with_detail_round_trips() {
+        let orig = JobStatus::Failed {
+            reason: "timed out".into(),
+            detail: Some(axp_proto::ErrorDetail {
+                kind: axp_proto::ErrorKind::Timeout,
+                retryable: true,
+                retry_after_ms: Some(500),
+                field_path: None,
+                details: Some(serde_json::json!({ "limit_ms": 1000 })),
+            }),
         };
         assert_eq!(round_trip(orig.clone()), orig);
     }

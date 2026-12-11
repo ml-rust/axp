@@ -43,12 +43,112 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// Map this error to a structured [`axp_proto::ErrorDetail`].
+    pub fn to_error_detail(&self) -> axp_proto::ErrorDetail {
+        use axp_core::Error as CoreError;
+        use axp_proto::{ErrorDetail, ErrorKind};
+
+        match self {
+            TransportError::Parse(_) | TransportError::InvalidParams(_) => ErrorDetail {
+                kind: ErrorKind::InvalidParams,
+                retryable: false,
+                retry_after_ms: None,
+                field_path: None,
+                details: None,
+            },
+            TransportError::Unauthorized => ErrorDetail {
+                kind: ErrorKind::Unauthorized,
+                retryable: false,
+                retry_after_ms: None,
+                field_path: None,
+                details: None,
+            },
+            TransportError::PolicyDenied(_) => ErrorDetail {
+                kind: ErrorKind::Forbidden,
+                retryable: false,
+                retry_after_ms: None,
+                field_path: None,
+                details: None,
+            },
+            TransportError::Internal(_) => ErrorDetail {
+                kind: ErrorKind::Internal,
+                retryable: false,
+                retry_after_ms: None,
+                field_path: None,
+                details: None,
+            },
+            TransportError::Runtime(core_err) => match core_err {
+                CoreError::SessionNotFound(_)
+                | CoreError::JobNotFound(_)
+                | CoreError::CapabilityNotFound { .. }
+                | CoreError::ApprovalNotFound { .. }
+                | CoreError::StateNotFound { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "not_found" })),
+                },
+                CoreError::RevisionConflict { expected, current } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "revision_conflict",
+                        "expected": expected,
+                        "current": current,
+                    })),
+                },
+                CoreError::CapabilityDenied { required } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "required": required })),
+                },
+                CoreError::NotImplemented(_) => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "not_implemented" })),
+                },
+                CoreError::SchemaValidation { field_path, .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: Some(field_path.clone()),
+                    details: None,
+                },
+                CoreError::InvalidWorkspace { .. }
+                | CoreError::CapabilityParse { .. }
+                | CoreError::InvalidCodePayload { .. }
+                | CoreError::WorkspaceViolation { .. }
+                | CoreError::InvalidPagination { .. }
+                | CoreError::InvalidParams { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                },
+                _ => ErrorDetail {
+                    kind: ErrorKind::Internal,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                },
+            },
+        }
+    }
+
     /// Map this error to the JSON-RPC error object that should be sent to the
     /// client.
     ///
-    /// The `message` is the `Display` representation of `self`.  The `data`
-    /// field is always `None`; callers that need structured data should build
-    /// a [`JsonRpcError`] directly.
+    /// The `message` is the `Display` representation of `self`, and `data`
+    /// carries the serialized [`axp_proto::ErrorDetail`].
     pub fn to_jsonrpc_error(&self) -> JsonRpcError {
         use axp_core::Error as CoreError;
 
@@ -96,7 +196,7 @@ impl TransportError {
         JsonRpcError {
             code,
             message: self.to_string(),
-            data: None,
+            data: serde_json::to_value(self.to_error_detail()).ok(),
         }
     }
 }
@@ -224,9 +324,66 @@ mod tests {
     }
 
     #[test]
-    fn data_is_always_none() {
-        let err = TransportError::Runtime(axp_core::Error::SessionNotFound(SessionId("x".into())));
-        assert!(err.to_jsonrpc_error().data.is_none());
+    fn data_contains_error_detail_for_variants() {
+        use axp_proto::{ErrorDetail, ErrorKind};
+
+        let unauthorized = TransportError::Unauthorized.to_jsonrpc_error();
+        let detail: ErrorDetail =
+            serde_json::from_value(unauthorized.data.expect("data")).expect("ErrorDetail");
+        assert_eq!(detail.kind, ErrorKind::Unauthorized);
+        assert!(!detail.retryable);
+        assert!(detail.field_path.is_none());
+        assert!(detail.details.is_none());
+
+        let schema = TransportError::Runtime(axp_core::Error::SchemaValidation {
+            field_path: "/mesh/elements/1".into(),
+            message: "expected type `integer`".into(),
+        })
+        .to_jsonrpc_error();
+        let detail: ErrorDetail =
+            serde_json::from_value(schema.data.expect("data")).expect("ErrorDetail");
+        assert_eq!(detail.kind, ErrorKind::InvalidParams);
+        assert_eq!(detail.field_path.as_deref(), Some("/mesh/elements/1"));
+
+        let conflict = TransportError::Runtime(axp_core::Error::RevisionConflict {
+            expected: "rev_1".into(),
+            current: Some("rev_2".into()),
+        })
+        .to_jsonrpc_error();
+        let detail: ErrorDetail =
+            serde_json::from_value(conflict.data.expect("data")).expect("ErrorDetail");
+        assert_eq!(detail.kind, ErrorKind::Conflict);
+        assert!(detail.retryable);
+        assert_eq!(
+            detail.details,
+            Some(serde_json::json!({
+                "reason": "revision_conflict",
+                "expected": "rev_1",
+                "current": "rev_2",
+            }))
+        );
+
+        let denied = TransportError::Runtime(axp_core::Error::CapabilityDenied {
+            required: "fs:read".into(),
+        })
+        .to_jsonrpc_error();
+        let detail: ErrorDetail =
+            serde_json::from_value(denied.data.expect("data")).expect("ErrorDetail");
+        assert_eq!(detail.kind, ErrorKind::Forbidden);
+        assert_eq!(
+            detail.details,
+            Some(serde_json::json!({ "required": "fs:read" }))
+        );
+
+        let not_impl =
+            TransportError::Runtime(axp_core::Error::NotImplemented("foo::bar")).to_jsonrpc_error();
+        let detail: ErrorDetail =
+            serde_json::from_value(not_impl.data.expect("data")).expect("ErrorDetail");
+        assert_eq!(detail.kind, ErrorKind::InvalidParams);
+        assert_eq!(
+            detail.details,
+            Some(serde_json::json!({ "reason": "not_implemented" }))
+        );
     }
 
     #[test]

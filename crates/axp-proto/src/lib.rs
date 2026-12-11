@@ -83,6 +83,17 @@ mod rkyv_tests {
             JobStatusProto::Killed,
             JobStatusProto::Failed {
                 reason: "oom".into(),
+                detail: None,
+            },
+            JobStatusProto::Failed {
+                reason: "denied".into(),
+                detail: Some(ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: Some("/foo".into()),
+                    details: Some(serde_json::json!({"reason": "grant_unenforced"})),
+                }),
             },
         ] {
             let bytes = rkyv::to_bytes::<Error>(&status).expect("serialize JobStatusProto");

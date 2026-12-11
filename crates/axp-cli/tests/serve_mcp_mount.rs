@@ -403,6 +403,10 @@ async fn cli_connect_index_describe_run_and_disconnect_end_to_end() {
         &url,
         "--token-file",
         token_file.to_str().unwrap(),
+        "--capability",
+        "tool:read_file",
+        "--capability",
+        "artifact.read(*)",
     ]);
     assert!(
         connect_out.status.success(),

@@ -18,7 +18,11 @@ const MCP_TOOL: &str = "mcp_search";
 const MCP_DESC: &str = "Search documentation with an external MCP bridge";
 
 async fn spawn_server() -> String {
-    spawn_server_with_state(axp_transport::AppState::new()).await
+    spawn_server_with_state(
+        axp_transport::AppState::new()
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await
 }
 
 async fn spawn_server_with_state(state: axp_transport::AppState) -> String {
@@ -260,7 +264,11 @@ async fn client_drives_session_job_and_attach_over_real_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
     let schema = mcp_search_schema();
-    let base = spawn_server_with_state(mcp_search_state(schema.clone())).await;
+    let base = spawn_server_with_state(
+        mcp_search_state(schema.clone())
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await;
     let client = Client::new(&base).expect("client");
     let dir = tempfile::tempdir().expect("tempdir");
     let workspace = dir.path().to_string_lossy().into_owned();
@@ -740,7 +748,8 @@ async fn attach_sends_bearer_auth_and_omits_query_cap_token() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_negotiates_version_paginates_index_delegates_and_reads_state_over_http() {
-    let state = axp_transport::AppState::new();
+    let state = axp_transport::AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
     state.runtime.state().set(
         "state://project/mesh",
         "application/json",
@@ -1048,7 +1057,8 @@ async fn client_query_filters_index_and_describe_batch_works_over_http() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_read_state_batch_works_over_http() {
-    let state = axp_transport::AppState::new();
+    let state = axp_transport::AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
     state.runtime.state().set(
         "state://project/mesh",
         "application/json",
@@ -1118,6 +1128,7 @@ async fn client_read_state_batch_works_over_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn client_open_session_with_bootstrap_token_over_http() {
     let policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
         .with_bootstrap_token("bootstrap-secret")
         .expect("bootstrap policy");
     let base = spawn_server_with_state(axp_transport::AppState::new().with_policy(policy)).await;
@@ -1527,7 +1538,7 @@ async fn client_put_get_and_range_artifact_over_http() {
         .open_session(&SessionOpenRequest::new(
             dir.path().to_string_lossy().into_owned(),
             EnforcementTier::DevNone,
-            Vec::new(),
+            vec![Capability("artifact.read(*)".into())],
         ))
         .await
         .expect("open session");
@@ -1599,6 +1610,7 @@ async fn client_put_get_and_range_artifact_over_http() {
 #[tokio::test]
 async fn client_discovers_and_round_trips_under_base_path() {
     let policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
         .with_base_path("/axp")
         .expect("base_path")
         .with_title("Pilot Studio")
@@ -1696,6 +1708,7 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
     let workspace = tempfile::tempdir().expect("workspace");
     let bootstrap = "local-boot-token-42";
     let policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
         .with_base_path("/axp")
         .expect("base_path")
         .with_bootstrap_token(bootstrap)
@@ -1797,6 +1810,8 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
 async fn client_streaming_artifact_download_verifies_sha256_and_supports_filename() {
     let workspace = tempfile::tempdir().expect("workspace");
     let policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_enforce_artifact_read_grant(false)
         .with_default_workspace_per_session(workspace.path())
         .expect("default workspace")
         .with_default_sandbox_tier(EnforcementTier::DevNone);
@@ -1857,7 +1872,11 @@ async fn client_streaming_artifact_download_verifies_sha256_and_supports_filenam
 async fn client_run_tool_sync_and_start_job_wait_handle_fast_and_slow_paths() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("hello.txt"), "hello-sync\n").expect("write");
-    let base = spawn_server_with_state(axp_transport::AppState::new()).await;
+    let base = spawn_server_with_state(
+        axp_transport::AppState::new()
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await;
     let client = Client::new(&base).expect("client");
     let session = client
         .open_session(&SessionOpenRequest {

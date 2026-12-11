@@ -53,7 +53,14 @@ async fn spawn_server_with(state: axp_transport::AppState) -> String {
 /// temporary workspace path alive for the duration of the test.
 async fn spawn_server() -> (String, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let base = spawn_server_with(axp_transport::AppState::new()).await;
+    let base = spawn_server_with(
+        axp_transport::AppState::new().with_policy(
+            axp_transport::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_enforce_artifact_read_grant(false),
+        ),
+    )
+    .await;
     (base, dir)
 }
 
@@ -67,6 +74,7 @@ fn cap_state(descriptor: CapabilityDescriptor) -> axp_transport::AppState {
         .register(Arc::new(provider))
         .expect("register test provider");
     axp_transport::AppState::with_registry(registry)
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true))
 }
 
 /// Build an AppState whose registry holds a single host-independent capability
@@ -746,7 +754,11 @@ async fn capability_invocation_over_http_runs_and_streams() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_tool_invocation_over_http_runs_with_narrow_tool_grant() {
-    let base = spawn_server_with(mcp_tool_cap_state()).await;
+    let base = spawn_server_with(
+        mcp_tool_cap_state()
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await;
     let client = reqwest::Client::new();
     let dir = tempfile::tempdir().expect("tempdir");
     let workspace = dir.path().to_str().expect("workspace path utf-8");
@@ -1400,6 +1412,7 @@ async fn allowed_workspace_roots_rejects_outside_and_allows_inside() {
     let outside_dir = tempfile::tempdir().expect("outside tempdir");
 
     let policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
         .with_workspace_roots([root_dir.path()])
         .expect("valid workspace root");
     let base = spawn_server_with(axp_transport::AppState::new().with_policy(policy)).await;
@@ -1442,6 +1455,7 @@ async fn allowed_workspace_roots_rejects_outside_and_allows_inside() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bootstrap_token_gates_session_open() {
     let policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
         .with_bootstrap_token("top-secret-bootstrap")
         .expect("valid token");
     let base = spawn_server_with(axp_transport::AppState::new().with_policy(policy)).await;
@@ -1498,7 +1512,8 @@ async fn bootstrap_token_gates_session_open() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_with_shutdown_cancels_active_jobs_and_drains_sse() {
-    let state = axp_transport::AppState::new();
+    let state = axp_transport::AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
     let state_view = state.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1846,7 +1861,8 @@ async fn structured_attach_and_job_respond_over_http() {
     registry
         .register(Arc::new(provider))
         .expect("register provider");
-    let state = axp_transport::AppState::with_registry(registry);
+    let state = axp_transport::AppState::with_registry(registry)
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
     let sessions = state.sessions.clone();
     let base = spawn_server_with(state).await;
 
@@ -1861,7 +1877,7 @@ async fn structured_attach_and_job_respond_over_http() {
         serde_json::json!({
             "workspace": workspace,
             "sandbox_tier": "dev-none",
-            "capabilities": ["tool:hitl_step"],
+            "capabilities": ["tool:hitl_step", "artifact.read(*)"],
         }),
     )
     .await;

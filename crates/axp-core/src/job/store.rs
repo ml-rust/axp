@@ -538,6 +538,7 @@ mod tests {
         let mut j3 = make_job("j_3", "s_evict", &ws);
         j3.status = JobStatus::Failed {
             reason: "boom".into(),
+            detail: None,
         };
         j3.created_at = UNIX_EPOCH + Duration::from_secs(30);
         j3.finished_at = Some(UNIX_EPOCH + Duration::from_secs(31));

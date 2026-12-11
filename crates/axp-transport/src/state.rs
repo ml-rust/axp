@@ -42,7 +42,7 @@ pub enum DefaultWorkspace {
 /// Server-level security policy enforced by the transport layer.
 #[derive(Debug, Clone)]
 pub struct ServerPolicy {
-    /// Whether `session.open` allows the unsandboxed `dev-none` tier.
+    /// Whether `session.open` allows the unsandboxed `dev-none` tier (defaults to `false`; fail closed).
     pub allow_dev_none: bool,
 
     /// Canonical directory roots permitted for session workspaces.
@@ -90,10 +90,8 @@ pub struct ServerPolicy {
     /// Whether HTTP/MCP sessions may invoke `TrustedInProcess` providers (defaults to `false`).
     pub allow_in_process_providers: bool,
 
-    /// Whether `GET <base>/artifacts/{id}` requires `artifact.read(<id>)` or `artifact.read(*)`.
-    ///
-    /// Defaults to `false` for backward-compatible single-tenant usage; set `true` on multi-tenant
-    /// or cloud deployments to prevent cross-session artifact reads.
+    /// Whether `GET <base>/artifacts/{id}` and MCP `artifact://` reads require
+    /// `artifact.read(<id>)` or `artifact.read(*)` (defaults to `true`; fail closed).
     pub enforce_artifact_read_grant: bool,
 
     /// Whether the MCP edge exposes `resources/list` and `resources/read` (defaults to `true`).
@@ -120,7 +118,7 @@ pub struct ServerPolicy {
 impl Default for ServerPolicy {
     fn default() -> Self {
         Self {
-            allow_dev_none: true,
+            allow_dev_none: false,
             allowed_workspace_roots: Vec::new(),
             bootstrap_token: None,
             allowed_hosts: Vec::new(),
@@ -133,7 +131,7 @@ impl Default for ServerPolicy {
             max_capabilities: None,
             default_sandbox_tier: None,
             allow_in_process_providers: false,
-            enforce_artifact_read_grant: false,
+            enforce_artifact_read_grant: true,
             mcp_expose_resources: true,
             max_mcp_sessions: 64,
             mcp_session_idle_ttl: Duration::from_secs(30 * 60),
@@ -278,8 +276,8 @@ impl ServerPolicy {
         self
     }
 
-    /// Require `artifact.read(<id>)` or `artifact.read(*)` on `GET <base>/artifacts/{id}` and
-    /// MCP `artifact://` reads.
+    /// Set whether `GET <base>/artifacts/{id}` and MCP `artifact://` reads require
+    /// `artifact.read(<id>)` or `artifact.read(*)`.
     pub fn with_enforce_artifact_read_grant(mut self, enforce: bool) -> Self {
         self.enforce_artifact_read_grant = enforce;
         self
@@ -735,9 +733,10 @@ mod tests {
     }
 
     #[test]
-    fn server_policy_default_allows_dev_none_and_has_no_restrictions() {
+    fn server_policy_default_fails_closed_on_dev_none_and_artifact_reads() {
         let policy = ServerPolicy::default();
-        assert!(policy.allow_dev_none);
+        assert!(!policy.allow_dev_none);
+        assert!(policy.enforce_artifact_read_grant);
         assert!(policy.allowed_workspace_roots.is_empty());
         assert!(policy.bootstrap_token.is_none());
         assert!(policy.allowed_hosts.is_empty());

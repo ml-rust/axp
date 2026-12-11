@@ -295,7 +295,7 @@ fn status_label(status: &axp_proto::JobStatusProto) -> String {
         }
         axp_proto::JobStatusProto::Exited { code } => format!("exited:{code}"),
         axp_proto::JobStatusProto::Killed => "killed".to_owned(),
-        axp_proto::JobStatusProto::Failed { reason } => format!("failed:{reason}"),
+        axp_proto::JobStatusProto::Failed { reason, .. } => format!("failed:{reason}"),
     }
 }
 
@@ -448,7 +448,8 @@ mod tests {
         );
         assert_eq!(
             status_label(&axp_proto::JobStatusProto::Failed {
-                reason: "nope".to_owned()
+                reason: "nope".to_owned(),
+                detail: None,
             }),
             "failed:nope"
         );

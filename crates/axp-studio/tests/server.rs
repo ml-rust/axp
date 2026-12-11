@@ -167,6 +167,7 @@ async fn loopback_router_runs_in_process_tools_streams_activity_state_and_omits_
                 .map_err(|e| StudioError::Server(e.to_string()))?
                 .with_default_workspace_shared(&ws_root)?
                 .with_default_sandbox_tier(EnforcementTier::DevNone)
+                .with_allow_dev_none(true)
                 .with_default_capabilities(CapabilitySet::new(vec![
                     RuntimeCapability::Tool("echo_cad".to_owned()),
                     RuntimeCapability::Tool("fail_cad".to_owned()),

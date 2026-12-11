@@ -944,7 +944,7 @@ done
                 }
             }
             assert!(
-                matches!(fail_terminal, Some(JobStatusProto::Failed { ref reason }) if reason.contains("tool failed cleanly")),
+                matches!(fail_terminal, Some(JobStatusProto::Failed { ref reason, .. }) if reason.contains("tool failed cleanly")),
                 "unexpected fail terminal status: {fail_terminal:?}"
             );
 

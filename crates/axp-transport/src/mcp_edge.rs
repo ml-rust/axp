@@ -690,7 +690,7 @@ async fn handle_tools_call(
     let mut text = String::from_utf8_lossy(&log_bytes).into_owned();
     if text.is_empty() {
         match (&terminal_status, structured_content.as_ref()) {
-            (Some(JobStatusProto::Failed { reason }), _) => {
+            (Some(JobStatusProto::Failed { reason, .. }), _) => {
                 text = reason.clone();
             }
             (Some(JobStatusProto::Killed), _) => {
@@ -1454,7 +1454,8 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_resources_read_exposes_utf8_and_binary_artifacts_and_maps_missing() {
-        let (state, sid, token, _dir) = test_state_and_session(vec![]);
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::ArtifactRead(None)]);
         let csv_meta = state
             .runtime
             .artifacts()
