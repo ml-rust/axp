@@ -3,14 +3,15 @@
 use std::collections::VecDeque;
 
 use axp_proto::{
-    ArtifactMeta, DescribeBatchRequest, DescribeBatchResponse, DescribeRequest, DescribeResponse,
-    DiscoveryDocument, IndexRequest, IndexResponse, JobAttachRequest, JobCancelRequest,
-    JobCancelResponse, JobEventFrame, JobRespondRequest, JobRespondResponse, JobStartRequest,
-    JobStartResponse, JobStatusRequest, JobStatusResponse, LogEventFrame, SessionAuditRequest,
-    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
-    SessionDelegateResponse, SessionId, SessionOpenRequest, SessionOpenResponse, StateChangeEvent,
-    StateListRequest, StateListResponse, StateReadBatchRequest, StateReadBatchResponse,
-    StateReadRequest, StateReadResponse, StateSubscribeRequest,
+    ArtifactMeta, ArtifactRef, DescribeBatchRequest, DescribeBatchResponse, DescribeRequest,
+    DescribeResponse, DiscoveryDocument, IndexRequest, IndexResponse, JobAttachRequest,
+    JobCancelRequest, JobCancelResponse, JobEventFrame, JobPayload, JobRespondRequest,
+    JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusProto, JobStatusRequest,
+    JobStatusResponse, LogEventFrame, SessionAuditRequest, SessionAuditResponse,
+    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
+    SessionId, SessionOpenRequest, SessionOpenResponse, StateChangeEvent, StateListRequest,
+    StateListResponse, StateReadBatchRequest, StateReadBatchResponse, StateReadRequest,
+    StateReadResponse, StateSubscribeRequest,
 };
 
 use crate::{Error, Result, rpc};
@@ -403,6 +404,121 @@ impl Client {
     /// Start a job.
     pub async fn start_job(&self, request: &JobStartRequest) -> Result<JobStartResponse> {
         self.rpc("job.start", request).await
+    }
+
+    /// Start a job and wait for it to reach a terminal state or pause on `AwaitingApproval`.
+    ///
+    /// Fast path: when `request.wait_ms` is set and the server returns a terminal status or
+    /// `AwaitingApproval` inline, this completes in a single HTTP round trip. Otherwise it
+    /// attaches to the structured event stream (`format=structured`) until `AwaitingApproval`
+    /// or `Terminal`, collecting any emitted `Result` fields and `ArtifactRef` entries into the
+    /// returned [`JobStartResponse`].
+    pub async fn start_job_wait(&self, request: &JobStartRequest) -> Result<JobStartResponse> {
+        let mut resp = self.start_job(request).await?;
+        if matches!(
+            resp.status,
+            Some(
+                JobStatusProto::Exited { .. }
+                    | JobStatusProto::Failed { .. }
+                    | JobStatusProto::Killed
+                    | JobStatusProto::AwaitingApproval { .. }
+            )
+        ) {
+            return Ok(resp);
+        }
+
+        let mut stream = self
+            .attach_job_events_stream(&JobAttachRequest {
+                session_id: request.session_id.clone(),
+                cap_token: request.cap_token.clone(),
+                job_id: resp.job_id.clone(),
+                from_offset: 0,
+            })
+            .await?;
+        while let Some(frame) = stream.next_event().await? {
+            match frame {
+                JobEventFrame::Result {
+                    value,
+                    revision,
+                    undo_token,
+                    ..
+                } => {
+                    resp.result = Some(value);
+                    resp.revision = revision;
+                    resp.undo_token = undo_token;
+                }
+                JobEventFrame::Artifact {
+                    artifact_id,
+                    media_type,
+                    byte_len,
+                    ..
+                } => {
+                    if !resp.artifacts.iter().any(|a| a.artifact_id == artifact_id) {
+                        resp.artifacts.push(ArtifactRef {
+                            artifact_id,
+                            media_type,
+                            byte_len,
+                            filename: None,
+                        });
+                    }
+                }
+                JobEventFrame::AwaitingApproval {
+                    approval_id,
+                    summary,
+                    ..
+                } => {
+                    resp.status = Some(JobStatusProto::AwaitingApproval {
+                        approval_id,
+                        summary,
+                    });
+                    return Ok(resp);
+                }
+                JobEventFrame::Terminal { status, .. } => {
+                    resp.status = Some(status);
+                    return Ok(resp);
+                }
+                JobEventFrame::Log { .. } | JobEventFrame::Progress { .. } => {}
+            }
+        }
+
+        if resp.status.is_none() {
+            let st = self
+                .job_status(&JobStatusRequest {
+                    session_id: request.session_id.clone(),
+                    cap_token: request.cap_token.clone(),
+                    job_id: resp.job_id.clone(),
+                })
+                .await?;
+            resp.status = Some(st.status);
+        }
+        Ok(resp)
+    }
+
+    /// Invoke a named capability and wait for completion (or `AwaitingApproval`),
+    /// using a 1-RTT `job.start(wait_ms)` fast path before falling back to structured SSE.
+    pub async fn run_tool_sync(
+        &self,
+        session_id: &SessionId,
+        cap_token: impl Into<String>,
+        name: impl Into<String>,
+        params: serde_json::Value,
+        wait_ms: u64,
+    ) -> Result<JobStartResponse> {
+        let req = JobStartRequest {
+            session_id: session_id.clone(),
+            cap_token: cap_token.into(),
+            payload: JobPayload::Capability {
+                name: name.into(),
+                params,
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(wait_ms),
+        };
+        self.start_job_wait(&req).await
     }
 
     /// Return current job status.

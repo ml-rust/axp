@@ -48,7 +48,7 @@ impl Error {
             Self::Axp(err) => err,
             Self::Cancelled => axp_core::Error::JobCancelled,
             Self::InvalidInput(reason) => axp_core::Error::InvalidParams { reason },
-            other => axp_core::Error::JobSpawn {
+            other => axp_core::Error::ExecutionFailed {
                 reason: other.to_string(),
             },
         }

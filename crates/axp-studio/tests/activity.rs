@@ -136,3 +136,94 @@ fn events_serialize_with_studio_actor_names() -> TestResult {
     assert_eq!(back, ev);
     Ok(())
 }
+
+#[test]
+fn host_presence_and_attach_state_store_serve_lazy_snapshots_and_notify() -> TestResult {
+    use axp_core::HostStateStore;
+    use axp_proto::{HOST_PRESENCE_URI, HostActor, HostPresence};
+    use axp_studio::{
+        STATE_URI_STUDIO_ACTIVITY, STATE_URI_STUDIO_STATE, STATE_URI_STUDIO_UI_TREE,
+        UiTreeSnapshot, WindowGeometry,
+    };
+
+    let bus = std::sync::Arc::new(ActivityBus::<Actor, State>::with_human_ttl_ms(2_000));
+    let store = HostStateStore::new();
+    bus.attach_state_store(store.clone());
+
+    // All 4 standard studio URIs are listed via the lazy StateProvider.
+    let listed: Vec<String> = store.list(None).into_iter().map(|s| s.uri).collect();
+    assert!(listed.contains(&HOST_PRESENCE_URI.to_owned()), "{listed:?}");
+    assert!(
+        listed.contains(&STATE_URI_STUDIO_ACTIVITY.to_owned()),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&STATE_URI_STUDIO_STATE.to_owned()),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&STATE_URI_STUDIO_UI_TREE.to_owned()),
+        "{listed:?}"
+    );
+
+    // Initial presence is Idle.
+    let idle: HostPresence =
+        serde_json::from_value(store.read(HOST_PRESENCE_URI).expect("presence").value)?;
+    assert_eq!(idle.actor, HostActor::Idle);
+    assert!(!idle.busy);
+
+    // Agent activity reports Agent + busy, human activity takes precedence over agent.
+    bus.publish_at(
+        Actor::Assistant,
+        ActivityPhase::ToolRunning {
+            tool: "extrude".to_owned(),
+            label: "Extruding profile".to_owned(),
+        },
+        None,
+        1_000,
+    );
+    let agent_p = bus.host_presence_at(1_100);
+    assert_eq!(agent_p.actor, HostActor::Agent);
+    assert!(agent_p.busy);
+    assert_eq!(agent_p.reason.as_deref(), Some("Extruding profile"));
+
+    bus.publish_at(
+        Actor::Human,
+        ActivityPhase::PointerActive {
+            action: "dragging slider".to_owned(),
+        },
+        None,
+        1_200,
+    );
+    let human_p = bus.host_presence_at(1_500);
+    assert_eq!(human_p.actor, HostActor::Human);
+    assert!(human_p.busy);
+    // After human TTL expires, falls back to active agent.
+    let expired_human_p = bus.host_presence_at(3_500);
+    assert_eq!(expired_human_p.actor, HostActor::Agent);
+
+    // State and UI tree mutations bump revisions and materialize lazily on read.
+    bus.set_studio_state(State {
+        title: "Flange".to_owned(),
+    });
+    bus.set_ui_tree(UiTreeSnapshot {
+        window_geometry: WindowGeometry {
+            x: 10,
+            y: 20,
+            w: 1280,
+            h: 720,
+            scale: 2.0,
+        },
+        safe_open_center: [640, 360],
+        elements: Vec::new(),
+    });
+
+    let st = store.read(STATE_URI_STUDIO_STATE).expect("studio state");
+    assert_eq!(st.revision, 1);
+    assert_eq!(st.value["title"], "Flange");
+
+    let ui = store.read(STATE_URI_STUDIO_UI_TREE).expect("ui tree");
+    assert_eq!(ui.revision, 1);
+    assert_eq!(ui.value["window_geometry"]["w"], 1280);
+    Ok(())
+}

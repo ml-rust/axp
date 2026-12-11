@@ -1,20 +1,27 @@
-//! Loopback router guards and automation SSE replay.
+//! Loopback router guards, policy hooks, in-process execution, and unified AXP state SSE.
 
 mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use axp_core::AxpRuntime;
-use axp_studio::server::{
-    build_automation_router, build_loopback_router, check_loopback_host_and_origin,
-    generate_loopback_token, is_loopback_host, serve_loopback_axp,
+use axp_core::{
+    AxpRuntime, CapabilitySet, InProcessOutput, InProcessProvider, ProviderRegistry,
+    RuntimeCapability,
 };
-use axp_studio::{ActivityBus, ActivityPhase};
+use axp_proto::{EnforcementTier, HOST_PRESENCE_URI};
+use axp_studio::server::{
+    build_loopback_router, check_loopback_host_and_origin, generate_loopback_token,
+    is_loopback_host, serve_loopback_axp, serve_loopback_axp_with_policy,
+};
+use axp_studio::{
+    ActivityBus, ActivityPhase, Error as StudioError, STATE_URI_STUDIO_ACTIVITY,
+    STATE_URI_STUDIO_STATE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use serde_json::json;
 use support::{Actor, TestResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
 #[derive(Debug, Clone, Default, serde::Serialize)]
 struct State {
     title: String,
@@ -102,79 +109,206 @@ async fn raw_get(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-async fn serve(router: axum::Router) -> std::io::Result<std::net::SocketAddr> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    Ok(addr)
-}
-
 #[tokio::test]
-async fn automation_router_requires_single_bearer_token() -> TestResult {
-    assert!(build_automation_router(Arc::new(ActivityBus::<Actor, State>::new()), " ").is_err());
+async fn loopback_router_runs_in_process_tools_streams_activity_state_and_omits_spawn_prefix()
+-> TestResult {
+    let dir = tempfile::tempdir()?;
+    let provider = InProcessProvider::builder("studio")
+        .capability(
+            "echo_cad",
+            "Echo parameters cleanly in-process for studio tests",
+            "echo_cad(x: string): object",
+            json!({
+                "type": "object",
+                "properties": { "x": { "type": "string" } },
+                "required": ["x"]
+            }),
+            |params, _ctx| {
+                Box::pin(async move {
+                    Ok(InProcessOutput::default()
+                        .with_result(json!({ "echo": params["x"] }))
+                        .with_revision("rev_1"))
+                })
+            },
+        )
+        .capability(
+            "fail_cad",
+            "Return a domain error without spawning any OS process",
+            "fail_cad(): object",
+            json!({"type": "object"}),
+            |_params, _ctx| {
+                Box::pin(async move {
+                    Err(
+                        StudioError::Server("geometry kernel: zero thickness".to_owned())
+                            .into_axp_error(),
+                    )
+                })
+            },
+        )
+        .build()?;
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider))?;
+    let runtime = AxpRuntime::with_registry(registry);
+
     let bus = Arc::new(ActivityBus::<Actor, State>::new());
+    bus.attach_state_store(runtime.state().clone());
     bus.set_studio_state(State {
-        title: "Plate".to_owned(),
+        title: "Bracket".to_owned(),
     });
-    let addr = serve(build_automation_router(Arc::clone(&bus), "tok")?).await?;
-    let wait = Duration::from_secs(2);
 
-    let none = raw_get(addr, "/v1/state", "", wait).await?;
-    assert!(none.starts_with("HTTP/1.1 401"), "{none}");
-    let wrong = raw_get(addr, "/v1/state", "Authorization: Bearer tok2\r\n", wait).await?;
-    assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
-    let dup = raw_get(
-        addr,
-        "/v1/state",
-        "Authorization: Bearer tok\r\nAuthorization: Bearer tok\r\n",
-        wait,
-    )
-    .await?;
-    assert!(dup.starts_with("HTTP/1.1 401"), "{dup}");
-    let evil = raw_get(
-        addr,
-        "/v1/state",
-        "Authorization: Bearer tok\r\nOrigin: http://evil.example\r\n",
-        wait,
-    )
-    .await?;
-    assert!(evil.starts_with("HTTP/1.1 403"), "{evil}");
-    let ok = raw_get(addr, "/v1/state", "Authorization: Bearer tok\r\n", wait).await?;
-    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
-    assert!(ok.contains("Plate"), "{ok}");
-    Ok(())
-}
+    let ws_root = dir.path().to_path_buf();
+    let handle =
+        serve_loopback_axp_with_policy(runtime, dir.path(), "127.0.0.1:0", move |policy| {
+            let policy = policy
+                .with_title("Demo Studio")
+                .map_err(|e| StudioError::Server(e.to_string()))?
+                .with_summary("Interactive CAD studio over AXP")
+                .map_err(|e| StudioError::Server(e.to_string()))?
+                .with_default_workspace_shared(&ws_root)?
+                .with_default_sandbox_tier(EnforcementTier::DevNone)
+                .with_default_capabilities(CapabilitySet::new(vec![
+                    RuntimeCapability::Tool("echo_cad".to_owned()),
+                    RuntimeCapability::Tool("fail_cad".to_owned()),
+                ]));
+            Ok(policy)
+        })
+        .await?;
 
-#[tokio::test]
-async fn events_stream_replays_after_last_event_id() -> TestResult {
-    let bus = Arc::new(ActivityBus::<Actor, State>::new());
-    for _ in 0..3 {
-        bus.publish(Actor::Assistant, ActivityPhase::Idle, None);
-    }
-    let addr = serve(build_automation_router(Arc::clone(&bus), "tok")?).await?;
-    let body = raw_get(
-        addr,
-        "/v1/events",
-        "Authorization: Bearer tok\r\nLast-Event-ID: 1\r\n",
-        Duration::from_millis(600),
-    )
-    .await?;
-    assert!(body.contains("text/event-stream"), "{body}");
-    assert!(!body.contains("id: 1\n"), "{body}");
-    assert!(body.contains("id: 2"), "{body}");
-    assert!(body.contains("id: 3"), "{body}");
+    let base = format!("http://{}", handle.addr());
+    let client = reqwest::Client::new();
 
-    let since = raw_get(
-        addr,
-        "/v1/events?since=2",
-        "Authorization: Bearer tok\r\n",
-        Duration::from_millis(600),
+    // 1. L0 discovery reflects custom policy title and 0.2 features.
+    let disc: serde_json::Value = client
+        .get(format!("{base}/"))
+        .header("accept", "application/json")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(disc["title"], "Demo Studio");
+    assert_eq!(disc["endpoints"]["state_subscribe"], "/state/subscribe");
+
+    // 2. session.open succeeds with defaults + allow_in_process_providers(true) enabled
+    //    and advertises 0.2 features.
+    let open: serde_json::Value = client
+        .post(format!("{base}/"))
+        .bearer_auth(handle.token())
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {}
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(open.get("error").is_none(), "session.open failed: {open}");
+    let features = open["result"]["features"]
+        .as_array()
+        .expect("features array");
+    assert!(features.iter().any(|f| f == "discovery"));
+    assert!(features.iter().any(|f| f == "state-subscribe"));
+    assert!(features.iter().any(|f| f == "wait-ms"));
+    let sid = open["result"]["session_id"].as_str().expect("sid");
+    let tok = open["result"]["cap_token"].as_str().expect("tok");
+
+    // 3. In-process capability runs in 1 RTT via wait_ms without policy denial.
+    let ok_job: serde_json::Value = client
+        .post(format!("{base}/"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "capability",
+                "name": "echo_cad",
+                "params": { "x": "ok" },
+                "wait_ms": 5000
+            }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(ok_job["result"]["status"]["status"], "exited");
+    assert_eq!(ok_job["result"]["result"]["echo"], "ok");
+
+    // 4. In-process domain error does NOT carry misleading "failed to spawn job process:" prefix.
+    let err_job: serde_json::Value = client
+        .post(format!("{base}/"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "capability",
+                "name": "fail_cad",
+                "params": {},
+                "wait_ms": 5000
+            }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(err_job["result"]["status"]["status"], "failed");
+    let reason = err_job["result"]["status"]["reason"]
+        .as_str()
+        .expect("reason");
+    assert!(
+        reason.contains("geometry kernel: zero thickness"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("failed to spawn job process"),
+        "misleading spawn wrapper in: {reason}"
+    );
+
+    // 5. Unified AXP state.read + GET /state/subscribe serves ActivityBus state & presence.
+    bus.publish(
+        Actor::Human,
+        ActivityPhase::PointerActive {
+            action: "orbit".to_owned(),
+        },
+        None,
+    );
+    let state_read: serde_json::Value = client
+        .post(format!("{base}/"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "state.read",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "uri": STATE_URI_STUDIO_STATE
+            }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(state_read["result"]["value"]["title"], "Bracket");
+
+    let sse = raw_get(
+        handle.addr(),
+        &format!("/state/subscribe?session_id={sid}&from_seq=0"),
+        &format!("Authorization: Bearer {tok}\r\n"),
+        Duration::from_millis(250),
     )
     .await?;
-    assert!(!since.contains("id: 2"), "{since}");
-    assert!(since.contains("id: 3"), "{since}");
+    assert!(sse.starts_with("HTTP/1.1 200"), "{sse}");
+    assert!(sse.contains(STATE_URI_STUDIO_STATE), "{sse}");
+    assert!(sse.contains(STATE_URI_STUDIO_ACTIVITY), "{sse}");
+    assert!(sse.contains(HOST_PRESENCE_URI), "{sse}");
+
+    handle.shutdown().await?;
     Ok(())
 }
 

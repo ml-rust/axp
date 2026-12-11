@@ -224,7 +224,7 @@ To mount one or more tools from one provider, pass a JSON file with `--mcp-confi
 - Endpoint discovery: `discover`, `connect_local`, `connect_local_in`, `discover_local`, and `discover_local_in`.
 - Session and approvals: `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit`, and `respond_job`.
 - Discovery and host state: `index`, `describe`, `describe_batch`, `list_state`, `read_state`, `read_state_batch`, `subscribe_state`, and `subscribe_state_with_options`.
-- Jobs and streams: `start_job`, `job_status`, `cancel_job`, `attach_job`, `attach_job_stream`, and `attach_job_events_stream`.
+- Jobs and streams: `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `attach_job`, `attach_job_stream`, and `attach_job_events_stream`.
 - Artifacts: `put_artifact`, `put_artifact_with_filename`, `get_artifact`, `get_artifact_range`, and streaming SHA-256-verified `download_artifact_to_writer`.
 
 `axp-client` builds with plain HTTP by default (`reqwest` with `default-features = false`). Enable the `tls` feature (`axp-client = { ..., features = ["tls"] }`) or pass a TLS-enabled `reqwest::Client` via `with_http_client` for `https://` URLs.

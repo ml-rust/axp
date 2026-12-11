@@ -10,6 +10,9 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     "approvals",
     "delegation",
     "state",
+    "discovery",
+    "state-subscribe",
+    "wait-ms",
 ];
 
 #[cfg(test)]
@@ -31,6 +34,9 @@ mod tests {
                 "approvals",
                 "delegation",
                 "state",
+                "discovery",
+                "state-subscribe",
+                "wait-ms",
             ]
         );
     }

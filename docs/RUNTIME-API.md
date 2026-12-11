@@ -78,7 +78,7 @@ curl -s http://127.0.0.1:7300/ \
 The response has this shape:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>","protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state"]}}
+{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>","protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state","discovery","state-subscribe","wait-ms"]}}
 ```
 
 ## Job payloads

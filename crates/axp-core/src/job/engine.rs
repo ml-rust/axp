@@ -2169,19 +2169,19 @@ async fn run_in_process_code_capability(
 
     let output = match outcome {
         InProcessGuardOutcome::Completed(res) => res?,
-        InProcessGuardOutcome::Panicked(reason) => return Err(Error::JobSpawn { reason }),
+        InProcessGuardOutcome::Panicked(reason) => return Err(Error::ExecutionFailed { reason }),
         InProcessGuardOutcome::Cancelled(_) => {
-            return Err(Error::JobSpawn {
+            return Err(Error::ExecutionFailed {
                 reason: "in-process capability cancelled".into(),
             });
         }
         InProcessGuardOutcome::TimedOut(_) => {
-            return Err(Error::JobSpawn {
+            return Err(Error::ExecutionFailed {
                 reason: "in-process capability timed out".into(),
             });
         }
         InProcessGuardOutcome::SemaphoreClosed => {
-            return Err(Error::JobSpawn {
+            return Err(Error::ExecutionFailed {
                 reason: "in-process concurrency semaphore closed".into(),
             });
         }
@@ -2191,7 +2191,7 @@ async fn run_in_process_code_capability(
         let Some(result) = output.result else {
             return Ok(String::new());
         };
-        let json_str = serde_json::to_string(&result).map_err(|e| Error::JobSpawn {
+        let json_str = serde_json::to_string(&result).map_err(|e| Error::ExecutionFailed {
             reason: format!("failed to serialize in-process capability result: {e}"),
         })?;
         if json_str.len() > stdout_byte_cap {
@@ -2208,7 +2208,7 @@ async fn run_in_process_code_capability(
         });
     }
 
-    String::from_utf8(output.stdout.to_vec()).map_err(|e| Error::JobSpawn {
+    String::from_utf8(output.stdout.to_vec()).map_err(|e| Error::ExecutionFailed {
         reason: format!("in-process capability stdout was not valid UTF-8: {e}"),
     })
 }

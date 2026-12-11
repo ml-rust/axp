@@ -1,39 +1,26 @@
-//! Loopback HTTP glue: the AXP/MCP router over an in-process runtime and the
-//! bearer-authenticated automation router over an [`ActivityBus`].
+//! Loopback HTTP glue for the unified AXP/MCP router over an in-process studio runtime.
 //!
-//! Both routers reject non-loopback `Host`/`Origin` headers (DNS-rebinding
-//! guard) and cap request bodies at [`MAX_AXP_HTTP_BODY_BYTES`].
+//! Rejects non-loopback `Host`/`Origin` headers (DNS-rebinding guard), enables
+//! in-process studio providers by default, and caps request bodies at
+//! [`MAX_AXP_HTTP_BODY_BYTES`].
 
-use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
 
 use axp_core::AxpRuntime;
 use axp_transport::{AppState, ServerPolicy};
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast::error::RecvError;
+use axum::response::Response;
 use tokio::sync::oneshot;
 
-use crate::activity::{ActivityBus, ActivityEvent, StudioActor};
 use crate::error::{Error, Result};
 
-/// Maximum HTTP request body accepted by both routers (16 MiB).
+/// Maximum HTTP request body accepted by the loopback router (16 MiB).
 pub const MAX_AXP_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
-
-/// SSE keep-alive interval of `GET /v1/events`.
-const SSE_KEEP_ALIVE: Duration = Duration::from_secs(5);
-
 /// Generates a fresh random bearer token for a loopback listener.
 ///
 /// # Errors
@@ -127,9 +114,38 @@ async fn dns_rebinding_guard(
     Ok(next.run(req).await)
 }
 
+/// Builds the default loopback [`ServerPolicy`] for a desktop studio:
+/// bootstrap bearer auth, confinement to `workspace_root`, and
+/// `allow_in_process_providers(true)` so studio capabilities execute over HTTP.
+///
+/// Chain additional [`ServerPolicy`] builders (such as `with_title`, `with_summary`,
+/// `with_default_workspace_shared`, `with_default_sandbox_tier`, or
+/// `with_default_capabilities`) before passing to [`build_loopback_router_with_policy`].
+///
+/// # Errors
+///
+/// Returns [`Error::Axp`] for an invalid token or workspace root.
+pub fn default_loopback_policy(
+    token: &str,
+    workspace_root: impl AsRef<Path>,
+) -> Result<ServerPolicy> {
+    Ok(ServerPolicy::default()
+        .with_bootstrap_token(token)?
+        .with_workspace_roots(vec![workspace_root.as_ref().to_path_buf()])?
+        .with_allow_in_process_providers(true))
+}
+
+/// Builds the AXP/MCP JSON-RPC router over `runtime` using an explicit [`ServerPolicy`],
+/// guarded against DNS rebinding and capped at [`MAX_AXP_HTTP_BODY_BYTES`].
+pub fn build_loopback_router_with_policy(runtime: AxpRuntime, policy: ServerPolicy) -> Router {
+    axp_transport::build_router(AppState::with_runtime(runtime).with_policy(policy))
+        .layer(DefaultBodyLimit::max(MAX_AXP_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn(dns_rebinding_guard))
+}
+
 /// Builds the AXP/MCP JSON-RPC router over `runtime`, authenticated with the
-/// bootstrap `token`, confined to `workspace_root`, guarded against DNS
-/// rebinding, and capped at [`MAX_AXP_HTTP_BODY_BYTES`].
+/// bootstrap `token`, confined to `workspace_root`, with in-process providers
+/// enabled, guarded against DNS rebinding, and capped at [`MAX_AXP_HTTP_BODY_BYTES`].
 ///
 /// # Errors
 ///
@@ -139,14 +155,8 @@ pub fn build_loopback_router(
     token: &str,
     workspace_root: impl AsRef<Path>,
 ) -> Result<Router> {
-    let policy = ServerPolicy::default()
-        .with_bootstrap_token(token)?
-        .with_workspace_roots(vec![workspace_root.as_ref().to_path_buf()])?;
-    Ok(
-        axp_transport::build_router(AppState::with_runtime(runtime).with_policy(policy))
-            .layer(DefaultBodyLimit::max(MAX_AXP_HTTP_BODY_BYTES))
-            .layer(middleware::from_fn(dns_rebinding_guard)),
-    )
+    let policy = default_loopback_policy(token, workspace_root)?;
+    Ok(build_loopback_router_with_policy(runtime, policy))
 }
 
 /// Bound address and bearer token of a loopback listener.
@@ -218,18 +228,23 @@ impl Drop for LoopbackServerHandle {
     }
 }
 
-async fn bind_loopback(
+async fn bind_loopback_with_policy<C>(
     runtime: AxpRuntime,
     workspace_root: &Path,
     bind_addr: &str,
-) -> Result<(tokio::net::TcpListener, Router, LoopbackServerInfo)> {
+    configure: C,
+) -> Result<(tokio::net::TcpListener, Router, LoopbackServerInfo)>
+where
+    C: FnOnce(ServerPolicy) -> Result<ServerPolicy>,
+{
     if !is_loopback_host(bind_addr) {
         return Err(Error::InvalidInput(format!(
             "refusing non-loopback bind address `{bind_addr}` (expected 127.0.0.1, localhost, or [::1])"
         )));
     }
     let token = generate_loopback_token()?;
-    let router = build_loopback_router(runtime, &token, workspace_root)?;
+    let policy = configure(default_loopback_policy(&token, workspace_root)?)?;
+    let router = build_loopback_router_with_policy(runtime, policy);
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|err| Error::Server(format!("failed to bind `{bind_addr}`: {err}")))?;
@@ -259,8 +274,39 @@ where
     F: FnOnce(&LoopbackServerInfo),
     S: Future<Output = ()> + Send + 'static,
 {
+    serve_loopback_until_shutdown_with_policy(
+        runtime,
+        workspace_root,
+        bind_addr,
+        Ok,
+        on_bound,
+        shutdown,
+    )
+    .await
+}
+
+/// Serves the AXP/MCP router on loopback until `shutdown` resolves, allowing
+/// callers to customize the [`ServerPolicy`] (title, summary, session defaults,
+/// base path, etc.) starting from [`default_loopback_policy`].
+///
+/// # Errors
+///
+/// Same as [`serve_loopback_until_shutdown`], plus any error returned by `configure`.
+pub async fn serve_loopback_until_shutdown_with_policy<C, F, S>(
+    runtime: AxpRuntime,
+    workspace_root: impl AsRef<Path>,
+    bind_addr: &str,
+    configure: C,
+    on_bound: F,
+    shutdown: S,
+) -> Result<()>
+where
+    C: FnOnce(ServerPolicy) -> Result<ServerPolicy>,
+    F: FnOnce(&LoopbackServerInfo),
+    S: Future<Output = ()> + Send + 'static,
+{
     let (listener, router, info) =
-        bind_loopback(runtime, workspace_root.as_ref(), bind_addr).await?;
+        bind_loopback_with_policy(runtime, workspace_root.as_ref(), bind_addr, configure).await?;
     on_bound(&info);
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
@@ -278,8 +324,26 @@ pub async fn serve_loopback_axp(
     workspace_root: impl AsRef<Path>,
     bind_addr: &str,
 ) -> Result<LoopbackServerHandle> {
+    serve_loopback_axp_with_policy(runtime, workspace_root, bind_addr, Ok).await
+}
+
+/// Serves the AXP/MCP router on loopback in a background task, allowing callers
+/// to customize the [`ServerPolicy`] starting from [`default_loopback_policy`].
+///
+/// # Errors
+///
+/// Same as [`serve_loopback_until_shutdown_with_policy`].
+pub async fn serve_loopback_axp_with_policy<C>(
+    runtime: AxpRuntime,
+    workspace_root: impl AsRef<Path>,
+    bind_addr: &str,
+    configure: C,
+) -> Result<LoopbackServerHandle>
+where
+    C: FnOnce(ServerPolicy) -> Result<ServerPolicy>,
+{
     let (listener, router, info) =
-        bind_loopback(runtime, workspace_root.as_ref(), bind_addr).await?;
+        bind_loopback_with_policy(runtime, workspace_root.as_ref(), bind_addr, configure).await?;
     let bound = info.addr;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join_handle = tokio::spawn(async move {
@@ -295,197 +359,4 @@ pub async fn serve_loopback_axp(
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
-}
-
-struct AutomationState<A: StudioActor, S> {
-    bus: Arc<ActivityBus<A, S>>,
-    bearer_token: Arc<str>,
-}
-
-impl<A: StudioActor, S> Clone for AutomationState<A, S> {
-    fn clone(&self) -> Self {
-        Self {
-            bus: Arc::clone(&self.bus),
-            bearer_token: Arc::clone(&self.bearer_token),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct EventsQuery {
-    since: Option<u64>,
-}
-
-/// Compares in time independent of where the inputs differ and of the
-/// supplied length.
-fn constant_time_eq(supplied: &[u8], expected: &[u8]) -> bool {
-    let len = supplied.len().max(expected.len());
-    let mut diff = u8::from(supplied.len() != expected.len());
-    for idx in 0..len {
-        let lhs = supplied.get(idx).copied().unwrap_or(0);
-        let rhs = expected.get(idx).copied().unwrap_or(0);
-        diff |= lhs ^ rhs;
-    }
-    diff == 0
-}
-
-/// Requires exactly one `Authorization: Bearer <token>` header.
-fn check_bearer_auth(headers: &HeaderMap, expected: &str) -> std::result::Result<(), StatusCode> {
-    let mut auths = headers.get_all(header::AUTHORIZATION).iter();
-    let first = auths.next().ok_or(StatusCode::UNAUTHORIZED)?;
-    if auths.next().is_some() {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let raw = first.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let supplied = raw
-        .strip_prefix("Bearer ")
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
-        Ok(())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
-    }
-}
-
-/// Builds the bearer-authenticated automation router over `bus`:
-///
-/// - `GET /v1/activity`: [`crate::ActivitySnapshot`]
-/// - `GET /v1/events`: SSE of [`ActivityEvent`] with `Last-Event-ID` or
-///   `?since=` replay, and ring replay after a lagged receiver
-/// - `GET /v1/ui-tree`: [`crate::UiTreeSnapshot`]
-/// - `GET /v1/state`: the studio state `S`
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidInput`] for an empty token.
-pub fn build_automation_router<A, S>(
-    bus: Arc<ActivityBus<A, S>>,
-    bearer_token: &str,
-) -> Result<Router>
-where
-    A: StudioActor,
-    S: Serialize + Clone + Default + Send + Sync + 'static,
-{
-    if bearer_token.trim().is_empty() {
-        return Err(Error::InvalidInput(
-            "automation bearer token must not be empty".to_owned(),
-        ));
-    }
-    let state = AutomationState {
-        bus,
-        bearer_token: Arc::from(bearer_token),
-    };
-    Ok(Router::new()
-        .route("/v1/activity", get(handle_activity::<A, S>))
-        .route("/v1/events", get(handle_events::<A, S>))
-        .route("/v1/ui-tree", get(handle_ui_tree::<A, S>))
-        .route("/v1/state", get(handle_state::<A, S>))
-        .with_state(state)
-        .layer(DefaultBodyLimit::max(MAX_AXP_HTTP_BODY_BYTES))
-        .layer(middleware::from_fn(dns_rebinding_guard)))
-}
-
-async fn handle_activity<A, S>(
-    State(state): State<AutomationState<A, S>>,
-    headers: HeaderMap,
-) -> Response
-where
-    A: StudioActor,
-    S: Serialize + Clone + Default + Send + Sync + 'static,
-{
-    match check_bearer_auth(&headers, &state.bearer_token) {
-        Ok(()) => Json(state.bus.snapshot()).into_response(),
-        Err(code) => code.into_response(),
-    }
-}
-
-async fn handle_ui_tree<A, S>(
-    State(state): State<AutomationState<A, S>>,
-    headers: HeaderMap,
-) -> Response
-where
-    A: StudioActor,
-    S: Serialize + Clone + Default + Send + Sync + 'static,
-{
-    match check_bearer_auth(&headers, &state.bearer_token) {
-        Ok(()) => Json(state.bus.ui_tree()).into_response(),
-        Err(code) => code.into_response(),
-    }
-}
-
-async fn handle_state<A, S>(
-    State(state): State<AutomationState<A, S>>,
-    headers: HeaderMap,
-) -> Response
-where
-    A: StudioActor,
-    S: Serialize + Clone + Default + Send + Sync + 'static,
-{
-    match check_bearer_auth(&headers, &state.bearer_token) {
-        Ok(()) => Json(state.bus.studio_state()).into_response(),
-        Err(code) => code.into_response(),
-    }
-}
-
-fn event_to_sse<A: StudioActor>(ev: &ActivityEvent<A>) -> Event {
-    let payload = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_owned());
-    Event::default()
-        .id(ev.seq.to_string())
-        .event("activity")
-        .data(payload)
-}
-
-async fn handle_events<A, S>(
-    State(state): State<AutomationState<A, S>>,
-    headers: HeaderMap,
-    Query(query): Query<EventsQuery>,
-) -> Response
-where
-    A: StudioActor,
-    S: Serialize + Clone + Default + Send + Sync + 'static,
-{
-    if let Err(code) = check_bearer_auth(&headers, &state.bearer_token) {
-        return code.into_response();
-    }
-    let header_since = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let since = match (header_since, query.since) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-
-    // Subscribe before reading the ring so no event falls between the two.
-    let mut rx = state.bus.subscribe();
-    let mut replay: VecDeque<ActivityEvent<A>> =
-        since.map_or_else(VecDeque::new, |seq| state.bus.replay_since(seq).into());
-    let mut last_sent = since.unwrap_or(0);
-    let bus = Arc::clone(&state.bus);
-
-    let events = async_stream::stream! {
-        loop {
-            if let Some(ev) = replay.pop_front() {
-                if ev.seq > last_sent {
-                    last_sent = ev.seq;
-                    yield Ok::<Event, Infallible>(event_to_sse(&ev));
-                }
-                continue;
-            }
-            match rx.recv().await {
-                Ok(ev) => {
-                    if ev.seq > last_sent {
-                        last_sent = ev.seq;
-                        yield Ok(event_to_sse(&ev));
-                    }
-                }
-                Err(RecvError::Lagged(_)) => replay.extend(bus.replay_since(last_sent)),
-                Err(RecvError::Closed) => break,
-            }
-        }
-    };
-
-    Sse::new(events)
-        .keep_alive(KeepAlive::new().interval(SSE_KEEP_ALIVE).text("keep-alive"))
-        .into_response()
 }

@@ -4,13 +4,28 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axp_core::{HostStateStore, StateProvider};
+use axp_proto::{HOST_PRESENCE_URI, HostActor, HostPresence, StateEntry, StateSummary};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+/// Well-known AXP state URI for [`ActivitySnapshot`].
+pub const STATE_URI_STUDIO_ACTIVITY: &str = "state://studio/activity";
+
+/// Well-known AXP state URI for [`UiTreeSnapshot`].
+pub const STATE_URI_STUDIO_UI_TREE: &str = "state://studio/ui-tree";
+
+/// Well-known AXP state URI for the studio-defined state snapshot `S`.
+pub const STATE_URI_STUDIO_STATE: &str = "state://studio/state";
+
+/// Provider identifier used when registering [`ActivityStateProvider`] on a [`HostStateStore`].
+const ACTIVITY_STATE_PROVIDER_ID: &str = "axp-studio:activity";
+
+const JSON_CONTENT_TYPE: &str = "application/json";
 /// Capacity of the in-memory [`ActivityEvent`] ring buffer used for SSE replay.
 pub const ACTIVITY_RING_CAPACITY: usize = 256;
 
@@ -169,7 +184,7 @@ impl Default for WindowGeometry {
     }
 }
 
-/// Point-in-time presence and activity summary served by `GET /v1/activity`.
+/// Point-in-time presence and activity summary exposed at [`STATE_URI_STUDIO_ACTIVITY`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivitySnapshot<A> {
     /// `true` when the human or any AI actor is active.
@@ -205,7 +220,7 @@ pub struct UiElementRect {
     pub rect_physical: [i32; 4],
 }
 
-/// Semantic UI geometry tree served by `GET /v1/ui-tree`.
+/// Semantic UI geometry tree exposed at [`STATE_URI_STUDIO_UI_TREE`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiTreeSnapshot {
     /// Window geometry used to project logical rects to physical screen space.
@@ -239,6 +254,11 @@ struct BusState<A, S> {
     window_geometry: Option<WindowGeometry>,
     ui_tree: UiTreeSnapshot,
     studio_state: S,
+    activity_rev: u64,
+    ui_tree_rev: u64,
+    studio_state_rev: u64,
+    presence_rev: u64,
+    state_store: Option<HostStateStore>,
 }
 
 /// Thread-safe activity bus with a bounded replay ring, presence tracking,
@@ -278,6 +298,11 @@ impl<A: StudioActor, S: Clone + Default> ActivityBus<A, S> {
                 window_geometry: None,
                 ui_tree: UiTreeSnapshot::default(),
                 studio_state: S::default(),
+                activity_rev: 0,
+                ui_tree_rev: 0,
+                studio_state_rev: 0,
+                presence_rev: 0,
+                state_store: None,
             }),
             human_ttl_ms,
         }
@@ -334,9 +359,18 @@ impl<A: StudioActor, S: Clone + Default> ActivityBus<A, S> {
         if !preserve_active {
             guard.actors.insert(actor, ActorRecord { phase, ts_ms });
         }
+        guard.activity_rev = guard.activity_rev.saturating_add(1);
+        guard.presence_rev = guard.presence_rev.saturating_add(1);
+        let activity_rev = guard.activity_rev;
+        let presence_rev = guard.presence_rev;
+        let store = guard.state_store.clone();
 
         let _ = self.tx.send(event.clone());
         drop(guard);
+        if let Some(store) = store {
+            store.notify_changed(STATE_URI_STUDIO_ACTIVITY, JSON_CONTENT_TYPE, activity_rev);
+            store.notify_changed(HOST_PRESENCE_URI, JSON_CONTENT_TYPE, presence_rev);
+        }
         event
     }
 
@@ -429,18 +463,77 @@ impl<A: StudioActor, S: Clone + Default> ActivityBus<A, S> {
         }
     }
 
+    /// Computes cooperative AXP [`HostPresence`] at the current wall-clock time.
+    #[must_use]
+    pub fn host_presence(&self) -> HostPresence {
+        self.host_presence_at(now_unix_ms())
+    }
+
+    /// Computes cooperative AXP [`HostPresence`] at an explicit Unix millisecond timestamp.
+    ///
+    /// Human activity takes precedence over agent activity so agents yield while a user
+    /// is actively interacting with the studio UI.
+    #[must_use]
+    pub fn host_presence_at(&self, now_ms: u64) -> HostPresence {
+        let snap = self.snapshot_at(now_ms);
+        let last_event_ms = self.lock_state().last_event_ms;
+        let (actor, busy) = if snap.human_active {
+            (HostActor::Human, true)
+        } else if snap.ai_active {
+            (HostActor::Agent, true)
+        } else {
+            (HostActor::Idle, false)
+        };
+        HostPresence {
+            actor,
+            busy,
+            updated_at_millis: if last_event_ms == 0 {
+                now_ms
+            } else {
+                last_event_ms
+            },
+            reason: snap.current_step,
+        }
+    }
+
     /// Stores the latest window geometry and mirrors it into the UI tree.
     pub fn set_window_geometry(&self, geom: WindowGeometry) {
-        let mut guard = self.lock_state();
-        guard.window_geometry = Some(geom);
-        guard.ui_tree.window_geometry = geom;
+        let (activity_rev, ui_tree_rev, store) = {
+            let mut guard = self.lock_state();
+            guard.window_geometry = Some(geom);
+            guard.ui_tree.window_geometry = geom;
+            guard.activity_rev = guard.activity_rev.saturating_add(1);
+            guard.ui_tree_rev = guard.ui_tree_rev.saturating_add(1);
+            (
+                guard.activity_rev,
+                guard.ui_tree_rev,
+                guard.state_store.clone(),
+            )
+        };
+        if let Some(store) = store {
+            store.notify_changed(STATE_URI_STUDIO_ACTIVITY, JSON_CONTENT_TYPE, activity_rev);
+            store.notify_changed(STATE_URI_STUDIO_UI_TREE, JSON_CONTENT_TYPE, ui_tree_rev);
+        }
     }
 
     /// Replaces the stored UI tree and synchronizes the window geometry.
     pub fn set_ui_tree(&self, tree: UiTreeSnapshot) {
-        let mut guard = self.lock_state();
-        guard.window_geometry = Some(tree.window_geometry);
-        guard.ui_tree = tree;
+        let (activity_rev, ui_tree_rev, store) = {
+            let mut guard = self.lock_state();
+            guard.window_geometry = Some(tree.window_geometry);
+            guard.ui_tree = tree;
+            guard.activity_rev = guard.activity_rev.saturating_add(1);
+            guard.ui_tree_rev = guard.ui_tree_rev.saturating_add(1);
+            (
+                guard.activity_rev,
+                guard.ui_tree_rev,
+                guard.state_store.clone(),
+            )
+        };
+        if let Some(store) = store {
+            store.notify_changed(STATE_URI_STUDIO_ACTIVITY, JSON_CONTENT_TYPE, activity_rev);
+            store.notify_changed(STATE_URI_STUDIO_UI_TREE, JSON_CONTENT_TYPE, ui_tree_rev);
+        }
     }
 
     /// Returns the latest UI tree.
@@ -451,13 +544,126 @@ impl<A: StudioActor, S: Clone + Default> ActivityBus<A, S> {
 
     /// Replaces the stored studio state snapshot.
     pub fn set_studio_state(&self, studio_state: S) {
-        self.lock_state().studio_state = studio_state;
+        let (studio_state_rev, store) = {
+            let mut guard = self.lock_state();
+            guard.studio_state = studio_state;
+            guard.studio_state_rev = guard.studio_state_rev.saturating_add(1);
+            (guard.studio_state_rev, guard.state_store.clone())
+        };
+        if let Some(store) = store {
+            store.notify_changed(STATE_URI_STUDIO_STATE, JSON_CONTENT_TYPE, studio_state_rev);
+        }
     }
 
     /// Returns the latest studio state snapshot.
     #[must_use]
     pub fn studio_state(&self) -> S {
         self.lock_state().studio_state.clone()
+    }
+}
+
+impl<A, S> ActivityBus<A, S>
+where
+    A: StudioActor,
+    S: Serialize + Clone + Default + Send + Sync + 'static,
+{
+    /// Attaches an AXP [`HostStateStore`] to this bus and registers a lazy
+    /// [`ActivityStateProvider`] serving [`HOST_PRESENCE_URI`],
+    /// [`STATE_URI_STUDIO_ACTIVITY`], [`STATE_URI_STUDIO_UI_TREE`], and
+    /// [`STATE_URI_STUDIO_STATE`].
+    ///
+    /// Subsequent mutations on the bus push lightweight change notifications via
+    /// [`HostStateStore::notify_changed`] without eagerly serializing payloads.
+    pub fn attach_state_store(self: &Arc<Self>, store: HostStateStore) {
+        store.register_provider(
+            ACTIVITY_STATE_PROVIDER_ID,
+            Arc::new(ActivityStateProvider::new(Arc::clone(self))),
+        );
+        self.lock_state().state_store = Some(store);
+    }
+}
+
+/// Lazy AXP [`StateProvider`] backed by an [`ActivityBus`].
+///
+/// Serves four URIs on demand without eager per-frame serialization:
+/// - [`HOST_PRESENCE_URI`] (`state://host/presence`)
+/// - [`STATE_URI_STUDIO_ACTIVITY`] (`state://studio/activity`)
+/// - [`STATE_URI_STUDIO_STATE`] (`state://studio/state`)
+/// - [`STATE_URI_STUDIO_UI_TREE`] (`state://studio/ui-tree`)
+#[derive(Debug)]
+pub struct ActivityStateProvider<A, S> {
+    bus: Arc<ActivityBus<A, S>>,
+}
+
+impl<A, S> ActivityStateProvider<A, S> {
+    /// Creates a lazy [`StateProvider`] reading snapshots from `bus`.
+    #[must_use]
+    pub fn new(bus: Arc<ActivityBus<A, S>>) -> Self {
+        Self { bus }
+    }
+}
+
+impl<A, S> StateProvider for ActivityStateProvider<A, S>
+where
+    A: StudioActor,
+    S: Serialize + Clone + Default + Send + Sync + 'static,
+{
+    fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+        let (presence_rev, activity_rev, studio_state_rev, ui_tree_rev) = {
+            let guard = self.bus.lock_state();
+            (
+                guard.presence_rev,
+                guard.activity_rev,
+                guard.studio_state_rev,
+                guard.ui_tree_rev,
+            )
+        };
+        let all = [
+            (HOST_PRESENCE_URI, presence_rev),
+            (STATE_URI_STUDIO_ACTIVITY, activity_rev),
+            (STATE_URI_STUDIO_STATE, studio_state_rev),
+            (STATE_URI_STUDIO_UI_TREE, ui_tree_rev),
+        ];
+        all.into_iter()
+            .filter(|(uri, _)| prefix.is_none_or(|p| uri.starts_with(p)))
+            .map(|(uri, revision)| StateSummary {
+                uri: uri.to_owned(),
+                content_type: JSON_CONTENT_TYPE.to_owned(),
+                revision,
+            })
+            .collect()
+    }
+
+    fn read(&self, uri: &str) -> Option<StateEntry> {
+        let (revision, value) = match uri {
+            HOST_PRESENCE_URI => {
+                let rev = self.bus.lock_state().presence_rev;
+                let val = serde_json::to_value(self.bus.host_presence()).ok()?;
+                (rev, val)
+            }
+            STATE_URI_STUDIO_ACTIVITY => {
+                let rev = self.bus.lock_state().activity_rev;
+                let val = serde_json::to_value(self.bus.snapshot()).ok()?;
+                (rev, val)
+            }
+            STATE_URI_STUDIO_UI_TREE => {
+                let rev = self.bus.lock_state().ui_tree_rev;
+                let val = serde_json::to_value(self.bus.ui_tree()).ok()?;
+                (rev, val)
+            }
+            STATE_URI_STUDIO_STATE => {
+                let rev = self.bus.lock_state().studio_state_rev;
+                let val = serde_json::to_value(self.bus.studio_state()).ok()?;
+                (rev, val)
+            }
+            _ => return None,
+        };
+        Some(StateEntry {
+            uri: uri.to_owned(),
+            content_type: JSON_CONTENT_TYPE.to_owned(),
+            revision,
+            value,
+        })
     }
 }
 

@@ -86,6 +86,12 @@ pub fn default_local_run_dir() -> io::Result<PathBuf> {
 ///
 /// Dropping the guard removes `<pid>.json` and removes `latest.json` if it still points
 /// to this process's PID (leaving `latest.json` intact if a newer instance replaced it).
+///
+/// Note on abrupt termination: if the host exits via an unhandled signal (such as `SIGTERM`
+/// in a GUI event loop or `SIGKILL`) or crashes, `Drop` does not run and `<pid>.json`
+/// remains on disk. This is expected — both [`LocalEndpointGuard::publish`] and
+/// `axp_client::discover_local` verify PID liveness and lazily ignore/prune dead-PID
+/// manifests on the next discovery or startup.
 #[derive(Debug)]
 pub struct LocalEndpointGuard {
     pid_path: PathBuf,

@@ -15,7 +15,6 @@ categories.workspace = true
 axp-core = { workspace = true, default-features = false }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true, default-features = false }
-async-stream = { workspace = true }
 axum = { workspace = true }
 reqwest = { workspace = true }
 rkyv = { workspace = true }

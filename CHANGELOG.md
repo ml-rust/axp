@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `studio`: add the `axp-studio` crate so desktop apps share one assistant runtime (activity feed, LLM client, tool loop, and local server).
+- `studio`: add the `axp-studio` crate so desktop apps share one assistant runtime (activity feed with lazy AXP state/presence streaming, LLM client, tool loop, and unified loopback AXP server).
 - `discovery`: add self-describing endpoint discovery in JSON, Markdown, plain text, and HTML, configurable base-path mounting, and local run-directory discovery for desktop hosts.
 - `state`: add resumable SSE host-state subscriptions, on-demand state providers, and a standard host presence URI.
 - `artifacts`: add pluggable disk-backed artifact storage, optional artifact filenames, read-grant checks, and streaming SHA-256-verified downloads.
@@ -24,8 +24,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- `runtime`: return immediately from synchronous job waits when approval is required, and reclaim finished jobs when a session closes.
-- `client`: fix quadratic scanning on large multi-chunk SSE lines.
+- `runtime`: return immediately from synchronous job waits when approval is required, reclaim finished jobs when a session closes, and report in-process capability errors without a misleading process-spawn prefix.
+- `client`: fix quadratic scanning on large multi-chunk SSE lines and add synchronous tool-call helpers (`start_job_wait`, `run_tool_sync`).
 
 ### Security
 

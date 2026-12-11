@@ -184,7 +184,7 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
      "capabilities":["fs.read(/proj)","fs.write(/proj)","proc.spawn"]}}
 ← {"jsonrpc":"2.0","id":1,"result":{
      "session_id":"s_91","granted_tier":"kernel-lsm","cap_token":"ct_...",
-     "protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state"]}}
+     "protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state","discovery","state-subscribe","wait-ms"]}}
 
 // 2. lazy discovery: compact index of authorized capabilities
 → {"jsonrpc":"2.0","id":2,"method":"axp.index","params":{"session_id":"s_91","cap_token":"ct_..."}}

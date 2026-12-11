@@ -1852,3 +1852,87 @@ async fn client_streaming_artifact_download_verifies_sha256_and_supports_filenam
         .await
         .expect("close");
 }
+
+#[tokio::test]
+async fn client_run_tool_sync_and_start_job_wait_handle_fast_and_slow_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("hello.txt"), "hello-sync\n").expect("write");
+    let base = spawn_server_with_state(axp_transport::AppState::new()).await;
+    let client = Client::new(&base).expect("client");
+    let session = client
+        .open_session(&SessionOpenRequest {
+            workspace: Some(dir.path().to_string_lossy().into_owned()),
+            sandbox_tier: Some(EnforcementTier::DevNone),
+            capabilities: Some(vec![
+                Capability("tool:read_file".into()),
+                Capability("proc.spawn".into()),
+            ]),
+            ..SessionOpenRequest::default()
+        })
+        .await
+        .expect("open_session");
+
+    // 1. 1-RTT fast path via run_tool_sync using built-in read_file capability.
+    let fast = client
+        .run_tool_sync(
+            &session.session_id,
+            &session.cap_token,
+            "read_file",
+            serde_json::json!({"path": "hello.txt"}),
+            5_000,
+        )
+        .await
+        .expect("fast run_tool_sync");
+    assert_eq!(fast.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    // 2. Slow path: wait_ms expires before command completes; start_job_wait falls back to
+    //    structured SSE and returns the terminal status once finished.
+    let slow = client
+        .start_job_wait(&JobStartRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            payload: JobPayload::Command {
+                command: "sleep 0.12 && printf done".to_owned(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(10),
+        })
+        .await
+        .expect("slow start_job_wait");
+    assert_eq!(slow.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    // 3. Dry-run structured Result path via start_job_wait returns inline result in 1 RTT.
+    let dry = client
+        .start_job_wait(&JobStartRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            payload: JobPayload::Command {
+                command: "echo hi".to_owned(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: true,
+            expected_revision: None,
+            wait_ms: Some(2_000),
+        })
+        .await
+        .expect("dry start_job_wait");
+    assert_eq!(dry.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(
+        dry.result.as_ref().and_then(|v| v.get("dry_run")),
+        Some(&serde_json::json!(true))
+    );
+
+    client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close");
+}

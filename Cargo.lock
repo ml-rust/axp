@@ -235,7 +235,6 @@ dependencies = [
 name = "axp-studio"
 version = "0.2.0"
 dependencies = [
- "async-stream",
  "axp-core",
  "axp-proto",
  "axp-transport",

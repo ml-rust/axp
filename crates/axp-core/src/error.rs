@@ -103,6 +103,13 @@ pub enum Error {
         reason: String,
     },
 
+    /// A capability or job execution failed with an application or runtime error.
+    #[error("{reason}")]
+    ExecutionFailed {
+        /// Human-readable reason for the execution failure.
+        reason: String,
+    },
+
     /// A log push was rejected because the buffer would exceed its byte cap.
     #[error("log buffer overflow: exceeded {cap} bytes")]
     LogBufferOverflow {

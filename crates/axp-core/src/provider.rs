@@ -340,7 +340,7 @@ impl InProcessOutput {
 
     /// Populate `result` with serialized JSON without duplicating bytes onto `stdout`.
     pub fn json<T: serde::Serialize>(value: &T) -> Result<Self> {
-        let json_value = serde_json::to_value(value).map_err(|err| Error::JobSpawn {
+        let json_value = serde_json::to_value(value).map_err(|err| Error::ExecutionFailed {
             reason: format!("failed to serialize in-process JSON output: {err}"),
         })?;
         Ok(Self {

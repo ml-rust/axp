@@ -86,8 +86,8 @@ impl TransportError {
 
                 CoreError::JobCancelled => INTERNAL_ERROR,
 
-                // JobSpawn, LogBufferOverflow, SandboxUnavailable, SandboxApply,
-                // DuplicateProvider, DuplicateCapability, DescriptionQuality,
+                // JobSpawn, ExecutionFailed, LogBufferOverflow, SandboxUnavailable,
+                // SandboxApply, DuplicateProvider, DuplicateCapability, DescriptionQuality,
                 // DuplicateSession, and any future variants added under #[non_exhaustive].
                 _ => INTERNAL_ERROR,
             },

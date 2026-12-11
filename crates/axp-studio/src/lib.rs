@@ -8,7 +8,7 @@
 //!   `read_state`, `run_tool`, `read_artifact`) plus `approve_job`.
 //! - [`AssistantHarness`]: the agent loop, parameterized over a studio's
 //!   [`StudioDomain`] and static [`AssistantProfile`].
-//! - [`server`] glue: loopback AXP/MCP and automation routers.
+//! - [`server`] glue: unified loopback AXP/MCP router.
 //!
 //! The crate enables no `reqwest` TLS backend; studios that talk to `https`
 //! providers enable one (for example `reqwest/rustls`) in their own manifest.
@@ -26,7 +26,8 @@ pub mod server;
 
 pub use activity::{
     ACTIVITY_RING_CAPACITY, ActivityBus, ActivityEvent, ActivityPhase, ActivitySink,
-    ActivitySnapshot, HUMAN_ACTIVE_TTL_MS, StudioActor, UiElementRect, UiTreeSnapshot,
+    ActivitySnapshot, ActivityStateProvider, HUMAN_ACTIVE_TTL_MS, STATE_URI_STUDIO_ACTIVITY,
+    STATE_URI_STUDIO_STATE, STATE_URI_STUDIO_UI_TREE, StudioActor, UiElementRect, UiTreeSnapshot,
     WindowGeometry, now_unix_ms,
 };
 pub use config::{
