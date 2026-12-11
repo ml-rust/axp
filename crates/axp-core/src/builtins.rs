@@ -33,6 +33,7 @@ pub(crate) fn validate_read_file_path(
     workspace: &Workspace,
     cwd: &Path,
     capabilities: &CapabilitySet,
+    implicit_workspace_read: bool,
 ) -> Result<PathBuf> {
     let requested = Path::new(raw_path);
     let candidate = if requested.is_absolute() {
@@ -45,7 +46,7 @@ pub(crate) fn validate_read_file_path(
             path: PathBuf::from(raw_path),
         });
     };
-    if workspace.contains(&canonical)
+    if (implicit_workspace_read && workspace.contains(&canonical))
         || capabilities.permits(&RuntimeCapability::FsRead(canonical.clone()))
     {
         Ok(canonical)
@@ -227,7 +228,7 @@ mod tests {
         let cwd = std::fs::canonicalize(&sub).unwrap();
         let caps = CapabilitySet::default();
 
-        let resolved = validate_read_file_path("note.txt", &ws, &cwd, &caps).unwrap();
+        let resolved = validate_read_file_path("note.txt", &ws, &cwd, &caps, true).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
     }
 
@@ -244,7 +245,7 @@ mod tests {
         let raw = secret_canon.to_string_lossy().into_owned();
 
         let denied =
-            validate_read_file_path(&raw, &ws, &cwd, &CapabilitySet::default()).unwrap_err();
+            validate_read_file_path(&raw, &ws, &cwd, &CapabilitySet::default(), true).unwrap_err();
         assert!(
             matches!(denied, Error::CapabilityDenied { ref required } if required == &format!("fs.read({raw})")),
             "unexpected error: {denied:?}"
@@ -253,7 +254,7 @@ mod tests {
         let with_grant = CapabilitySet::new(vec![RuntimeCapability::FsRead(
             std::fs::canonicalize(outside.path()).unwrap(),
         )]);
-        let allowed = validate_read_file_path(&raw, &ws, &cwd, &with_grant).unwrap();
+        let allowed = validate_read_file_path(&raw, &ws, &cwd, &with_grant, true).unwrap();
         assert_eq!(allowed, secret_canon);
     }
 
@@ -270,8 +271,14 @@ mod tests {
         std::os::unix::fs::symlink(&secret_canon, &link).unwrap();
 
         let ws = Workspace::new(dir.path()).unwrap();
-        let err = validate_read_file_path("escape_link", &ws, ws.root(), &CapabilitySet::default())
-            .unwrap_err();
+        let err = validate_read_file_path(
+            "escape_link",
+            &ws,
+            ws.root(),
+            &CapabilitySet::default(),
+            true,
+        )
+        .unwrap_err();
         match err {
             Error::CapabilityDenied { required } => {
                 assert_eq!(required, "fs.read(escape_link)");
@@ -285,13 +292,41 @@ mod tests {
     fn validate_read_file_path_nonexistent_returns_workspace_violation_without_cwd_leak() {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::new(dir.path()).unwrap();
-        let err = validate_read_file_path("missing.txt", &ws, ws.root(), &CapabilitySet::default())
-            .unwrap_err();
+        let err = validate_read_file_path(
+            "missing.txt",
+            &ws,
+            ws.root(),
+            &CapabilitySet::default(),
+            true,
+        )
+        .unwrap_err();
         match err {
             Error::WorkspaceViolation { path } => {
                 assert_eq!(path, PathBuf::from("missing.txt"));
             }
             other => panic!("expected WorkspaceViolation, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_read_file_path_rejects_workspace_without_implicit_read_unless_granted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+
+        let denied =
+            validate_read_file_path("note.txt", &ws, ws.root(), &CapabilitySet::default(), false)
+                .unwrap_err();
+        assert!(
+            matches!(denied, Error::CapabilityDenied { ref required } if required == "fs.read(note.txt)"),
+            "unexpected error: {denied:?}"
+        );
+
+        let with_grant =
+            CapabilitySet::new(vec![RuntimeCapability::FsRead(ws.root().to_path_buf())]);
+        let allowed =
+            validate_read_file_path("note.txt", &ws, ws.root(), &with_grant, false).unwrap();
+        assert_eq!(allowed, std::fs::canonicalize(&file).unwrap());
     }
 }

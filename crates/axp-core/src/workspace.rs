@@ -114,14 +114,11 @@ impl Workspace {
     /// construction time.
     pub fn verify_identity(&self) -> Result<()> {
         let meta = std::fs::metadata(&self.root).map_err(|e| Error::ResourceUnavailable {
-            reason: format!("workspace `{}` unavailable: {e}", self.root.display()),
+            reason: format!("bound workspace is unavailable: {e}"),
         })?;
         if !meta.is_dir() {
             return Err(Error::ResourceUnavailable {
-                reason: format!(
-                    "workspace `{}` is no longer a directory",
-                    self.root.display()
-                ),
+                reason: "bound workspace is no longer a directory".to_owned(),
             });
         }
         #[cfg(unix)]
@@ -130,12 +127,7 @@ impl Workspace {
             let current = (meta.dev(), meta.ino());
             if current != self.dev_ino {
                 return Err(Error::ResourceUnavailable {
-                    reason: format!(
-                        "workspace `{}` identity changed (expected dev/ino {:?}, got {:?})",
-                        self.root.display(),
-                        self.dev_ino,
-                        current
-                    ),
+                    reason: "bound workspace identity changed; rebinding is forbidden".to_owned(),
                 });
             }
         }

@@ -121,6 +121,7 @@ pub struct ServerPolicy {
     pub host_id: String,
 
     /// Minimum accepted AXP protocol version (defaults to `"0.1.0"`).
+    /// Valid values are `"0.1.0"` or `"0.2.0"`; invalid values fail closed in `session.open`.
     pub min_protocol_version: String,
 
     /// Policy-enabled v0.2 protocol profile identifiers (defaults to all profiles in
@@ -283,7 +284,8 @@ impl ServerPolicy {
         self
     }
 
-    /// Configure the minimum accepted AXP protocol version (e.g. `"0.2.0"`).
+    /// Configure the minimum accepted AXP protocol version (`"0.1.0"` or `"0.2.0"`; invalid values
+    /// fail closed in `session.open`).
     pub fn with_min_protocol_version(mut self, version: impl Into<String>) -> Self {
         self.min_protocol_version = version.into();
         self

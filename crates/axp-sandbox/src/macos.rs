@@ -99,7 +99,7 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxError
         profile.push_str("\"))\n");
     }
     for path in &write_paths {
-        profile.push_str("(allow file-read* file-write* (subpath \"");
+        profile.push_str("(allow file-write* (subpath \"");
         profile.push_str(path);
         profile.push_str("\"))\n");
     }
@@ -272,7 +272,7 @@ mod tests {
         let profile = build_sbpl_profile(&policy).expect("build_sbpl_profile");
         assert!(profile.contains("(allow file-read* (subpath \"/ws/src\"))\n"));
         assert!(profile.contains("(allow file-read* (subpath \"/ws/shared\"))\n"));
-        assert!(profile.contains("(allow file-read* file-write* (subpath \"/ws/out\"))\n"));
+        assert!(profile.contains("(allow file-write* (subpath \"/ws/out\"))\n"));
     }
 
     #[test]
@@ -290,7 +290,7 @@ mod tests {
             "unexpected escaped read rule:\n{profile}"
         );
         assert!(
-            profile.contains(r#"(allow file-read* file-write* (subpath "/ws/write\\dir\"sub"))"#),
+            profile.contains(r#"(allow file-write* (subpath "/ws/write\\dir\"sub"))"#),
             "unexpected escaped write rule:\n{profile}"
         );
     }

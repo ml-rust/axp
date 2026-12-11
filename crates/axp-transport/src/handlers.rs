@@ -145,10 +145,11 @@ fn validate_effective_protocol_version(
         }
         .into());
     }
-    if let (Some(eff), Some(min)) = (
-        parse_semver_tuple(effective),
-        parse_semver_tuple(min_version),
-    ) && eff < min
+    let min = parse_semver_tuple(min_version).ok_or_else(|| {
+        TransportError::Internal("invalid server min_protocol_version configuration".into())
+    })?;
+    if let Some(eff) = parse_semver_tuple(effective)
+        && eff < min
     {
         return Err(axp_core::Error::UnsupportedProtocolVersion {
             version: effective.to_owned(),
@@ -268,6 +269,14 @@ fn negotiate_profiles(
             }
         }
         Some(map) => {
+            if let Some(versions) = map.get(PROFILE_CORE)
+                && !versions.iter().any(|v| v == "0.2")
+            {
+                return Err(axp_core::Error::ProfileUnavailable {
+                    missing: vec![PROFILE_CORE.to_owned()],
+                }
+                .into());
+            }
             for (name, versions) in map {
                 if name == PROFILE_CORE {
                     continue;
@@ -487,11 +496,49 @@ pub(crate) fn open_session_with_policy(
                 .unwrap_or_default(),
         };
 
+        if caps
+            .grants()
+            .iter()
+            .any(|g| matches!(g, axp_core::RuntimeCapability::PtyOpen))
+        {
+            return Err(axp_core::Error::GrantUnimplemented {
+                grant: "pty.open".to_owned(),
+            }
+            .into());
+        }
+        if sandbox_tier != EnforcementTier::DevNone {
+            for g in caps.grants() {
+                if matches!(g, axp_core::RuntimeCapability::NetConnect(_)) {
+                    return Err(axp_core::Error::GrantUnenforced {
+                        grant: g.to_string(),
+                    }
+                    .into());
+                }
+            }
+        }
+        if let Some(max_caps) = &state.policy.max_capabilities {
+            for grant in caps.grants() {
+                if !grant.to_string().contains("$workspace") && !max_caps.permits(grant) {
+                    return Err(TransportError::PolicyDenied(format!(
+                        "capability `{grant}` exceeds server policy ceiling"
+                    )));
+                }
+            }
+        }
+
         let (workspace, resources, opaque_workspace, mut ephemeral_guard) = match &req.resources {
             None => match &state.policy.default_workspace {
                 Some(crate::DefaultWorkspace::Shared(root)) => {
-                    let ws = Workspace::new(root)?;
-                    check_workspace_roots(&ws)?;
+                    let ws =
+                        Workspace::new(root).map_err(|_| axp_core::Error::InvalidWorkspace {
+                            path: PathBuf::from("$workspace"),
+                            reason: "default workspace unavailable".into(),
+                        })?;
+                    check_workspace_roots(&ws).map_err(|_| {
+                        axp_core::Error::WorkspaceViolation {
+                            path: PathBuf::from("$workspace"),
+                        }
+                    })?;
                     let res = vec![ResourceRef {
                         host: Some(state.policy.host_id.clone()),
                         kind: "workspace".to_owned(),
@@ -500,10 +547,24 @@ pub(crate) fn open_session_with_policy(
                     (Some(ws), res, true, EphemeralDirGuard(None))
                 }
                 Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
-                    let dir_path = create_ephemeral_session_dir(root)?;
+                    let dir_path = create_ephemeral_session_dir(root).map_err(|_| {
+                        axp_core::Error::InvalidWorkspace {
+                            path: PathBuf::from("$workspace"),
+                            reason: "default workspace unavailable".into(),
+                        }
+                    })?;
                     let guard = EphemeralDirGuard(Some(dir_path.clone()));
-                    let ws = Workspace::new(&dir_path)?;
-                    check_workspace_roots(&ws)?;
+                    let ws = Workspace::new(&dir_path).map_err(|_| {
+                        axp_core::Error::InvalidWorkspace {
+                            path: PathBuf::from("$workspace"),
+                            reason: "default workspace unavailable".into(),
+                        }
+                    })?;
+                    check_workspace_roots(&ws).map_err(|_| {
+                        axp_core::Error::WorkspaceViolation {
+                            path: PathBuf::from("$workspace"),
+                        }
+                    })?;
                     let res = vec![ResourceRef {
                         host: Some(state.policy.host_id.clone()),
                         kind: "workspace".to_owned(),
@@ -545,6 +606,13 @@ pub(crate) fn open_session_with_policy(
                         }
                         .into());
                     }
+                    if !std::path::Path::new(&r.id).is_absolute() {
+                        return Err(axp_core::Error::InvalidWorkspace {
+                            path: PathBuf::from(&r.id),
+                            reason: "workspace resource id must be an absolute path".into(),
+                        }
+                        .into());
+                    }
                     let ws = Workspace::new(&r.id)?;
                     check_workspace_roots(&ws)?;
                     resolved_refs.push(ResourceRef {
@@ -564,8 +632,11 @@ pub(crate) fn open_session_with_policy(
             let ceiling = resolved_max.as_ref().unwrap_or(max_caps);
             for grant in resolved_caps.grants() {
                 if !ceiling.permits(grant) {
+                    let wire =
+                        axp_core::wire_capability_for(grant, workspace.as_ref(), opaque_workspace);
+                    let wire_str = wire.as_str();
                     return Err(TransportError::PolicyDenied(format!(
-                        "capability `{grant}` exceeds server policy ceiling"
+                        "capability `{wire_str}` exceeds server policy ceiling"
                     )));
                 }
             }
@@ -720,18 +791,18 @@ pub(crate) async fn session_delegate(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<SessionDelegateRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    let delegated = state.runtime.delegate_session_with_resources(
-        &req.session_id,
-        &req.capabilities,
-        req.resources.as_deref(),
-        req.ttl_secs,
-        req.allow_in_process_providers,
-        state.policy.enforce_artifact_read_grant,
-    )?;
-    let is_v0_2 = state
-        .sessions
-        .get(&delegated.session_id)
-        .is_some_and(|handle| handle.read().unwrap_or_else(|p| p.into_inner()).is_v0_2());
+    let delegated = state
+        .runtime
+        .delegate_session_with_resources(
+            &req.session_id,
+            &req.capabilities,
+            req.resources.as_deref(),
+            req.ttl_secs,
+            req.allow_in_process_providers,
+            state.policy.enforce_artifact_read_grant,
+        )
+        .map_err(map_session_missing_to_unauthorized)?;
+    let is_v0_2 = delegated.is_v0_2;
     to_value(&SessionDelegateResponse {
         session_id: delegated.session_id,
         granted_tier: delegated.granted_tier,
@@ -823,7 +894,8 @@ pub(crate) async fn state_list(
     require_session_profile(state, &req.session_id, PROFILE_STATE)?;
     let resp = state
         .runtime
-        .list_state(&req.session_id, req.prefix.as_deref())?;
+        .list_state(&req.session_id, req.prefix.as_deref())
+        .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }
 
@@ -835,7 +907,10 @@ pub(crate) async fn state_read(
     let req = parse_params::<StateReadRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     require_session_profile(state, &req.session_id, PROFILE_STATE)?;
-    let resp = state.runtime.read_state(&req.session_id, &req.uri)?;
+    let resp = state
+        .runtime
+        .read_state(&req.session_id, &req.uri)
+        .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }
 
@@ -921,12 +996,14 @@ pub(crate) async fn job_start(
     let job_id = state
         .runtime
         .start_job_idempotent(&req, req.idempotency_key.as_deref())
-        .await?;
+        .await
+        .map_err(map_session_missing_to_unauthorized)?;
     let resp = if let Some(wait_ms) = req.wait_ms {
         state
             .runtime
             .wait_job_response(&req.session_id, &job_id, wait_ms)
-            .await?
+            .await
+            .map_err(map_session_missing_to_unauthorized)?
     } else {
         axp_proto::JobStartResponse {
             job_id,
@@ -1235,18 +1312,16 @@ pub(crate) async fn get_artifact(
             Some(err.to_error_detail()),
         );
     }
-    if !axp_core::is_valid_artifact_id(&id) {
-        return artifact_error_response(
-            StatusCode::NOT_FOUND,
-            crate::jsonrpc::NOT_FOUND,
-            &format!("artifact not found: {id}"),
-        );
-    }
     if state.policy.enforce_artifact_read_grant {
-        let required = axp_core::RuntimeCapability::ArtifactRead(Some(id.clone()));
         let permitted = state.sessions.get(&session_id).is_some_and(|handle| {
             let session = handle.read().unwrap_or_else(|p| p.into_inner());
-            session.capabilities.permits(&required)
+            session
+                .capabilities
+                .permits(&axp_core::RuntimeCapability::ArtifactRead(None))
+                || (axp_core::is_valid_artifact_id(&id)
+                    && session
+                        .capabilities
+                        .permits(&axp_core::RuntimeCapability::ArtifactRead(Some(id.clone()))))
         });
         if !permitted {
             return artifact_error_response(
@@ -1255,6 +1330,13 @@ pub(crate) async fn get_artifact(
                 &format!("capability denied: requires `artifact.read({id})`"),
             );
         }
+    }
+    if !axp_core::is_valid_artifact_id(&id) {
+        return artifact_error_response(
+            StatusCode::NOT_FOUND,
+            crate::jsonrpc::NOT_FOUND,
+            &format!("artifact not found: {id}"),
+        );
     }
 
     let mut range_headers = headers.get_all(header::RANGE).iter();
@@ -2771,6 +2853,50 @@ mod tests {
         assert_eq!(
             job_blocked["error"]["data"]["details"]["reason"],
             "not_implemented"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_open_invalid_min_protocol_version_fails_closed() {
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_default_sandbox_tier(axp_proto::EnforcementTier::DevNone)
+            .with_min_protocol_version("invalid");
+        let state = AppState::new().with_policy(policy);
+        let resp = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "resources": [],
+                "sandbox_tier": "dev-none"
+            }),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], crate::jsonrpc::INTERNAL_ERROR);
+    }
+
+    #[tokio::test]
+    async fn session_open_core_profile_version_mismatch_fails_with_profile_unavailable() {
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
+        let resp = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "resources": [],
+                "sandbox_tier": "dev-none",
+                "profiles": {
+                    "axp.core": ["0.1"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], crate::jsonrpc::INVALID_PARAMS);
+        assert_eq!(
+            resp["error"]["data"]["details"]["reason"],
+            "profile_unavailable"
         );
     }
 }

@@ -482,6 +482,20 @@ impl SessionStore {
 
         Ok(())
     }
+
+    /// Return the IDs of all live sessions that have passed their `expires_at` deadline.
+    pub(crate) fn expired_session_ids(&self) -> Vec<SessionId> {
+        let map = self.read_map();
+        map.iter()
+            .filter_map(|(id, handle)| {
+                let expired = handle
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_expired();
+                expired.then(|| id.clone())
+            })
+            .collect()
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

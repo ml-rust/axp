@@ -701,6 +701,9 @@ async fn handle_tools_call(
             (Some(JobStatusProto::Killed), _) => {
                 text = "job killed".to_owned();
             }
+            (Some(JobStatusProto::Interrupted), _) => {
+                text = "job interrupted; outcome is unknown".to_owned();
+            }
             (_, Some(sc)) if !is_error => {
                 text = crate::codec::to_string(sc).map_err(TransportError::Internal)?;
             }
@@ -750,22 +753,29 @@ fn handle_resources_read(
     let read_params: ReadResourceParams =
         serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
     if let Some(artifact_id) = read_params.uri.strip_prefix("artifact://") {
-        if !axp_core::is_valid_artifact_id(artifact_id) {
-            return Err(TransportError::Runtime(axp_core::Error::StateNotFound {
-                uri: read_params.uri,
-            }));
-        }
         if state.policy.enforce_artifact_read_grant {
-            let required = axp_core::RuntimeCapability::ArtifactRead(Some(artifact_id.to_owned()));
             let permitted = state.sessions.get(session_id).is_some_and(|handle| {
                 let session = handle.read().unwrap_or_else(|p| p.into_inner());
-                session.capabilities.permits(&required)
+                session
+                    .capabilities
+                    .permits(&axp_core::RuntimeCapability::ArtifactRead(None))
+                    || (axp_core::is_valid_artifact_id(artifact_id)
+                        && session.capabilities.permits(
+                            &axp_core::RuntimeCapability::ArtifactRead(Some(
+                                artifact_id.to_owned(),
+                            )),
+                        ))
             });
             if !permitted {
                 return Err(TransportError::PolicyDenied(format!(
                     "capability denied: requires `artifact.read({artifact_id})`"
                 )));
             }
+        }
+        if !axp_core::is_valid_artifact_id(artifact_id) {
+            return Err(TransportError::Runtime(axp_core::Error::StateNotFound {
+                uri: read_params.uri,
+            }));
         }
         let Some(artifact) = state.runtime.artifacts().get(artifact_id) else {
             return Err(TransportError::Runtime(axp_core::Error::StateNotFound {

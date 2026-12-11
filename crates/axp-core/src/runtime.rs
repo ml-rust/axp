@@ -79,6 +79,7 @@ pub struct DelegatedSession {
     pub cap_token: CapToken,
     pub resources: Vec<axp_proto::ResourceRef>,
     pub grants: Vec<axp_proto::GrantReport>,
+    pub is_v0_2: bool,
 }
 
 /// Embeddable runtime owning session, job, provider, and artifact state.
@@ -372,12 +373,27 @@ impl AxpRuntime {
             return Err(err);
         }
 
+        if let Some(exp) = child_expires_at {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let runtime_clone = self.clone();
+                let child_id_clone = child_id.clone();
+                handle.spawn(async move {
+                    let delay = exp
+                        .duration_since(std::time::SystemTime::now())
+                        .unwrap_or_default();
+                    tokio::time::sleep(delay).await;
+                    let _ = runtime_clone.close_session(&child_id_clone);
+                });
+            }
+        }
+
         Ok(DelegatedSession {
             session_id: child_id,
             granted_tier: tier,
             cap_token,
             resources: child_resources,
             grants: grant_reports,
+            is_v0_2,
         })
     }
 
@@ -419,6 +435,20 @@ impl AxpRuntime {
         self.state.wake_subscribers();
 
         Ok(total_cancelled)
+    }
+
+    /// Scan live sessions and close any whose `expires_at` deadline has passed.
+    ///
+    /// Returns the number of expired sessions closed.
+    pub fn reap_expired_sessions(&self) -> usize {
+        let expired = self.sessions.expired_session_ids();
+        let mut closed = 0usize;
+        for sid in expired {
+            if self.close_session(&sid).is_ok() {
+                closed += 1;
+            }
+        }
+        closed
     }
 
     fn purge_idempotency_for_session(&self, session_id: &SessionId) {
@@ -2949,5 +2979,69 @@ mod tests {
         assert_eq!(ws_grants.len(), 1);
         assert_eq!(ws_grants[0].grant.as_str(), "fs.read($workspace/sub)");
         assert_eq!(ws_grants[0].enforced_by, EnforcedBy::None);
+    }
+
+    #[tokio::test]
+    async fn delegated_session_ttl_expiry_cancels_running_job() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let runtime = AxpRuntime::new();
+        let (parent_id, _parent_token) = runtime
+            .open_session(
+                Some(ws),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                SessionOptions::default(),
+            )
+            .expect("open parent");
+
+        let delegated = runtime
+            .delegate_session_with_resources(
+                &parent_id,
+                &[axp_proto::Capability("proc.spawn".into())],
+                None,
+                Some(1),
+                None,
+                false,
+            )
+            .expect("delegate with 1s ttl");
+
+        let job_id = runtime
+            .start_job(&JobStartRequest {
+                session_id: delegated.session_id.clone(),
+                cap_token: delegated.cap_token.expose().to_owned(),
+                payload: JobPayload::Command {
+                    command: "sleep 10".to_owned(),
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                dry_run: false,
+                wait_ms: None,
+                idempotency_key: None,
+                expected_revision: None,
+            })
+            .await
+            .expect("start sleep job");
+
+        let mut stream = runtime
+            .attach_job(&delegated.session_id, &job_id, 0)
+            .expect("attach job");
+
+        // Stream must terminate promptly when the 1s TTL expires and cancels the job.
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while stream.next().await.is_some() {}
+        })
+        .await;
+        assert!(drain.is_ok(), "stream did not close on TTL expiry");
+        for _ in 0..25 {
+            if runtime.sessions().get(&delegated.session_id).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            runtime.sessions().get(&delegated.session_id).is_none(),
+            "expired delegated session should be closed"
+        );
     }
 }

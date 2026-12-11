@@ -56,7 +56,7 @@ use crate::{
     ArtifactStore, Error, Result,
     builtins::validate_read_file_path,
     capability::{CapabilitySet, RuntimeCapability},
-    job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq, resolve_cwd},
+    job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq},
     provider::{
         ApprovalResponse, CancellationToken, ExecutionTrust, InProcessOutput, InvocationContext,
         JobEmitter, JobEmitterParts, Provider, ResolvedCommand, SharedApprovals,
@@ -359,7 +359,15 @@ impl JobEngine {
             .sessions
             .get(&req.session_id)
             .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
-        let (workspace, session_caps, tier, allow_in_process_providers, current_revision, is_v0_2) = {
+        let (
+            workspace,
+            session_caps,
+            tier,
+            allow_in_process_providers,
+            current_revision,
+            is_v0_2,
+            opaque_workspace,
+        ) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
             if s.closing || s.is_expired() {
                 return Err(Error::SessionNotFound(req.session_id.clone()));
@@ -371,6 +379,7 @@ impl JobEngine {
                 s.allow_in_process_providers,
                 s.current_revision.clone(),
                 s.is_v0_2(),
+                s.opaque_workspace,
             )
         };
 
@@ -396,7 +405,11 @@ impl JobEngine {
 
         // 3. Resolve the working directory against the workspace when present.
         let cwd = match workspace.as_ref() {
-            Some(ws) => Some(resolve_cwd(req.cwd.as_deref(), ws)?),
+            Some(ws) => Some(crate::job::store::resolve_cwd_with_opacity(
+                req.cwd.as_deref(),
+                ws,
+                opaque_workspace,
+            )?),
             None => {
                 if req.cwd.is_some() {
                     return Err(Error::WorkspaceRequired);
@@ -1551,6 +1564,7 @@ impl JobEngine {
             notify,
             cursor: req.from_offset,
             pending: VecDeque::new(),
+            session_guard: Some((self.sessions.clone(), req.session_id.clone())),
         })
     }
 
@@ -1570,6 +1584,7 @@ impl JobEngine {
             notify,
             cursor: req.from_offset,
             pending: VecDeque::new(),
+            session_guard: Some((self.sessions.clone(), req.session_id.clone())),
         })
     }
 
@@ -1734,6 +1749,7 @@ pub struct JobLogStream {
     notify: Arc<tokio::sync::Notify>,
     cursor: Seq,
     pending: VecDeque<axp_proto::LogEventFrame>,
+    session_guard: Option<(SessionStore, SessionId)>,
 }
 
 impl JobLogStream {
@@ -1776,7 +1792,29 @@ impl JobLogStream {
             if terminal {
                 return None; // terminal AND nothing buffered → end
             }
-            notified.await; // wait for the next push (or terminal-transition push)
+
+            let mut wait_budget: Option<std::time::Duration> = None;
+            if let Some((sessions, sid)) = &self.session_guard {
+                let status = sessions.get(sid).map(|handle| {
+                    let s = handle.read().unwrap_or_else(|p| p.into_inner());
+                    (!s.closing && !s.is_expired(), s.expires_at)
+                });
+                let Some((true, expires_at)) = status else {
+                    return None;
+                };
+                if let Some(exp) = expires_at {
+                    match exp.duration_since(std::time::SystemTime::now()) {
+                        Ok(rem) if !rem.is_zero() => wait_budget = Some(rem),
+                        _ => return None,
+                    }
+                }
+            }
+            match wait_budget {
+                Some(rem) => {
+                    let _ = tokio::time::timeout(rem, notified).await;
+                }
+                None => notified.await,
+            }
         }
     }
 }
@@ -1787,6 +1825,7 @@ pub struct JobEventStream {
     notify: Arc<tokio::sync::Notify>,
     cursor: u64,
     pending: VecDeque<JobEventFrame>,
+    session_guard: Option<(SessionStore, SessionId)>,
 }
 
 impl JobEventStream {
@@ -1821,7 +1860,29 @@ impl JobEventStream {
             if terminal {
                 return None;
             }
-            notified.await;
+
+            let mut wait_budget: Option<std::time::Duration> = None;
+            if let Some((sessions, sid)) = &self.session_guard {
+                let status = sessions.get(sid).map(|handle| {
+                    let s = handle.read().unwrap_or_else(|p| p.into_inner());
+                    (!s.closing && !s.is_expired(), s.expires_at)
+                });
+                let Some((true, expires_at)) = status else {
+                    return None;
+                };
+                if let Some(exp) = expires_at {
+                    match exp.duration_since(std::time::SystemTime::now()) {
+                        Ok(rem) if !rem.is_zero() => wait_budget = Some(rem),
+                        _ => return None,
+                    }
+                }
+            }
+            match wait_budget {
+                Some(rem) => {
+                    let _ = tokio::time::timeout(rem, notified).await;
+                }
+                None => notified.await,
+            }
         }
     }
 }
@@ -2041,19 +2102,22 @@ fn prepare_subprocess_capability(
                 reason: "missing or non-string capability param".to_owned(),
             })?;
         let validated = match (workspace, cwd) {
-            (Some(ws), Some(cwd_path)) => {
-                validate_read_file_path(raw_path, ws, cwd_path, capabilities)?
-            }
+            (Some(ws), Some(cwd_path)) => validate_read_file_path(
+                raw_path,
+                ws,
+                cwd_path,
+                capabilities,
+                implicit_workspace_read,
+            )?,
             _ => {
                 let requested = std::path::Path::new(raw_path);
                 if !requested.is_absolute() {
                     return Err(Error::WorkspaceRequired);
                 }
-                let Ok(canonical) = std::fs::canonicalize(requested) else {
-                    return Err(Error::WorkspaceViolation {
-                        path: std::path::PathBuf::from(raw_path),
-                    });
-                };
+                let canonical =
+                    std::fs::canonicalize(requested).map_err(|e| Error::InvalidParams {
+                        reason: format!("invalid read_file path `{raw_path}`: {e}"),
+                    })?;
                 if !capabilities.permits(&RuntimeCapability::FsRead(canonical.clone())) {
                     return Err(Error::CapabilityDenied {
                         required: format!("fs.read({raw_path})"),
@@ -5238,5 +5302,132 @@ mod tests {
 
         let v02_policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps, false);
         assert!(v02_policy.fs_read.is_empty());
+    }
+
+    #[tokio::test]
+    async fn v0_2_read_file_requires_explicit_fs_read_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("hello.txt");
+        std::fs::write(&file_path, "world").expect("write file");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let jobs = JobStore::new();
+        let registry = Arc::new(RwLock::new(crate::builtins::builtin_registry()));
+        let engine = JobEngine::new(sessions.clone(), jobs, registry);
+
+        let sid_denied = SessionId("v02-no-fs-read".to_owned());
+        sessions
+            .open_with_options(
+                sid_denied.clone(),
+                Some(ws.clone()),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![
+                    RuntimeCapability::parse_str("tool:read_file").expect("cap"),
+                ]),
+                crate::CapToken::generate().expect("token"),
+                crate::session::SessionOptions {
+                    protocol_version: "0.2.0".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect("open denied session");
+
+        let req_denied = JobStartRequest {
+            session_id: sid_denied,
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "read_file".to_owned(),
+                params: serde_json::json!({ "path": "hello.txt" }),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            dry_run: false,
+            wait_ms: None,
+            idempotency_key: None,
+            expected_revision: None,
+        };
+        let err = engine
+            .start(&req_denied)
+            .await
+            .expect_err("0.2.0 read_file without fs.read must fail");
+        assert!(matches!(err, Error::CapabilityDenied { .. }));
+
+        let sid_allowed = SessionId("v02-with-fs-read".to_owned());
+        sessions
+            .open_with_options(
+                sid_allowed.clone(),
+                Some(ws.clone()),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![
+                    RuntimeCapability::parse_str("tool:read_file").expect("cap"),
+                    RuntimeCapability::parse_str(&format!("fs.read({})", ws.root().display()))
+                        .expect("fs.read cap"),
+                ]),
+                crate::CapToken::generate().expect("token"),
+                crate::session::SessionOptions {
+                    protocol_version: "0.2.0".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect("open allowed session");
+
+        let req_allowed = JobStartRequest {
+            session_id: sid_allowed,
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "read_file".to_owned(),
+                params: serde_json::json!({ "path": "hello.txt" }),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            dry_run: false,
+            wait_ms: None,
+            idempotency_key: None,
+            expected_revision: None,
+        };
+        engine
+            .start(&req_allowed)
+            .await
+            .expect("0.2.0 read_file with fs.read($workspace) must succeed");
+    }
+
+    #[tokio::test]
+    async fn opaque_workspace_cwd_error_does_not_leak_host_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let host_path = ws.root().display().to_string();
+        let sessions = SessionStore::new();
+        let jobs = JobStore::new();
+        let registry = Arc::new(RwLock::new(crate::ProviderRegistry::new()));
+        let engine = JobEngine::new(sessions.clone(), jobs, registry);
+
+        let sid = SessionId("opaque-cwd".to_owned());
+        sessions
+            .open_with_options(
+                sid.clone(),
+                Some(ws),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![
+                    RuntimeCapability::parse_str("proc.spawn").expect("cap"),
+                ]),
+                crate::CapToken::generate().expect("token"),
+                crate::session::SessionOptions {
+                    opaque_workspace: true,
+                    ..Default::default()
+                },
+            )
+            .expect("open opaque session");
+
+        let mut req = command_req(&sid, "echo hi");
+        req.cwd = Some("../../etc".to_owned());
+        let err = engine
+            .start(&req)
+            .await
+            .expect_err("escaping cwd must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(&host_path),
+            "opaque workspace cwd error leaked host path `{host_path}` in `{msg}`"
+        );
     }
 }
