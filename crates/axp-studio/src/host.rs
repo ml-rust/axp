@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
-use axp_core::{AxpRuntime, CapToken, CapabilitySet, RuntimeCapability, SessionOptions};
+use axp_core::{AxpRuntime, CapToken, CapabilitySet, RuntimeCapability, SessionOptions, Workspace};
 use axp_proto::{
     ApprovalDecision, Capability, DescribeBatchResponse, EnforcementTier, IndexResponse, JobId,
     JobPayload, JobRespondResponse, JobStartRequest, JobStartResponse, SessionId,
@@ -116,11 +116,12 @@ impl StudioHost {
         capabilities: CapabilitySet,
     ) -> Result<(SessionId, CapToken)> {
         Ok(self.runtime.open_session(
-            workspace,
+            Some(Workspace::new(workspace)?),
             tier,
             capabilities,
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )?)
     }

@@ -760,8 +760,8 @@ done
         fn make_ctx(ws_path: &Path, cancel_token: CancellationToken) -> InvocationContext {
             let workspace = Workspace::new(ws_path).expect("workspace");
             InvocationContext {
-                cwd: workspace.root().to_path_buf(),
-                workspace,
+                cwd: Some(workspace.root().to_path_buf()),
+                workspace: Some(workspace),
                 effective_capabilities: CapabilitySet::default(),
                 cancel_token,
                 byte_cap: 64 * 1024,
@@ -824,11 +824,12 @@ done
 
             let (denied_sid, _) = runtime
                 .open_session(
-                    ws_dir.path(),
+                    Some(Workspace::new(ws_dir.path()).expect("workspace")),
                     EnforcementTier::DevNone,
                     caps.clone(),
                     SessionOptions {
                         allow_in_process_providers: false,
+                        ..SessionOptions::default()
                     },
                 )
                 .expect("open denied session");
@@ -854,11 +855,12 @@ done
 
             let (sid, _) = runtime
                 .open_session(
-                    ws_dir.path(),
+                    Some(Workspace::new(ws_dir.path()).expect("workspace")),
                     EnforcementTier::DevNone,
                     caps,
                     SessionOptions {
                         allow_in_process_providers: true,
+                        ..SessionOptions::default()
                     },
                 )
                 .expect("open allowed session");

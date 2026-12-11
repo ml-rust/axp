@@ -180,6 +180,8 @@ pub enum JobStatusProto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ErrorDetail>,
     },
+    /// Process was interrupted (e.g. host restart/shutdown before completion).
+    Interrupted,
 }
 
 /// Which standard stream a log frame came from (wire form).
@@ -1244,5 +1246,14 @@ mod tests {
         assert_eq!(value["filename"], "part.step");
         let back: ArtifactMeta = serde_json::from_value(value).unwrap();
         assert_eq!(meta, back);
+    }
+
+    #[test]
+    fn job_status_interrupted_round_trips() {
+        let status = JobStatusProto::Interrupted;
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value, serde_json::json!({"status": "interrupted"}));
+        let back: JobStatusProto = serde_json::from_value(value).unwrap();
+        assert_eq!(status, back);
     }
 }

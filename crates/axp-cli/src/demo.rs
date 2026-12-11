@@ -279,6 +279,7 @@ fn is_terminal(status: &axp_proto::JobStatusProto) -> bool {
         axp_proto::JobStatusProto::Exited { .. }
             | axp_proto::JobStatusProto::Killed
             | axp_proto::JobStatusProto::Failed { .. }
+            | axp_proto::JobStatusProto::Interrupted
     )
 }
 
@@ -295,6 +296,7 @@ fn status_label(status: &axp_proto::JobStatusProto) -> String {
         }
         axp_proto::JobStatusProto::Exited { code } => format!("exited:{code}"),
         axp_proto::JobStatusProto::Killed => "killed".to_owned(),
+        axp_proto::JobStatusProto::Interrupted => "interrupted".to_owned(),
         axp_proto::JobStatusProto::Failed { reason, .. } => format!("failed:{reason}"),
     }
 }
@@ -514,6 +516,18 @@ mod tests {
                 "log_marker=axp-runtime-smoke\n",
                 "log=axp-runtime-smoke\n"
             )
+        );
+    }
+
+    #[test]
+    fn interrupted_status_is_terminal_and_labeled() {
+        assert!(super::is_terminal(&axp_proto::JobStatusProto::Interrupted));
+        assert!(!super::is_success_status(
+            &axp_proto::JobStatusProto::Interrupted
+        ));
+        assert_eq!(
+            super::status_label(&axp_proto::JobStatusProto::Interrupted),
+            "interrupted"
         );
     }
 

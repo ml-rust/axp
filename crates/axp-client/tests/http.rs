@@ -65,7 +65,10 @@ fn mcp_search_state(schema: serde_json::Value) -> axp_transport::AppState {
 fn is_terminal(status: &JobStatusProto) -> bool {
     matches!(
         status,
-        JobStatusProto::Exited { .. } | JobStatusProto::Killed | JobStatusProto::Failed { .. }
+        JobStatusProto::Exited { .. }
+            | JobStatusProto::Killed
+            | JobStatusProto::Failed { .. }
+            | JobStatusProto::Interrupted
     )
 }
 
@@ -773,6 +776,7 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
             capabilities: Some(Vec::new()),
             protocol_version: Some("1.0.0".to_owned()),
             features: Vec::new(),
+            ..SessionOpenRequest::default()
         })
         .await
         .expect_err("major version 1.0.0 must be rejected");
@@ -787,16 +791,17 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
                 Capability("tool:git_log".to_owned()),
                 Capability("tool:read_file".to_owned()),
             ]),
-            protocol_version: Some(PROTOCOL_VERSION.to_owned()),
+            protocol_version: Some("0.1.0".to_owned()),
             features: vec![
                 "state".to_owned(),
                 "nonexistent".to_owned(),
                 "delegation".to_owned(),
             ],
+            ..SessionOpenRequest::default()
         })
         .await
         .expect("open session");
-    assert_eq!(session.protocol_version.as_deref(), Some(PROTOCOL_VERSION));
+    assert_eq!(session.protocol_version.as_deref(), Some("0.1.0"));
     assert_eq!(
         session.features,
         vec!["delegation".to_owned(), "state".to_owned()]
@@ -852,6 +857,7 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
             capabilities: vec![Capability("tool:git_diff".to_owned())],
             ttl_secs: Some(120),
             allow_in_process_providers: None,
+            resources: None,
         })
         .await
         .expect("delegate session");

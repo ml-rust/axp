@@ -9,17 +9,20 @@
 //! handler to decode incoming parameters and encode outgoing results; do not
 //! duplicate their logic inline.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_core::{ArtifactMeta, AuditEvent, AuditEventKind, CapabilitySet, Workspace};
 use axp_proto::{
     DescribeBatchRequest, DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest,
-    JobRespondRequest, JobStartRequest, JobStatusRequest, PROTOCOL_VERSION, SUPPORTED_FEATURES,
-    SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest, SessionAuditResponse,
-    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
-    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadBatchRequest,
-    StateReadRequest,
+    JobPayload, JobRespondRequest, JobStartRequest, JobStatusRequest, NegotiatedProfile,
+    PROFILE_ARTIFACT, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_0_1, ResourceRef, SUPPORTED_FEATURES, SUPPORTED_PROFILES,
+    SUPPORTED_PROTOCOL_VERSIONS, SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest,
+    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
+    SessionDelegateResponse, SessionId, SessionLifecycle, SessionOpenRequest, SessionOpenResponse,
+    StateListRequest, StateReadBatchRequest, StateReadRequest,
 };
 use axum::{
     body::Body,
@@ -65,6 +68,25 @@ fn require_authorized_session(
     Ok(())
 }
 
+fn require_session_profile(
+    state: &AppState,
+    session_id: &SessionId,
+    profile: &str,
+) -> Result<(), TransportError> {
+    let session = state
+        .sessions
+        .get(session_id)
+        .ok_or(TransportError::Unauthorized)?;
+    let guard = session.read().unwrap_or_else(|p| p.into_inner());
+    if guard.is_closing() || guard.is_expired() {
+        return Err(TransportError::Unauthorized);
+    }
+    if !guard.has_profile(profile) {
+        return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
+    }
+    Ok(())
+}
+
 fn authenticated_session_capabilities(
     state: &AppState,
     id: &SessionId,
@@ -86,23 +108,192 @@ fn map_session_missing_to_unauthorized(err: axp_core::Error) -> TransportError {
     }
 }
 
-fn validate_protocol_version(version: &str) -> Result<(), TransportError> {
-    let expected_major = PROTOCOL_VERSION.split('.').next().unwrap_or("0");
-    let invalid = || TransportError::InvalidParams(format!("invalid protocol_version `{version}`"));
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_semver_tuple(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.split('.');
-    let major = parts.next().ok_or_else(invalid)?;
-    let minor = parts.next().ok_or_else(invalid)?;
-    let patch_valid = parts.next().is_none_or(is_digits);
-    if !is_digits(major) || !is_digits(minor) || !patch_valid || parts.next().is_some() {
-        return Err(invalid());
+    let major = parts
+        .next()
+        .filter(|p| is_ascii_digits(p))?
+        .parse::<u64>()
+        .ok()?;
+    let minor = parts
+        .next()
+        .filter(|p| is_ascii_digits(p))?
+        .parse::<u64>()
+        .ok()?;
+    let patch = parts
+        .next()
+        .filter(|p| is_ascii_digits(p))?
+        .parse::<u64>()
+        .ok()?;
+    if parts.next().is_some() {
+        return None;
     }
-    if major != expected_major {
-        return Err(TransportError::InvalidParams(format!(
-            "unsupported protocol_version `{version}`; expected major {expected_major}"
-        )));
+    Some((major, minor, patch))
+}
+
+fn validate_effective_protocol_version(
+    effective: &str,
+    min_version: &str,
+) -> Result<(), TransportError> {
+    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&effective) {
+        return Err(axp_core::Error::UnsupportedProtocolVersion {
+            version: effective.to_owned(),
+        }
+        .into());
+    }
+    if let (Some(eff), Some(min)) = (
+        parse_semver_tuple(effective),
+        parse_semver_tuple(min_version),
+    ) && eff < min
+    {
+        return Err(axp_core::Error::UnsupportedProtocolVersion {
+            version: effective.to_owned(),
+        }
+        .into());
     }
     Ok(())
+}
+
+fn check_mixed_version_fields_raw(
+    effective_version: &str,
+    raw: &serde_json::Value,
+) -> Result<(), TransportError> {
+    let Some(obj) = raw.as_object() else {
+        return Ok(());
+    };
+    let has_key = |key: &str| obj.get(key).is_some_and(|v| !v.is_null());
+    if effective_version == PROTOCOL_VERSION {
+        for field in ["workspace", "features"] {
+            if has_key(field) {
+                return Err(axp_core::Error::VersionFieldMismatch {
+                    reason: format!("`{field}` is not valid under protocol {PROTOCOL_VERSION}"),
+                }
+                .into());
+            }
+        }
+    } else {
+        for field in [
+            "resources",
+            "profiles",
+            "required_profiles",
+            "required_guarantees",
+        ] {
+            if has_key(field) {
+                return Err(axp_core::Error::VersionFieldMismatch {
+                    reason: format!("`{field}` is not valid under protocol {PROTOCOL_VERSION_0_1}"),
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_profile_version(version: &str) -> bool {
+    let Some((major, minor)) = version.split_once('.') else {
+        return false;
+    };
+    is_ascii_digits(major) && is_ascii_digits(minor)
+}
+
+fn execution_optional_members() -> Vec<String> {
+    let mut optional = vec!["command".to_owned(), "capability".to_owned()];
+    if cfg!(feature = "codemode") {
+        optional.push("code".to_owned());
+    }
+    optional
+}
+
+fn negotiate_profiles(
+    policy: &crate::ServerPolicy,
+    requested: Option<&BTreeMap<String, Vec<String>>>,
+    required: Option<&[String]>,
+) -> Result<BTreeMap<String, NegotiatedProfile>, TransportError> {
+    if let Some(map) = requested {
+        for (name, versions) in map {
+            for version in versions {
+                if !is_valid_profile_version(version) {
+                    return Err(TransportError::InvalidParams(format!(
+                        "invalid version `{version}` for profile `{name}`: expected `<major>.<minor>`"
+                    )));
+                }
+            }
+        }
+        if let Some(req_names) = required {
+            for name in req_names {
+                if !map.contains_key(name) {
+                    return Err(TransportError::InvalidParams(format!(
+                        "required profile `{name}` is absent from `profiles`"
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut negotiated = BTreeMap::new();
+    negotiated.insert(
+        PROFILE_CORE.to_owned(),
+        NegotiatedProfile {
+            version: "0.2".to_owned(),
+            optional: Vec::new(),
+        },
+    );
+
+    let insert_supported = |negotiated: &mut BTreeMap<String, NegotiatedProfile>, name: &str| {
+        if name == PROFILE_CORE || !SUPPORTED_PROFILES.contains(&name) {
+            return;
+        }
+        let optional = if name == PROFILE_EXECUTION {
+            execution_optional_members()
+        } else {
+            Vec::new()
+        };
+        negotiated.insert(
+            name.to_owned(),
+            NegotiatedProfile {
+                version: "0.2".to_owned(),
+                optional,
+            },
+        );
+    };
+
+    match requested {
+        None => {
+            for name in &policy.enabled_profiles {
+                insert_supported(&mut negotiated, name);
+            }
+        }
+        Some(map) => {
+            for (name, versions) in map {
+                if name == PROFILE_CORE {
+                    continue;
+                }
+                let enabled = policy.enabled_profiles.iter().any(|p| p == name);
+                let matches_0_2 = versions.iter().any(|v| v == "0.2");
+                if enabled && matches_0_2 {
+                    insert_supported(&mut negotiated, name);
+                }
+            }
+        }
+    }
+
+    if let Some(req_names) = required {
+        let mut missing = Vec::new();
+        for name in req_names {
+            if !negotiated.contains_key(name) && !missing.iter().any(|m| m == name) {
+                missing.push(name.clone());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(axp_core::Error::ProfileUnavailable { missing }.into());
+        }
+    }
+
+    Ok(negotiated)
 }
 
 fn negotiate_features(requested: &[String]) -> Vec<String> {
@@ -200,7 +391,13 @@ pub(crate) async fn session_open(
     } else {
         params
     };
-    let req = parse_params::<SessionOpenRequest>(normalized_params)?;
+    let req = parse_params::<SessionOpenRequest>(normalized_params.clone())?;
+    let effective_version = req
+        .protocol_version
+        .as_deref()
+        .unwrap_or(PROTOCOL_VERSION_0_1);
+    validate_effective_protocol_version(effective_version, &state.policy.min_protocol_version)?;
+    check_mixed_version_fields_raw(effective_version, &normalized_params)?;
     let resp = open_session_with_policy(state, &req)?;
     to_value(&resp)
 }
@@ -211,8 +408,31 @@ pub(crate) fn open_session_with_policy(
     state: &AppState,
     req: &SessionOpenRequest,
 ) -> Result<SessionOpenResponse, TransportError> {
-    if let Some(version) = &req.protocol_version {
-        validate_protocol_version(version)?;
+    let effective_version = req
+        .protocol_version
+        .as_deref()
+        .unwrap_or(PROTOCOL_VERSION_0_1);
+    validate_effective_protocol_version(effective_version, &state.policy.min_protocol_version)?;
+
+    let is_v0_2 = effective_version == PROTOCOL_VERSION;
+    if is_v0_2 {
+        if req.workspace.is_some() || !req.features.is_empty() {
+            return Err(axp_core::Error::VersionFieldMismatch {
+                reason: format!(
+                    "`workspace` and `features` are not valid under protocol {PROTOCOL_VERSION}"
+                ),
+            }
+            .into());
+        }
+    } else if req.resources.is_some()
+        || req.profiles.is_some()
+        || req.required_profiles.is_some()
+        || req.required_guarantees.is_some()
+    {
+        return Err(axp_core::Error::VersionFieldMismatch {
+            reason: format!("v0.2 fields are not valid under protocol {PROTOCOL_VERSION_0_1}"),
+        }
+        .into());
     }
 
     let sandbox_tier = req
@@ -224,6 +444,179 @@ pub(crate) fn open_session_with_policy(
         return Err(TransportError::PolicyDenied(
             "dev-none sandbox tier is disabled by server policy".into(),
         ));
+    }
+
+    struct EphemeralDirGuard(Option<PathBuf>);
+    impl Drop for EphemeralDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    let check_workspace_roots = |ws: &Workspace| -> Result<(), TransportError> {
+        if !state.policy.allowed_workspace_roots.is_empty()
+            && !state
+                .policy
+                .allowed_workspace_roots
+                .iter()
+                .any(|root| ws.root().starts_with(root))
+        {
+            return Err(axp_core::Error::WorkspaceViolation {
+                path: ws.root().to_path_buf(),
+            }
+            .into());
+        }
+        Ok(())
+    };
+
+    if is_v0_2 {
+        let negotiated_profiles = negotiate_profiles(
+            &state.policy,
+            req.profiles.as_ref(),
+            req.required_profiles.as_deref(),
+        )?;
+
+        let caps = match &req.capabilities {
+            Some(wire_caps) => CapabilitySet::from_wire(wire_caps)?,
+            None => state
+                .policy
+                .default_capabilities
+                .clone()
+                .unwrap_or_default(),
+        };
+
+        let (workspace, resources, opaque_workspace, mut ephemeral_guard) = match &req.resources {
+            None => match &state.policy.default_workspace {
+                Some(crate::DefaultWorkspace::Shared(root)) => {
+                    let ws = Workspace::new(root)?;
+                    check_workspace_roots(&ws)?;
+                    let res = vec![ResourceRef {
+                        host: Some(state.policy.host_id.clone()),
+                        kind: "workspace".to_owned(),
+                        id: "ws_default".to_owned(),
+                    }];
+                    (Some(ws), res, true, EphemeralDirGuard(None))
+                }
+                Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
+                    let dir_path = create_ephemeral_session_dir(root)?;
+                    let guard = EphemeralDirGuard(Some(dir_path.clone()));
+                    let ws = Workspace::new(&dir_path)?;
+                    check_workspace_roots(&ws)?;
+                    let res = vec![ResourceRef {
+                        host: Some(state.policy.host_id.clone()),
+                        kind: "workspace".to_owned(),
+                        id: "ws_default".to_owned(),
+                    }];
+                    (Some(ws), res, true, guard)
+                }
+                Some(crate::DefaultWorkspace::Empty) => {
+                    (None, Vec::new(), false, EphemeralDirGuard(None))
+                }
+                None => return Err(axp_core::Error::WorkspaceRequired.into()),
+            },
+            Some(list) if list.is_empty() => (None, Vec::new(), false, EphemeralDirGuard(None)),
+            Some(list) => {
+                let mut bound_ws: Option<Workspace> = None;
+                let mut resolved_refs = Vec::with_capacity(list.len());
+                for r in list {
+                    if let Some(h) = &r.host
+                        && h != &state.policy.host_id
+                    {
+                        return Err(axp_core::Error::ResourceUnavailable {
+                            reason: format!(
+                                "resource host `{h}` is unavailable on `{}`",
+                                state.policy.host_id
+                            ),
+                        }
+                        .into());
+                    }
+                    if r.kind != "workspace" {
+                        return Err(axp_core::Error::ResourceKindUnsupported {
+                            kind: r.kind.clone(),
+                        }
+                        .into());
+                    }
+                    if bound_ws.is_some() {
+                        return Err(axp_core::Error::ResourceLimit {
+                            reason: "at most one workspace resource may be bound per session"
+                                .to_owned(),
+                        }
+                        .into());
+                    }
+                    let ws = Workspace::new(&r.id)?;
+                    check_workspace_roots(&ws)?;
+                    resolved_refs.push(ResourceRef {
+                        host: Some(state.policy.host_id.clone()),
+                        kind: "workspace".to_owned(),
+                        id: ws.root().to_string_lossy().into_owned(),
+                    });
+                    bound_ws = Some(ws);
+                }
+                (bound_ws, resolved_refs, false, EphemeralDirGuard(None))
+            }
+        };
+
+        let resolved_caps = caps.resolve_workspace(workspace.as_ref())?;
+        if let Some(max_caps) = &state.policy.max_capabilities {
+            let resolved_max = max_caps.resolve_workspace(workspace.as_ref()).ok();
+            let ceiling = resolved_max.as_ref().unwrap_or(max_caps);
+            for grant in resolved_caps.grants() {
+                if !ceiling.permits(grant) {
+                    return Err(TransportError::PolicyDenied(format!(
+                        "capability `{grant}` exceeds server policy ceiling"
+                    )));
+                }
+            }
+        }
+
+        let required_guarantees = req.required_guarantees.as_deref().unwrap_or(&[]);
+        let grants = axp_core::evaluate_grants(
+            &resolved_caps,
+            sandbox_tier,
+            workspace.as_ref(),
+            opaque_workspace,
+            state.policy.enforce_artifact_read_grant,
+            required_guarantees,
+        )?;
+
+        let id = state.next_session_id();
+        let cap_token = axp_core::CapToken::generate()?;
+        let resp = SessionOpenResponse {
+            session_id: id.clone(),
+            granted_tier: sandbox_tier,
+            cap_token: cap_token.expose().to_owned(),
+            protocol_version: Some(PROTOCOL_VERSION.to_owned()),
+            features: Vec::new(),
+            host_id: Some(state.policy.host_id.clone()),
+            resources: Some(resources.clone()),
+            profiles: Some(negotiated_profiles.clone()),
+            grants: Some(grants),
+            lifecycle: Some(SessionLifecycle {
+                durable: false,
+                idle_timeout_ms: None,
+                reattach_running: Some(false),
+            }),
+        };
+        state.sessions.open_with_options(
+            id.clone(),
+            workspace,
+            sandbox_tier,
+            resolved_caps,
+            cap_token,
+            axp_core::SessionOptions {
+                allow_in_process_providers: state.policy.allow_in_process_providers,
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                negotiated_profiles,
+                resources,
+                opaque_workspace,
+            },
+        )?;
+        if let Some(dir) = ephemeral_guard.0.take() {
+            state.register_ephemeral_workspace(id, dir);
+        }
+        return Ok(resp);
     }
 
     // Validate capabilities and ceiling BEFORE creating any ephemeral directory on disk.
@@ -245,15 +638,6 @@ pub(crate) fn open_session_with_policy(
         }
     }
 
-    struct EphemeralDirGuard(Option<PathBuf>);
-    impl Drop for EphemeralDirGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-    }
-
     let (workspace, mut ephemeral_guard) = match &req.workspace {
         Some(raw) => (Workspace::new(raw)?, EphemeralDirGuard(None)),
         None => match &state.policy.default_workspace {
@@ -266,22 +650,14 @@ pub(crate) fn open_session_with_policy(
                 let ws = Workspace::new(&dir_path)?;
                 (ws, guard)
             }
+            Some(crate::DefaultWorkspace::Empty) => {
+                return Err(axp_core::Error::WorkspaceRequired.into());
+            }
             None => return Err(TransportError::InvalidParams("missing workspace".into())),
         },
     };
 
-    if !state.policy.allowed_workspace_roots.is_empty()
-        && !state
-            .policy
-            .allowed_workspace_roots
-            .iter()
-            .any(|root| workspace.root().starts_with(root))
-    {
-        return Err(axp_core::Error::WorkspaceViolation {
-            path: workspace.root().to_path_buf(),
-        }
-        .into());
-    }
+    check_workspace_roots(&workspace)?;
 
     let negotiated_features = negotiate_features(&req.features);
     let id = state.next_session_id();
@@ -290,17 +666,26 @@ pub(crate) fn open_session_with_policy(
         cap_token: cap_token.expose().to_owned(),
         session_id: id.clone(),
         granted_tier: sandbox_tier,
-        protocol_version: Some(PROTOCOL_VERSION.to_owned()),
+        protocol_version: Some(PROTOCOL_VERSION_0_1.to_owned()),
         features: negotiated_features,
+        host_id: None,
+        resources: None,
+        profiles: None,
+        grants: None,
+        lifecycle: None,
     };
     state.sessions.open_with_options(
         id.clone(),
-        workspace,
+        Some(workspace),
         sandbox_tier,
         caps,
         cap_token,
         axp_core::SessionOptions {
             allow_in_process_providers: state.policy.allow_in_process_providers,
+            protocol_version: PROTOCOL_VERSION_0_1.to_owned(),
+            negotiated_profiles: BTreeMap::new(),
+            resources: Vec::new(),
+            opaque_workspace: false,
         },
     )?;
     if let Some(dir) = ephemeral_guard.0.take() {
@@ -335,16 +720,24 @@ pub(crate) async fn session_delegate(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<SessionDelegateRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    let (session_id, granted_tier, cap_token) = state.runtime.delegate_session(
+    let delegated = state.runtime.delegate_session_with_resources(
         &req.session_id,
         &req.capabilities,
+        req.resources.as_deref(),
         req.ttl_secs,
         req.allow_in_process_providers,
+        state.policy.enforce_artifact_read_grant,
     )?;
+    let is_v0_2 = state
+        .sessions
+        .get(&delegated.session_id)
+        .is_some_and(|handle| handle.read().unwrap_or_else(|p| p.into_inner()).is_v0_2());
     to_value(&SessionDelegateResponse {
-        session_id,
-        granted_tier,
-        cap_token: cap_token.expose().to_owned(),
+        session_id: delegated.session_id,
+        granted_tier: delegated.granted_tier,
+        cap_token: delegated.cap_token.expose().to_owned(),
+        resources: is_v0_2.then_some(delegated.resources),
+        grants: is_v0_2.then_some(delegated.grants),
     })
 }
 
@@ -427,6 +820,7 @@ pub(crate) async fn state_list(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<StateListRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
     let resp = state
         .runtime
         .list_state(&req.session_id, req.prefix.as_deref())?;
@@ -440,6 +834,7 @@ pub(crate) async fn state_read(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<StateReadRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
     let resp = state.runtime.read_state(&req.session_id, &req.uri)?;
     to_value(&resp)
 }
@@ -451,6 +846,7 @@ pub(crate) async fn state_read_batch(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<StateReadBatchRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
     let resp = state
         .runtime
         .read_state_batch(&req.session_id, &req.uris)
@@ -506,6 +902,22 @@ pub(crate) async fn job_start(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<JobStartRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
+    let member = match &req.payload {
+        JobPayload::Command { .. } => "command",
+        JobPayload::Code { .. } => "code",
+        JobPayload::Capability { .. } => "capability",
+    };
+    let supports_member = state
+        .sessions
+        .get(&req.session_id)
+        .ok_or(TransportError::Unauthorized)?
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .supports_execution_member(member);
+    if !supports_member {
+        return Err(axp_core::Error::NotImplemented("execution payload kind not enabled").into());
+    }
     let job_id = state
         .runtime
         .start_job_idempotent(&req, req.idempotency_key.as_deref())
@@ -540,6 +952,7 @@ pub(crate) async fn job_status(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<JobStatusRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.status(&req)?;
     to_value(&resp)
 }
@@ -557,6 +970,7 @@ pub(crate) async fn job_cancel(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<JobCancelRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.cancel(&req)?;
     to_value(&resp)
 }
@@ -568,25 +982,48 @@ pub(crate) async fn job_respond(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<JobRespondRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.respond(&req)?;
     to_value(&resp)
 }
 
 // ── Artifact data plane handlers ───────────────────────────────────────────────
 
-/// Build a JSON error response with an HTTP `status` and `{ error: { code, message, data? } }` body.
+fn default_error_detail_for_code(code: i64) -> axp_proto::ErrorDetail {
+    use axp_proto::{ErrorDetail, ErrorKind};
+
+    let kind = match code {
+        crate::jsonrpc::UNAUTHORIZED => ErrorKind::Unauthorized,
+        crate::jsonrpc::DENIED => ErrorKind::Forbidden,
+        crate::jsonrpc::CONFLICT => ErrorKind::Conflict,
+        crate::jsonrpc::INVALID_PARAMS
+        | crate::jsonrpc::NOT_FOUND
+        | crate::jsonrpc::NOT_IMPLEMENTED => ErrorKind::InvalidParams,
+        _ => ErrorKind::Internal,
+    };
+    ErrorDetail {
+        kind,
+        retryable: false,
+        retry_after_ms: None,
+        field_path: None,
+        details: None,
+    }
+}
+
+/// Build a JSON error response with an HTTP `status` and `{ error: { code, message, data } }` body.
 pub(crate) fn artifact_error_response(status: StatusCode, code: i64, message: &str) -> Response {
     artifact_error_response_with_detail(status, code, message, None)
 }
 
-/// Build a JSON error response with an HTTP `status` and optional structured [`axp_proto::ErrorDetail`].
+/// Build a JSON error response with an HTTP `status` and structured [`axp_proto::ErrorDetail`].
 pub(crate) fn artifact_error_response_with_detail(
     status: StatusCode,
     code: i64,
     message: &str,
     detail: Option<axp_proto::ErrorDetail>,
 ) -> Response {
-    let error = match detail.and_then(|d| serde_json::to_value(d).ok()) {
+    let resolved = detail.unwrap_or_else(|| default_error_detail_for_code(code));
+    let error = match serde_json::to_value(resolved).ok() {
         Some(data) => serde_json::json!({ "code": code, "message": message, "data": data }),
         None => serde_json::json!({ "code": code, "message": message }),
     };
@@ -705,8 +1142,25 @@ pub(crate) async fn put_artifact(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(status) = require_header_session(&state, &headers) {
-        return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
+    let session_id = match require_header_session(&state, &headers) {
+        Ok(sid) => sid,
+        Err(status) => {
+            return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
+        }
+    };
+    if let Err(err) = require_session_profile(&state, &session_id, PROFILE_ARTIFACT) {
+        let rpc = err.to_jsonrpc_error();
+        let status = if rpc.code == crate::jsonrpc::NOT_IMPLEMENTED {
+            StatusCode::NOT_IMPLEMENTED
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        return artifact_error_response_with_detail(
+            status,
+            rpc.code,
+            &rpc.message,
+            Some(err.to_error_detail()),
+        );
     }
 
     let media_type = headers
@@ -767,6 +1221,20 @@ pub(crate) async fn get_artifact(
             return artifact_error_response(status, crate::jsonrpc::UNAUTHORIZED, "unauthorized");
         }
     };
+    if let Err(err) = require_session_profile(&state, &session_id, PROFILE_ARTIFACT) {
+        let rpc = err.to_jsonrpc_error();
+        let status = if rpc.code == crate::jsonrpc::NOT_IMPLEMENTED {
+            StatusCode::NOT_IMPLEMENTED
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        return artifact_error_response_with_detail(
+            status,
+            rpc.code,
+            &rpc.message,
+            Some(err.to_error_detail()),
+        );
+    }
     if !axp_core::is_valid_artifact_id(&id) {
         return artifact_error_response(
             StatusCode::NOT_FOUND,
@@ -1687,7 +2155,7 @@ mod tests {
         let (sid, token) = state
             .runtime
             .open_session(
-                dir.path(),
+                Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
                 axp_proto::EnforcementTier::DevNone,
                 axp_core::CapabilitySet::new(vec![
                     axp_core::RuntimeCapability::Tool("fast_result".into()),
@@ -1695,6 +2163,7 @@ mod tests {
                 ]),
                 axp_core::SessionOptions {
                     allow_in_process_providers: true,
+                    ..axp_core::SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -2055,5 +2524,253 @@ mod tests {
         )
         .await;
         assert_eq!(missing["error"]["code"], NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_open_v0_2_negotiates_profiles_resources_grants_and_lifecycle() {
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_host_id("workstation-01");
+        let state = AppState::new().with_policy(policy);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_path = dir.path().to_string_lossy().into_owned();
+
+        let opened = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws_path }],
+                "capabilities": ["fs.read($workspace)", "proc.spawn", "tool:git_diff"],
+                "profiles": {
+                    "axp.execution": ["0.2"],
+                    "axp.state": ["0.1", "0.2"]
+                },
+                "required_profiles": ["axp.execution", "axp.state"],
+                "required_guarantees": ["proc.spawn_gate", "tool.gate"]
+            }),
+        )
+        .await;
+        assert!(opened.get("error").is_none(), "unexpected error: {opened}");
+        let res = &opened["result"];
+        assert_eq!(res["protocol_version"], "0.2.0");
+        assert_eq!(res["host_id"], "workstation-01");
+        assert!(res.get("features").is_none());
+        assert_eq!(
+            res["resources"],
+            json!([{ "host": "workstation-01", "kind": "workspace", "id": dir.path().to_string_lossy() }])
+        );
+        assert_eq!(res["profiles"]["axp.core"]["version"], "0.2");
+        assert_eq!(res["profiles"]["axp.execution"]["version"], "0.2");
+        assert_eq!(res["profiles"]["axp.state"]["version"], "0.2");
+        assert!(res["profiles"].get("axp.artifact").is_none());
+        assert_eq!(res["lifecycle"]["durable"], false);
+        assert_eq!(res["lifecycle"]["reattach_running"], false);
+        assert_eq!(res["grants"].as_array().expect("grants").len(), 3);
+
+        let sid = res["session_id"].as_str().expect("sid").to_owned();
+        let tok = res["cap_token"].as_str().expect("tok").to_owned();
+
+        // State profile was negotiated; state.list succeeds.
+        let state_ok = call(
+            &state,
+            "state.list",
+            json!({ "session_id": sid, "cap_token": tok }),
+        )
+        .await;
+        assert!(state_ok.get("error").is_none(), "state.list: {state_ok}");
+
+        // Artifact profile was NOT negotiated; PUT /artifacts returns 501 with ErrorDetail.
+        use axum::body::to_bytes;
+        use axum::http::{Method, Request, StatusCode, header};
+        use tower::ServiceExt;
+        let router = crate::build_router(state.clone());
+        let art_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/artifacts")
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .header("x-axp-session-id", &sid)
+                    .body(axum::body::Body::from("hello"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(art_resp.status(), StatusCode::NOT_IMPLEMENTED);
+        let art_json: Value = serde_json::from_slice(
+            &to_bytes(art_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(art_json["error"]["code"], crate::jsonrpc::NOT_IMPLEMENTED);
+        assert_eq!(
+            art_json["error"]["data"]["details"]["reason"],
+            "not_implemented"
+        );
+
+        // Delegate on 0.2.0 returns resources and grants.
+        let del = call(
+            &state,
+            "session.delegate",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "capabilities": ["tool:git_diff"],
+                "resources": []
+            }),
+        )
+        .await;
+        assert!(del.get("error").is_none(), "delegate: {del}");
+        assert_eq!(del["result"]["resources"], json!([]));
+        assert_eq!(del["result"]["grants"].as_array().expect("grants").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn session_open_rejects_mixed_version_fields_and_min_protocol_version() {
+        let state = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_default_workspace_empty(),
+        );
+
+        // Explicit empty features array under 0.2.0 must fail with version_field_mismatch.
+        let features_in_v0_2 = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "features": []
+            }),
+        )
+        .await;
+        assert_eq!(features_in_v0_2["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            features_in_v0_2["error"]["data"]["details"]["reason"],
+            "version_field_mismatch"
+        );
+
+        // Explicit empty resources array under omitted (0.1.0) version must fail with version_field_mismatch.
+        let resources_in_v0_1 = call(
+            &state,
+            "session.open",
+            json!({
+                "sandbox_tier": "dev-none",
+                "resources": []
+            }),
+        )
+        .await;
+        assert_eq!(resources_in_v0_1["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            resources_in_v0_1["error"]["data"]["details"]["reason"],
+            "version_field_mismatch"
+        );
+
+        // DefaultWorkspace::Empty on 0.1.0 fails with workspace_required.
+        let empty_in_v0_1 = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.1.0",
+                "sandbox_tier": "dev-none"
+            }),
+        )
+        .await;
+        assert_eq!(empty_in_v0_1["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            empty_in_v0_1["error"]["data"]["details"]["reason"],
+            "workspace_required"
+        );
+
+        // DefaultWorkspace::Empty on 0.2.0 succeeds with empty resources.
+        let empty_in_v0_2 = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none"
+            }),
+        )
+        .await;
+        assert!(empty_in_v0_2.get("error").is_none(), "{empty_in_v0_2}");
+        assert_eq!(empty_in_v0_2["result"]["resources"], json!([]));
+
+        // min_protocol_version = "0.2.0" rejects 0.1.0 and omitted protocol_version.
+        let strict_state = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_min_protocol_version("0.2.0")
+                .with_default_workspace_empty(),
+        );
+        let legacy = call(
+            &strict_state,
+            "session.open",
+            json!({ "sandbox_tier": "dev-none" }),
+        )
+        .await;
+        assert_eq!(legacy["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            legacy["error"]["data"]["details"]["reason"],
+            "unsupported_protocol_version"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_open_v0_2_opaque_default_workspace_and_profile_gate() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_host_id("studio-host")
+                .with_default_workspace_shared(root.path())
+                .expect("shared workspace"),
+        );
+        let opened = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["fs.read($workspace)"],
+                "profiles": {}
+            }),
+        )
+        .await;
+        assert!(opened.get("error").is_none(), "{opened}");
+        let res = &opened["result"];
+        assert_eq!(
+            res["resources"],
+            json!([{ "host": "studio-host", "kind": "workspace", "id": "ws_default" }])
+        );
+        assert_eq!(
+            res["grants"][0]["grant"], "fs.read($workspace)",
+            "opaque default workspace must never leak physical path in grants"
+        );
+
+        let sid = res["session_id"].as_str().expect("sid").to_owned();
+        let tok = res["cap_token"].as_str().expect("tok").to_owned();
+        let job_blocked = call(
+            &state,
+            "job.start",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "command",
+                "command": "echo hi"
+            }),
+        )
+        .await;
+        assert_eq!(
+            job_blocked["error"]["code"],
+            crate::jsonrpc::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            job_blocked["error"]["data"]["details"]["reason"],
+            "not_implemented"
+        );
     }
 }

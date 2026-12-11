@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use crate::{
     TransportError,
-    jsonrpc::{CONFLICT, DENIED, INVALID_PARAMS, NOT_FOUND, UNAUTHORIZED},
+    jsonrpc::{CONFLICT, DENIED, INVALID_PARAMS, NOT_FOUND, NOT_IMPLEMENTED, UNAUTHORIZED},
     state::AppState,
 };
 
@@ -93,12 +93,13 @@ impl axum::response::IntoResponse for AttachError {
             UNAUTHORIZED => StatusCode::UNAUTHORIZED,
             INVALID_PARAMS => StatusCode::BAD_REQUEST,
             CONFLICT => StatusCode::CONFLICT,
+            NOT_IMPLEMENTED => StatusCode::NOT_IMPLEMENTED,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         crate::codec::json_response(
             status,
             &serde_json::json!({
-                "error": { "code": err.code, "message": err.message }
+                "error": { "code": err.code, "message": err.message, "data": err.data }
             }),
         )
     }
@@ -182,6 +183,16 @@ pub(crate) async fn attach_sse(
     // rejected identically (UNAUTHORIZED) — no existence oracle.
     if !state.sessions.authorize(&req.session_id, &req.cap_token) {
         return Err(AttachError::from(TransportError::Unauthorized));
+    }
+
+    let has_execution_profile = state.sessions.get(&req.session_id).is_some_and(|handle| {
+        let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+        guard.has_profile(axp_proto::PROFILE_EXECUTION)
+    });
+    if !has_execution_profile {
+        return Err(AttachError::from(axp_core::Error::NotImplemented(
+            "profile not negotiated",
+        )));
     }
 
     match params.format.as_deref() {
@@ -274,7 +285,7 @@ mod tests {
             .sessions
             .open(
                 sid.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 cap_token,
@@ -619,7 +630,7 @@ mod tests {
             .sessions
             .open(
                 sid.clone(),
-                ws.clone(),
+                Some(ws.clone()),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 cap_token,

@@ -1,7 +1,13 @@
 //! Protocol version and supported feature identifiers for the AXP wire format.
 
 /// The current AXP protocol version string.
-pub const PROTOCOL_VERSION: &str = "0.1.0";
+pub const PROTOCOL_VERSION: &str = "0.2.0";
+
+/// The AXP v0.1 protocol version string.
+pub const PROTOCOL_VERSION_0_1: &str = "0.1.0";
+
+/// All AXP protocol versions supported by this crate.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["0.1.0", "0.2.0"];
 
 /// Supported v0.1 protocol feature identifiers advertised during `session.open`.
 pub const SUPPORTED_FEATURES: &[&str] = &[
@@ -15,13 +21,43 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     "wait-ms",
 ];
 
+/// Core profile identifier (v0.2+).
+pub const PROFILE_CORE: &str = "axp.core";
+
+/// Execution profile identifier (v0.2+).
+pub const PROFILE_EXECUTION: &str = "axp.execution";
+
+/// State profile identifier (v0.2+).
+pub const PROFILE_STATE: &str = "axp.state";
+
+/// Artifact profile identifier (v0.2+).
+pub const PROFILE_ARTIFACT: &str = "axp.artifact";
+
+/// Supported v0.2 profile identifiers.
+pub const SUPPORTED_PROFILES: &[&str] = &[
+    PROFILE_CORE,
+    PROFILE_EXECUTION,
+    PROFILE_STATE,
+    PROFILE_ARTIFACT,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn protocol_version_is_v0_1_0() {
-        assert_eq!(PROTOCOL_VERSION, "0.1.0");
+    fn protocol_version_is_v0_2_0() {
+        assert_eq!(PROTOCOL_VERSION, "0.2.0");
+        assert_eq!(PROTOCOL_VERSION_0_1, "0.1.0");
+        assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, &["0.1.0", "0.2.0"]);
+    }
+
+    #[test]
+    fn supported_profiles_contains_v0_2_set() {
+        assert_eq!(
+            SUPPORTED_PROFILES,
+            &["axp.core", "axp.execution", "axp.state", "axp.artifact"]
+        );
     }
 
     #[test]

@@ -23,7 +23,10 @@ pub use job::*;
 pub use session::*;
 pub use state::*;
 pub use tier::*;
-pub use version::{PROTOCOL_VERSION, SUPPORTED_FEATURES};
+pub use version::{
+    PROFILE_ARTIFACT, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_0_1, SUPPORTED_FEATURES, SUPPORTED_PROFILES, SUPPORTED_PROTOCOL_VERSIONS,
+};
 
 #[cfg(all(test, feature = "rkyv"))]
 mod rkyv_tests {
@@ -63,6 +66,24 @@ mod rkyv_tests {
         for open_req in [
             SessionOpenRequest::default(),
             SessionOpenRequest::new("/proj", EnforcementTier::KernelLsm, vec![]),
+            SessionOpenRequest {
+                workspace: Some("/proj".into()),
+                sandbox_tier: Some(EnforcementTier::KernelLsm),
+                capabilities: Some(vec![Capability("fs.read($workspace)".into())]),
+                protocol_version: Some(PROTOCOL_VERSION.into()),
+                features: vec![],
+                resources: Some(vec![ResourceRef {
+                    host: Some("host_1".into()),
+                    kind: "workspace".into(),
+                    id: "ws_1".into(),
+                }]),
+                profiles: Some(std::collections::BTreeMap::from([(
+                    PROFILE_CORE.into(),
+                    vec![PROTOCOL_VERSION.into()],
+                )])),
+                required_profiles: Some(vec![PROFILE_CORE.into()]),
+                required_guarantees: Some(vec!["fs.confined".into()]),
+            },
         ] {
             let bytes = rkyv::to_bytes::<Error>(&open_req).expect("serialize SessionOpenRequest");
             let archived = rkyv::access::<ArchivedSessionOpenRequest, Error>(&bytes)
@@ -71,6 +92,69 @@ mod rkyv_tests {
                 .expect("deserialize SessionOpenRequest");
             assert_eq!(open_req, back);
         }
+
+        let open_resp = SessionOpenResponse {
+            session_id: SessionId("s_1".into()),
+            granted_tier: EnforcementTier::KernelLsm,
+            cap_token: "tok".into(),
+            protocol_version: Some(PROTOCOL_VERSION.into()),
+            features: vec![],
+            host_id: Some("host_1".into()),
+            resources: Some(vec![ResourceRef {
+                host: None,
+                kind: "workspace".into(),
+                id: "ws_1".into(),
+            }]),
+            profiles: Some(std::collections::BTreeMap::from([(
+                PROFILE_CORE.into(),
+                NegotiatedProfile {
+                    version: PROTOCOL_VERSION.into(),
+                    optional: vec![],
+                },
+            )])),
+            grants: Some(vec![GrantReport {
+                grant: Capability("fs.read($workspace)".into()),
+                enforced_by: EnforcedBy::Os,
+                guarantees: vec!["fs.confined".into()],
+            }]),
+            lifecycle: Some(SessionLifecycle {
+                durable: true,
+                idle_timeout_ms: Some(30_000),
+                reattach_running: Some(false),
+            }),
+        };
+        let resp_bytes =
+            rkyv::to_bytes::<Error>(&open_resp).expect("serialize SessionOpenResponse");
+        let resp_archived = rkyv::access::<ArchivedSessionOpenResponse, Error>(&resp_bytes)
+            .expect("access SessionOpenResponse");
+        let resp_back: SessionOpenResponse =
+            rkyv::deserialize::<SessionOpenResponse, Error>(resp_archived)
+                .expect("deserialize SessionOpenResponse");
+        assert_eq!(open_resp, resp_back);
+
+        let del_resp = SessionDelegateResponse {
+            session_id: SessionId("s_2".into()),
+            granted_tier: EnforcementTier::KernelLsm,
+            cap_token: "tok_child".into(),
+            resources: Some(vec![ResourceRef {
+                host: None,
+                kind: "workspace".into(),
+                id: "ws_1".into(),
+            }]),
+            grants: Some(vec![GrantReport {
+                grant: Capability("fs.read($workspace)".into()),
+                enforced_by: EnforcedBy::Runtime,
+                guarantees: vec![],
+            }]),
+        };
+        let del_bytes =
+            rkyv::to_bytes::<Error>(&del_resp).expect("serialize SessionDelegateResponse");
+        let del_archived = rkyv::access::<ArchivedSessionDelegateResponse, Error>(&del_bytes)
+            .expect("access SessionDelegateResponse");
+        let del_back: SessionDelegateResponse =
+            rkyv::deserialize::<SessionDelegateResponse, Error>(del_archived)
+                .expect("deserialize SessionDelegateResponse");
+        assert_eq!(del_resp, del_back);
 
         for status in [
             JobStatusProto::Pending,
@@ -81,6 +165,7 @@ mod rkyv_tests {
             },
             JobStatusProto::Exited { code: 0 },
             JobStatusProto::Killed,
+            JobStatusProto::Interrupted,
             JobStatusProto::Failed {
                 reason: "oom".into(),
                 detail: None,

@@ -517,17 +517,22 @@ fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), Box<Re
         }
     }
 
-    let opened =
-        open_session_with_policy(state, &SessionOpenRequest::default()).map_err(|err| {
-            let rpc = err.to_jsonrpc_error();
-            let status = match rpc.code {
-                UNAUTHORIZED => StatusCode::UNAUTHORIZED,
-                DENIED => StatusCode::FORBIDDEN,
-                INVALID_PARAMS => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            Box::new(artifact_error_response(status, rpc.code, &rpc.message))
-        })?;
+    let open_req = SessionOpenRequest {
+        protocol_version: Some(PROTOCOL_VERSION.to_owned()),
+        ..SessionOpenRequest::default()
+    };
+    let opened = open_session_with_policy(state, &open_req).map_err(|err| {
+        let rpc = err.to_jsonrpc_error();
+        let status = match rpc.code {
+            UNAUTHORIZED => StatusCode::UNAUTHORIZED,
+            DENIED => StatusCode::FORBIDDEN,
+            INVALID_PARAMS => StatusCode::BAD_REQUEST,
+            crate::jsonrpc::CONFLICT => StatusCode::CONFLICT,
+            crate::jsonrpc::NOT_IMPLEMENTED => StatusCode::NOT_IMPLEMENTED,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Box::new(artifact_error_response(status, rpc.code, &rpc.message))
+    })?;
 
     // Mint a 256-bit CSPRNG Mcp-Session-Id (never expose monotonic s_N IDs).
     let token = axp_core::CapToken::generate().map_err(|e| {
@@ -949,11 +954,12 @@ mod tests {
         let (sid, token) = state
             .runtime
             .open_session(
-                dir.path(),
+                Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(grants),
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -1530,5 +1536,100 @@ mod tests {
         .await;
         assert_eq!(missing_status, StatusCode::OK);
         assert_eq!(missing_body["error"]["code"], NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_auto_session_opens_v0_2_with_default_workspace_empty() {
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_allow_in_process_providers(true)
+            .with_allow_unauthenticated_mcp_auto_session(true)
+            .with_default_workspace_empty()
+            .with_default_sandbox_tier(EnforcementTier::DevNone)
+            .with_default_capabilities(CapabilitySet::new(vec![RuntimeCapability::Tool(
+                "succeed_tool".into(),
+            )]));
+        let mut registry = builtin_registry();
+        registry
+            .register(Arc::new(TestToolProvider))
+            .expect("register test provider");
+        let state = AppState::with_registry(registry).with_policy(policy);
+        let router = build_router(state.clone());
+
+        let init_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {}
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let mcp_sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("mcp-session-id header")
+            .to_owned();
+
+        let axp_sid = state
+            .mcp_sessions
+            .read()
+            .expect("mcp_sessions lock")
+            .get(&mcp_sid)
+            .expect("binding")
+            .axp_session_id
+            .clone();
+        {
+            let session = state.sessions.get(&axp_sid).expect("session");
+            let guard = session.read().expect("session lock");
+            assert!(guard.is_v0_2());
+            assert!(guard.workspace.is_none());
+            assert!(guard.resources.is_empty());
+        }
+
+        let call_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("mcp-session-id", &mcp_sid)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": { "name": "succeed_tool" }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(call_resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &to_bytes(call_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert!(body.get("error").is_none(), "unexpected error: {body}");
+        assert_eq!(body["result"]["isError"], false);
     }
 }

@@ -888,7 +888,7 @@ mod tests {
         let (sid, token) = state
             .runtime
             .open_session(
-                dir.path(),
+                Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
                 axp_proto::EnforcementTier::DevNone,
                 axp_core::CapabilitySet::new(vec![
                     axp_core::RuntimeCapability::ProcSpawn,
@@ -1018,7 +1018,7 @@ mod tests {
         let (sid, token) = state
             .runtime
             .open_session(
-                dir.path(),
+                Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
                 axp_proto::EnforcementTier::DevNone,
                 axp_core::CapabilitySet::new(vec![
                     axp_core::RuntimeCapability::Tool("git_diff".into()),
@@ -1094,7 +1094,7 @@ mod tests {
         let (sid, token) = state
             .runtime
             .open_session(
-                dir.path(),
+                Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
                 axp_proto::EnforcementTier::DevNone,
                 axp_core::CapabilitySet::default(),
                 axp_core::SessionOptions::default(),

@@ -19,11 +19,14 @@
 //! bug in the Rust standard library itself rather than a broken data invariant;
 //! recovery cannot expose inconsistent state.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
-use axp_proto::{ApprovalDecision, EnforcementTier, JobId, JobStatusProto, SessionId};
+use axp_proto::{
+    ApprovalDecision, EnforcementTier, JobId, JobStatusProto, NegotiatedProfile, ResourceRef,
+    SessionId,
+};
 
 use crate::{Error, Result, auth::CapToken, capability::CapabilitySet, workspace::Workspace};
 
@@ -92,14 +95,22 @@ pub const DEFAULT_MAX_AUDIT_EVENTS: usize = 10_000;
 pub struct Session {
     /// The opaque session identifier assigned by the caller.
     pub id: SessionId,
-    /// The filesystem workspace root this session is scoped to.
-    pub workspace: Workspace,
+    /// The optional filesystem workspace root this session is scoped to.
+    pub workspace: Option<Workspace>,
     /// The sandbox enforcement tier under which this session runs.
     pub tier: EnforcementTier,
     /// The set of capability grants held by this session.
     pub capabilities: CapabilitySet,
     /// Whether this session permits invoking `TrustedInProcess` providers.
     pub allow_in_process_providers: bool,
+    /// Negotiated AXP protocol version (`"0.1.0"` or `"0.2.0"`).
+    pub protocol_version: String,
+    /// Negotiated v0.2 profiles keyed by profile name.
+    pub negotiated_profiles: BTreeMap<String, NegotiatedProfile>,
+    /// Bound v0.2 resource references for this session.
+    pub resources: Vec<ResourceRef>,
+    /// Whether workspace paths must remain opaque (`$workspace`) on the wire.
+    pub opaque_workspace: bool,
     /// Current workspace/project revision updated by mutating capabilities.
     pub current_revision: Option<String>,
     /// Optional parent session identifier when created via `session.delegate`.
@@ -124,7 +135,7 @@ impl Session {
     /// point is [`SessionStore::open`]).
     pub(crate) fn new(
         id: SessionId,
-        workspace: Workspace,
+        workspace: Option<Workspace>,
         tier: EnforcementTier,
         capabilities: CapabilitySet,
         cap_token: CapToken,
@@ -135,6 +146,10 @@ impl Session {
             tier,
             capabilities,
             allow_in_process_providers: false,
+            protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
+            negotiated_profiles: BTreeMap::new(),
+            resources: Vec::new(),
+            opaque_workspace: false,
             current_revision: None,
             parent_session_id: None,
             expires_at: None,
@@ -144,6 +159,25 @@ impl Session {
             audit_events: VecDeque::new(),
             max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
         }
+    }
+
+    /// Returns `true` when this session uses protocol version `0.2.0`.
+    pub fn is_v0_2(&self) -> bool {
+        self.protocol_version == axp_proto::PROTOCOL_VERSION
+    }
+
+    /// Returns `true` when `profile` is enabled for this session.
+    pub fn has_profile(&self, profile: &str) -> bool {
+        !self.is_v0_2() || self.negotiated_profiles.contains_key(profile)
+    }
+
+    /// Returns `true` when `member` is advertised under `axp.execution`.
+    pub fn supports_execution_member(&self, member: &str) -> bool {
+        !self.is_v0_2()
+            || self
+                .negotiated_profiles
+                .get(axp_proto::PROFILE_EXECUTION)
+                .is_some_and(|p| p.optional.iter().any(|m| m == member))
     }
 
     /// Returns `true` when this session is closing.
@@ -192,17 +226,37 @@ impl Session {
     }
 }
 
-/// Optional behavioral flags applied when opening a [`Session`].
-#[derive(Debug, Clone, Copy, Default)]
+/// Optional behavioral flags and negotiated v0.2 metadata applied when opening a [`Session`].
+#[derive(Debug, Clone)]
 pub struct SessionOptions {
     /// Permit invoking [`crate::ExecutionTrust::TrustedInProcess`] providers in this session.
     pub allow_in_process_providers: bool,
+    /// Negotiated AXP protocol version (`"0.1.0"` or `"0.2.0"`).
+    pub protocol_version: String,
+    /// Negotiated v0.2 profiles keyed by profile name.
+    pub negotiated_profiles: BTreeMap<String, NegotiatedProfile>,
+    /// Bound v0.2 resource references for this session.
+    pub resources: Vec<ResourceRef>,
+    /// Whether workspace paths must remain opaque (`$workspace`) on the wire.
+    pub opaque_workspace: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            allow_in_process_providers: false,
+            protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
+            negotiated_profiles: BTreeMap::new(),
+            resources: Vec::new(),
+            opaque_workspace: false,
+        }
+    }
 }
 
 struct SessionInit {
     id: SessionId,
     parent_session_id: Option<SessionId>,
-    workspace: Workspace,
+    workspace: Option<Workspace>,
     tier: EnforcementTier,
     capabilities: CapabilitySet,
     cap_token: CapToken,
@@ -257,7 +311,7 @@ impl SessionStore {
     pub fn open(
         &self,
         id: SessionId,
-        workspace: Workspace,
+        workspace: Option<Workspace>,
         tier: EnforcementTier,
         capabilities: CapabilitySet,
         cap_token: CapToken,
@@ -288,6 +342,10 @@ impl SessionStore {
         session.parent_session_id = init.parent_session_id;
         session.expires_at = init.expires_at;
         session.allow_in_process_providers = init.options.allow_in_process_providers;
+        session.protocol_version = init.options.protocol_version;
+        session.negotiated_profiles = init.options.negotiated_profiles;
+        session.resources = init.options.resources;
+        session.opaque_workspace = init.options.opaque_workspace;
         session.record_audit(AuditEventKind::SessionOpened);
 
         let handle = Arc::new(RwLock::new(session));
@@ -304,7 +362,7 @@ impl SessionStore {
     pub fn open_with_options(
         &self,
         id: SessionId,
-        workspace: Workspace,
+        workspace: Option<Workspace>,
         tier: EnforcementTier,
         capabilities: CapabilitySet,
         cap_token: CapToken,
@@ -331,7 +389,7 @@ impl SessionStore {
         &self,
         id: SessionId,
         parent_session_id: SessionId,
-        workspace: Workspace,
+        workspace: Option<Workspace>,
         tier: EnforcementTier,
         capabilities: CapabilitySet,
         cap_token: CapToken,
@@ -462,7 +520,7 @@ mod tests {
         store
             .open(
                 id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -483,7 +541,7 @@ mod tests {
         store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 first_token,
@@ -494,7 +552,7 @@ mod tests {
         let err = store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 second_token,
@@ -523,7 +581,7 @@ mod tests {
         store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -556,7 +614,7 @@ mod tests {
         let handle = store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -579,7 +637,7 @@ mod tests {
         let handle = store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -604,7 +662,7 @@ mod tests {
         store1
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -624,7 +682,7 @@ mod tests {
         let handle = store
             .open(
                 sid("s_time"),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -643,7 +701,7 @@ mod tests {
         let handle = store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -661,7 +719,7 @@ mod tests {
         store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -683,7 +741,7 @@ mod tests {
         let handle = store
             .open(
                 id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -706,7 +764,7 @@ mod tests {
         let handle = store
             .open(
                 id,
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -753,7 +811,7 @@ mod tests {
         let default_handle = store
             .open(
                 default_id,
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 token(),
@@ -771,12 +829,13 @@ mod tests {
         let opted_in_handle = store
             .open_with_options(
                 opted_in_id,
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::KernelLsm,
                 CapabilitySet::default(),
                 token(),
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open opted-in session");
@@ -794,7 +853,7 @@ mod tests {
         store
             .open(
                 parent_id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 parent_tok,
@@ -809,7 +868,7 @@ mod tests {
             .open_delegated(
                 child_id.clone(),
                 parent_id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 child_tok,
@@ -826,7 +885,7 @@ mod tests {
             .open_delegated(
                 grandchild_id.clone(),
                 child_id.clone(),
-                make_workspace(),
+                Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 grandchild_tok,
@@ -847,5 +906,52 @@ mod tests {
             !store.authorize(&child_id, &child_raw),
             "closing session must fail authorize"
         );
+    }
+
+    #[test]
+    fn v0_2_session_supports_none_workspace_and_profile_helpers() {
+        let store = make_store();
+        let id = sid("s_v02_none");
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            axp_proto::PROFILE_CORE.to_owned(),
+            NegotiatedProfile {
+                version: "0.2".to_owned(),
+                optional: Vec::new(),
+            },
+        );
+        profiles.insert(
+            axp_proto::PROFILE_EXECUTION.to_owned(),
+            NegotiatedProfile {
+                version: "0.2".to_owned(),
+                optional: vec!["capability".to_owned()],
+            },
+        );
+        let handle = store
+            .open_with_options(
+                id,
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+                SessionOptions {
+                    allow_in_process_providers: false,
+                    protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                    negotiated_profiles: profiles,
+                    resources: Vec::new(),
+                    opaque_workspace: true,
+                },
+            )
+            .expect("open v0.2 session without workspace");
+
+        let session = handle.read().unwrap();
+        assert!(session.workspace.is_none());
+        assert!(session.is_v0_2());
+        assert!(session.opaque_workspace);
+        assert!(session.has_profile(axp_proto::PROFILE_CORE));
+        assert!(session.has_profile(axp_proto::PROFILE_EXECUTION));
+        assert!(!session.has_profile(axp_proto::PROFILE_STATE));
+        assert!(session.supports_execution_member("capability"));
+        assert!(!session.supports_execution_member("command"));
     }
 }

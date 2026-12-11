@@ -219,6 +219,95 @@ pub enum Error {
         /// Human-readable reason for the rejection.
         reason: String,
     },
+
+    /// A `job.start` idempotency key was reused with a different request fingerprint.
+    #[error("idempotency conflict: key already used with a different request")]
+    IdempotencyConflict,
+
+    /// A bound session resource is missing, inaccessible, or changed identity.
+    #[error("resource unavailable: {reason}")]
+    ResourceUnavailable {
+        /// Human-readable reason the resource could not be verified or accessed.
+        reason: String,
+    },
+
+    /// A requested resource kind is not supported by this host.
+    #[error("unsupported resource kind: `{kind}`")]
+    ResourceKindUnsupported {
+        /// The unsupported resource kind identifier.
+        kind: String,
+    },
+
+    /// A resource binding exceeded a host-enforced resource limit.
+    #[error("resource limit exceeded: {reason}")]
+    ResourceLimit {
+        /// Human-readable explanation of the limit that was exceeded.
+        reason: String,
+    },
+
+    /// An operation or capability required a bound workspace, but the session has none.
+    #[error("workspace required")]
+    WorkspaceRequired,
+
+    /// A `session.delegate` request attempted to widen parent resources or grants.
+    #[error("delegation widens parent scope: {reason}")]
+    DelegationWidens {
+        /// Human-readable explanation of how delegation widened authority.
+        reason: String,
+    },
+
+    /// A requested capability grant cannot be enforced at the session's sandbox tier.
+    #[error("grant cannot be enforced at requested tier: `{grant}`")]
+    GrantUnenforced {
+        /// Wire representation of the unenforced capability grant.
+        grant: String,
+    },
+
+    /// A requested capability grant is not implemented on this runtime.
+    #[error("grant is not implemented: `{grant}`")]
+    GrantUnimplemented {
+        /// Wire representation of the unimplemented capability grant.
+        grant: String,
+    },
+
+    /// One or more client-required security guarantees cannot be provided.
+    #[error("required security guarantees unavailable: {missing:?}")]
+    GuaranteeUnavailable {
+        /// Names of required guarantees that could not be satisfied.
+        missing: Vec<String>,
+    },
+
+    /// A stream resume cursor falls outside the retained replay window.
+    #[error(
+        "replay gap: requested sequence outside retained window [{earliest_seq}, {latest_seq}]"
+    )]
+    ReplayGap {
+        /// Earliest sequence number still retained in the replay buffer.
+        earliest_seq: u64,
+        /// Latest sequence number emitted by the stream source.
+        latest_seq: u64,
+    },
+
+    /// The client requested an unsupported or disabled protocol version.
+    #[error("unsupported protocol version: `{version}`")]
+    UnsupportedProtocolVersion {
+        /// The protocol version string supplied by the client.
+        version: String,
+    },
+
+    /// Request fields from incompatible protocol versions were mixed.
+    #[error("protocol version field mismatch: {reason}")]
+    VersionFieldMismatch {
+        /// Human-readable description of the mismatched fields.
+        reason: String,
+    },
+
+    /// One or more client-required profiles are unavailable or have no overlapping version.
+    #[error("required profiles unavailable: {missing:?}")]
+    ProfileUnavailable {
+        /// Names of required profiles that could not be negotiated.
+        missing: Vec<String>,
+    },
 }
 
 impl From<crate::SchemaValidationError> for Error {
