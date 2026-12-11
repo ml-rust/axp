@@ -44,3 +44,4 @@ or internal refactors that don't change observable behavior. Send those as a nor
 | --- | --- | --- |
 | [0000](0000-endpoint-discovery.md) | Endpoint Discovery, Base-Path Mounting, and Browser-Friendly Self-Description | Accepted |
 | [0001](0001-v0-1-protocol-and-embeddable-runtime.md) | v0.1 Protocol and Embeddable Runtime | Draft |
+| [0002](0002-resources-profiles-guarantees.md) | Resources, Profiles, Security Guarantees, and Session Lifecycle | Draft |
