@@ -346,8 +346,7 @@ pub fn evaluate_grants(
     enforce_artifact_read_grant: bool,
     required_guarantees: &[String],
 ) -> Result<Vec<axp_proto::GrantReport>> {
-    let os_enforced = tier != axp_proto::EnforcementTier::DevNone
-        && axp_sandbox::probe_capabilities().supports(tier);
+    let mut os_enforced: Option<bool> = None;
 
     let mut reports = Vec::with_capacity(caps.grants().len());
     for grant in caps.grants() {
@@ -366,7 +365,9 @@ pub fn evaluate_grants(
             RuntimeCapability::FsRead(_) | RuntimeCapability::FsReadWorkspace(_) => {
                 if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
-                } else if os_enforced {
+                } else if *os_enforced
+                    .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
+                {
                     (axp_proto::EnforcedBy::Os, vec!["fs.read_scope".to_owned()])
                 } else {
                     return Err(Error::GrantUnenforced { grant: wire.0 });
@@ -375,7 +376,9 @@ pub fn evaluate_grants(
             RuntimeCapability::FsWrite(_) | RuntimeCapability::FsWriteWorkspace(_) => {
                 if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
-                } else if os_enforced {
+                } else if *os_enforced
+                    .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
+                {
                     (axp_proto::EnforcedBy::Os, vec!["fs.write_scope".to_owned()])
                 } else {
                     return Err(Error::GrantUnenforced { grant: wire.0 });

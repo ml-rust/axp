@@ -406,6 +406,8 @@ async fn cli_connect_index_describe_run_and_disconnect_end_to_end() {
         "--capability",
         "tool:read_file",
         "--capability",
+        "fs.read($workspace)",
+        "--capability",
         "artifact.read(*)",
     ]);
     assert!(

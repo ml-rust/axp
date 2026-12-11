@@ -287,7 +287,7 @@ impl PreparedDiscovery {
             endpoints,
             quickstart: vec![
                 format!(
-                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"workspace\":\"<path>\",\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit workspace/sandbox_tier/capabilities if server defaults apply)"
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"0.2.0\",\"resources\":[{{\"kind\":\"workspace\",\"id\":\"<path>\"}}],\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
                 ),
                 format!(
                     "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"

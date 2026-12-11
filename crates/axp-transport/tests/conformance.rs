@@ -4760,3 +4760,1011 @@ async fn rfc0002_idempotency_conflict_and_state_replay_gap() {
     assert!(gap_body["error"]["data"]["details"]["earliest_seq"].is_u64());
     assert!(gap_body["error"]["data"]["details"]["latest_seq"].is_u64());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0002_no_implicit_workspace_read_enforced_for_read_file_and_0_1_0_compat() {
+    let bootstrap = "boot-read-file-compat";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().to_string_lossy().into_owned();
+    std::fs::write(dir.path().join("hello.txt"), "hello-rfc0002").expect("write hello.txt");
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true);
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = Client::new();
+
+    // 1. 0.2.0 session with tool:read_file but NO fs.read($workspace) -> -32002 CapabilityDenied.
+    let open_v2_denied: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws }],
+                "capabilities": ["tool:read_file"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open v2 denied")
+        .json()
+        .await
+        .expect("json");
+    assert!(open_v2_denied["error"].is_null(), "open: {open_v2_denied}");
+    let sid_denied = open_v2_denied["result"]["session_id"].as_str().unwrap();
+    let tok_denied = open_v2_denied["result"]["cap_token"].as_str().unwrap();
+
+    let start_denied: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok_denied}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "job.start",
+            "params": {
+                "session_id": sid_denied,
+                "cap_token": tok_denied,
+                "kind": "capability",
+                "name": "read_file",
+                "params": { "path": "hello.txt" },
+                "wait_ms": 5000
+            }
+        }))
+        .send()
+        .await
+        .expect("start denied")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(start_denied["error"]["code"], DENIED);
+    assert_eq!(start_denied["error"]["data"]["kind"], "forbidden");
+
+    // 2. 0.2.0 session with tool:read_file + fs.read($workspace) -> succeeds.
+    let open_v2_ok: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws }],
+                "capabilities": ["tool:read_file", "fs.read($workspace)"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open v2 ok")
+        .json()
+        .await
+        .expect("json");
+    assert!(open_v2_ok["error"].is_null(), "open: {open_v2_ok}");
+    let sid_ok = open_v2_ok["result"]["session_id"].as_str().unwrap();
+    let tok_ok = open_v2_ok["result"]["cap_token"].as_str().unwrap();
+
+    let start_ok: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok_ok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "job.start",
+            "params": {
+                "session_id": sid_ok,
+                "cap_token": tok_ok,
+                "kind": "capability",
+                "name": "read_file",
+                "params": { "path": "hello.txt" },
+                "wait_ms": 5000
+            }
+        }))
+        .send()
+        .await
+        .expect("start ok")
+        .json()
+        .await
+        .expect("json");
+    assert!(start_ok["error"].is_null(), "start ok error: {start_ok}");
+    assert_eq!(start_ok["result"]["status"]["status"], "exited");
+    assert_eq!(start_ok["result"]["status"]["code"], 0);
+    let jid_ok = start_ok["result"]["job_id"].as_str().unwrap();
+    let mut attach_ok = client
+        .get(format!(
+            "{base}/job/attach?session_id={sid_ok}&job_id={jid_ok}&from_offset=0"
+        ))
+        .header("authorization", format!("Bearer {tok_ok}"))
+        .send()
+        .await
+        .expect("attach ok");
+    assert_eq!(attach_ok.status(), StatusCode::OK);
+    let mut buf = Vec::new();
+    let mut content = Vec::new();
+    while let Some((_, frame)) = next_sse_log_frame(&mut attach_ok, &mut buf).await {
+        content.extend_from_slice(&frame.data);
+    }
+    assert!(
+        String::from_utf8_lossy(&content).contains("hello-rfc0002"),
+        "expected file contents in attach stream, got: {:?}",
+        String::from_utf8_lossy(&content)
+    );
+
+    // 3. 0.1.0 session with tool:read_file only (no fs.read) -> still succeeds for compatibility.
+    let open_v1: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.1.0",
+                "sandbox_tier": "dev-none",
+                "workspace": ws,
+                "capabilities": ["tool:read_file"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open v1")
+        .json()
+        .await
+        .expect("json");
+    assert!(open_v1["error"].is_null(), "open v1: {open_v1}");
+    let sid_v1 = open_v1["result"]["session_id"].as_str().unwrap();
+    let tok_v1 = open_v1["result"]["cap_token"].as_str().unwrap();
+
+    let start_v1: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok_v1}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "job.start",
+            "params": {
+                "session_id": sid_v1,
+                "cap_token": tok_v1,
+                "kind": "capability",
+                "name": "read_file",
+                "params": { "path": "hello.txt" },
+                "wait_ms": 5000
+            }
+        }))
+        .send()
+        .await
+        .expect("start v1")
+        .json()
+        .await
+        .expect("json");
+    assert!(start_v1["error"].is_null(), "start v1 error: {start_v1}");
+    assert_eq!(start_v1["result"]["status"]["status"], "exited");
+    assert_eq!(start_v1["result"]["status"]["code"], 0);
+}
+
+#[tokio::test]
+async fn rfc0002_opaque_workspace_redacts_error_paths_and_rejects_relative_id() {
+    let bootstrap = "boot-opaque-redact";
+    let root = tempfile::tempdir().expect("tempdir");
+    let root_raw = root.path().to_string_lossy().into_owned();
+    let root_canon = std::fs::canonicalize(root.path())
+        .expect("canonicalize root")
+        .to_string_lossy()
+        .into_owned();
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_per_session(root.path())
+        .expect("default workspace per session")
+        .with_max_capabilities(CapabilitySet::new(vec![
+            RuntimeCapability::ProcSpawn,
+            RuntimeCapability::Tool("read_file".into()),
+        ]));
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = Client::new();
+
+    let assert_no_root_leak = |resp: &Value, label: &str| {
+        let text = resp.to_string();
+        assert!(
+            !text.contains(&root_raw),
+            "{label}: error leaked raw root `{root_raw}`: {text}"
+        );
+        assert!(
+            !text.contains(&root_canon),
+            "{label}: error leaked canonical root `{root_canon}`: {text}"
+        );
+    };
+
+    // 1. max_capabilities ceiling error on opaque workspace must redact real path.
+    let ceil_err: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["fs.write($workspace)"]
+            }
+        }))
+        .send()
+        .await
+        .expect("ceiling err")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(ceil_err["error"]["code"], DENIED);
+    assert_no_root_leak(&ceil_err, "max_capabilities ceiling");
+
+    // 2. Open valid opaque session, then trigger resolve_cwd error -> redacts real path.
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["proc.spawn"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open opaque")
+        .json()
+        .await
+        .expect("json");
+    assert!(open_resp["error"].is_null(), "open: {open_resp}");
+    let sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let tok = open_resp["result"]["cap_token"].as_str().unwrap();
+
+    let cwd_err: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "command",
+                "command": "echo hi",
+                "cwd": "nonexistent"
+            }
+        }))
+        .send()
+        .await
+        .expect("cwd err")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(cwd_err["error"]["code"], axp_transport::INVALID_PARAMS);
+    assert_no_root_leak(&cwd_err, "resolve_cwd");
+
+    // 3. Remove ephemeral session dir, then trigger verify_identity -> resource_unavailable, redacted.
+    let subdirs: Vec<_> = std::fs::read_dir(root.path())
+        .expect("read_dir")
+        .flatten()
+        .collect();
+    assert_eq!(subdirs.len(), 1);
+    std::fs::remove_dir_all(subdirs[0].path()).expect("remove ephemeral workspace");
+
+    let unavail_err: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "command",
+                "command": "echo hi"
+            }
+        }))
+        .send()
+        .await
+        .expect("unavail err")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(unavail_err["error"]["code"], axp_transport::CONFLICT);
+    assert_eq!(
+        unavail_err["error"]["data"]["details"]["reason"],
+        "resource_unavailable"
+    );
+    assert_no_root_leak(&unavail_err, "verify_identity");
+
+    // 4. Relative workspace id "." in 0.2.0 resources is rejected with -32602.
+    let rel_err: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": "." }]
+            }
+        }))
+        .send()
+        .await
+        .expect("rel err")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(rel_err["error"]["code"], axp_transport::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn rfc0002_workspace_deleted_or_replaced_returns_resource_unavailable() {
+    let bootstrap = "boot-ws-unavail";
+    let parent = tempfile::tempdir().expect("tempdir");
+    let ws_dir = parent.path().join("ws");
+    std::fs::create_dir(&ws_dir).expect("create ws");
+    let ws = ws_dir.to_string_lossy().into_owned();
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true);
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = Client::new();
+
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws }],
+                "capabilities": ["proc.spawn"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open")
+        .json()
+        .await
+        .expect("json");
+    assert!(open_resp["error"].is_null(), "open: {open_resp}");
+    let sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let tok = open_resp["result"]["cap_token"].as_str().unwrap();
+
+    // 1. Delete bound workspace directory -> -32005 conflict / resource_unavailable.
+    std::fs::remove_dir_all(&ws_dir).expect("remove ws_dir");
+    let deleted_err: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "command",
+                "command": "echo hi"
+            }
+        }))
+        .send()
+        .await
+        .expect("deleted job.start")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(deleted_err["error"]["code"], axp_transport::CONFLICT);
+    assert_eq!(deleted_err["error"]["data"]["kind"], "conflict");
+    assert_eq!(
+        deleted_err["error"]["data"]["details"]["reason"],
+        "resource_unavailable"
+    );
+
+    // 2. Recreate a different directory at the same path -> still resource_unavailable.
+    std::fs::create_dir(&ws_dir).expect("recreate ws_dir");
+    let replaced_err: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "command",
+                "command": "echo hi"
+            }
+        }))
+        .send()
+        .await
+        .expect("replaced job.start")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(replaced_err["error"]["code"], axp_transport::CONFLICT);
+    assert_eq!(replaced_err["error"]["data"]["kind"], "conflict");
+    assert_eq!(
+        replaced_err["error"]["data"]["details"]["reason"],
+        "resource_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn rfc0002_profile_validation_resource_limits_and_check_precedence() {
+    let bootstrap = "boot-profile-precedence";
+    let dir1 = tempfile::tempdir().expect("dir1");
+    let dir2 = tempfile::tempdir().expect("dir2");
+    let ws1 = dir1.path().to_string_lossy().into_owned();
+    let ws2 = dir2.path().to_string_lossy().into_owned();
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_empty();
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = Client::new();
+
+    // 1. Malformed profile versions ("0.2.0", "bad") -> -32602.
+    for bad_ver in ["0.2.0", "bad"] {
+        let resp: Value = client
+            .post(format!("{base}/"))
+            .header("authorization", format!("Bearer {bootstrap}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session.open",
+                "params": {
+                    "protocol_version": "0.2.0",
+                    "sandbox_tier": "dev-none",
+                    "profiles": { "axp.core": [bad_ver] }
+                }
+            }))
+            .send()
+            .await
+            .expect("malformed profile version")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            resp["error"]["code"],
+            axp_transport::INVALID_PARAMS,
+            "expected -32602 for version `{bad_ver}`, got: {resp}"
+        );
+    }
+
+    // 2. Exact <major>.<minor> mismatch including axp.core: ["0.1"] -> profile_unavailable.
+    let core_mismatch: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": { "axp.core": ["0.1"] }
+            }
+        }))
+        .send()
+        .await
+        .expect("core mismatch")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        core_mismatch["error"]["code"],
+        axp_transport::INVALID_PARAMS
+    );
+    assert_eq!(
+        core_mismatch["error"]["data"]["details"]["reason"],
+        "profile_unavailable"
+    );
+
+    let state_mismatch: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": { "axp.core": ["0.2"], "axp.state": ["0.1"] },
+                "required_profiles": ["axp.state"]
+            }
+        }))
+        .send()
+        .await
+        .expect("state mismatch")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        state_mismatch["error"]["code"],
+        axp_transport::INVALID_PARAMS
+    );
+    assert_eq!(
+        state_mismatch["error"]["data"]["details"]["reason"],
+        "profile_unavailable"
+    );
+    assert_eq!(
+        state_mismatch["error"]["data"]["details"]["missing"],
+        json!(["axp.state"])
+    );
+
+    // 3. resource_limit (>1 workspace) -> -32602.
+    let multi_ws: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [
+                    { "kind": "workspace", "id": ws1 },
+                    { "kind": "workspace", "id": ws2 }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .expect("multi ws")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(multi_ws["error"]["code"], axp_transport::INVALID_PARAMS);
+    assert_eq!(
+        multi_ws["error"]["data"]["details"]["reason"],
+        "resource_limit"
+    );
+
+    // 4. resource_kind_unsupported (kind: "display") -> -32602.
+    let bad_kind: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "display", "id": ":0" }]
+            }
+        }))
+        .send()
+        .await
+        .expect("bad kind")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(bad_kind["error"]["code"], axp_transport::INVALID_PARAMS);
+    assert_eq!(
+        bad_kind["error"]["data"]["details"]["reason"],
+        "resource_kind_unsupported"
+    );
+
+    // 5. GET /artifacts/not-a-valid-digest returns 403 (not 404) when artifact.read grant is missing.
+    let no_art_open: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        }))
+        .send()
+        .await
+        .expect("open no art")
+        .json()
+        .await
+        .expect("json");
+    let no_art_sid = no_art_open["result"]["session_id"].as_str().unwrap();
+    let no_art_tok = no_art_open["result"]["cap_token"].as_str().unwrap();
+    let invalid_digest_get = client
+        .get(format!("{base}/artifacts/not-a-valid-digest"))
+        .header("authorization", format!("Bearer {no_art_tok}"))
+        .header("x-axp-session-id", no_art_sid)
+        .send()
+        .await
+        .expect("get invalid digest");
+    assert_eq!(invalid_digest_get.status(), StatusCode::FORBIDDEN);
+
+    // 6. Unauthenticated 401/-32004 precedes 501/-32003 on disabled profile routes.
+    let core_policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_empty()
+        .with_enabled_profiles(vec!["axp.core".to_owned()]);
+    let core_base = spawn_server_with(AppState::new().with_policy(core_policy)).await;
+
+    let core_open: Value = client
+        .post(format!("{core_base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": { "axp.core": ["0.2"] }
+            }
+        }))
+        .send()
+        .await
+        .expect("open core")
+        .json()
+        .await
+        .expect("json");
+    let core_sid = core_open["result"]["session_id"].as_str().unwrap();
+    let core_tok = core_open["result"]["cap_token"].as_str().unwrap();
+    let wrong_tok = "ct_wrong_token";
+
+    let unauth_state_rpc: Value = client
+        .post(format!("{core_base}/"))
+        .header("authorization", format!("Bearer {wrong_tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "state.list",
+            "params": { "session_id": core_sid, "cap_token": wrong_tok }
+        }))
+        .send()
+        .await
+        .expect("unauth state.list")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(unauth_state_rpc["error"]["code"], UNAUTHORIZED);
+
+    let unauth_job_rpc: Value = client
+        .post(format!("{core_base}/"))
+        .header("authorization", format!("Bearer {wrong_tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "job.start",
+            "params": {
+                "session_id": core_sid,
+                "cap_token": wrong_tok,
+                "kind": "command",
+                "command": "echo hi"
+            }
+        }))
+        .send()
+        .await
+        .expect("unauth job.start")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(unauth_job_rpc["error"]["code"], UNAUTHORIZED);
+
+    for resp in [
+        client
+            .get(format!("{core_base}/state/subscribe?session_id={core_sid}"))
+            .header("authorization", format!("Bearer {wrong_tok}"))
+            .send()
+            .await
+            .expect("unauth state/subscribe"),
+        client
+            .put(format!("{core_base}/artifacts"))
+            .header("authorization", format!("Bearer {wrong_tok}"))
+            .header("x-axp-session-id", core_sid)
+            .body("hello")
+            .send()
+            .await
+            .expect("unauth put artifacts"),
+        client
+            .get(format!("{core_base}/artifacts/not-a-valid-digest"))
+            .header("authorization", format!("Bearer {wrong_tok}"))
+            .header("x-axp-session-id", core_sid)
+            .send()
+            .await
+            .expect("unauth get artifact"),
+        client
+            .get(format!(
+                "{core_base}/job/attach?session_id={core_sid}&job_id=j_1"
+            ))
+            .header("authorization", format!("Bearer {wrong_tok}"))
+            .send()
+            .await
+            .expect("unauth job/attach"),
+    ] {
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = resp.json().await.expect("unauth body json");
+        assert_eq!(body["error"]["code"], UNAUTHORIZED);
+    }
+
+    // Authenticated core-only calls still yield 501 / -32003.
+    let disabled_state_rpc: Value = client
+        .post(format!("{core_base}/"))
+        .header("authorization", format!("Bearer {core_tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "state.list",
+            "params": { "session_id": core_sid, "cap_token": core_tok }
+        }))
+        .send()
+        .await
+        .expect("disabled state.list")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        disabled_state_rpc["error"]["code"],
+        axp_transport::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        client
+            .get(format!(
+                "{core_base}/job/attach?session_id={core_sid}&job_id=j_1"
+            ))
+            .header("authorization", format!("Bearer {core_tok}"))
+            .send()
+            .await
+            .expect("disabled job/attach")
+            .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+}
+
+#[tokio::test]
+async fn rfc0002_state_subscribe_last_event_id_zero_and_eviction_gap() {
+    let bootstrap = "boot-state-zero-evict";
+    let runtime = AxpRuntime::new();
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_empty();
+    let base = spawn_server_with(AppState::with_runtime(runtime.clone()).with_policy(policy)).await;
+    let client = Client::new();
+
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none"
+            }
+        }))
+        .send()
+        .await
+        .expect("open")
+        .json()
+        .await
+        .expect("json");
+    let sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let tok = open_resp["result"]["cap_token"].as_str().unwrap();
+
+    // 1. Last-Event-ID: 0 on an empty store returns 200 OK.
+    let empty_sub = client
+        .get(format!("{base}/state/subscribe?session_id={sid}"))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("last-event-id", "0")
+        .send()
+        .await
+        .expect("empty state subscribe");
+    assert_eq!(empty_sub.status(), StatusCode::OK);
+    drop(empty_sub);
+
+    // 2. Push > capacity events so seq 1 is evicted.
+    let total_events = axp_core::DEFAULT_STATE_EVENT_CAPACITY + 5;
+    for i in 0..total_events {
+        runtime.state().set(
+            format!("state://test/{i}"),
+            "application/json",
+            json!({ "i": i }),
+        );
+    }
+
+    // 3. Last-Event-ID: 0 now fails with 409 replay_gap + earliest_seq/latest_seq.
+    let gap_resp = client
+        .get(format!("{base}/state/subscribe?session_id={sid}"))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("last-event-id", "0")
+        .send()
+        .await
+        .expect("evicted state subscribe");
+    assert_eq!(gap_resp.status(), StatusCode::CONFLICT);
+    let gap_body: Value = gap_resp.json().await.expect("gap json");
+    assert_eq!(gap_body["error"]["data"]["details"]["reason"], "replay_gap");
+    let earliest = gap_body["error"]["data"]["details"]["earliest_seq"]
+        .as_u64()
+        .expect("earliest_seq u64");
+    let latest = gap_body["error"]["data"]["details"]["latest_seq"]
+        .as_u64()
+        .expect("latest_seq u64");
+    assert!(earliest > 1, "expected seq 1 evicted, earliest={earliest}");
+    assert!(latest >= earliest, "latest={latest} < earliest={earliest}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0002_session_ttl_expiry_cancels_inflight_job_and_closes_attach() {
+    let bootstrap = "boot-ttl-expiry";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().to_string_lossy().into_owned();
+    let runtime = AxpRuntime::new();
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true);
+    let base = spawn_server_with(AppState::with_runtime(runtime.clone()).with_policy(policy)).await;
+    let client = Client::new();
+
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws }],
+                "capabilities": ["proc.spawn"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open")
+        .json()
+        .await
+        .expect("json");
+    let parent_sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let parent_tok = open_resp["result"]["cap_token"].as_str().unwrap();
+
+    let del_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {parent_tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.delegate",
+            "params": {
+                "session_id": parent_sid,
+                "cap_token": parent_tok,
+                "capabilities": ["proc.spawn"],
+                "ttl_secs": 1
+            }
+        }))
+        .send()
+        .await
+        .expect("delegate")
+        .json()
+        .await
+        .expect("json");
+    assert!(del_resp["error"].is_null(), "delegate: {del_resp}");
+    let child_sid = del_resp["result"]["session_id"].as_str().unwrap();
+    let child_tok = del_resp["result"]["cap_token"].as_str().unwrap();
+
+    let start_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {child_tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "job.start",
+            "params": {
+                "session_id": child_sid,
+                "cap_token": child_tok,
+                "kind": "command",
+                "command": "sleep 10"
+            }
+        }))
+        .send()
+        .await
+        .expect("job.start")
+        .json()
+        .await
+        .expect("json");
+    assert!(start_resp["error"].is_null(), "job.start: {start_resp}");
+    let jid = start_resp["result"]["job_id"].as_str().unwrap();
+
+    let mut attach_resp = client
+        .get(format!(
+            "{base}/job/attach?session_id={child_sid}&job_id={jid}&from_offset=0"
+        ))
+        .header("authorization", format!("Bearer {child_tok}"))
+        .send()
+        .await
+        .expect("attach");
+    assert_eq!(attach_resp.status(), StatusCode::OK);
+
+    // Upon TTL=1s expiry, the attach stream must close promptly (within 3s).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(_chunk) = attach_resp.chunk().await.expect("attach chunk") {}
+    })
+    .await
+    .expect("attach stream did not close promptly after delegated session TTL expiry");
+
+    // The in-flight job must be cancelled/reclaimed and the expired token rejected.
+    let job_id = JobId(jid.to_owned());
+    let mut cancelled_or_reclaimed = false;
+    for _ in 0..80 {
+        match runtime.jobs().get(&job_id) {
+            None => {
+                cancelled_or_reclaimed = true;
+                break;
+            }
+            Some(handle) => {
+                let status = handle
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .status
+                    .clone();
+                if status == JobStatus::Killed {
+                    cancelled_or_reclaimed = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cancelled_or_reclaimed,
+        "expected job {jid} to be cancelled (Killed) or reclaimed after delegated session expiry"
+    );
+
+    let after_status: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {child_tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "job.status",
+            "params": {
+                "session_id": child_sid,
+                "cap_token": child_tok,
+                "job_id": jid
+            }
+        }))
+        .send()
+        .await
+        .expect("post-expiry status")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(after_status["error"]["code"], UNAUTHORIZED);
+}

@@ -301,8 +301,23 @@ impl JobStore {
 /// - the path does not exist (canonicalize fails),
 /// - the canonical path falls outside the workspace root, or
 /// - the canonical path is not a directory.
-pub fn resolve_cwd(rel: Option<&str>, workspace: &Workspace) -> Result<PathBuf> {
-    let base = match rel {
+pub fn resolve_cwd(requested: Option<&str>, workspace: &Workspace) -> Result<PathBuf> {
+    resolve_cwd_with_opacity(requested, workspace, false)
+}
+
+pub(crate) fn resolve_cwd_with_opacity(
+    requested: Option<&str>,
+    workspace: &Workspace,
+    opaque_workspace: bool,
+) -> Result<PathBuf> {
+    let violation_path = |base: PathBuf| -> PathBuf {
+        if opaque_workspace {
+            PathBuf::from(requested.unwrap_or("$workspace"))
+        } else {
+            base
+        }
+    };
+    let base = match requested {
         None => workspace.root().to_path_buf(),
         Some(r) => {
             let rel_path = Path::new(r);
@@ -319,10 +334,14 @@ pub fn resolve_cwd(rel: Option<&str>, workspace: &Workspace) -> Result<PathBuf> 
         }
     };
     let Ok(canonical) = std::fs::canonicalize(&base) else {
-        return Err(Error::WorkspaceViolation { path: base });
+        return Err(Error::WorkspaceViolation {
+            path: violation_path(base),
+        });
     };
     if !workspace.contains(&canonical) || !canonical.is_dir() {
-        return Err(Error::WorkspaceViolation { path: base });
+        return Err(Error::WorkspaceViolation {
+            path: violation_path(base),
+        });
     }
     Ok(canonical)
 }
@@ -430,6 +449,31 @@ mod tests {
             Error::WorkspaceViolation { path } => {
                 assert_eq!(path, ws.root().join("escape"));
                 assert_ne!(path, outside_canon);
+            }
+            other => panic!("expected WorkspaceViolation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_cwd_opaque_workspace_hides_root_on_violation() {
+        let (dir, ws) = make_workspace();
+        std::fs::write(dir.path().join("file.txt"), "data").unwrap();
+        let ws_root_str = ws.root().to_string_lossy().into_owned();
+
+        let err_missing = resolve_cwd_with_opacity(Some("nonexistent"), &ws, true).unwrap_err();
+        match err_missing {
+            Error::WorkspaceViolation { path } => {
+                assert_eq!(path, PathBuf::from("nonexistent"));
+                assert!(!path.to_string_lossy().contains(&ws_root_str));
+            }
+            other => panic!("expected WorkspaceViolation, got {other:?}"),
+        }
+
+        let err_file = resolve_cwd_with_opacity(Some("file.txt"), &ws, true).unwrap_err();
+        match err_file {
+            Error::WorkspaceViolation { path } => {
+                assert_eq!(path, PathBuf::from("file.txt"));
+                assert!(!path.to_string_lossy().contains(&ws_root_str));
             }
             other => panic!("expected WorkspaceViolation, got {other:?}"),
         }
