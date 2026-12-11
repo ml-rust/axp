@@ -1,0 +1,322 @@
+# RFC 0002 — Resources, Profiles, Security Guarantees, and Session Lifecycle
+
+|                    |                                                    |
+| ------------------ | -------------------------------------------------- |
+| **Status**         | Draft                                              |
+| **Author(s)**      | AXP Maintainers                                    |
+| **Created**        | 2026-12-11                                         |
+| **Tracking issue** | https://github.com/ml-rust/axp/discussions/3       |
+| **Supersedes**     | —                                                  |
+
+## Summary
+
+Protocol `0.2.0` fixes four contracts that are expensive to change later:
+
+- **Resources:** a session binds a list of `ResourceRef` values instead of one required filesystem workspace.
+- **Profiles:** the authenticated `session.open` response reports versioned profiles instead of a flat feature list.
+- **Security guarantees:** each granted capability reports who enforces it and which named guarantees hold. A client can require guarantees, and `session.open` fails closed when the host cannot give them.
+- **Lifecycle:** connection loss never ends a session or a job, and a host restart never re-runs work or reports a dead job as running.
+
+This RFC changes the specification only. Transports, SDKs and storage backends are implementation work that follows it. It builds on RFC 0001 as reconciled in that RFC's "Implementation status" table.
+
+## Motivation
+
+- **Hosts without a workspace:** `SessionOpenRequest` resolves to a required `Workspace` in `axp-core::Session`. A CAD application or an in-process API host has no directory to offer. `0.2.0` hosts work around this with `DefaultWorkspace::PerSessionSubdir` or `DefaultWorkspace::Shared`.
+- **Flat feature list:** `SUPPORTED_FEATURES` cannot carry a version per feature group. A host also cannot add its own feature group without colliding with future core names.
+- **Unenforced grants that look enforced:** `net.connect(<domain>)` and `pty.open` parse and succeed, but nothing filters the network and nothing opens a PTY. A client cannot tell this from the protocol.
+- **No ranking of enforcement:** "kernel", "provider" and "runtime" enforcement are not ordered by strength. A provider VM can be stronger than an OS process policy, or weaker. A minimum-level field cannot express what a client needs.
+- **Unstated lifecycle:** no spec says what happens to a session on disconnect, or to a running job on host restart. Durable storage hooks are planned for release `0.3.0`, and they need these rules first. Without them, a restarted host can run an idempotent `job.start` twice.
+
+## Guide-level explanation
+
+### Opening a session
+
+```jsonc
+// POST <base>/  (Authorization: Bearer <bootstrap_token> on TCP)
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "session.open",
+  "params": {
+    "protocol_version": "0.2.0",
+    "resources": [{ "kind": "workspace", "id": "/projects/sim-case" }],
+    "sandbox_tier": "kernel-lsm",
+    "capabilities": ["fs.write(/projects/sim-case/out)", "proc.spawn", "tool:solve_mesh"],
+    "profiles": { "axp.execution": ["0.2"], "axp.state": ["0.2"] },
+    "required_guarantees": ["fs.write_scope"]
+  }
+}
+```
+
+```jsonc
+// result
+{
+  "session_id": "s_91",
+  "cap_token": "…",
+  "protocol_version": "0.2.0",
+  "host_id": "workstation-01",
+  "granted_tier": "kernel-lsm",
+  "resources": [{ "host": "workstation-01", "kind": "workspace", "id": "/projects/sim-case" }],
+  "profiles": {
+    "axp.core": { "version": "0.2" },
+    "axp.execution": { "version": "0.2", "optional": ["command"] },
+    "axp.state": { "version": "0.2" }
+  },
+  "grants": [
+    { "grant": "fs.write(/projects/sim-case/out)", "enforced_by": "os", "guarantees": ["fs.write_scope"] },
+    { "grant": "proc.spawn", "enforced_by": "runtime", "guarantees": ["proc.spawn_gate"] },
+    { "grant": "tool:solve_mesh", "enforced_by": "runtime", "guarantees": ["tool.gate"] }
+  ],
+  "lifecycle": { "durable": false }
+}
+```
+
+A CAD host with no directory opens a session with `"resources": []` and runs capability jobs only.
+
+### What a client reads from the response
+
+- **`resources`:** what the session acts on. Binding a resource grants no permission by itself.
+- **`profiles`:** which protocol contracts the host implements for this session. A profile grants no permission either.
+- **`grants`:** what the session may do, who enforces each grant, and which guarantees hold.
+- **`lifecycle.durable`:** whether the session survives a host restart.
+
+## Reference-level explanation
+
+### 1. Protocol version and compatibility policy
+
+- **Version:** `axp_proto::PROTOCOL_VERSION` becomes `"0.2.0"`. The protocol version is independent of crate versions. Release `0.3.0` ships protocol `0.2.0`.
+- **Previous version:** a `0.2.0` server also accepts `protocol_version: "0.1.0"` requests and answers them in the `0.1.0` shape. An omitted `protocol_version` means `"0.1.0"`.
+- **Before 1.0:** each protocol minor version can break the previous one. A server supports the current and the previous minor version.
+- **Additive changes:** a new optional field, profile, guarantee name or resource kind is not a breaking change. Clients ignore unknown fields and unknown names.
+- **Breaking changes:** a removed field, a changed meaning or a new required field needs a new protocol minor version and an RFC.
+
+### 2. Resources
+
+```rust
+pub struct ResourceRef {
+    /// Host id. Omitted means the server that receives the request.
+    pub host: Option<String>,
+    /// Resource kind: a core kind, a profile-defined kind, or `x-<vendor>.<kind>`.
+    pub kind: String,
+    /// Identifier, unique within (`host`, `kind`).
+    pub id: String,
+}
+```
+
+**Identity rules:**
+
+- **`host`:** a host id is unique within the server that issues it. It has no global meaning. The server reports its own id as `host_id` in the `session.open` response.
+- **Omitted `host`:** the server resolves it to its own `host_id` on receipt. The response and all later messages carry the resolved value.
+- **`kind`:** a lower-case token. Core defines one kind, `workspace`. Profiles define others. A vendor kind uses `x-<vendor>.<kind>`.
+- **`id`:** unique within (`host`, `kind`). It is opaque to the client. For `workspace`, the client can pass an absolute path as `id`.
+- **Binding:** `session.open` resolves each reference to one object and binds the session to it. A workspace path is canonicalized at this point.
+- **No rebinding:** the binding never changes during the session. If the object disappears, operations on it fail with reason `resource_unavailable`. The session never binds a new object that reuses the same `id`.
+- **Server-chosen default:** when the server picks the workspace, the response `id` is an opaque server-assigned value. The server path never appears on the wire.
+
+**Session rules:**
+
+- **Omitted `resources`:** the server applies its default workspace config, as `0.1.0` does.
+- **`resources: []`:** the session binds no resources. The server never substitutes a default. This matches the `capabilities` rule for `None` versus `Some(vec![])`.
+- **Workspace limit:** a `0.2.0` session binds at most one `workspace`. A second one fails with reason `resource_limit`. This is an implementation limit. A later version can raise it without a wire change.
+- **Unknown kind:** a kind the host does not implement fails with reason `resource_kind_unsupported`.
+- **Jobs without a workspace:** a `command` or `code` job in a session with no `workspace` fails with reason `workspace_required`. `capability` jobs need no workspace.
+
+**Membership versus permission:**
+
+- **Binding grants nothing,** with one exception kept from `0.1.0`: jobs can read the root of the bound workspace.
+- **Every other access needs a grant.** Writing to the workspace needs `fs.write(<path>)`.
+
+**Delegation:**
+
+- **`session.delegate`** adds optional `resources: Vec<ResourceRef>`.
+- **Omitted:** the child inherits all parent resources.
+- **Present:** each reference must name a resource bound to the parent. Anything else fails with reason `delegation_widens`.
+- **Same object:** a child reference resolves to the object the parent bound, never to a fresh resolution.
+- **Conformance:** the suite tests that delegation cannot widen resources or grants.
+
+### 3. Profiles
+
+A profile is a named, versioned contract: a fixed set of methods, frames and fields.
+
+**Initial profiles:**
+
+| Profile | Contents | Replaces `0.1.0` features |
+| --- | --- | --- |
+| `axp.core` | `session.*`, `axp.index`, `axp.describe`, `axp.describe_batch`, `ErrorDetail` | `delegation`, `discovery` |
+| `axp.execution` | `job.*`, `JobEventFrame`, approvals, `idempotency_key`, `wait_ms` | `structured-frames`, `approvals`, `wait-ms` |
+| `axp.state` | `state.list`, `state.read`, `state.read_batch`, `state.subscribe` | `state`, `state-subscribe` |
+| `axp.artifact` | `PUT <base>/artifacts`, `GET <base>/artifacts/{id}`, artifact frames | `artifacts` |
+
+**Optional members:** `axp.execution` has three optional members, one per `JobPayload` kind: `command`, `code` and `capability`. The response lists the members the host implements in `optional`. Every other profile member is required.
+
+**Negotiation:**
+
+- **Request:** `profiles: { "<name>": ["<major.minor>", …] }`. Omitted means every profile the host supports, at its highest version.
+- **Response:** `profiles: { "<name>": { "version": "<major.minor>", "optional": [ … ] } }`. The server picks the highest version both sides list.
+- **`axp.core`:** always present. A client cannot opt out of it.
+- **Unsupported request:** a profile the server does not support is left out of the response. The client checks the response before relying on a profile.
+- **Vendor profiles:** `x-<vendor>.<name>`, for example `x-calibr.cad`. Names starting `axp.` are reserved for RFCs.
+
+**Discovery placement:** profiles appear only in the authenticated `session.open` response. RFC 0000 L0 discovery stays unchanged and never lists profiles.
+
+**Errors:**
+
+- **Method outside negotiated profiles:** fails with kind `invalid_params`, reason `not_implemented`.
+- **Implemented method, missing grant:** fails with kind `forbidden`.
+- Both errors come after authentication, so neither reveals host details to an unauthenticated caller.
+
+### 4. Security guarantees
+
+Each entry in the response `grants` list describes one granted capability:
+
+```rust
+pub struct GrantReport {
+    pub grant: Capability,
+    pub enforced_by: EnforcedBy, // runtime | os | provider | none
+    pub guarantees: Vec<String>,
+}
+```
+
+- **`enforced_by`:** who enforces the grant. It is descriptive and has no order of strength.
+  - `runtime`: the AXP runtime checks it.
+  - `os`: an OS sandbox enforces it, for example Landlock or Seatbelt.
+  - `provider`: an external provider enforces it, for example a VM sandbox service.
+  - `none`: nothing enforces it.
+- **`guarantees`:** names of properties the host promises for this grant. A client compares names, never `enforced_by` values.
+
+**Initial guarantee registry:**
+
+| Guarantee | Property | `0.2.0` runtime |
+| --- | --- | --- |
+| `fs.read_scope` | A job reads only the workspace root and `fs.read` paths. | `os` under `kernel-lsm` and `process-token` |
+| `fs.write_scope` | A job writes only `fs.write` paths. | `os` under `kernel-lsm` and `process-token` |
+| `proc.spawn_gate` | A `command` job starts only with `proc.spawn`. | `runtime` |
+| `tool.gate` | A `capability` job invokes only granted `tool:<name>` values. | `runtime` |
+| `artifact.read_gate` | Artifact reads need a matching `artifact.read` grant. | `runtime` when artifact-read enforcement is on |
+| `net.egress_scope` | A job connects only to `net.connect` domains. | Not offered |
+
+- **New names:** core names need an RFC. Vendor names use `x-<vendor>.<name>`.
+- **Conformance:** each core guarantee has a black-box test. For example, the `fs.write_scope` test writes outside the granted path and expects the write to fail.
+
+**Grant states:**
+
+| State | Example | `session.open` rule |
+| --- | --- | --- |
+| Implemented and enforced | `fs.write` under `kernel-lsm` | Granted and reported with its guarantees. |
+| Implemented, not enforced | `net.connect(<domain>)`, or any `fs.*` grant under `dev-none` | Granted only when the granted tier is `dev-none`, and reported with `enforced_by: none`. Any other tier fails with kind `forbidden`, reason `grant_unenforced`. |
+| Not implemented | `pty.open` | Fails with kind `forbidden`, reason `grant_unimplemented`, in every tier, `dev-none` included. |
+
+**Required guarantees:**
+
+- **Request field:** `required_guarantees: Vec<String>`. Omitted means none required.
+- **Rule:** if any required guarantee is missing from the resulting grants, `session.open` fails with kind `forbidden`, reason `guarantee_unavailable`. `details.missing` lists the missing names.
+- **`dev-none`:** a `dev-none` session offers no `fs.*` guarantees. A client that requires `fs.write_scope` never gets a `dev-none` session.
+- **Delegation:** a child session inherits its parent's tier, so each inherited grant keeps the same report.
+
+### 5. Session and job lifecycle
+
+**Independent lifetimes:**
+
+- **Connection loss** does not end a session and does not cancel a job.
+- **Stream loss:** a dropped `job/attach` or `state/subscribe` stream leaves the job or subscription intact. The client resumes with `Last-Event-ID`.
+- **Session end:** a session ends only by `session.close`, expiry, parent revocation or a host idle timeout.
+- **Idle timeout:** a host with an idle timeout reports it as `lifecycle.idle_timeout_ms`.
+- **`0.2.0` runtime:** it already behaves this way. Sessions live in server memory, independent of HTTP connections, and the attach handler has no cancel path.
+
+**Host restart:**
+
+- **`lifecycle.durable: false`:** all sessions end on restart. Their tokens then fail like any unknown token.
+- **`lifecycle.durable: true`:** the host follows the recovery rules below.
+
+| State at restart | Recovery rule |
+| --- | --- |
+| Live session | Restored with the same `session_id` and token, subject to expiry and host policy. |
+| Expired, closed or revoked session | Stays ended. Restart never revives it. |
+| Terminal job | Status, result and artifact references stay readable. |
+| Job running, process survived | Reattach is allowed if the host supports it. The `0.2.0` runtime does not. |
+| Job running, process lost | Terminal status `interrupted`. Never reported as `running`. Never re-run. |
+| Job awaiting approval | Terminal status `interrupted`. A pending approval is never approved by recovery. |
+| `job.start` retried with a known `idempotency_key` | Returns the recorded job, including an `interrupted` one. Never starts new work. |
+
+**New terminal status:** `JobStatusProto::Interrupted` means the outcome is unknown. The job can have made changes before it stopped, and the client decides whether to retry under a new `idempotency_key`.
+
+**Storage rules for durable hosts:**
+
+- **Idempotency entries:** a host stores each `idempotency_key` entry atomically with the job it names. A host that persists jobs but not keys breaks the "never re-run" rule.
+- **Tokens:** a host stores a hash of each `cap_token`, never the token.
+
+### 6. Error reasons
+
+All new errors use existing `ErrorKind` values. The reason goes in `ErrorDetail.details.reason`. This depends on `ErrorDetail` being sent in JSON-RPC `error.data`, which RFC 0001 moves to release `0.3.0`.
+
+| Reason | Kind |
+| --- | --- |
+| `not_implemented` | `invalid_params` |
+| `resource_unavailable` | `invalid_params` |
+| `resource_kind_unsupported` | `invalid_params` |
+| `resource_limit` | `invalid_params` |
+| `workspace_required` | `invalid_params` |
+| `delegation_widens` | `forbidden` |
+| `grant_unenforced` | `forbidden` |
+| `grant_unimplemented` | `forbidden` |
+| `guarantee_unavailable` | `forbidden` |
+
+### 7. Wire changes
+
+| Message | Change |
+| --- | --- |
+| `SessionOpenRequest` | Adds `resources`, `profiles`, `required_guarantees`. `workspace` and `features` are accepted only under `0.1.0`. |
+| `SessionOpenResponse` | Adds `host_id`, `resources`, `profiles`, `grants`, `lifecycle`. `features` is sent only under `0.1.0`. |
+| `SessionDelegateRequest` | Adds `resources`. |
+| `SessionDelegateResponse` | Adds `resources`, `grants`. |
+| `JobStatusProto` | Adds `Interrupted`. |
+
+## Security implications
+
+- **Fail closed on unenforced grants:** sandboxed sessions stop accepting `net.connect` and `pty.open`. A client can no longer believe a network filter exists when none does.
+- **No ranking of enforcers:** clients require named guarantees, so a weak provider cannot pass as strong by claiming `provider`.
+- **Guarantees are promises, not proof:** a dishonest host can report false guarantees. The conformance suite checks honest implementations. It cannot stop a malicious host. Trust in a host still comes from authentication and deployment.
+- **Discovery leakage:** profiles, grants and guarantees appear only after authentication. L0 discovery leaks nothing new.
+- **Default workspace paths:** server-chosen workspace ids are opaque, so the server's directory layout stays private.
+- **Restart safety:** recovery never approves a pending approval, never revives a revoked session and never re-runs a job of unknown outcome.
+- **Token storage:** durable hosts store token hashes, so a leaked store does not leak live tokens.
+- **Workspace read exception:** binding a workspace still allows reads of its root. This keeps `0.1.0` behaviour. A client that needs no read access binds no workspace.
+
+## Backward compatibility
+
+`0.2.0` is a breaking protocol version. The server keeps `0.1.0` behaviour for clients that send `0.1.0` or omit `protocol_version`.
+
+| Surface | `0.1.0` | `0.2.0` |
+| --- | --- | --- |
+| Session target | `workspace: Option<String>` | `resources: Option<Vec<ResourceRef>>` |
+| Session without a workspace | Not possible | `resources: []` |
+| Feature negotiation | `features: Vec<String>` | `profiles` map |
+| Grant reporting | None | `grants` with `enforced_by` and `guarantees` |
+| `net.connect` in a sandboxed tier | Accepted, not enforced | Rejected with `grant_unenforced` |
+| `pty.open` | Accepted, not implemented | Rejected with `grant_unimplemented` |
+| Job lost on restart | Undefined | `interrupted` |
+
+**Migration:**
+
+- Replace `"workspace": "<path>"` with `"resources": [{ "kind": "workspace", "id": "<path>" }]`.
+- Replace `features` with `profiles`. Read `profiles` and `grants` from the response before relying on them.
+- Drop `net.connect` and `pty.open` from sandboxed session requests, or open the session under `dev-none`.
+- Treat `interrupted` as a terminal status with unknown outcome.
+
+## Alternatives considered
+
+- **`Session.workspace: Option<Workspace>`:** rejected. It is a breaking change, and the second resource kind would break the session shape again.
+- **Ordered enforcement levels with a client minimum:** rejected. `runtime`, `os` and `provider` describe who enforces, not how strongly. A minimum of `os` would reject `proc.spawn`, which only the runtime can enforce.
+- **Profiles in L0 discovery:** rejected. RFC 0000 keeps L0 to protocol basics, and profiles reveal host details.
+- **`host://` and `resource://` URIs:** deferred. `{host, kind, id}` holds the same information, and URI syntax can wait for a second host kind.
+- **A permission verb list (`observe`, `control`, `administer`, …):** deferred. Each grant already names one permission. A desktop profile RFC can revisit it.
+- **`failed` for jobs lost on restart:** rejected. `failed` says the job ran and failed. `interrupted` says the outcome is unknown, which changes whether a client retries.
+- **Accepting unenforced grants with a warning:** rejected. A warning that nobody reads gives the same result as silent acceptance.
+
+## Unresolved questions
+
+- **`host_id` format:** a free string, or a constrained token.
+- **Vendor names:** whether `x-<vendor>` needs a registry or reverse-DNS form.
+- **Patch versions in profiles:** profiles carry `major.minor` only. Whether patch levels need reporting is open.
+- **Further resource kinds:** `terminal`, `display` and others come with the profile RFCs that use them.
+- **Channels:** `channel.*` and the control/data-plane split come in a later RFC, together with a working PTY provider.
