@@ -13,7 +13,7 @@ use axp_proto::{
 };
 use tokio::sync::Notify;
 
-use crate::SessionStore;
+use crate::{Error, Result, SessionStore};
 
 /// Default maximum number of [`StateChangeEvent`] entries retained in the replay ring buffer.
 pub const DEFAULT_STATE_EVENT_CAPACITY: usize = 1024;
@@ -360,6 +360,44 @@ impl HostStateStore {
         }
     }
 
+    fn check_replay_window(&self, from_seq: u64) -> Result<()> {
+        if from_seq == 0 {
+            return Ok(());
+        }
+        let inner = self.read_inner();
+        let latest_seq = inner.next_seq.saturating_sub(1);
+        let earliest_seq = inner.events.front().map_or(inner.next_seq, |e| e.seq);
+        if from_seq < earliest_seq || from_seq > latest_seq.saturating_add(1) {
+            return Err(Error::ReplayGap {
+                earliest_seq,
+                latest_seq,
+            });
+        }
+        Ok(())
+    }
+
+    /// Open a resumable [`StateEventStream`] starting at inclusive sequence `from_seq`,
+    /// optionally filtered by URI `prefix`, failing with [`Error::ReplayGap`] if
+    /// `from_seq > 0` falls outside the retained replay window.
+    pub fn try_subscribe(&self, prefix: Option<String>, from_seq: u64) -> Result<StateEventStream> {
+        self.check_replay_window(from_seq)?;
+        Ok(self.subscribe(prefix, from_seq))
+    }
+
+    /// Open a resumable [`StateEventStream`] bound to an active session, failing
+    /// with [`Error::ReplayGap`] if `from_seq > 0` falls outside the retained
+    /// replay window.
+    pub(crate) fn try_subscribe_for_session(
+        &self,
+        prefix: Option<String>,
+        from_seq: u64,
+        sessions: SessionStore,
+        session_id: SessionId,
+    ) -> Result<StateEventStream> {
+        self.check_replay_window(from_seq)?;
+        Ok(self.subscribe_for_session(sessions, session_id, prefix, from_seq))
+    }
+
     /// Wake waiting subscribers (e.g. after a session closes so session-scoped streams exit).
     pub(crate) fn wake_subscribers(&self) {
         self.notify.notify_waiters();
@@ -622,5 +660,63 @@ mod tests {
         let presence = store.read(HOST_PRESENCE_URI).expect("presence stored");
         assert_eq!(presence.value["actor"], "human");
         assert_eq!(presence.value["busy"], true);
+    }
+
+    #[test]
+    fn try_subscribe_checks_replay_window() {
+        let store = HostStateStore::with_event_capacity(3);
+
+        // Empty store: next_seq = 1, latest_seq = 0, earliest_seq = 1.
+        assert!(store.try_subscribe(None, 0).is_ok());
+        assert!(store.try_subscribe(None, 1).is_ok());
+        assert!(matches!(
+            store.try_subscribe(None, 2),
+            Err(Error::ReplayGap {
+                earliest_seq: 1,
+                latest_seq: 0,
+            })
+        ));
+
+        // Push 5 events into capacity-3 buffer -> retains seqs [3, 4, 5].
+        for i in 1..=5 {
+            store.set(
+                format!("state://k/{i}"),
+                "application/json",
+                serde_json::json!(i),
+            );
+        }
+
+        // Evicted seq (< earliest_seq = 3) returns ReplayGap.
+        assert!(matches!(
+            store.try_subscribe(None, 1),
+            Err(Error::ReplayGap {
+                earliest_seq: 3,
+                latest_seq: 5,
+            })
+        ));
+        assert!(matches!(
+            store.try_subscribe(None, 2),
+            Err(Error::ReplayGap {
+                earliest_seq: 3,
+                latest_seq: 5,
+            })
+        ));
+
+        // Ahead of latest_seq + 1 (= 6) returns ReplayGap.
+        assert!(matches!(
+            store.try_subscribe(None, 7),
+            Err(Error::ReplayGap {
+                earliest_seq: 3,
+                latest_seq: 5,
+            })
+        ));
+
+        // from_seq == 0 and [earliest_seq, latest_seq + 1] succeed.
+        for seq in [0, 3, 4, 5, 6] {
+            assert!(
+                store.try_subscribe(None, seq).is_ok(),
+                "expected from_seq={seq} to succeed"
+            );
+        }
     }
 }

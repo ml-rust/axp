@@ -121,6 +121,110 @@ impl TransportError {
                     field_path: Some(field_path.clone()),
                     details: None,
                 },
+                CoreError::UnsupportedProtocolVersion { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "unsupported_protocol_version" })),
+                },
+                CoreError::VersionFieldMismatch { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "version_field_mismatch" })),
+                },
+                CoreError::ProfileUnavailable { missing } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "profile_unavailable",
+                        "missing": missing,
+                    })),
+                },
+                CoreError::ResourceUnavailable { .. } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "resource_unavailable" })),
+                },
+                CoreError::ResourceKindUnsupported { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "resource_kind_unsupported" })),
+                },
+                CoreError::ResourceLimit { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "resource_limit" })),
+                },
+                CoreError::WorkspaceRequired => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "workspace_required" })),
+                },
+                CoreError::DelegationWidens { .. } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "delegation_widens" })),
+                },
+                CoreError::GrantUnenforced { .. } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "grant_unenforced" })),
+                },
+                CoreError::GrantUnimplemented { .. } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "grant_unimplemented" })),
+                },
+                CoreError::GuaranteeUnavailable { missing } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "guarantee_unavailable",
+                        "missing": missing,
+                    })),
+                },
+                CoreError::IdempotencyConflict => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "idempotency_conflict" })),
+                },
+                CoreError::ReplayGap {
+                    earliest_seq,
+                    latest_seq,
+                } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "replay_gap",
+                        "earliest_seq": earliest_seq,
+                        "latest_seq": latest_seq,
+                    })),
+                },
                 CoreError::InvalidWorkspace { .. }
                 | CoreError::CapabilityParse { .. }
                 | CoreError::InvalidCodePayload { .. }
@@ -182,7 +286,22 @@ impl TransportError {
                 | CoreError::WorkspaceViolation { .. }
                 | CoreError::SchemaValidation { .. }
                 | CoreError::InvalidPagination { .. }
-                | CoreError::InvalidParams { .. } => INVALID_PARAMS,
+                | CoreError::InvalidParams { .. }
+                | CoreError::UnsupportedProtocolVersion { .. }
+                | CoreError::VersionFieldMismatch { .. }
+                | CoreError::ProfileUnavailable { .. }
+                | CoreError::ResourceKindUnsupported { .. }
+                | CoreError::ResourceLimit { .. }
+                | CoreError::WorkspaceRequired => INVALID_PARAMS,
+
+                CoreError::ResourceUnavailable { .. }
+                | CoreError::IdempotencyConflict
+                | CoreError::ReplayGap { .. } => CONFLICT,
+
+                CoreError::DelegationWidens { .. }
+                | CoreError::GrantUnenforced { .. }
+                | CoreError::GrantUnimplemented { .. }
+                | CoreError::GuaranteeUnavailable { .. } => DENIED,
 
                 CoreError::JobCancelled => INTERNAL_ERROR,
 
@@ -209,7 +328,7 @@ mod tests {
 
     use super::*;
     use crate::jsonrpc::{
-        DENIED, INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, NOT_IMPLEMENTED, PARSE_ERROR,
+        CONFLICT, DENIED, INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, NOT_IMPLEMENTED, PARSE_ERROR,
         UNAUTHORIZED,
     };
 
@@ -417,5 +536,136 @@ mod tests {
             reason: "too many names".into(),
         });
         assert_eq!(bad_params.to_jsonrpc_error().code, INVALID_PARAMS);
+    }
+
+    #[test]
+    fn rfc_0002_error_variants_map_codes_kinds_and_details() {
+        use axp_proto::{ErrorDetail, ErrorKind};
+
+        let cases = [
+            (
+                axp_core::Error::UnsupportedProtocolVersion {
+                    version: "0.3.0".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "unsupported_protocol_version" }),
+            ),
+            (
+                axp_core::Error::VersionFieldMismatch {
+                    reason: "features not allowed".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "version_field_mismatch" }),
+            ),
+            (
+                axp_core::Error::ProfileUnavailable {
+                    missing: vec!["axp.state".into()],
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({
+                    "reason": "profile_unavailable",
+                    "missing": ["axp.state"],
+                }),
+            ),
+            (
+                axp_core::Error::ResourceUnavailable {
+                    reason: "host down".into(),
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({ "reason": "resource_unavailable" }),
+            ),
+            (
+                axp_core::Error::ResourceKindUnsupported {
+                    kind: "display".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "resource_kind_unsupported" }),
+            ),
+            (
+                axp_core::Error::ResourceLimit {
+                    reason: "max 1 workspace".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "resource_limit" }),
+            ),
+            (
+                axp_core::Error::WorkspaceRequired,
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "workspace_required" }),
+            ),
+            (
+                axp_core::Error::DelegationWidens {
+                    reason: "extra resource".into(),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({ "reason": "delegation_widens" }),
+            ),
+            (
+                axp_core::Error::GrantUnenforced {
+                    grant: "net.connect(example.com)".into(),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({ "reason": "grant_unenforced" }),
+            ),
+            (
+                axp_core::Error::GrantUnimplemented {
+                    grant: "pty.open".into(),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({ "reason": "grant_unimplemented" }),
+            ),
+            (
+                axp_core::Error::GuaranteeUnavailable {
+                    missing: vec!["fs.write_scope".into()],
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({
+                    "reason": "guarantee_unavailable",
+                    "missing": ["fs.write_scope"],
+                }),
+            ),
+            (
+                axp_core::Error::IdempotencyConflict,
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({ "reason": "idempotency_conflict" }),
+            ),
+            (
+                axp_core::Error::ReplayGap {
+                    earliest_seq: 10,
+                    latest_seq: 42,
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({
+                    "reason": "replay_gap",
+                    "earliest_seq": 10,
+                    "latest_seq": 42,
+                }),
+            ),
+        ];
+
+        for (core_err, expected_code, expected_kind, expected_details) in cases {
+            let te = TransportError::Runtime(core_err);
+            let rpc = te.to_jsonrpc_error();
+            assert_eq!(rpc.code, expected_code, "message={}", rpc.message);
+            let detail: ErrorDetail =
+                serde_json::from_value(rpc.data.expect("ErrorDetail in data"))
+                    .expect("valid ErrorDetail");
+            assert_eq!(detail.kind, expected_kind);
+            assert_eq!(detail.details, Some(expected_details));
+            assert_eq!(te.to_error_detail(), detail);
+        }
     }
 }

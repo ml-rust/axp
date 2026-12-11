@@ -29,6 +29,8 @@ pub enum JobStatus {
         reason: String,
         detail: Option<axp_proto::ErrorDetail>,
     },
+    /// Job was interrupted (e.g. host restart) with unknown outcome.
+    Interrupted,
 }
 
 impl JobStatus {
@@ -36,7 +38,10 @@ impl JobStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            JobStatus::Exited { .. } | JobStatus::Killed | JobStatus::Failed { .. }
+            JobStatus::Exited { .. }
+                | JobStatus::Killed
+                | JobStatus::Failed { .. }
+                | JobStatus::Interrupted
         )
     }
 }
@@ -56,6 +61,7 @@ impl From<JobStatus> for JobStatusProto {
             JobStatus::Exited { code } => JobStatusProto::Exited { code },
             JobStatus::Killed => JobStatusProto::Killed,
             JobStatus::Failed { reason, detail } => JobStatusProto::Failed { reason, detail },
+            JobStatus::Interrupted => JobStatusProto::Interrupted,
         }
     }
 }
@@ -75,6 +81,7 @@ impl From<JobStatusProto> for JobStatus {
             JobStatusProto::Exited { code } => JobStatus::Exited { code },
             JobStatusProto::Killed => JobStatus::Killed,
             JobStatusProto::Failed { reason, detail } => JobStatus::Failed { reason, detail },
+            JobStatusProto::Interrupted => JobStatus::Interrupted,
         }
     }
 }
@@ -186,5 +193,15 @@ mod tests {
             }),
         };
         assert_eq!(round_trip(orig.clone()), orig);
+    }
+
+    #[test]
+    fn interrupted_is_terminal() {
+        assert!(JobStatus::Interrupted.is_terminal());
+    }
+
+    #[test]
+    fn interrupted_round_trips() {
+        assert_eq!(round_trip(JobStatus::Interrupted), JobStatus::Interrupted);
     }
 }

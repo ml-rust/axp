@@ -16,7 +16,7 @@
 
 use std::path::{Component, PathBuf};
 
-use crate::{Error, Result};
+use crate::{Error, Result, Workspace};
 
 // ── Known verb prefixes ───────────────────────────────────────────────────────
 // Any string that starts with one of these prefixes MUST conform to the full
@@ -43,8 +43,12 @@ const PREFIX_ARTIFACT_READ: &str = "artifact.read(";
 pub enum RuntimeCapability {
     /// Read access to a filesystem subtree.
     FsRead(PathBuf),
+    /// Workspace-relative read access (`$workspace` or `$workspace/<relpath>`).
+    FsReadWorkspace(PathBuf),
     /// Write access to a filesystem subtree.
     FsWrite(PathBuf),
+    /// Workspace-relative write access (`$workspace` or `$workspace/<relpath>`).
+    FsWriteWorkspace(PathBuf),
     /// Outbound TCP/UDP to a domain (and its sub-domains via attenuation).
     NetConnect(String),
     /// Permission to spawn child processes.
@@ -85,15 +89,19 @@ impl RuntimeCapability {
         if s.starts_with(PREFIX_FS_READ) {
             let inner = extract_paren_inner(s, PREFIX_FS_READ)
                 .ok_or_else(|| err("expected closing `)` for fs.read(...)"))?;
-            let path = parse_abs_path(inner, s)?;
-            return Ok(RuntimeCapability::FsRead(path));
+            return match parse_fs_path(inner, s)? {
+                FsPath::Abs(path) => Ok(RuntimeCapability::FsRead(path)),
+                FsPath::WorkspaceRel(rel) => Ok(RuntimeCapability::FsReadWorkspace(rel)),
+            };
         }
 
         if s.starts_with(PREFIX_FS_WRITE) {
             let inner = extract_paren_inner(s, PREFIX_FS_WRITE)
                 .ok_or_else(|| err("expected closing `)` for fs.write(...)"))?;
-            let path = parse_abs_path(inner, s)?;
-            return Ok(RuntimeCapability::FsWrite(path));
+            return match parse_fs_path(inner, s)? {
+                FsPath::Abs(path) => Ok(RuntimeCapability::FsWrite(path)),
+                FsPath::WorkspaceRel(rel) => Ok(RuntimeCapability::FsWriteWorkspace(rel)),
+            };
         }
 
         if s.starts_with(PREFIX_NET_CONNECT) {
@@ -175,7 +183,13 @@ impl RuntimeCapability {
     pub fn permits(&self, child: &RuntimeCapability) -> bool {
         match (self, child) {
             (RuntimeCapability::FsRead(pp), RuntimeCapability::FsRead(cp)) => cp.starts_with(pp),
+            (RuntimeCapability::FsReadWorkspace(pp), RuntimeCapability::FsReadWorkspace(cp)) => {
+                cp.starts_with(pp)
+            }
             (RuntimeCapability::FsWrite(pp), RuntimeCapability::FsWrite(cp)) => cp.starts_with(pp),
+            (RuntimeCapability::FsWriteWorkspace(pp), RuntimeCapability::FsWriteWorkspace(cp)) => {
+                cp.starts_with(pp)
+            }
             (RuntimeCapability::NetConnect(pd), RuntimeCapability::NetConnect(cd)) => {
                 cd == pd
                     || cd
@@ -199,7 +213,21 @@ impl std::fmt::Display for RuntimeCapability {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RuntimeCapability::FsRead(p) => write!(f, "fs.read({})", p.display()),
+            RuntimeCapability::FsReadWorkspace(rel) => {
+                if rel.as_os_str().is_empty() {
+                    write!(f, "fs.read($workspace)")
+                } else {
+                    write!(f, "fs.read($workspace/{})", rel.display())
+                }
+            }
             RuntimeCapability::FsWrite(p) => write!(f, "fs.write({})", p.display()),
+            RuntimeCapability::FsWriteWorkspace(rel) => {
+                if rel.as_os_str().is_empty() {
+                    write!(f, "fs.write($workspace)")
+                } else {
+                    write!(f, "fs.write($workspace/{})", rel.display())
+                }
+            }
             RuntimeCapability::NetConnect(d) => write!(f, "net.connect({d})"),
             RuntimeCapability::ProcSpawn => write!(f, "proc.spawn"),
             RuntimeCapability::PtyOpen => write!(f, "pty.open"),
@@ -247,6 +275,179 @@ impl CapabilitySet {
     pub fn permits(&self, requested: &RuntimeCapability) -> bool {
         self.grants.iter().any(|g| g.permits(requested))
     }
+
+    /// Resolve any workspace-relative (`$workspace`) grants against `workspace`.
+    ///
+    /// Returns [`Error::WorkspaceRequired`] if any `$workspace` grant is present
+    /// while `workspace` is `None`.
+    pub fn resolve_workspace(&self, workspace: Option<&Workspace>) -> Result<Self> {
+        let mut resolved = Vec::with_capacity(self.grants.len());
+        for grant in &self.grants {
+            match grant {
+                RuntimeCapability::FsReadWorkspace(rel) => {
+                    let ws = workspace.ok_or(Error::WorkspaceRequired)?;
+                    let abs = if rel.as_os_str().is_empty() {
+                        ws.root().to_path_buf()
+                    } else {
+                        ws.root().join(rel)
+                    };
+                    resolved.push(RuntimeCapability::FsRead(abs));
+                }
+                RuntimeCapability::FsWriteWorkspace(rel) => {
+                    let ws = workspace.ok_or(Error::WorkspaceRequired)?;
+                    let abs = if rel.as_os_str().is_empty() {
+                        ws.root().to_path_buf()
+                    } else {
+                        ws.root().join(rel)
+                    };
+                    resolved.push(RuntimeCapability::FsWrite(abs));
+                }
+                other => resolved.push(other.clone()),
+            }
+        }
+        Ok(Self { grants: resolved })
+    }
+}
+
+/// Format a grant for wire reporting, rewriting `fs.read` / `fs.write` paths
+/// inside `workspace` to `$workspace` form when `opaque_workspace` is `true`.
+pub fn wire_capability_for(
+    grant: &RuntimeCapability,
+    workspace: Option<&Workspace>,
+    opaque_workspace: bool,
+) -> axp_proto::Capability {
+    if opaque_workspace {
+        if let Some(ws) = workspace {
+            match grant {
+                RuntimeCapability::FsRead(path) if ws.contains(path) => {
+                    if let Ok(rel) = path.strip_prefix(ws.root()) {
+                        return RuntimeCapability::FsReadWorkspace(rel.to_path_buf()).to_wire();
+                    }
+                }
+                RuntimeCapability::FsWrite(path) if ws.contains(path) => {
+                    if let Ok(rel) = path.strip_prefix(ws.root()) {
+                        return RuntimeCapability::FsWriteWorkspace(rel.to_path_buf()).to_wire();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    grant.to_wire()
+}
+
+/// Evaluate granted capabilities against the session's enforcement tier and
+/// client-required security guarantees (RFC 0002 §4).
+pub fn evaluate_grants(
+    caps: &CapabilitySet,
+    tier: axp_proto::EnforcementTier,
+    workspace: Option<&Workspace>,
+    opaque_workspace: bool,
+    enforce_artifact_read_grant: bool,
+    required_guarantees: &[String],
+) -> Result<Vec<axp_proto::GrantReport>> {
+    let os_enforced = tier != axp_proto::EnforcementTier::DevNone
+        && axp_sandbox::probe_capabilities().supports(tier);
+
+    let mut reports = Vec::with_capacity(caps.grants().len());
+    for grant in caps.grants() {
+        let wire = wire_capability_for(grant, workspace, opaque_workspace);
+        let (enforced_by, guarantees) = match grant {
+            RuntimeCapability::PtyOpen => {
+                return Err(Error::GrantUnimplemented { grant: wire.0 });
+            }
+            RuntimeCapability::NetConnect(_) => {
+                if tier == axp_proto::EnforcementTier::DevNone {
+                    (axp_proto::EnforcedBy::None, Vec::new())
+                } else {
+                    return Err(Error::GrantUnenforced { grant: wire.0 });
+                }
+            }
+            RuntimeCapability::FsRead(_) | RuntimeCapability::FsReadWorkspace(_) => {
+                if tier == axp_proto::EnforcementTier::DevNone {
+                    (axp_proto::EnforcedBy::None, Vec::new())
+                } else if os_enforced {
+                    (axp_proto::EnforcedBy::Os, vec!["fs.read_scope".to_owned()])
+                } else {
+                    return Err(Error::GrantUnenforced { grant: wire.0 });
+                }
+            }
+            RuntimeCapability::FsWrite(_) | RuntimeCapability::FsWriteWorkspace(_) => {
+                if tier == axp_proto::EnforcementTier::DevNone {
+                    (axp_proto::EnforcedBy::None, Vec::new())
+                } else if os_enforced {
+                    (axp_proto::EnforcedBy::Os, vec!["fs.write_scope".to_owned()])
+                } else {
+                    return Err(Error::GrantUnenforced { grant: wire.0 });
+                }
+            }
+            RuntimeCapability::ProcSpawn => (
+                axp_proto::EnforcedBy::Runtime,
+                vec!["proc.spawn_gate".to_owned()],
+            ),
+            RuntimeCapability::Tool(_) => {
+                (axp_proto::EnforcedBy::Runtime, vec!["tool.gate".to_owned()])
+            }
+            RuntimeCapability::ArtifactRead(_) => {
+                if enforce_artifact_read_grant {
+                    (
+                        axp_proto::EnforcedBy::Runtime,
+                        vec!["artifact.read_gate".to_owned()],
+                    )
+                } else {
+                    (axp_proto::EnforcedBy::None, Vec::new())
+                }
+            }
+        };
+        reports.push(axp_proto::GrantReport {
+            grant: wire,
+            enforced_by,
+            guarantees,
+        });
+    }
+
+    if !required_guarantees.is_empty() {
+        let mut missing = Vec::new();
+        for req in required_guarantees {
+            let mut saw_matching = false;
+            let mut all_satisfied = true;
+            for (grant, report) in caps.grants().iter().zip(&reports) {
+                if grant_matches_guarantee(grant, req) {
+                    saw_matching = true;
+                    if !report.guarantees.iter().any(|g| g == req) {
+                        all_satisfied = false;
+                        break;
+                    }
+                }
+            }
+            if !(saw_matching && all_satisfied) && !missing.iter().any(|m| m == req) {
+                missing.push(req.clone());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Error::GuaranteeUnavailable { missing });
+        }
+    }
+
+    Ok(reports)
+}
+
+fn grant_matches_guarantee(grant: &RuntimeCapability, guarantee: &str) -> bool {
+    match guarantee {
+        "fs.read_scope" => matches!(
+            grant,
+            RuntimeCapability::FsRead(_) | RuntimeCapability::FsReadWorkspace(_)
+        ),
+        "fs.write_scope" => matches!(
+            grant,
+            RuntimeCapability::FsWrite(_) | RuntimeCapability::FsWriteWorkspace(_)
+        ),
+        "proc.spawn_gate" => matches!(grant, RuntimeCapability::ProcSpawn),
+        "tool.gate" => matches!(grant, RuntimeCapability::Tool(_)),
+        "artifact.read_gate" => matches!(grant, RuntimeCapability::ArtifactRead(_)),
+        "net.egress_scope" => matches!(grant, RuntimeCapability::NetConnect(_)),
+        _ => false,
+    }
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -256,6 +457,64 @@ impl CapabilitySet {
 fn extract_paren_inner<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let after_prefix = s.strip_prefix(prefix)?;
     after_prefix.strip_suffix(')')
+}
+
+enum FsPath {
+    Abs(PathBuf),
+    WorkspaceRel(PathBuf),
+}
+
+/// Parse an `fs.read(...)` / `fs.write(...)` path expression (`$workspace`,
+/// `$workspace/<relpath>`, or an absolute path).
+fn parse_fs_path(raw: &str, original: &str) -> Result<FsPath> {
+    let err = |reason: &str| Error::CapabilityParse {
+        raw: original.to_owned(),
+        reason: reason.to_owned(),
+    };
+
+    if raw == "$workspace" {
+        return Ok(FsPath::WorkspaceRel(PathBuf::new()));
+    }
+    if let Some(rel) = raw.strip_prefix("$workspace/") {
+        if rel.is_empty() {
+            return Err(err("workspace-relative path must not end with `/`"));
+        }
+        if rel.starts_with('/') {
+            return Err(err(
+                "workspace-relative path must not start with `/` after `$workspace/`",
+            ));
+        }
+        if rel.ends_with('/') {
+            return Err(err("workspace-relative path must not have a trailing `/`"));
+        }
+        if rel.split('/').any(str::is_empty) {
+            return Err(err(
+                "workspace-relative path must not contain empty segments",
+            ));
+        }
+        let path = PathBuf::from(rel);
+        for component in path.components() {
+            match component {
+                Component::Normal(_) => {}
+                Component::ParentDir => {
+                    return Err(err("path must not contain `..` components"));
+                }
+                Component::CurDir => {
+                    return Err(err(
+                        "workspace-relative path must not contain `.` components",
+                    ));
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(err(
+                        "workspace-relative path must not contain root or prefix components",
+                    ));
+                }
+            }
+        }
+        return Ok(FsPath::WorkspaceRel(path));
+    }
+
+    parse_abs_path(raw, original).map(FsPath::Abs)
 }
 
 /// Parse and validate an absolute path component from a capability string.
@@ -739,5 +998,238 @@ mod tests {
         let set = CapabilitySet::default();
         assert!(!set.permits(&RuntimeCapability::ProcSpawn));
         assert!(!set.permits(&RuntimeCapability::FsRead(PathBuf::from("/"))));
+    }
+
+    // ── Workspace-relative ($workspace) capabilities ─────────────────────────
+
+    #[test]
+    fn parse_and_display_workspace_relative_capabilities() {
+        let read_root = RuntimeCapability::parse_str("fs.read($workspace)").unwrap();
+        assert_eq!(
+            read_root,
+            RuntimeCapability::FsReadWorkspace(PathBuf::new())
+        );
+        assert_eq!(read_root.to_string(), "fs.read($workspace)");
+        assert_eq!(
+            RuntimeCapability::parse(&read_root.to_wire()).unwrap(),
+            read_root
+        );
+
+        let write_sub = RuntimeCapability::parse_str("fs.write($workspace/out/logs)").unwrap();
+        assert_eq!(
+            write_sub,
+            RuntimeCapability::FsWriteWorkspace(PathBuf::from("out/logs"))
+        );
+        assert_eq!(write_sub.to_string(), "fs.write($workspace/out/logs)");
+        assert_eq!(
+            RuntimeCapability::parse(&write_sub.to_wire()).unwrap(),
+            write_sub
+        );
+    }
+
+    #[test]
+    fn parse_err_invalid_workspace_relative_paths() {
+        for invalid in [
+            "fs.read($workspace/)",
+            "fs.read($workspace//a)",
+            "fs.read($workspace/a/)",
+            "fs.read($workspace/a//b)",
+            "fs.read($workspace/..)",
+            "fs.read($workspace/../a)",
+            "fs.read($workspace/a/../b)",
+            "fs.read($workspace/.)",
+            "fs.read($workspace_extra)",
+            "fs.write($workspace/)",
+            "fs.write($workspace//out)",
+            "fs.write($workspace/out/..)",
+        ] {
+            assert!(
+                matches!(
+                    RuntimeCapability::parse_str(invalid),
+                    Err(Error::CapabilityParse { .. })
+                ),
+                "expected CapabilityParse for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_relative_permits_and_resolution_and_wire_rewriting() {
+        let root_read = RuntimeCapability::parse_str("fs.read($workspace)").unwrap();
+        let sub_read = RuntimeCapability::parse_str("fs.read($workspace/src)").unwrap();
+        let sib_read = RuntimeCapability::parse_str("fs.read($workspace/src-extra)").unwrap();
+        assert!(root_read.permits(&sub_read));
+        assert!(!sub_read.permits(&root_read));
+        assert!(!sub_read.permits(&sib_read));
+
+        let set = CapabilitySet::new(vec![
+            root_read,
+            RuntimeCapability::parse_str("fs.write($workspace/out)").unwrap(),
+            RuntimeCapability::ProcSpawn,
+        ]);
+
+        // Resolving without a workspace fails closed with WorkspaceRequired.
+        assert!(matches!(
+            set.resolve_workspace(None),
+            Err(Error::WorkspaceRequired)
+        ));
+
+        // Set without $workspace grants succeeds when workspace is None.
+        let non_ws_set = CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]);
+        assert_eq!(
+            non_ws_set.resolve_workspace(None).unwrap().grants().len(),
+            1
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let resolved = set.resolve_workspace(Some(&ws)).unwrap();
+        assert_eq!(
+            resolved.grants(),
+            &[
+                RuntimeCapability::FsRead(ws.root().to_path_buf()),
+                RuntimeCapability::FsWrite(ws.root().join("out")),
+                RuntimeCapability::ProcSpawn,
+            ]
+        );
+
+        // wire_capability_for rewrites inside-workspace paths only when opaque_workspace is true.
+        let outside = RuntimeCapability::FsRead(PathBuf::from("/etc/hosts"));
+        assert_eq!(
+            wire_capability_for(&resolved.grants()[0], Some(&ws), true).as_str(),
+            "fs.read($workspace)"
+        );
+        assert_eq!(
+            wire_capability_for(&resolved.grants()[1], Some(&ws), true).as_str(),
+            "fs.write($workspace/out)"
+        );
+        assert_eq!(
+            wire_capability_for(&outside, Some(&ws), true).as_str(),
+            "fs.read(/etc/hosts)"
+        );
+        assert_eq!(
+            wire_capability_for(&resolved.grants()[0], Some(&ws), false).as_str(),
+            format!("fs.read({})", ws.root().display())
+        );
+    }
+
+    // ── evaluate_grants ──────────────────────────────────────────────────────
+
+    #[test]
+    fn evaluate_grants_rejects_pty_open_even_under_dev_none() {
+        let set = CapabilitySet::new(vec![RuntimeCapability::PtyOpen]);
+        assert!(matches!(
+            evaluate_grants(&set, axp_proto::EnforcementTier::DevNone, None, false, false, &[]),
+            Err(Error::GrantUnimplemented { ref grant }) if grant == "pty.open"
+        ));
+        assert!(matches!(
+            evaluate_grants(&set, axp_proto::EnforcementTier::KernelLsm, None, false, false, &[]),
+            Err(Error::GrantUnimplemented { ref grant }) if grant == "pty.open"
+        ));
+    }
+
+    #[test]
+    fn evaluate_grants_net_connect_allowed_only_under_dev_none() {
+        let set = CapabilitySet::new(vec![RuntimeCapability::NetConnect("example.com".into())]);
+        let reports = evaluate_grants(
+            &set,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].enforced_by, axp_proto::EnforcedBy::None);
+        assert!(reports[0].guarantees.is_empty());
+
+        assert!(matches!(
+            evaluate_grants(&set, axp_proto::EnforcementTier::KernelLsm, None, false, false, &[]),
+            Err(Error::GrantUnenforced { ref grant }) if grant == "net.connect(example.com)"
+        ));
+    }
+
+    #[test]
+    fn evaluate_grants_required_guarantees_and_artifact_read_gate() {
+        let set = CapabilitySet::new(vec![
+            RuntimeCapability::FsRead(PathBuf::from("/proj")),
+            RuntimeCapability::ProcSpawn,
+            RuntimeCapability::Tool("solve".into()),
+            RuntimeCapability::ArtifactRead(None),
+        ]);
+
+        // Under dev-none, fs.read_scope is unavailable.
+        let err = evaluate_grants(
+            &set,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            &["fs.read_scope".to_owned(), "proc.spawn_gate".to_owned()],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::GuaranteeUnavailable { ref missing } if missing == &vec!["fs.read_scope".to_owned()]
+        ));
+
+        // artifact.read_gate requires enforce_artifact_read_grant == true.
+        let err = evaluate_grants(
+            &set,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            &["artifact.read_gate".to_owned()],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::GuaranteeUnavailable { ref missing } if missing == &vec!["artifact.read_gate".to_owned()]
+        ));
+
+        let ok_reports = evaluate_grants(
+            &set,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            true,
+            &[
+                "proc.spawn_gate".to_owned(),
+                "tool.gate".to_owned(),
+                "artifact.read_gate".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ok_reports[0].enforced_by, axp_proto::EnforcedBy::None);
+        assert_eq!(ok_reports[1].enforced_by, axp_proto::EnforcedBy::Runtime);
+        assert_eq!(ok_reports[1].guarantees, vec!["proc.spawn_gate"]);
+        assert_eq!(ok_reports[2].enforced_by, axp_proto::EnforcedBy::Runtime);
+        assert_eq!(ok_reports[2].guarantees, vec!["tool.gate"]);
+        assert_eq!(ok_reports[3].enforced_by, axp_proto::EnforcedBy::Runtime);
+        assert_eq!(ok_reports[3].guarantees, vec!["artifact.read_gate"]);
+
+        // Requiring a guarantee with no matching grant fails even when other grants pass.
+        let no_write = evaluate_grants(
+            &set,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            true,
+            &["fs.write_scope".to_owned()],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            no_write,
+            Error::GuaranteeUnavailable { ref missing } if missing == &vec!["fs.write_scope".to_owned()]
+        ));
+
+        // Unsupported tier (Container is unsupported across platforms) fails closed on fs.read.
+        let fs_only = CapabilitySet::new(vec![RuntimeCapability::FsRead(PathBuf::from("/proj"))]);
+        assert!(matches!(
+            evaluate_grants(&fs_only, axp_proto::EnforcementTier::Container, None, false, false, &[]),
+            Err(Error::GrantUnenforced { ref grant }) if grant == "fs.read(/proj)"
+        ));
     }
 }

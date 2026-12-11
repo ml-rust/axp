@@ -441,8 +441,7 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         workspace: args.workspace.clone(),
         sandbox_tier: tier,
         capabilities: caps.clone(),
-        protocol_version: None,
-        features: Vec::new(),
+        ..SessionOpenRequest::default()
     };
     let session = match bootstrap_token.as_deref() {
         Some(tok) => client.open_session_with_token(&open_req, tok).await?,
@@ -495,8 +494,7 @@ async fn try_reopen_local_profile(
         workspace: profile.workspace.clone(),
         sandbox_tier: profile.sandbox_tier,
         capabilities: profile.capabilities.clone(),
-        protocol_version: None,
-        features: Vec::new(),
+        ..SessionOpenRequest::default()
     };
     let session = match conn.manifest.bootstrap_token.as_deref() {
         Some(tok) => conn.client.open_session_with_token(&open_req, tok).await?,
@@ -755,6 +753,11 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
             Err(format!("job {} failed: {reason}", started.job_id.0).into())
         }
         Some(JobStatusProto::Killed) => Err(format!("job {} was killed", started.job_id.0).into()),
+        Some(JobStatusProto::Interrupted) => Err(format!(
+            "job {} was interrupted with unknown outcome",
+            started.job_id.0
+        )
+        .into()),
         other => Err(format!(
             "job {} ended in unexpected state: {other:?}",
             started.job_id.0

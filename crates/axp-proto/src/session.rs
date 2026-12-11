@@ -2,6 +2,78 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{ApprovalDecision, Capability, EnforcementTier, JobId, JobStatusProto, SessionId};
+use std::collections::BTreeMap;
+
+/// Reference to a session-bound resource (v0.2+).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct ResourceRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub kind: String,
+    pub id: String,
+}
+
+/// Negotiated protocol profile version and optional capabilities (v0.2+).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct NegotiatedProfile {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional: Vec<String>,
+}
+
+/// Enforcement mechanism backing a capability grant (v0.2+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcedBy {
+    Runtime,
+    Os,
+    Provider,
+    None,
+}
+
+/// Per-grant enforcement and guarantee report (v0.2+).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct GrantReport {
+    pub grant: Capability,
+    pub enforced_by: EnforcedBy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarantees: Vec<String>,
+}
+
+/// Session lifecycle metadata reported on `session.open` (v0.2+).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct SessionLifecycle {
+    pub durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reattach_running: Option<bool>,
+}
 
 /// `session.open` request: open an isolated session over a workspace at a declared tier.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +102,18 @@ pub struct SessionOpenRequest {
     /// Optional v0.1 feature identifiers requested by the client.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// Optional v0.2 resource references requested by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<ResourceRef>>,
+    /// Optional v0.2 profile map (`profile_name -> versions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<BTreeMap<String, Vec<String>>>,
+    /// Optional v0.2 required profile names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_profiles: Option<Vec<String>>,
+    /// Optional v0.2 required guarantee identifiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_guarantees: Option<Vec<String>>,
 }
 
 impl SessionOpenRequest {
@@ -46,6 +130,10 @@ impl SessionOpenRequest {
             capabilities: Some(capabilities),
             protocol_version: None,
             features: Vec::new(),
+            resources: None,
+            profiles: None,
+            required_profiles: None,
+            required_guarantees: None,
         }
     }
 }
@@ -70,6 +158,21 @@ pub struct SessionOpenResponse {
     /// Negotiated v0.1 feature identifiers enabled for this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// Optional v0.2 host identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Optional v0.2 bound resource references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<ResourceRef>>,
+    /// Optional v0.2 negotiated profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<BTreeMap<String, NegotiatedProfile>>,
+    /// Optional v0.2 grant enforcement reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<GrantReport>>,
+    /// Optional v0.2 session lifecycle metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<SessionLifecycle>,
 }
 
 impl std::fmt::Debug for SessionOpenResponse {
@@ -80,6 +183,11 @@ impl std::fmt::Debug for SessionOpenResponse {
             .field("cap_token", &"[REDACTED]")
             .field("protocol_version", &self.protocol_version)
             .field("features", &self.features)
+            .field("host_id", &self.host_id)
+            .field("resources", &self.resources)
+            .field("profiles", &self.profiles)
+            .field("grants", &self.grants)
+            .field("lifecycle", &self.lifecycle)
             .finish()
     }
 }
@@ -105,6 +213,9 @@ pub struct SessionDelegateRequest {
     /// Optional override for in-process provider execution (cannot widen parent `false` to `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_in_process_providers: Option<bool>,
+    /// Optional v0.2 attenuated resource references for the child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<ResourceRef>>,
 }
 
 impl std::fmt::Debug for SessionDelegateRequest {
@@ -118,6 +229,7 @@ impl std::fmt::Debug for SessionDelegateRequest {
                 "allow_in_process_providers",
                 &self.allow_in_process_providers,
             )
+            .field("resources", &self.resources)
             .finish()
     }
 }
@@ -136,6 +248,12 @@ pub struct SessionDelegateResponse {
     pub granted_tier: EnforcementTier,
     /// Opaque object-capability token for the delegated child session.
     pub cap_token: String,
+    /// Optional v0.2 bound resource references for the child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<ResourceRef>>,
+    /// Optional v0.2 grant enforcement reports for the child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<GrantReport>>,
 }
 
 impl std::fmt::Debug for SessionDelegateResponse {
@@ -144,6 +262,8 @@ impl std::fmt::Debug for SessionDelegateResponse {
             .field("session_id", &self.session_id)
             .field("granted_tier", &self.granted_tier)
             .field("cap_token", &"[REDACTED]")
+            .field("resources", &self.resources)
+            .field("grants", &self.grants)
             .finish()
     }
 }
@@ -293,6 +413,10 @@ mod tests {
             ]),
             protocol_version: Some("0.1.0".into()),
             features: vec!["delegation".into(), "state".into()],
+            resources: None,
+            profiles: None,
+            required_profiles: None,
+            required_guarantees: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let req2: SessionOpenRequest = serde_json::from_str(&json).unwrap();
@@ -310,6 +434,10 @@ mod tests {
             ]),
             protocol_version: None,
             features: vec![],
+            resources: None,
+            profiles: None,
+            required_profiles: None,
+            required_guarantees: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -352,6 +480,11 @@ mod tests {
             cap_token: "tok_abc".into(),
             protocol_version: Some("0.1.0".into()),
             features: vec!["structured-frames".into(), "state".into()],
+            host_id: None,
+            resources: None,
+            profiles: None,
+            grants: None,
+            lifecycle: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let resp2: SessionOpenResponse = serde_json::from_str(&json).unwrap();
@@ -366,6 +499,7 @@ mod tests {
             capabilities: vec![Capability("tool:git_diff".into())],
             ttl_secs: Some(300),
             allow_in_process_providers: Some(false),
+            resources: None,
         };
         let val = serde_json::to_value(&req).unwrap();
         assert_eq!(val["ttl_secs"], 300);
@@ -386,10 +520,132 @@ mod tests {
             session_id: SessionId("s_92".into()),
             granted_tier: EnforcementTier::KernelLsm,
             cap_token: "ct_child".into(),
+            resources: None,
+            grants: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let resp2: SessionDelegateResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, resp2);
+    }
+
+    #[test]
+    fn session_open_v0_1_omits_v0_2_fields_on_wire() {
+        let req = SessionOpenRequest::new("/proj", EnforcementTier::KernelLsm, vec![]);
+        let req_val = serde_json::to_value(&req).unwrap();
+        let req_obj = req_val.as_object().unwrap();
+        assert!(!req_obj.contains_key("resources"));
+        assert!(!req_obj.contains_key("profiles"));
+        assert!(!req_obj.contains_key("required_profiles"));
+        assert!(!req_obj.contains_key("required_guarantees"));
+
+        let resp = SessionOpenResponse {
+            session_id: SessionId("s_91".into()),
+            granted_tier: EnforcementTier::KernelLsm,
+            cap_token: "tok_abc".into(),
+            protocol_version: Some("0.1.0".into()),
+            features: vec!["state".into()],
+            host_id: None,
+            resources: None,
+            profiles: None,
+            grants: None,
+            lifecycle: None,
+        };
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        let resp_obj = resp_val.as_object().unwrap();
+        assert!(!resp_obj.contains_key("host_id"));
+        assert!(!resp_obj.contains_key("resources"));
+        assert!(!resp_obj.contains_key("profiles"));
+        assert!(!resp_obj.contains_key("grants"));
+        assert!(!resp_obj.contains_key("lifecycle"));
+    }
+
+    #[test]
+    fn session_open_and_delegate_v0_2_round_trip() {
+        let mut req_profiles = BTreeMap::new();
+        req_profiles.insert("axp.core".into(), vec!["0.2.0".into()]);
+        let req = SessionOpenRequest {
+            workspace: Some("/proj".into()),
+            sandbox_tier: Some(EnforcementTier::KernelLsm),
+            capabilities: Some(vec![Capability("fs.read($workspace)".into())]),
+            protocol_version: Some("0.2.0".into()),
+            features: vec![],
+            resources: Some(vec![]),
+            profiles: Some(req_profiles),
+            required_profiles: Some(vec!["axp.core".into()]),
+            required_guarantees: Some(vec!["fs.confined".into()]),
+        };
+        let req_val = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_val["resources"], serde_json::json!([]));
+        let req_back: SessionOpenRequest = serde_json::from_value(req_val).unwrap();
+        assert_eq!(req, req_back);
+
+        let mut resp_profiles = BTreeMap::new();
+        resp_profiles.insert(
+            "axp.core".into(),
+            NegotiatedProfile {
+                version: "0.2.0".into(),
+                optional: vec!["state-subscribe".into()],
+            },
+        );
+        let resp = SessionOpenResponse {
+            session_id: SessionId("s_92".into()),
+            granted_tier: EnforcementTier::KernelLsm,
+            cap_token: "tok_xyz".into(),
+            protocol_version: Some("0.2.0".into()),
+            features: vec![],
+            host_id: Some("host_1".into()),
+            resources: Some(vec![ResourceRef {
+                host: Some("host_1".into()),
+                kind: "workspace".into(),
+                id: "ws_1".into(),
+            }]),
+            profiles: Some(resp_profiles),
+            grants: Some(vec![GrantReport {
+                grant: Capability("fs.read($workspace)".into()),
+                enforced_by: EnforcedBy::Os,
+                guarantees: vec!["fs.confined".into()],
+            }]),
+            lifecycle: Some(SessionLifecycle {
+                durable: true,
+                idle_timeout_ms: Some(60_000),
+                reattach_running: Some(true),
+            }),
+        };
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        let resp_back: SessionOpenResponse = serde_json::from_value(resp_val).unwrap();
+        assert_eq!(resp, resp_back);
+
+        let del_req = SessionDelegateRequest {
+            session_id: SessionId("s_92".into()),
+            cap_token: "tok_xyz".into(),
+            capabilities: vec![],
+            ttl_secs: None,
+            allow_in_process_providers: None,
+            resources: Some(vec![]),
+        };
+        let del_req_val = serde_json::to_value(&del_req).unwrap();
+        assert_eq!(del_req_val["resources"], serde_json::json!([]));
+        let del_req_back: SessionDelegateRequest = serde_json::from_value(del_req_val).unwrap();
+        assert_eq!(del_req, del_req_back);
+
+        let del_resp = SessionDelegateResponse {
+            session_id: SessionId("s_93".into()),
+            granted_tier: EnforcementTier::KernelLsm,
+            cap_token: "tok_child".into(),
+            resources: Some(vec![ResourceRef {
+                host: None,
+                kind: "workspace".into(),
+                id: "ws_1".into(),
+            }]),
+            grants: Some(vec![GrantReport {
+                grant: Capability("fs.read($workspace)".into()),
+                enforced_by: EnforcedBy::Runtime,
+                guarantees: vec![],
+            }]),
+        };
+        let del_resp_val = serde_json::to_value(&del_resp).unwrap();
+        let del_resp_back: SessionDelegateResponse = serde_json::from_value(del_resp_val).unwrap();
+        assert_eq!(del_resp, del_resp_back);
     }
 
     #[test]
@@ -506,6 +762,11 @@ mod tests {
                 cap_token: secret.into(),
                 protocol_version: Some("0.1.0".into()),
                 features: vec!["state".into()],
+                host_id: None,
+                resources: None,
+                profiles: None,
+                grants: None,
+                lifecycle: None,
             },
             secret,
         );
@@ -516,6 +777,7 @@ mod tests {
                 capabilities: vec![],
                 ttl_secs: Some(60),
                 allow_in_process_providers: None,
+                resources: None,
             },
             secret,
         );
@@ -524,6 +786,8 @@ mod tests {
                 session_id: SessionId("s_2".into()),
                 granted_tier: EnforcementTier::DevNone,
                 cap_token: secret.into(),
+                resources: None,
+                grants: None,
             },
             secret,
         );

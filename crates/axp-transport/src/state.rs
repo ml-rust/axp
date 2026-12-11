@@ -29,7 +29,7 @@ fn static_mcp_bridge_args() -> Vec<String> {
 /// Default maximum HTTP request body size accepted by the router (8 MiB).
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default workspace mode used when `session.open` (or MCP auto-session) omits `workspace`.
+/// Default workspace mode used when `session.open` (or MCP auto-session) omits `workspace` / `resources`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultWorkspace {
     /// Create an isolated `0700` CSPRNG subdirectory under this root per session,
@@ -38,6 +38,8 @@ pub enum DefaultWorkspace {
     /// Share one pre-existing workspace directory across sessions.
     /// Intended only for single-user local studio hosts.
     Shared(PathBuf),
+    /// Explicit empty default (`resources: []`) for workspace-less hosts.
+    Empty,
 }
 /// Server-level security policy enforced by the transport layer.
 #[derive(Debug, Clone)]
@@ -113,6 +115,17 @@ pub struct ServerPolicy {
     /// Maximum HTTP request body size in bytes accepted by the router
     /// (defaults to [`DEFAULT_MAX_REQUEST_BODY_BYTES`], 8 MiB).
     pub max_request_body_bytes: usize,
+
+    /// Host identifier reported by `session.open` and resolved onto omitted `ResourceRef.host`
+    /// values (defaults to `"local"`).
+    pub host_id: String,
+
+    /// Minimum accepted AXP protocol version (defaults to `"0.1.0"`).
+    pub min_protocol_version: String,
+
+    /// Policy-enabled v0.2 protocol profile identifiers (defaults to all profiles in
+    /// [`axp_proto::SUPPORTED_PROFILES`]).
+    pub enabled_profiles: Vec<String>,
 }
 
 impl Default for ServerPolicy {
@@ -138,6 +151,12 @@ impl Default for ServerPolicy {
             mcp_session_max_ttl: Duration::from_secs(24 * 60 * 60),
             allow_unauthenticated_mcp_auto_session: false,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            host_id: "local".to_owned(),
+            min_protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
+            enabled_profiles: axp_proto::SUPPORTED_PROFILES
+                .iter()
+                .map(|profile| (*profile).to_owned())
+                .collect(),
         }
     }
 }
@@ -250,6 +269,37 @@ impl ServerPolicy {
         let ws = Workspace::new(root)?;
         self.default_workspace = Some(DefaultWorkspace::Shared(ws.root().to_path_buf()));
         Ok(self)
+    }
+
+    /// Configure an explicit empty default (`resources: []`) for workspace-less v0.2 hosts.
+    pub fn with_default_workspace_empty(mut self) -> Self {
+        self.default_workspace = Some(DefaultWorkspace::Empty);
+        self
+    }
+
+    /// Configure the host identifier reported on `session.open` and resolved onto resources.
+    pub fn with_host_id(mut self, host_id: impl Into<String>) -> Self {
+        self.host_id = host_id.into();
+        self
+    }
+
+    /// Configure the minimum accepted AXP protocol version (e.g. `"0.2.0"`).
+    pub fn with_min_protocol_version(mut self, version: impl Into<String>) -> Self {
+        self.min_protocol_version = version.into();
+        self
+    }
+
+    /// Configure the policy-enabled v0.2 profile identifiers.
+    pub fn with_enabled_profiles<I, S>(mut self, profiles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.enabled_profiles = profiles
+            .into_iter()
+            .map(|p| p.as_ref().to_owned())
+            .collect();
+        self
     }
 
     /// Configure default capabilities granted when `session.open` omits `capabilities` (`None`).
@@ -772,9 +822,10 @@ mod tests {
     fn with_runtime_shares_runtime_handles() {
         let runtime = AxpRuntime::new();
         let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
         let (sid, _token) = runtime
             .open_session(
-                dir.path(),
+                Some(ws),
                 axp_proto::EnforcementTier::DevNone,
                 axp_core::CapabilitySet::default(),
                 axp_core::SessionOptions::default(),
@@ -785,5 +836,26 @@ mod tests {
         assert!(state.sessions.get(&sid).is_some());
         assert_eq!(state.next_session_id().as_str(), "s_2");
         assert_eq!(state.runtime.next_session_id().as_str(), "s_3");
+    }
+
+    #[test]
+    fn server_policy_v0_2_defaults_and_builders() {
+        let default_policy = ServerPolicy::default();
+        assert_eq!(default_policy.host_id, "local");
+        assert_eq!(default_policy.min_protocol_version, "0.1.0");
+        assert_eq!(
+            default_policy.enabled_profiles,
+            vec!["axp.core", "axp.execution", "axp.state", "axp.artifact"]
+        );
+
+        let custom = ServerPolicy::default()
+            .with_host_id("cad-workstation-01")
+            .with_min_protocol_version("0.2.0")
+            .with_enabled_profiles(["axp.core", "axp.execution"])
+            .with_default_workspace_empty();
+        assert_eq!(custom.host_id, "cad-workstation-01");
+        assert_eq!(custom.min_protocol_version, "0.2.0");
+        assert_eq!(custom.enabled_profiles, vec!["axp.core", "axp.execution"]);
+        assert_eq!(custom.default_workspace, Some(DefaultWorkspace::Empty));
     }
 }

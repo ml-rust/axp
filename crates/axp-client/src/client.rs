@@ -842,6 +842,7 @@ fn is_settled_status(status: Option<&JobStatusProto>) -> bool {
             JobStatusProto::Exited { .. }
                 | JobStatusProto::Failed { .. }
                 | JobStatusProto::Killed
+                | JobStatusProto::Interrupted
                 | JobStatusProto::AwaitingApproval { .. }
         )
     )

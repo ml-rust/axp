@@ -446,11 +446,12 @@ async fn verify_discovery_efficiency_at_scale(n: usize) {
 
     let (sid, cap_token) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(grants),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open session");

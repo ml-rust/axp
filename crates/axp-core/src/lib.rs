@@ -46,7 +46,7 @@ pub use artifact::{
 };
 pub use auth::CapToken;
 pub use builtins::builtin_registry;
-pub use capability::{CapabilitySet, RuntimeCapability};
+pub use capability::{CapabilitySet, RuntimeCapability, evaluate_grants, wire_capability_for};
 pub use error::{Error, Result};
 pub use job::{
     AppendLogEvent, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,
@@ -63,7 +63,7 @@ pub use provider::{
     ResolvedCommand,
 };
 pub use registry::ProviderRegistry;
-pub use runtime::{AxpRuntime, MAX_STATE_READ_BATCH_URIS};
+pub use runtime::{AxpRuntime, DelegatedSession, MAX_STATE_READ_BATCH_URIS};
 pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionOptions, SessionStore,

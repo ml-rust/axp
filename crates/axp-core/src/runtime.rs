@@ -5,7 +5,6 @@
 //! without requiring HTTP, JSON-RPC, or wire capability tokens.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock,
     atomic::{AtomicU64, Ordering},
@@ -14,9 +13,10 @@ use std::time::{Duration, SystemTime};
 
 use axp_proto::{
     ApprovalDecision, Capability, CapabilityDetail, DescribeBatchResponse, EnforcementTier,
-    IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobRespondRequest,
-    JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest, JobStatusResponse,
-    SessionId, StateListResponse, StateReadBatchResponse, StateReadResponse,
+    IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobPayload,
+    JobRespondRequest, JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest,
+    JobStatusResponse, ResourceRef, SessionId, StateListResponse, StateReadBatchResponse,
+    StateReadResponse,
 };
 use tokio::sync::Notify;
 
@@ -31,8 +31,8 @@ const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
 pub const MAX_STATE_READ_BATCH_URIS: usize = 50;
 
 enum IdempotencyEntry {
-    Pending(Arc<Notify>),
-    Ready(JobId),
+    Pending(Arc<Notify>, String),
+    Ready(JobId, String),
 }
 
 type IdempotencyMap = HashMap<(SessionId, String), IdempotencyEntry>;
@@ -53,20 +53,32 @@ impl Drop for PendingGuard<'_> {
         if !self.armed {
             return;
         }
-        let removed = {
+        let should_remove = {
             let mut map = lock_idempotency(self.idempotency);
-            match map.get(&self.key) {
-                Some(IdempotencyEntry::Pending(current)) if Arc::ptr_eq(current, &self.notify) => {
-                    map.remove(&self.key);
-                    true
-                }
-                _ => false,
+            let should_remove = matches!(
+                map.get(&self.key),
+                Some(IdempotencyEntry::Pending(current, _))
+                    if Arc::ptr_eq(current, &self.notify)
+            );
+            if should_remove {
+                map.remove(&self.key);
             }
+            should_remove
         };
-        if removed {
+        if should_remove {
             self.notify.notify_waiters();
         }
     }
+}
+
+/// Result of delegating an attenuated child session.
+#[derive(Debug)]
+pub struct DelegatedSession {
+    pub session_id: SessionId,
+    pub granted_tier: EnforcementTier,
+    pub cap_token: CapToken,
+    pub resources: Vec<axp_proto::ResourceRef>,
+    pub grants: Vec<axp_proto::GrantReport>,
 }
 
 /// Embeddable runtime owning session, job, provider, and artifact state.
@@ -172,15 +184,15 @@ impl AxpRuntime {
         SessionId(format!("s_{n}"))
     }
 
-    /// Open a new session scoped to `workspace`, returning its id and minted [`CapToken`].
+    /// Open a new session optionally scoped to `workspace`, returning its id and minted [`CapToken`].
     pub fn open_session(
         &self,
-        workspace: impl AsRef<Path>,
+        workspace: Option<Workspace>,
         tier: EnforcementTier,
         capabilities: CapabilitySet,
         options: SessionOptions,
     ) -> Result<(SessionId, CapToken)> {
-        let workspace = Workspace::new(workspace)?;
+        let capabilities = capabilities.resolve_workspace(workspace.as_ref())?;
         let cap_token = CapToken::generate()?;
         let id = self.next_session_id();
         self.sessions.open_with_options(
@@ -207,14 +219,51 @@ impl AxpRuntime {
         ttl_secs: Option<u64>,
         allow_in_process_providers: Option<bool>,
     ) -> Result<(SessionId, EnforcementTier, CapToken)> {
-        let (workspace, tier, parent_caps, parent_allow_in_process, parent_expires_at) = {
+        let delegated = self.delegate_session_with_resources(
+            parent_id,
+            capabilities,
+            None,
+            ttl_secs,
+            allow_in_process_providers,
+            true,
+        )?;
+        Ok((
+            delegated.session_id,
+            delegated.granted_tier,
+            delegated.cap_token,
+        ))
+    }
+
+    /// Delegate an attenuated child session linked to `parent_session_id` with optional
+    /// resource attenuation (protocol `0.2.0`) and grant evaluation.
+    pub fn delegate_session_with_resources(
+        &self,
+        parent_session_id: &SessionId,
+        capabilities: &[Capability],
+        resources: Option<&[ResourceRef]>,
+        ttl_secs: Option<u64>,
+        allow_in_process_providers: Option<bool>,
+        enforce_artifact_read_grant: bool,
+    ) -> Result<DelegatedSession> {
+        let (
+            parent_workspace,
+            tier,
+            parent_caps,
+            parent_allow_in_process,
+            parent_expires_at,
+            parent_protocol_version,
+            parent_profiles,
+            parent_resources,
+            parent_opaque_workspace,
+            is_v0_2,
+        ) = {
             let parent = self
                 .sessions
-                .get(parent_id)
-                .ok_or_else(|| Error::SessionNotFound(parent_id.clone()))?;
+                .get(parent_session_id)
+                .ok_or_else(|| Error::SessionNotFound(parent_session_id.clone()))?;
             let guard = parent.read().unwrap_or_else(|p| p.into_inner());
             if guard.closing || guard.is_expired() {
-                return Err(Error::SessionNotFound(parent_id.clone()));
+                return Err(Error::SessionNotFound(parent_session_id.clone()));
             }
             (
                 guard.workspace.clone(),
@@ -222,10 +271,60 @@ impl AxpRuntime {
                 guard.capabilities.clone(),
                 guard.allow_in_process_providers,
                 guard.expires_at,
+                guard.protocol_version.clone(),
+                guard.negotiated_profiles.clone(),
+                guard.resources.clone(),
+                guard.opaque_workspace,
+                guard.is_v0_2(),
             )
         };
 
-        let child_caps = attenuate_delegated_capabilities(capabilities, &parent_caps)?;
+        if !is_v0_2 && resources.is_some() {
+            return Err(Error::VersionFieldMismatch {
+                reason: "`resources` is only supported on protocol 0.2.0 sessions".to_owned(),
+            });
+        }
+
+        let (child_workspace, child_resources) = match (is_v0_2, resources) {
+            (false, _) | (true, None) => (parent_workspace, parent_resources),
+            (true, Some(req_refs)) => {
+                let default_host = parent_resources.first().and_then(|r| r.host.as_deref());
+                let mut bound = Vec::with_capacity(req_refs.len());
+                for req in req_refs {
+                    let resolved_host = req.host.as_deref().or(default_host);
+                    let matched = parent_resources.iter().find(|p| {
+                        p.kind == req.kind
+                            && p.id == req.id
+                            && match (resolved_host, p.host.as_deref()) {
+                                (Some(rh), Some(ph)) => rh == ph,
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    });
+                    let Some(parent_res) = matched else {
+                        return Err(Error::DelegationWidens {
+                            reason: format!(
+                                "resource `{}:{}` is not bound to parent session",
+                                req.kind, req.id
+                            ),
+                        });
+                    };
+                    if !bound.contains(parent_res) {
+                        bound.push(parent_res.clone());
+                    }
+                }
+                let has_workspace = bound.iter().any(|r| r.kind == "workspace");
+                let ws = if has_workspace {
+                    parent_workspace
+                } else {
+                    None
+                };
+                (ws, bound)
+            }
+        };
+
+        let child_caps =
+            attenuate_delegated_capabilities(capabilities, &parent_caps, child_workspace.as_ref())?;
         let child_allow_in_process = match (parent_allow_in_process, allow_in_process_providers) {
             (false, Some(true)) => {
                 return Err(Error::CapabilityDenied {
@@ -235,29 +334,51 @@ impl AxpRuntime {
             (_, Some(allow)) => allow,
             (parent_allow, None) => parent_allow,
         };
+        let grant_reports = if is_v0_2 {
+            crate::capability::evaluate_grants(
+                &child_caps,
+                tier,
+                child_workspace.as_ref(),
+                parent_opaque_workspace,
+                enforce_artifact_read_grant,
+                &[],
+            )?
+        } else {
+            Vec::new()
+        };
         let child_expires_at = compute_child_expiry(ttl_secs, parent_expires_at);
 
         let cap_token = CapToken::generate()?;
         let child_id = self.next_session_id();
         self.sessions.open_delegated(
             child_id.clone(),
-            parent_id.clone(),
-            workspace,
+            parent_session_id.clone(),
+            child_workspace,
             tier,
             child_caps,
             cap_token.clone(),
             SessionOptions {
                 allow_in_process_providers: child_allow_in_process,
+                protocol_version: parent_protocol_version,
+                negotiated_profiles: parent_profiles,
+                resources: child_resources.clone(),
+                opaque_workspace: parent_opaque_workspace,
             },
             child_expires_at,
         )?;
 
-        if let Err(err) = self.active_session(parent_id) {
+        if let Err(err) = self.active_session(parent_session_id) {
             let _ = self.sessions.close(&child_id);
             return Err(err);
         }
 
-        Ok((child_id, tier, cap_token))
+        Ok(DelegatedSession {
+            session_id: child_id,
+            granted_tier: tier,
+            cap_token,
+            resources: child_resources,
+            grants: grant_reports,
+        })
     }
 
     /// Close a live session and all delegated child sessions recursively,
@@ -306,7 +427,7 @@ impl AxpRuntime {
             let mut waiters = Vec::new();
             map.retain(|(sid, _), entry| {
                 if sid == session_id {
-                    if let IdempotencyEntry::Pending(notify) = entry {
+                    if let IdempotencyEntry::Pending(notify, _) = entry {
                         waiters.push(Arc::clone(notify));
                     }
                     false
@@ -444,6 +565,19 @@ impl AxpRuntime {
         ))
     }
 
+    /// Open a resumable state change stream for an active session, returning
+    /// [`Error::ReplayGap`] if `from_seq` falls outside the retained replay window.
+    pub fn subscribe_state_for_session_checked(
+        &self,
+        prefix: Option<String>,
+        from_seq: u64,
+        session_id: SessionId,
+    ) -> Result<crate::StateEventStream> {
+        self.active_session(&session_id)?;
+        self.state
+            .try_subscribe_for_session(prefix, from_seq, self.sessions.clone(), session_id)
+    }
+
     /// Describe a single session-visible capability by exposed catalog `name`.
     pub fn describe(&self, session_id: &SessionId, name: &str) -> Result<CapabilityDetail> {
         let capabilities = self.session_capabilities(session_id)?;
@@ -531,10 +665,12 @@ impl AxpRuntime {
             return self.engine.start(req).await;
         };
 
+        let fingerprint = request_fingerprint(req);
         let map_key = (req.session_id.clone(), key.to_owned());
         loop {
             enum Action {
                 Return(JobId),
+                Conflict,
                 Wait(Arc<Notify>),
                 Lead(Arc<Notify>),
             }
@@ -542,13 +678,25 @@ impl AxpRuntime {
             let action = {
                 let mut map = lock_idempotency(&self.idempotency);
                 match map.get(&map_key) {
-                    Some(IdempotencyEntry::Ready(job_id)) => Action::Return(job_id.clone()),
-                    Some(IdempotencyEntry::Pending(notify)) => Action::Wait(Arc::clone(notify)),
+                    Some(IdempotencyEntry::Ready(job_id, fp)) => {
+                        if fp == &fingerprint {
+                            Action::Return(job_id.clone())
+                        } else {
+                            Action::Conflict
+                        }
+                    }
+                    Some(IdempotencyEntry::Pending(notify, fp)) => {
+                        if fp == &fingerprint {
+                            Action::Wait(Arc::clone(notify))
+                        } else {
+                            Action::Conflict
+                        }
+                    }
                     None => {
                         let notify = Arc::new(Notify::new());
                         map.insert(
                             map_key.clone(),
-                            IdempotencyEntry::Pending(Arc::clone(&notify)),
+                            IdempotencyEntry::Pending(Arc::clone(&notify), fingerprint.clone()),
                         );
                         Action::Lead(notify)
                     }
@@ -557,6 +705,7 @@ impl AxpRuntime {
 
             match action {
                 Action::Return(job_id) => return Ok(job_id),
+                Action::Conflict => return Err(Error::IdempotencyConflict),
                 Action::Wait(notify) => {
                     // Register before re-checking map state so a concurrent wake
                     // after dropping the lock above is never missed.
@@ -567,7 +716,7 @@ impl AxpRuntime {
                     {
                         let map = lock_idempotency(&self.idempotency);
                         match map.get(&map_key) {
-                            Some(IdempotencyEntry::Pending(current))
+                            Some(IdempotencyEntry::Pending(current, _))
                                 if Arc::ptr_eq(current, &notify) => {}
                             _ => continue,
                         }
@@ -590,11 +739,14 @@ impl AxpRuntime {
                                 if let Some(entry) = map.get_mut(&map_key).filter(|entry| {
                                     matches!(
                                         entry,
-                                        IdempotencyEntry::Pending(current)
+                                        IdempotencyEntry::Pending(current, _)
                                             if Arc::ptr_eq(current, &notify)
                                     )
                                 }) {
-                                    *entry = IdempotencyEntry::Ready(job_id.clone());
+                                    *entry = IdempotencyEntry::Ready(
+                                        job_id.clone(),
+                                        fingerprint.clone(),
+                                    );
                                 }
                             }
                             guard.armed = false;
@@ -701,9 +853,84 @@ impl Default for AxpRuntime {
     }
 }
 
+#[derive(Debug, PartialEq, serde::Serialize)]
+enum CanonicalValue {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<CanonicalValue>),
+    Object(BTreeMap<String, CanonicalValue>),
+}
+
+impl CanonicalValue {
+    fn from_json(val: &serde_json::Value) -> Self {
+        match val {
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(b) => Self::Bool(*b),
+            serde_json::Value::Number(n) => Self::Number(n.clone()),
+            serde_json::Value::String(s) => Self::String(s.clone()),
+            serde_json::Value::Array(arr) => Self::Array(arr.iter().map(Self::from_json).collect()),
+            serde_json::Value::Object(map) => Self::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), Self::from_json(v)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+enum CanonicalPayload<'a> {
+    Command {
+        command: &'a str,
+    },
+    Code {
+        code: &'a str,
+        lang: Option<&'a str>,
+    },
+    Capability {
+        name: &'a str,
+        params: CanonicalValue,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct CanonicalJobRequest<'a> {
+    payload: CanonicalPayload<'a>,
+    cwd: Option<&'a str>,
+    capabilities: &'a [Capability],
+    dry_run: bool,
+    expected_revision: Option<&'a str>,
+}
+
+fn request_fingerprint(req: &JobStartRequest) -> String {
+    let payload = match &req.payload {
+        JobPayload::Command { command } => CanonicalPayload::Command { command },
+        JobPayload::Code { code, lang } => CanonicalPayload::Code {
+            code,
+            lang: lang.as_deref(),
+        },
+        JobPayload::Capability { name, params } => CanonicalPayload::Capability {
+            name,
+            params: CanonicalValue::from_json(params),
+        },
+    };
+    let canonical = CanonicalJobRequest {
+        payload,
+        cwd: req.cwd.as_deref(),
+        capabilities: &req.capabilities,
+        dry_run: req.dry_run,
+        expected_revision: req.expected_revision.as_deref(),
+    };
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    crate::artifact::sha256_hex(&bytes)
+}
+
 fn attenuate_delegated_capabilities(
     requested: &[Capability],
     parent_caps: &CapabilitySet,
+    child_workspace: Option<&Workspace>,
 ) -> Result<CapabilitySet> {
     if requested.is_empty() {
         return Ok(CapabilitySet::default());
@@ -711,12 +938,15 @@ fn attenuate_delegated_capabilities(
     let mut attenuated = Vec::with_capacity(requested.len());
     for wire_cap in requested {
         let rc = RuntimeCapability::parse(wire_cap)?;
-        if !parent_caps.permits(&rc) {
-            return Err(Error::CapabilityDenied {
-                required: wire_cap.0.clone(),
-            });
+        let resolved = CapabilitySet::new(vec![rc]).resolve_workspace(child_workspace)?;
+        for cap in resolved.grants() {
+            if !parent_caps.permits(cap) {
+                return Err(Error::CapabilityDenied {
+                    required: wire_cap.0.clone(),
+                });
+            }
+            attenuated.push(cap.clone());
         }
-        attenuated.push(rc);
     }
     Ok(CapabilitySet::new(attenuated))
 }
@@ -742,7 +972,7 @@ fn compute_child_expiry(
 mod tests {
     use std::time::Duration;
 
-    use axp_proto::{JobPayload, JobStatusProto};
+    use axp_proto::{EnforcedBy, JobPayload, JobStatusProto};
 
     use super::*;
     use crate::{AuditEventKind, InProcessOutput, InProcessProvider, JobStatus, RuntimeCapability};
@@ -820,11 +1050,12 @@ mod tests {
         ]);
         let (sid, _token) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -946,11 +1177,12 @@ mod tests {
         let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]);
         let (sid, _token) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -1010,7 +1242,7 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner());
             map.insert(
                 (sid.clone(), "pending-key".to_owned()),
-                IdempotencyEntry::Pending(Arc::clone(&pending_notify)),
+                IdempotencyEntry::Pending(Arc::clone(&pending_notify), request_fingerprint(&req)),
             );
         }
         let rt_waiter = runtime.clone();
@@ -1031,7 +1263,7 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner());
             map.insert(
                 (sid.clone(), "pending-key".to_owned()),
-                IdempotencyEntry::Ready(expected_id.clone()),
+                IdempotencyEntry::Ready(expected_id.clone(), request_fingerprint(&req)),
             );
         }
         pending_notify.notify_waiters();
@@ -1052,11 +1284,12 @@ mod tests {
         let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]);
         let (sid, _token) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -1135,11 +1368,12 @@ mod tests {
         let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("wait_cancel".into())]);
         let (sid, _token) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -1246,11 +1480,12 @@ mod tests {
         let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("solve".into())]);
         let (sid, _token) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -1572,11 +1807,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, _) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::Tool("pause_for_approval".into())]),
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -1647,11 +1883,12 @@ mod tests {
         ]);
         let (parent_id, _parent_tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 parent_caps,
                 SessionOptions {
                     allow_in_process_providers: false,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open parent");
@@ -1693,7 +1930,7 @@ mod tests {
         // Parent with allow_in_process_providers = true and a capped TTL.
         let (inproc_parent, _inproc_tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![
                     RuntimeCapability::Tool("greet".into()),
@@ -1701,6 +1938,7 @@ mod tests {
                 ]),
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open in-process parent");
@@ -1837,7 +2075,7 @@ mod tests {
         ]);
         let (sid, _tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions::default(),
@@ -1972,7 +2210,7 @@ mod tests {
         ]);
         let (sid, _tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions::default(),
@@ -2068,7 +2306,7 @@ mod tests {
         ]);
         let (sid, _tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions::default(),
@@ -2143,7 +2381,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, _tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 SessionOptions::default(),
@@ -2227,7 +2465,7 @@ mod tests {
         ]);
         let (sid, _tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions::default(),
@@ -2341,11 +2579,12 @@ mod tests {
         ]);
         let (sid, _tok) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 caps,
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -2434,11 +2673,12 @@ mod tests {
         let runtime = AxpRuntime::with_registry(registry);
         let (sid, _token) = runtime
             .open_session(
-                dir.path(),
+                Some(Workspace::new(dir.path()).expect("workspace")),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::Tool("needs_ok".into())]),
                 SessionOptions {
                     allow_in_process_providers: true,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -2490,5 +2730,224 @@ mod tests {
             wait_for_terminal(&runtime, &resp.job_id).await,
             JobStatus::Exited { code: 0 }
         );
+    }
+
+    #[tokio::test]
+    async fn start_job_idempotent_rejects_mismatched_payload_and_ignores_json_key_order() {
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(make_greet_provider(None))
+            .expect("register provider");
+
+        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]);
+        let (sid, _token) = runtime
+            .open_session(
+                None,
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions {
+                    allow_in_process_providers: true,
+                    protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open session");
+
+        let mut map_a = serde_json::Map::new();
+        map_a.insert("a".into(), serde_json::json!(1));
+        map_a.insert("b".into(), serde_json::json!(2));
+        let mut map_b = serde_json::Map::new();
+        map_b.insert("b".into(), serde_json::json!(2));
+        map_b.insert("a".into(), serde_json::json!(1));
+
+        assert_eq!(
+            CanonicalValue::from_json(&serde_json::Value::Object(map_a)),
+            CanonicalValue::from_json(&serde_json::Value::Object(map_b)),
+        );
+
+        let req1 = JobStartRequest {
+            session_id: sid.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "greet".into(),
+                params: serde_json::json!({ "name": "alpha" }),
+            },
+            cwd: None,
+            capabilities: vec![],
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: None,
+        };
+        let req2 = JobStartRequest {
+            payload: JobPayload::Capability {
+                name: "greet".into(),
+                params: serde_json::json!({ "name": "beta" }),
+            },
+            ..req1.clone()
+        };
+
+        let id = runtime
+            .start_job_idempotent(&req1, Some("idem-conflict"))
+            .await
+            .expect("initial start succeeds");
+        assert_eq!(
+            runtime
+                .start_job_idempotent(&req1, Some("idem-conflict"))
+                .await
+                .expect("matching retry returns same id"),
+            id
+        );
+        let err = runtime
+            .start_job_idempotent(&req2, Some("idem-conflict"))
+            .await
+            .expect_err("different payload with same idempotency key must conflict");
+        assert!(matches!(err, Error::IdempotencyConflict));
+    }
+
+    #[test]
+    fn delegate_session_with_resources_enforces_version_attenuation_and_grants() {
+        let runtime = AxpRuntime::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let ws_id = ws.root().to_string_lossy().into_owned();
+
+        let (v01_parent, _) = runtime
+            .open_session(
+                Some(ws.clone()),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]),
+                SessionOptions::default(),
+            )
+            .expect("open v0.1 parent");
+        let v01_err = runtime
+            .delegate_session_with_resources(
+                &v01_parent,
+                &[Capability("tool:greet".into())],
+                Some(&[]),
+                None,
+                None,
+                true,
+            )
+            .expect_err("resources on v0.1 parent must fail with VersionFieldMismatch");
+        assert!(matches!(v01_err, Error::VersionFieldMismatch { .. }));
+
+        let bound_ref = ResourceRef {
+            host: Some("h_1".to_owned()),
+            kind: "workspace".to_owned(),
+            id: ws_id.clone(),
+        };
+        let (v02_parent, _) = runtime
+            .open_session(
+                Some(ws),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![
+                    RuntimeCapability::FsReadWorkspace(std::path::PathBuf::new()),
+                    RuntimeCapability::Tool("greet".into()),
+                ]),
+                SessionOptions {
+                    allow_in_process_providers: false,
+                    protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                    negotiated_profiles: BTreeMap::new(),
+                    resources: vec![bound_ref.clone()],
+                    opaque_workspace: true,
+                },
+            )
+            .expect("open v0.2 parent");
+
+        // Unbound resource must fail with DelegationWidens.
+        let widen_err = runtime
+            .delegate_session_with_resources(
+                &v02_parent,
+                &[],
+                Some(&[ResourceRef {
+                    host: None,
+                    kind: "workspace".to_owned(),
+                    id: "/other/ws".to_owned(),
+                }]),
+                None,
+                None,
+                true,
+            )
+            .expect_err("unbound resource must fail");
+        assert!(matches!(widen_err, Error::DelegationWidens { .. }));
+
+        // Dropping workspace resource drops child workspace and rejects $workspace grant.
+        let dropped_ws_cap_err = runtime
+            .delegate_session_with_resources(
+                &v02_parent,
+                &[Capability("fs.read($workspace)".into())],
+                Some(&[]),
+                None,
+                None,
+                true,
+            )
+            .expect_err("$workspace without workspace resource must fail");
+        assert!(matches!(dropped_ws_cap_err, Error::WorkspaceRequired));
+
+        // Dropping workspace with non-workspace tool succeeds with workspace=None.
+        let DelegatedSession {
+            session_id: no_ws_child,
+            resources: no_ws_resources,
+            grants: no_ws_grants,
+            ..
+        } = runtime
+            .delegate_session_with_resources(
+                &v02_parent,
+                &[Capability("tool:greet".into())],
+                Some(&[]),
+                None,
+                None,
+                true,
+            )
+            .expect("delegate without workspace");
+        assert!(no_ws_resources.is_empty());
+        assert!(
+            runtime
+                .sessions()
+                .get(&no_ws_child)
+                .expect("child")
+                .read()
+                .unwrap()
+                .workspace
+                .is_none()
+        );
+        assert_eq!(no_ws_grants.len(), 1);
+        assert_eq!(no_ws_grants[0].enforced_by, EnforcedBy::Runtime);
+
+        // Omitting host resolves from parent and rewrites $workspace grant on opaque workspace.
+        let DelegatedSession {
+            session_id: ws_child,
+            resources: ws_resources,
+            grants: ws_grants,
+            ..
+        } = runtime
+            .delegate_session_with_resources(
+                &v02_parent,
+                &[Capability("fs.read($workspace/sub)".into())],
+                Some(&[ResourceRef {
+                    host: None,
+                    kind: "workspace".to_owned(),
+                    id: ws_id,
+                }]),
+                None,
+                None,
+                true,
+            )
+            .expect("delegate keeping workspace");
+        assert_eq!(ws_resources, vec![bound_ref]);
+        assert!(
+            runtime
+                .sessions()
+                .get(&ws_child)
+                .expect("ws child")
+                .read()
+                .unwrap()
+                .workspace
+                .is_some()
+        );
+        assert_eq!(ws_grants.len(), 1);
+        assert_eq!(ws_grants[0].grant.as_str(), "fs.read($workspace/sub)");
+        assert_eq!(ws_grants[0].enforced_by, EnforcedBy::None);
     }
 }

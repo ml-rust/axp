@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::{
     TransportError,
-    jsonrpc::{CONFLICT, DENIED, INVALID_PARAMS, NOT_FOUND, UNAUTHORIZED},
+    jsonrpc::{CONFLICT, DENIED, INVALID_PARAMS, NOT_FOUND, NOT_IMPLEMENTED, UNAUTHORIZED},
     state::AppState,
 };
 
@@ -55,6 +55,7 @@ impl IntoResponse for SubscribeError {
             UNAUTHORIZED => StatusCode::UNAUTHORIZED,
             INVALID_PARAMS => StatusCode::BAD_REQUEST,
             CONFLICT => StatusCode::CONFLICT,
+            NOT_IMPLEMENTED => StatusCode::NOT_IMPLEMENTED,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         crate::codec::json_response(
@@ -116,9 +117,20 @@ pub(crate) async fn state_subscribe_sse(
         return Err(SubscribeError::from(TransportError::Unauthorized));
     }
 
-    let mut stream = state
-        .runtime
-        .subscribe_state(&sid, params.prefix, from_seq)?;
+    let has_state_profile = state.sessions.get(&sid).is_some_and(|handle| {
+        let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+        guard.has_profile(axp_proto::PROFILE_STATE)
+    });
+    if !has_state_profile {
+        return Err(SubscribeError::from(axp_core::Error::NotImplemented(
+            "profile not negotiated",
+        )));
+    }
+
+    let mut stream =
+        state
+            .runtime
+            .subscribe_state_for_session_checked(params.prefix, from_seq, sid)?;
 
     let body = async_stream::stream! {
         while let Some(evt) = stream.next().await {

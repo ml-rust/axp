@@ -118,6 +118,7 @@ struct CodeJobParams {
     workspace: Workspace,
     tier: EnforcementTier,
     allow_in_process_providers: bool,
+    implicit_workspace_read: bool,
 }
 
 #[cfg(feature = "codemode")]
@@ -136,7 +137,7 @@ struct InProcessJobParams {
     local_name: String,
     params: serde_json::Value,
     effective_caps: CapabilitySet,
-    workspace: Workspace,
+    workspace: Option<Workspace>,
 }
 
 struct InProcessJobRun {
@@ -163,6 +164,7 @@ struct CodeCapabilityContext {
     in_process_semaphore: Arc<tokio::sync::Semaphore>,
     cancel_token: CancellationToken,
     deadline: Option<std::time::Instant>,
+    implicit_workspace_read: bool,
 }
 
 #[cfg(feature = "codemode")]
@@ -357,7 +359,7 @@ impl JobEngine {
             .sessions
             .get(&req.session_id)
             .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
-        let (workspace, session_caps, tier, allow_in_process_providers, current_revision) = {
+        let (workspace, session_caps, tier, allow_in_process_providers, current_revision, is_v0_2) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
             if s.closing || s.is_expired() {
                 return Err(Error::SessionNotFound(req.session_id.clone()));
@@ -368,6 +370,7 @@ impl JobEngine {
                 s.tier,
                 s.allow_in_process_providers,
                 s.current_revision.clone(),
+                s.is_v0_2(),
             )
         };
 
@@ -382,17 +385,33 @@ impl JobEngine {
             });
         }
 
+        if let Some(ws) = workspace.as_ref() {
+            ws.verify_identity()?;
+        }
+
         // 2. Job-level capability attenuation: compute the effective capability set
         //    for this job (narrowed to `req.capabilities` when non-empty).
-        let effective_caps = self.validate_job_capabilities(&req.capabilities, &session_caps)?;
+        let effective_caps =
+            self.validate_job_capabilities(&req.capabilities, &session_caps, workspace.as_ref())?;
 
-        // 3. Resolve the working directory against the workspace.
-        let cwd = resolve_cwd(req.cwd.as_deref(), &workspace)?;
+        // 3. Resolve the working directory against the workspace when present.
+        let cwd = match workspace.as_ref() {
+            Some(ws) => Some(resolve_cwd(req.cwd.as_deref(), ws)?),
+            None => {
+                if req.cwd.is_some() {
+                    return Err(Error::WorkspaceRequired);
+                }
+                None
+            }
+        };
+        let implicit_workspace_read = !is_v0_2;
 
         // 4. Enforce payload-level requirements against `effective_caps` and build
         //    the command + sandbox policy (or dispatch code/in-process jobs).
         let (cmd, policy) = match &req.payload {
             JobPayload::Command { command } => {
+                let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
+                let cmd_cwd = cwd.as_deref().ok_or(Error::WorkspaceRequired)?;
                 if !effective_caps.permits(&RuntimeCapability::ProcSpawn) {
                     return Err(Error::CapabilityDenied {
                         required: "proc.spawn".into(),
@@ -401,7 +420,7 @@ impl JobEngine {
                 if req.dry_run {
                     return self.finish_dry_run_job(
                         req,
-                        cwd,
+                        cmd_cwd.to_path_buf(),
                         serde_json::json!({
                             "dry_run": true,
                             "kind": "command",
@@ -411,16 +430,19 @@ impl JobEngine {
                 }
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.arg("-c").arg(command);
-                let policy = build_sandbox_policy(tier, &workspace, &effective_caps);
+                let policy =
+                    build_sandbox_policy(tier, Some(ws), &effective_caps, implicit_workspace_read);
                 (cmd, policy)
             }
             #[cfg(feature = "codemode")]
             JobPayload::Code { code, lang } => {
+                let ws = workspace.clone().ok_or(Error::WorkspaceRequired)?;
+                let code_cwd = cwd.ok_or(Error::WorkspaceRequired)?;
                 let bytes = decode_code_payload(code, lang.as_deref())?;
                 if req.dry_run {
                     return self.finish_dry_run_job(
                         req,
-                        cwd,
+                        code_cwd,
                         serde_json::json!({
                             "dry_run": true,
                             "kind": "code",
@@ -431,18 +453,20 @@ impl JobEngine {
                 }
                 return self.start_code_job(
                     req,
-                    cwd,
+                    code_cwd,
                     CodeJobParams {
                         bytes,
                         capabilities: effective_caps,
-                        workspace,
+                        workspace: ws,
                         tier,
                         allow_in_process_providers,
+                        implicit_workspace_read,
                     },
                 );
             }
             #[cfg(not(feature = "codemode"))]
             JobPayload::Code { .. } => {
+                let _ = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
                 return Err(Error::NotImplemented(
                     "code mode requires the `codemode` feature",
                 ));
@@ -461,15 +485,16 @@ impl JobEngine {
                                 exposed_name: name,
                             },
                             &effective_caps,
-                            &workspace,
+                            workspace.as_ref(),
                             tier,
-                            &cwd,
+                            cwd.as_deref(),
                             params,
+                            implicit_workspace_read,
                         )?;
                         if req.dry_run {
                             return self.finish_dry_run_job(
                                 req,
-                                cwd,
+                                cwd.unwrap_or_default(),
                                 serde_json::json!({
                                     "dry_run": true,
                                     "kind": "capability",
@@ -506,12 +531,18 @@ impl JobEngine {
 
         // 5. Configure env/stdio/process-group, apply sandbox, and spawn.
         //    Only after a successful spawn do we create a Job.
-        let (mut child, mut pg_guard) =
-            spawn_sandboxed_command(cmd, &workspace, &cwd, std::process::Stdio::piped(), &policy)?;
+        let (mut child, mut pg_guard) = spawn_sandboxed_command(
+            cmd,
+            workspace.as_ref(),
+            cwd.as_deref(),
+            std::process::Stdio::piped(),
+            &policy,
+        )?;
 
         // 6. Register cancellation, insert the Running job, re-check session,
         //    and record the JobStarted audit event.
-        let (task, cancel_rx) = match self.register_running_job(req, cwd, None) {
+        let (task, cancel_rx) = match self.register_running_job(req, cwd.unwrap_or_default(), None)
+        {
             Ok(registered) => registered,
             Err(err) => {
                 abort_child_tree(&mut child, &mut pg_guard).await;
@@ -595,6 +626,7 @@ impl JobEngine {
         &self,
         requested: &[axp_proto::Capability],
         session_caps: &CapabilitySet,
+        workspace: Option<&Workspace>,
     ) -> Result<CapabilitySet> {
         if requested.is_empty() {
             return Ok(session_caps.clone());
@@ -602,12 +634,15 @@ impl JobEngine {
         let mut attenuated = Vec::with_capacity(requested.len());
         for wire_cap in requested {
             let rc = RuntimeCapability::parse(wire_cap)?;
-            if !session_caps.permits(&rc) {
-                return Err(Error::CapabilityDenied {
-                    required: wire_cap.0.clone(),
-                });
+            let resolved = CapabilitySet::new(vec![rc]).resolve_workspace(workspace)?;
+            for cap in resolved.grants() {
+                if !session_caps.permits(cap) {
+                    return Err(Error::CapabilityDenied {
+                        required: wire_cap.0.clone(),
+                    });
+                }
+                attenuated.push(cap.clone());
             }
-            attenuated.push(rc);
         }
         Ok(CapabilitySet::new(attenuated))
     }
@@ -667,6 +702,7 @@ impl JobEngine {
             in_process_semaphore: self.in_process_semaphore.clone(),
             cancel_token: cancel_token.clone(),
             deadline,
+            implicit_workspace_read: code_job.implicit_workspace_read,
         };
         let capability_invoke: CapabilityInvokeHandler = Arc::new(move |name, params_json| {
             invoke_code_capability(&capability_context, name, params_json)
@@ -743,12 +779,15 @@ impl JobEngine {
     fn start_in_process_job(
         &self,
         req: &JobStartRequest,
-        cwd: std::path::PathBuf,
+        cwd: Option<std::path::PathBuf>,
         job: InProcessJobParams,
     ) -> Result<JobId> {
         let cancel_token = CancellationToken::new();
-        let (task, cancel_rx) =
-            self.register_running_job(req, cwd.clone(), Some(cancel_token.clone()))?;
+        let (task, cancel_rx) = self.register_running_job(
+            req,
+            cwd.clone().unwrap_or_default(),
+            Some(cancel_token.clone()),
+        )?;
         let id = task.job_id.clone();
         let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
         let emitter = JobEmitter::new(JobEmitterParts {
@@ -1606,10 +1645,16 @@ impl JobEngine {
 /// later unit). `pty.open`/`tool` grants are not filesystem/sandbox concerns here.
 fn build_sandbox_policy(
     tier: EnforcementTier,
-    workspace: &Workspace,
+    workspace: Option<&Workspace>,
     capabilities: &CapabilitySet,
+    implicit_workspace_read: bool,
 ) -> SandboxPolicy {
-    let mut fs_read = vec![workspace.root().to_path_buf()];
+    let mut fs_read = Vec::new();
+    if implicit_workspace_read {
+        if let Some(ws) = workspace {
+            fs_read.push(ws.root().to_path_buf());
+        }
+    }
     let mut fs_write = Vec::new();
     let mut allow_proc_spawn = false;
     let mut allow_network = false;
@@ -1617,6 +1662,26 @@ fn build_sandbox_policy(
         match cap {
             RuntimeCapability::FsRead(p) => fs_read.push(p.clone()),
             RuntimeCapability::FsWrite(p) => fs_write.push(p.clone()),
+            RuntimeCapability::FsReadWorkspace(rel) => {
+                if let Some(ws) = workspace {
+                    let resolved = if rel.as_os_str().is_empty() {
+                        ws.root().to_path_buf()
+                    } else {
+                        ws.root().join(rel)
+                    };
+                    fs_read.push(resolved);
+                }
+            }
+            RuntimeCapability::FsWriteWorkspace(rel) => {
+                if let Some(ws) = workspace {
+                    let resolved = if rel.as_os_str().is_empty() {
+                        ws.root().to_path_buf()
+                    } else {
+                        ws.root().join(rel)
+                    };
+                    fs_write.push(resolved);
+                }
+            }
             RuntimeCapability::NetConnect(_) => allow_network = true,
             RuntimeCapability::ProcSpawn => allow_proc_spawn = true,
             RuntimeCapability::PtyOpen
@@ -1764,14 +1829,16 @@ impl JobEventStream {
 /// Configure environment, stdio, and process-group isolation, apply `policy`, and spawn `cmd`.
 fn spawn_sandboxed_command(
     mut cmd: tokio::process::Command,
-    workspace: &Workspace,
-    cwd: &std::path::Path,
+    workspace: Option<&Workspace>,
+    cwd: Option<&std::path::Path>,
     stderr: std::process::Stdio,
     policy: &SandboxPolicy,
 ) -> Result<(tokio::process::Child, ProcessGroupGuard)> {
     sanitize_env(&mut cmd, workspace);
-    cmd.current_dir(cwd)
-        .stdin(std::process::Stdio::null())
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(stderr);
     cmd.kill_on_drop(true);
@@ -1790,8 +1857,8 @@ fn spawn_sandboxed_command(
     Ok((child, pg_guard))
 }
 
-/// Clear the child's environment and repopulate only sanitized `PATH`, `HOME`, and `TERM`.
-fn sanitize_env(cmd: &mut tokio::process::Command, workspace: &Workspace) {
+/// Clear the child's environment and repopulate only sanitized `PATH`, `TERM`, and optional `HOME`.
+fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<&Workspace>) {
     cmd.env_clear();
 
     let safe_path = std::env::var_os("PATH")
@@ -1807,9 +1874,10 @@ fn sanitize_env(cmd: &mut tokio::process::Command, workspace: &Workspace) {
         })
         .unwrap_or_else(|| std::ffi::OsString::from(DEFAULT_SAFE_PATH));
 
-    cmd.env("PATH", safe_path)
-        .env("HOME", workspace.root())
-        .env("TERM", "dumb");
+    cmd.env("PATH", safe_path).env("TERM", "dumb");
+    if let Some(ws) = workspace {
+        cmd.env("HOME", ws.root());
+    }
 }
 
 /// Drop guard that kills a spawned child's process group unless disarmed after reaping.
@@ -1952,14 +2020,16 @@ fn resolve_validated_capability(
     Ok((provider, local_name))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_subprocess_capability(
     provider: &dyn Provider,
     meta: SubprocessCapMeta<'_>,
     capabilities: &CapabilitySet,
-    workspace: &Workspace,
+    workspace: Option<&Workspace>,
     tier: EnforcementTier,
-    cwd: &std::path::Path,
+    cwd: Option<&std::path::Path>,
     params: &serde_json::Value,
+    implicit_workspace_read: bool,
 ) -> Result<(ResolvedCommand, SandboxPolicy)> {
     let mut resolved = provider.resolve(meta.local_name, params)?;
     if meta.provider_id == "native" && meta.local_name == "read_file" {
@@ -1970,7 +2040,28 @@ fn prepare_subprocess_capability(
                 raw: "path".to_owned(),
                 reason: "missing or non-string capability param".to_owned(),
             })?;
-        let validated = validate_read_file_path(raw_path, workspace, cwd, capabilities)?;
+        let validated = match (workspace, cwd) {
+            (Some(ws), Some(cwd_path)) => {
+                validate_read_file_path(raw_path, ws, cwd_path, capabilities)?
+            }
+            _ => {
+                let requested = std::path::Path::new(raw_path);
+                if !requested.is_absolute() {
+                    return Err(Error::WorkspaceRequired);
+                }
+                let Ok(canonical) = std::fs::canonicalize(requested) else {
+                    return Err(Error::WorkspaceViolation {
+                        path: std::path::PathBuf::from(raw_path),
+                    });
+                };
+                if !capabilities.permits(&RuntimeCapability::FsRead(canonical.clone())) {
+                    return Err(Error::CapabilityDenied {
+                        required: format!("fs.read({raw_path})"),
+                    });
+                }
+                canonical
+            }
+        };
         let validated_str = validated
             .to_str()
             .ok_or_else(|| Error::WorkspaceViolation {
@@ -1988,7 +2079,7 @@ fn prepare_subprocess_capability(
 
     // Running a named tool spawns its single resolved program; `tool:<name>`
     // authorizes that spawn even without the broad `proc.spawn` grant.
-    let mut policy = build_sandbox_policy(tier, workspace, capabilities);
+    let mut policy = build_sandbox_policy(tier, workspace, capabilities, implicit_workspace_read);
     policy.allow_proc_spawn = true;
     Ok((resolved, policy))
 }
@@ -2147,10 +2238,11 @@ fn invoke_code_capability(
                     exposed_name: name,
                 },
                 &context.capabilities,
-                &context.workspace,
+                Some(&context.workspace),
                 context.tier,
-                &context.cwd,
+                Some(&context.cwd),
                 &params,
+                context.implicit_workspace_read,
             )?;
 
             run_resolved_command_sync(
@@ -2171,8 +2263,8 @@ fn invoke_code_capability(
             }
 
             let ctx = InvocationContext {
-                workspace: context.workspace.clone(),
-                cwd: context.cwd.clone(),
+                workspace: Some(context.workspace.clone()),
+                cwd: Some(context.cwd.clone()),
                 effective_capabilities: context.capabilities.clone(),
                 cancel_token: context.cancel_token.clone(),
                 byte_cap: context.stdout_byte_cap,
@@ -2289,8 +2381,13 @@ async fn run_resolved_command(
 
     let mut cmd = tokio::process::Command::new(&resolved.program);
     cmd.args(&resolved.args);
-    let (mut child, mut pg_guard) =
-        spawn_sandboxed_command(cmd, workspace, cwd, std::process::Stdio::null(), &policy)?;
+    let (mut child, mut pg_guard) = spawn_sandboxed_command(
+        cmd,
+        Some(workspace),
+        Some(cwd),
+        std::process::Stdio::null(),
+        &policy,
+    )?;
     let mut stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
@@ -2425,7 +2522,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 caps,
                 fresh_token(),
@@ -2839,7 +2936,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 caps,
                 fresh_token(),
@@ -2886,7 +2983,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 caps,
                 fresh_token(),
@@ -3264,7 +3361,7 @@ mod tests {
         sessions
             .open(
                 session_id,
-                ws.clone(),
+                Some(ws.clone()),
                 EnforcementTier::DevNone,
                 session_caps.clone(),
                 fresh_token(),
@@ -3283,9 +3380,10 @@ mod tests {
                     Capability("fs.read(/outside/a/sub)".into()),
                 ],
                 &session_caps,
+                Some(&ws),
             )
             .expect("attenuated caps");
-        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, &ws, &effective);
+        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &effective, true);
 
         assert_eq!(
             policy.fs_read,
@@ -3306,7 +3404,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 caps,
                 fresh_token(),
@@ -3393,10 +3491,11 @@ mod tests {
                 exposed_name: "read_file",
             },
             &caps,
-            &ws,
+            Some(&ws),
             EnforcementTier::DevNone,
-            ws.root(),
+            Some(ws.root()),
             &params,
+            true,
         )
         .expect("prepare read_file");
         assert_eq!(resolved.program, "cat");
@@ -3741,7 +3840,7 @@ mod tests {
         sessions
             .open(
                 s1.clone(),
-                ws.clone(),
+                Some(ws.clone()),
                 EnforcementTier::DevNone,
                 caps.clone(),
                 fresh_token(),
@@ -3750,7 +3849,7 @@ mod tests {
         sessions
             .open(
                 s2.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 caps,
                 fresh_token(),
@@ -3792,7 +3891,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 fresh_token(),
@@ -3855,7 +3954,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::KernelLsm,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 fresh_token(),
@@ -3913,7 +4012,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::KernelLsm,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 fresh_token(),
@@ -3941,7 +4040,7 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 fresh_token(),
@@ -3970,7 +4069,7 @@ mod tests {
         sessions
             .open(
                 parent_id.clone(),
-                ws.clone(),
+                Some(ws.clone()),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 fresh_token(),
@@ -3981,7 +4080,7 @@ mod tests {
             .open_delegated(
                 child_id.clone(),
                 parent_id,
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 fresh_token(),
@@ -4245,12 +4344,13 @@ mod tests {
         sessions
             .open_with_options(
                 session_id.clone(),
-                ws,
+                Some(ws),
                 EnforcementTier::DevNone,
                 caps,
                 fresh_token(),
                 crate::SessionOptions {
                     allow_in_process_providers: allow_in_process,
+                    ..crate::SessionOptions::default()
                 },
             )
             .expect("open session");
@@ -4322,8 +4422,12 @@ mod tests {
                             .effective_capabilities
                             .permits(&RuntimeCapability::ProcSpawn);
                         *observed_capture.lock().unwrap_or_else(|p| p.into_inner()) = Some((
-                            ctx.workspace.root().to_path_buf(),
-                            ctx.cwd.clone(),
+                            ctx.workspace
+                                .as_ref()
+                                .expect("workspace")
+                                .root()
+                                .to_path_buf(),
+                            ctx.cwd.clone().expect("cwd"),
                             has_sub_read,
                             has_proc_spawn,
                         ));
@@ -4994,5 +5098,145 @@ mod tests {
             .current_revision
             .clone();
         assert_eq!(session_rev_after_live.as_deref(), Some("rev_live"));
+    }
+
+    #[tokio::test]
+    async fn command_without_workspace_fails_with_workspace_required() {
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_no_ws_cmd".into());
+        sessions
+            .open_with_options(
+                session_id.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+                crate::SessionOptions {
+                    protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .expect("open session");
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        );
+        let err = engine
+            .start(&command_req(&session_id, "echo hi"))
+            .await
+            .expect_err("command without workspace must fail");
+        assert!(matches!(err, Error::WorkspaceRequired));
+    }
+
+    #[tokio::test]
+    async fn capability_without_workspace_succeeds_with_none_context() {
+        let observed = Arc::new(std::sync::Mutex::new(None::<(bool, bool)>));
+        let observed_capture = Arc::clone(&observed);
+        let provider = crate::InProcessProvider::builder("cad")
+            .capability(
+                "ping",
+                "Run capability without workspace",
+                "ping(): string",
+                serde_json::json!({ "type": "object" }),
+                move |_params, ctx| {
+                    let observed_capture = Arc::clone(&observed_capture);
+                    Box::pin(async move {
+                        *observed_capture.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some((ctx.workspace.is_none(), ctx.cwd.is_none()));
+                        Ok(InProcessOutput::text("pong"))
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_no_ws_cap".into());
+        sessions
+            .open_with_options(
+                session_id.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::Tool("ping".into())]),
+                fresh_token(),
+                crate::SessionOptions {
+                    allow_in_process_providers: true,
+                    protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .expect("open session");
+        let mut registry = crate::ProviderRegistry::new();
+        registry.register(Arc::new(provider)).expect("register");
+        let engine = JobEngine::new(sessions, JobStore::new(), Arc::new(RwLock::new(registry)));
+
+        let mut bad_cwd_req = capability_req(&session_id, "ping");
+        bad_cwd_req.cwd = Some("sub".into());
+        let bad_err = engine
+            .start(&bad_cwd_req)
+            .await
+            .expect_err("cwd without workspace must fail");
+        assert!(matches!(bad_err, Error::WorkspaceRequired));
+
+        let id = engine
+            .start(&capability_req(&session_id, "ping"))
+            .await
+            .expect("capability without workspace succeeds");
+        assert_eq!(
+            poll_terminal(&engine, &id).await,
+            JobStatus::Exited { code: 0 }
+        );
+        assert_eq!(
+            *observed.lock().unwrap_or_else(|p| p.into_inner()),
+            Some((true, true))
+        );
+    }
+
+    #[tokio::test]
+    async fn start_fails_with_resource_unavailable_when_workspace_replaced() {
+        let parent_dir = tempfile::tempdir().expect("parent tempdir");
+        let ws_path = parent_dir.path().join("ws");
+        std::fs::create_dir(&ws_path).expect("create ws");
+        let ws = Workspace::new(&ws_path).expect("workspace");
+
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_replaced_ws".into());
+        sessions
+            .open(
+                session_id.clone(),
+                Some(ws),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+            )
+            .expect("open session");
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        );
+
+        std::fs::remove_dir(&ws_path).expect("remove original ws");
+        std::fs::create_dir(&ws_path).expect("recreate ws at same path");
+
+        let err = engine
+            .start(&command_req(&session_id, "echo hi"))
+            .await
+            .expect_err("replaced workspace must fail closed");
+        assert!(matches!(err, Error::ResourceUnavailable { .. }));
+    }
+
+    #[test]
+    fn v0_2_build_sandbox_policy_omits_implicit_workspace_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let caps = CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]);
+
+        let v01_policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps, true);
+        assert_eq!(v01_policy.fs_read, vec![ws.root().to_path_buf()]);
+
+        let v02_policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps, false);
+        assert!(v02_policy.fs_read.is_empty());
     }
 }

@@ -288,10 +288,10 @@ impl JobEmitter {
 /// Runtime context supplied to [`Provider::invoke_in_process`].
 #[derive(Debug, Clone)]
 pub struct InvocationContext {
-    /// Canonical session workspace root.
-    pub workspace: Workspace,
-    /// Resolved working directory within `workspace`.
-    pub cwd: PathBuf,
+    /// Canonical session workspace root, if the session binds a workspace.
+    pub workspace: Option<Workspace>,
+    /// Resolved working directory within `workspace`, if applicable.
+    pub cwd: Option<PathBuf>,
     /// Attenuated capability grants effective for this job.
     pub effective_capabilities: CapabilitySet,
     /// Cooperative cancellation token tripped on cancel or timeout.
@@ -1047,8 +1047,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::new(dir.path()).expect("workspace");
         let ctx = InvocationContext {
-            cwd: ws.root().to_path_buf(),
-            workspace: ws,
+            cwd: Some(ws.root().to_path_buf()),
+            workspace: Some(ws),
             effective_capabilities: CapabilitySet::default(),
             cancel_token: CancellationToken::new(),
             byte_cap: 1024,

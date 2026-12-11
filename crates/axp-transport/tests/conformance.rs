@@ -383,7 +383,7 @@ async fn zero_existence_oracle_across_runtime_and_http() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (sid_a, tok_a) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::Tool("granted_tool".into()),
@@ -391,12 +391,13 @@ async fn zero_existence_oracle_across_runtime_and_http() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open session A");
     let (sid_b, tok_b) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::Tool("granted_tool".into()),
@@ -404,13 +405,14 @@ async fn zero_existence_oracle_across_runtime_and_http() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open session B");
 
     let (closed_sid, closed_tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![RuntimeCapability::Tool("granted_tool".into())]),
             SessionOptions::default(),
@@ -488,6 +490,7 @@ async fn zero_existence_oracle_across_runtime_and_http() {
         "error": {
             "code": UNAUTHORIZED,
             "message": "unauthorized",
+            "data": { "kind": "unauthorized", "retryable": false },
         }
     });
 
@@ -901,7 +904,7 @@ async fn last_event_id_lossless_reconnect_legacy_and_structured() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (sid, tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::ProcSpawn,
@@ -909,6 +912,7 @@ async fn last_event_id_lossless_reconnect_legacy_and_structured() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open session");
@@ -1321,7 +1325,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
     // S1 lacks tool:ungranted, fs.write, and proc.spawn.
     let (s1_id, s1_tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::Tool("tool_a".into()),
@@ -1329,6 +1333,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open S1");
@@ -1336,7 +1341,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
     // S2 holds tool_a, tool_b, and proc.spawn.
     let (s2_id, s2_tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::Tool("tool_a".into()),
@@ -1345,6 +1350,7 @@ async fn job_level_capability_attenuation_runtime_and_http() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open S2");
@@ -1607,7 +1613,7 @@ async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
 
     let (inproc_root_sid, inproc_root_tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::Tool("tool_a".into()),
@@ -1616,6 +1622,7 @@ async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open in-process root");
@@ -2103,21 +2110,23 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
 
     let (sid, tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![RuntimeCapability::Tool("approval_gate".into())]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open session");
     let (other_sid, other_tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![RuntimeCapability::Tool("approval_gate".into())]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open other session");
@@ -2484,7 +2493,7 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
     // 6A. AxpRuntime: command + in-process + awaiting-approval jobs all killed on close.
     let (rt_sid, _rt_tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::ProcSpawn,
@@ -2493,6 +2502,7 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open runtime session");
@@ -2592,7 +2602,7 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
     // 6B. HTTP session.close while SSE /job/attach streams are connected.
     let (http_sid, http_tok) = runtime
         .open_session(
-            dir.path(),
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
             EnforcementTier::DevNone,
             CapabilitySet::new(vec![
                 RuntimeCapability::ProcSpawn,
@@ -2600,6 +2610,7 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
             ]),
             SessionOptions {
                 allow_in_process_providers: true,
+                ..SessionOptions::default()
             },
         )
         .expect("open HTTP session");
@@ -3932,4 +3943,820 @@ async fn malformed_caps_do_not_leak_ephemeral_dir_and_mcp_idle_ttl_expires_and_e
         .expect("range get");
     assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(range_resp.bytes().await.expect("bytes").as_ref(), b"2345");
+}
+
+#[tokio::test]
+async fn rfc0002_workspace_less_session_runs_capability_and_rejects_command() {
+    let bootstrap = "boot-ws-less";
+    let provider = InProcessProvider::builder("wsless")
+        .capability(
+            "probe_ctx",
+            "Inspect workspace/cwd on InvocationContext",
+            "probe_ctx() -> object",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            |_params, ctx| {
+                let ws_none = ctx.workspace.is_none();
+                let cwd_none = ctx.cwd.is_none();
+                Box::pin(async move {
+                    InProcessOutput::json(&json!({
+                        "workspace_is_none": ws_none,
+                        "cwd_is_none": cwd_none,
+                    }))
+                })
+            },
+        )
+        .build()
+        .expect("build provider");
+    let runtime = AxpRuntime::new();
+    runtime
+        .register_provider(Arc::new(provider))
+        .expect("register provider");
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_allow_in_process_providers(true)
+        .with_default_workspace_empty();
+    let base = spawn_server_with(AppState::with_runtime(runtime).with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [],
+                "capabilities": ["tool:probe_ctx", "proc.spawn"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(open_resp["result"]["protocol_version"], "0.2.0");
+    assert_eq!(open_resp["result"]["resources"], json!([]));
+    let sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let tok = open_resp["result"]["cap_token"].as_str().unwrap();
+
+    let cap_start: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "capability",
+                "name": "probe_ctx",
+                "params": {},
+                "wait_ms": 5000
+            }
+        }))
+        .send()
+        .await
+        .expect("cap start")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(cap_start["result"]["status"]["status"], "exited");
+    assert_eq!(
+        cap_start["result"]["result"],
+        json!({ "workspace_is_none": true, "cwd_is_none": true })
+    );
+
+    let cmd_start: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "command",
+                "command": "echo hi"
+            }
+        }))
+        .send()
+        .await
+        .expect("cmd start")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(cmd_start["error"]["code"], -32602);
+    assert_eq!(
+        cmd_start["error"]["data"]["details"]["reason"],
+        "workspace_required"
+    );
+}
+
+#[tokio::test]
+async fn rfc0002_opaque_default_workspace_rewrites_grants_and_delegates() {
+    let bootstrap = "boot-opaque-ws";
+    let root = tempfile::tempdir().expect("tempdir");
+    let root_str = root.path().to_string_lossy().into_owned();
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_per_session(root.path())
+        .expect("default workspace per session")
+        .with_default_capabilities(axp_core::CapabilitySet::new(vec![
+            axp_core::RuntimeCapability::parse_str("fs.write($workspace)").expect("cap"),
+        ]));
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none"
+            }
+        }))
+        .send()
+        .await
+        .expect("open")
+        .json()
+        .await
+        .expect("json");
+    let resources = open_resp["result"]["resources"]
+        .as_array()
+        .expect("resources");
+    assert_eq!(resources.len(), 1);
+    let ws_uri = resources[0]["id"].as_str().unwrap();
+    assert!(
+        !ws_uri.contains(&root_str),
+        "opaque workspace URI must not leak host path: {ws_uri}"
+    );
+    let grants = open_resp["result"]["grants"].as_array().expect("grants");
+    assert!(
+        grants
+            .iter()
+            .any(|g| g["grant"].as_str() == Some("fs.write($workspace)")),
+        "grants must report rewritten $workspace: {grants:?}"
+    );
+
+    let sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let tok = open_resp["result"]["cap_token"].as_str().unwrap();
+    let del_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.delegate",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "capabilities": ["fs.write($workspace/sub)"]
+            }
+        }))
+        .send()
+        .await
+        .expect("delegate")
+        .json()
+        .await
+        .expect("json");
+    assert!(del_resp["error"].is_null(), "delegate error: {del_resp}");
+    let del_resources = del_resp["result"]["resources"].as_array().unwrap();
+    assert!(
+        !del_resources[0]["id"].as_str().unwrap().contains(&root_str),
+        "delegated resources must not leak host path"
+    );
+}
+
+#[tokio::test]
+async fn rfc0002_mixed_version_and_min_version_fail_closed() {
+    let bootstrap = "boot-ver";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().to_string_lossy().into_owned();
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true);
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    // 1. required_guarantees with omitted / 0.1.0 protocol_version -> version_field_mismatch
+    let r1: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "workspace": ws,
+                "required_guarantees": ["fs.write_scope"]
+            }
+        }))
+        .send()
+        .await
+        .expect("r1")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(r1["error"]["code"], -32602);
+    assert_eq!(
+        r1["error"]["data"]["details"]["reason"],
+        "version_field_mismatch"
+    );
+
+    // 2. workspace with 0.2.0 -> version_field_mismatch
+    let r2: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "workspace": ws
+            }
+        }))
+        .send()
+        .await
+        .expect("r2")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(r2["error"]["code"], -32602);
+    assert_eq!(
+        r2["error"]["data"]["details"]["reason"],
+        "version_field_mismatch"
+    );
+
+    // 3. features with 0.2.0 -> version_field_mismatch
+    let r3: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "resources": [],
+                "features": ["state"]
+            }
+        }))
+        .send()
+        .await
+        .expect("r3")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(r3["error"]["code"], -32602);
+    assert_eq!(
+        r3["error"]["data"]["details"]["reason"],
+        "version_field_mismatch"
+    );
+
+    // 4. min_protocol_version("0.2.0") rejects "0.1.0" -> unsupported_protocol_version
+    let min_policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_min_protocol_version("0.2.0");
+    let min_base = spawn_server_with(AppState::new().with_policy(min_policy)).await;
+    let r4: Value = client
+        .post(format!("{min_base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.1.0",
+                "workspace": ws
+            }
+        }))
+        .send()
+        .await
+        .expect("r4")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(r4["error"]["code"], -32602);
+    assert_eq!(
+        r4["error"]["data"]["details"]["reason"],
+        "unsupported_protocol_version"
+    );
+}
+
+#[tokio::test]
+async fn rfc0002_profile_negotiation_and_gating() {
+    let bootstrap = "boot-profiles";
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_empty()
+        .with_enabled_profiles(vec!["axp.core".to_owned(), "axp.delegation".to_owned()]);
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    // 1. required_profiles missing/unenabled -> profile_unavailable
+    let missing: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "required_profiles": ["axp.state"]
+            }
+        }))
+        .send()
+        .await
+        .expect("missing profile")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(missing["error"]["code"], -32602);
+    assert_eq!(
+        missing["error"]["data"]["details"]["reason"],
+        "profile_unavailable"
+    );
+    assert_eq!(
+        missing["error"]["data"]["details"]["missing"],
+        json!(["axp.state"])
+    );
+
+    // 2. required_profiles outside explicit profiles -> -32602
+    let outside: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": { "axp.core": ["0.2"] },
+                "required_profiles": ["axp.delegation"]
+            }
+        }))
+        .send()
+        .await
+        .expect("outside profile")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(outside["error"]["code"], -32602);
+
+    // 3. Session without axp.state and axp.artifact
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": { "axp.core": ["0.2"] }
+            }
+        }))
+        .send()
+        .await
+        .expect("open core-only")
+        .json()
+        .await
+        .expect("json");
+    let sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let tok = open_resp["result"]["cap_token"].as_str().unwrap();
+
+    let state_list: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "state.list",
+            "params": { "session_id": sid, "cap_token": tok }
+        }))
+        .send()
+        .await
+        .expect("state.list")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(state_list["error"]["code"], -32003);
+
+    let sub_resp = client
+        .get(format!("{base}/state/subscribe?session_id={sid}"))
+        .header("authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .expect("state subscribe");
+    assert_eq!(sub_resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+    let put_art = client
+        .put(format!("{base}/artifacts"))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("x-axp-session-id", sid)
+        .body("hello")
+        .send()
+        .await
+        .expect("put artifact");
+    assert_eq!(put_art.status(), StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn rfc0002_grants_and_required_guarantees_fail_closed() {
+    let bootstrap = "boot-grants";
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_empty();
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    // 1. pty.open -> grant_unimplemented even under dev-none
+    let pty_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["pty.open"]
+            }
+        }))
+        .send()
+        .await
+        .expect("pty")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(pty_resp["error"]["code"], -32002);
+    assert_eq!(
+        pty_resp["error"]["data"]["details"]["reason"],
+        "grant_unimplemented"
+    );
+
+    // 2. net.connect(example.com) under dev-none -> enforced_by: "none"
+    let net_dev: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["net.connect(example.com)"]
+            }
+        }))
+        .send()
+        .await
+        .expect("net dev-none")
+        .json()
+        .await
+        .expect("json");
+    let grants = net_dev["result"]["grants"].as_array().unwrap();
+    assert_eq!(grants[0]["enforced_by"], "none");
+
+    // 3. net.connect(example.com) under non-dev-none -> grant_unenforced
+    let net_os: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "kernel-lsm",
+                "capabilities": ["net.connect(example.com)"]
+            }
+        }))
+        .send()
+        .await
+        .expect("net os-sandbox")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(net_os["error"]["code"], -32002);
+    assert_eq!(
+        net_os["error"]["data"]["details"]["reason"],
+        "grant_unenforced"
+    );
+
+    // 4. required_guarantees: ["fs.write_scope"] under dev-none -> guarantee_unavailable
+    let req_g: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "required_guarantees": ["fs.write_scope"]
+            }
+        }))
+        .send()
+        .await
+        .expect("req_g")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(req_g["error"]["code"], -32002);
+    assert_eq!(
+        req_g["error"]["data"]["details"]["reason"],
+        "guarantee_unavailable"
+    );
+    assert_eq!(
+        req_g["error"]["data"]["details"]["missing"],
+        json!(["fs.write_scope"])
+    );
+}
+
+#[tokio::test]
+async fn rfc0002_delegation_resource_subset_and_widening_rejected() {
+    let bootstrap = "boot-del-res";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().to_string_lossy().into_owned();
+    let other_dir = tempfile::tempdir().expect("other tempdir");
+    let other_ws = other_dir.path().to_string_lossy().into_owned();
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true);
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    // Open 0.2.0 parent with workspace resource
+    let p2: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws }],
+                "capabilities": ["fs.read($workspace)"]
+            }
+        }))
+        .send()
+        .await
+        .expect("p2")
+        .json()
+        .await
+        .expect("json");
+    let sid2 = p2["result"]["session_id"].as_str().unwrap();
+    let tok2 = p2["result"]["cap_token"].as_str().unwrap();
+
+    // Narrowing to resources: [] succeeds
+    let narrow: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok2}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.delegate",
+            "params": {
+                "session_id": sid2,
+                "cap_token": tok2,
+                "capabilities": [],
+                "resources": []
+            }
+        }))
+        .send()
+        .await
+        .expect("narrow")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(narrow["result"]["resources"], json!([]));
+
+    // Widening to unbound resource -> delegation_widens
+    let widen: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok2}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.delegate",
+            "params": {
+                "session_id": sid2,
+                "cap_token": tok2,
+                "capabilities": [],
+                "resources": [{ "kind": "workspace", "id": other_ws }]
+            }
+        }))
+        .send()
+        .await
+        .expect("widen")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(widen["error"]["code"], -32002);
+    assert_eq!(
+        widen["error"]["data"]["details"]["reason"],
+        "delegation_widens"
+    );
+
+    // 0.1.0 parent session rejects `resources` on session.delegate -> version_field_mismatch
+    let p1: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.1.0",
+                "sandbox_tier": "dev-none",
+                "workspace": ws
+            }
+        }))
+        .send()
+        .await
+        .expect("p1")
+        .json()
+        .await
+        .expect("json");
+    let sid1 = p1["result"]["session_id"].as_str().unwrap();
+    let tok1 = p1["result"]["cap_token"].as_str().unwrap();
+
+    let del1: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok1}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session.delegate",
+            "params": {
+                "session_id": sid1,
+                "cap_token": tok1,
+                "capabilities": [],
+                "resources": []
+            }
+        }))
+        .send()
+        .await
+        .expect("del1")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(del1["error"]["code"], -32602);
+    assert_eq!(
+        del1["error"]["data"]["details"]["reason"],
+        "version_field_mismatch"
+    );
+}
+
+#[tokio::test]
+async fn rfc0002_idempotency_conflict_and_state_replay_gap() {
+    let bootstrap = "boot-idem-gap";
+    let provider = InProcessProvider::builder("idem")
+        .capability(
+            "echo_val",
+            "Echoes a value",
+            "echo_val(v: integer) -> object",
+            json!({ "type": "object", "properties": { "v": { "type": "integer" } } }),
+            |params, _ctx| Box::pin(async move { InProcessOutput::json(&params) }),
+        )
+        .build()
+        .expect("provider");
+    let runtime = AxpRuntime::new();
+    runtime
+        .register_provider(Arc::new(provider))
+        .expect("register");
+
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_allow_in_process_providers(true)
+        .with_default_workspace_empty();
+    let base = spawn_server_with(AppState::with_runtime(runtime).with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    let open_resp: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["tool:echo_val"]
+            }
+        }))
+        .send()
+        .await
+        .expect("open")
+        .json()
+        .await
+        .expect("json");
+    let sid = open_resp["result"]["session_id"].as_str().unwrap();
+    let tok = open_resp["result"]["cap_token"].as_str().unwrap();
+
+    // 1. Idempotency conflict (-32005)
+    let first: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "idempotency_key": "k1",
+                "kind": "capability",
+                "name": "echo_val",
+                "params": { "v": 1 }
+            }
+        }))
+        .send()
+        .await
+        .expect("first")
+        .json()
+        .await
+        .expect("json");
+    assert!(first["error"].is_null(), "first job.start failed: {first}");
+
+    let conflict: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": tok,
+                "idempotency_key": "k1",
+                "kind": "capability",
+                "name": "echo_val",
+                "params": { "v": 2 }
+            }
+        }))
+        .send()
+        .await
+        .expect("conflict")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(conflict["error"]["code"], -32005);
+    assert_eq!(
+        conflict["error"]["data"]["details"]["reason"],
+        "idempotency_conflict"
+    );
+
+    // 2. State replay gap (HTTP 409)
+    let gap_resp = client
+        .get(format!("{base}/state/subscribe?session_id={sid}"))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("last-event-id", "999999")
+        .send()
+        .await
+        .expect("state subscribe");
+    assert_eq!(gap_resp.status(), StatusCode::CONFLICT);
+    let gap_body: Value = gap_resp.json().await.expect("gap json");
+    assert_eq!(gap_body["error"]["data"]["details"]["reason"], "replay_gap");
+    assert!(gap_body["error"]["data"]["details"]["earliest_seq"].is_u64());
+    assert!(gap_body["error"]["data"]["details"]["latest_seq"].is_u64());
 }
