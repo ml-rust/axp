@@ -86,6 +86,10 @@ A CAD host with no directory opens a session with `"resources": []` and runs cap
 
 - **Version:** `axp_proto::PROTOCOL_VERSION` becomes `"0.2.0"`. The protocol version is independent of crate versions. Release `0.3.0` ships protocol `0.2.0`.
 - **Previous version:** a `0.2.0` server also accepts `protocol_version: "0.1.0"` requests and answers them in the `0.1.0` shape. An omitted `protocol_version` means `"0.1.0"`.
+- **Strict version matching:** a `0.2.0` server accepts only `"0.1.0"` and `"0.2.0"`. Any other value fails with `invalid_params` (`-32602`), reason `unsupported_protocol_version`.
+- **No mixed-version fields:** sending `resources`, `profiles` or `required_guarantees` with `"0.1.0"` or an omitted `protocol_version` fails with `invalid_params` (`-32602`), reason `version_field_mismatch`. Sending `workspace` or `features` with `"0.2.0"` fails the same way. A server never silently ignores a field from the other version, so omitting `protocol_version` can never silently drop `required_guarantees`.
+- **Session-scoped version:** a session remembers its negotiated protocol version. Later methods (such as `session.delegate`) validate requests and format responses for that version; sending `resources` on a `0.1.0` session fails with `version_field_mismatch`.
+- **Internal bridges:** bridges that open sessions on a client's behalf (such as the MCP edge) request `"0.2.0"` explicitly on a `0.2.0` server rather than relying on an omitted `protocol_version`.
 - **Before 1.0:** each protocol minor version can break the previous one. A server supports the current and the previous minor version.
 - **Additive changes:** a new optional field, profile, guarantee name or resource kind is not a breaking change. Clients ignore unknown fields and unknown names.
 - **Breaking changes:** a removed field, a changed meaning or a new required field needs a new protocol minor version and an RFC.
@@ -111,11 +115,12 @@ pub struct ResourceRef {
 - **`id`:** unique within (`host`, `kind`). It is opaque to the client. For `workspace`, the client can pass an absolute path as `id`.
 - **Binding:** `session.open` resolves each reference to one object and binds the session to it. A workspace path is canonicalized at this point.
 - **No rebinding:** the binding never changes during the session. If the object disappears, operations on it fail with reason `resource_unavailable`. The session never binds a new object that reuses the same `id`.
-- **Server-chosen default:** when the server picks the workspace, the response `id` is an opaque server-assigned value. The server path never appears on the wire.
+- **Server-chosen default:** when the server picks the workspace, the response `id` is an opaque server-assigned value. The server path never appears on the wire — neither in `resources` nor in `grants`.
+- **Workspace-relative capability paths:** in `0.2.0`, `fs.read(...)` and `fs.write(...)` accept `$workspace` and `$workspace/<relpath>` (no `..`, no leading `/`) in addition to absolute paths. The server resolves `$workspace` against the session's bound workspace (failing with `workspace_required` if the session has none). Any `fs.*` grant targeting a server-chosen default workspace is reported on the wire in `$workspace` form so the physical host path never leaks through `grants`, and delegations on that session can narrow it with `$workspace/<relpath>`.
 
 **Session rules:**
 
-- **Omitted `resources`:** the server applies its default workspace config, as `0.1.0` does.
+- **Omitted `resources`:** the server applies its configured default resource policy: a default workspace (as in `0.1.0`), an explicit empty default (`[]`) for hosts that do not use workspaces (such as CAD or API hosts), or fail closed with `workspace_required` when unconfigured.
 - **`resources: []`:** the session binds no resources. The server never substitutes a default. This matches the `capabilities` rule for `None` versus `Some(vec![])`.
 - **Workspace limit:** a `0.2.0` session binds at most one `workspace`. A second one fails with reason `resource_limit`. This is an implementation limit. A later version can raise it without a wire change.
 - **Unknown kind:** a kind the host does not implement fails with reason `resource_kind_unsupported`.
@@ -161,8 +166,8 @@ A profile is a named, versioned contract: a fixed set of methods, frames and fie
 
 **Errors:**
 
-- **Method outside negotiated profiles:** fails with kind `invalid_params`, reason `not_implemented`.
-- **Implemented method, missing grant:** fails with kind `forbidden`.
+- **Method or route outside negotiated profiles:** fails with JSON-RPC code `-32003` (`NOT_IMPLEMENTED`), `ErrorDetail` kind `invalid_params`, reason `not_implemented`. Non-JSON-RPC HTTP routes (such as `/artifacts`, `/job/attach`, `/state/subscribe`) return HTTP `501` with the same `ErrorDetail` payload.
+- **Implemented method, missing grant:** fails with JSON-RPC code `-32002` (`DENIED`), `ErrorDetail` kind `forbidden`.
 - Both errors come after authentication, so neither reveals host details to an unauthenticated caller.
 
 ### 4. Security guarantees
@@ -247,37 +252,45 @@ pub struct GrantReport {
 
 ### 6. Error reasons
 
-All new errors use existing `ErrorKind` values. The reason goes in `ErrorDetail.details.reason`. This depends on `ErrorDetail` being sent in JSON-RPC `error.data`, which RFC 0001 moves to release `0.3.0`.
+All new errors use existing `ErrorKind` values and existing JSON-RPC error codes. The reason goes in `ErrorDetail.details.reason`. This depends on `ErrorDetail` being sent in JSON-RPC `error.data`, which RFC 0001 moves to release `0.3.0`.
 
-| Reason | Kind |
-| --- | --- |
-| `not_implemented` | `invalid_params` |
-| `resource_unavailable` | `invalid_params` |
-| `resource_kind_unsupported` | `invalid_params` |
-| `resource_limit` | `invalid_params` |
-| `workspace_required` | `invalid_params` |
-| `delegation_widens` | `forbidden` |
-| `grant_unenforced` | `forbidden` |
-| `grant_unimplemented` | `forbidden` |
-| `guarantee_unavailable` | `forbidden` |
+| Reason | JSON-RPC code | Kind |
+| --- | --- | --- |
+| `unsupported_protocol_version` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `version_field_mismatch` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `not_implemented` | `-32003` (`NOT_IMPLEMENTED`) | `invalid_params` |
+| `resource_unavailable` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `resource_kind_unsupported` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `resource_limit` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `workspace_required` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `delegation_widens` | `-32002` (`DENIED`) | `forbidden` |
+| `grant_unenforced` | `-32002` (`DENIED`) | `forbidden` |
+| `grant_unimplemented` | `-32002` (`DENIED`) | `forbidden` |
+| `guarantee_unavailable` | `-32002` (`DENIED`) | `forbidden` |
 
-### 7. Wire changes
+### 7. Wire changes and Rust crate impact
 
 | Message | Change |
 | --- | --- |
-| `SessionOpenRequest` | Adds `resources`, `profiles`, `required_guarantees`. `workspace` and `features` are accepted only under `0.1.0`. |
+| `SessionOpenRequest` | Adds `resources`, `profiles`, `required_guarantees`. `workspace` and `features` are accepted only under `0.1.0`; mixing versions fails with `version_field_mismatch`. |
 | `SessionOpenResponse` | Adds `host_id`, `resources`, `profiles`, `grants`, `lifecycle`. `features` is sent only under `0.1.0`. |
-| `SessionDelegateRequest` | Adds `resources`. |
-| `SessionDelegateResponse` | Adds `resources`, `grants`. |
+| `SessionDelegateRequest` | Adds `resources` (`0.2.0` sessions only). |
+| `SessionDelegateResponse` | Adds `resources`, `grants` (`0.2.0` sessions only). |
 | `JobStatusProto` | Adds `Interrupted`. |
+
+**Rust crate notes (release `0.3.0`):**
+
+- **`rkyv` compatibility:** `SessionOpen*`, `SessionDelegate*` and `JobStatusProto` derive `rkyv::Archive` under the `rkyv` feature. New fields on these types stay fixed-schema and `rkyv`-compatible (for example, `BTreeMap` for `profiles` and no dynamic `serde_json::Value` fields).
+- **Optional workspace in `axp-core`:** `Session.workspace` and `InvocationContext.{workspace, cwd}` become `Option<...>` so `capability` jobs can run without a workspace. In-process embedders (such as `axp-studio`) update for this breaking `0.3.0` crate change.
 
 ## Security implications
 
 - **Fail closed on unenforced grants:** sandboxed sessions stop accepting `net.connect` and `pty.open`. A client can no longer believe a network filter exists when none does.
 - **No ranking of enforcers:** clients require named guarantees, so a weak provider cannot pass as strong by claiming `provider`.
 - **Guarantees are promises, not proof:** a dishonest host can report false guarantees. The conformance suite checks honest implementations. It cannot stop a malicious host. Trust in a host still comes from authentication and deployment.
+- **No silent version downgrade:** mixing `0.2.0` fields with `0.1.0` or an omitted `protocol_version` fails closed, so `required_guarantees` is never dropped silently.
 - **Discovery leakage:** profiles, grants and guarantees appear only after authentication. L0 discovery leaks nothing new.
-- **Default workspace paths:** server-chosen workspace ids are opaque, so the server's directory layout stays private.
+- **Default workspace paths:** server-chosen workspace ids are opaque and `fs.*` grants inside them use `$workspace` form on the wire, so the server's directory layout stays private across both `resources` and `grants`.
 - **Restart safety:** recovery never approves a pending approval, never revives a revoked session and never re-runs a job of unknown outcome.
 - **Token storage:** durable hosts store token hashes, so a leaked store does not leak live tokens.
 - **Workspace read exception:** binding a workspace still allows reads of its root. This keeps `0.1.0` behaviour. A client that needs no read access binds no workspace.
