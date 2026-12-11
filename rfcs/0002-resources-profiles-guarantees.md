@@ -2,7 +2,7 @@
 
 |                    |                                                    |
 | ------------------ | -------------------------------------------------- |
-| **Status**         | Draft                                              |
+| **Status**         | Accepted                                           |
 | **Author(s)**      | AXP Maintainers                                    |
 | **Created**        | 2026-12-11                                         |
 | **Tracking issue** | https://github.com/ml-rust/axp/discussions/3       |
@@ -87,8 +87,8 @@ A CAD host with no directory opens a session with `"resources": []` and runs cap
 ### 1. Protocol version and compatibility policy
 
 - **Version:** `axp_proto::PROTOCOL_VERSION` becomes `"0.2.0"`. The protocol version is independent of crate versions. Release `0.3.0` ships protocol `0.2.0`.
-- **Previous version:** a `0.2.0` server also accepts `protocol_version: "0.1.0"` requests and answers them in the `0.1.0` shape. An omitted `protocol_version` means `"0.1.0"`.
-- **Strict version matching:** a `0.2.0` server accepts only `"0.1.0"` and `"0.2.0"`. Any other value fails with `invalid_params` (`-32602`), reason `unsupported_protocol_version`.
+- **Previous version:** a `0.2.0` server also accepts `protocol_version: "0.1.0"` requests and answers them in the `0.1.0` shape. An omitted `protocol_version` means `"0.1.0"`. A host may disable `"0.1.0"` through server policy (for example `min_protocol_version: "0.2.0"`) when legacy implicit workspace-read semantics are undesired.
+- **Strict version matching:** a `0.2.0` server accepts only enabled versions from `{"0.1.0", "0.2.0"}`. Any other value fails with `invalid_params` (`-32602`), reason `unsupported_protocol_version`.
 - **No mixed-version fields:** sending `resources`, `profiles`, `required_profiles` or `required_guarantees` with `"0.1.0"` or an omitted `protocol_version` fails with `invalid_params` (`-32602`), reason `version_field_mismatch`. Sending `workspace` or `features` with `"0.2.0"` fails the same way. A server never silently ignores a field from the other version, so omitting `protocol_version` can never silently drop `required_profiles` or `required_guarantees`.
 - **Session-scoped version:** a session remembers its negotiated protocol version. Later methods (such as `session.delegate`) validate requests and format responses for that version; sending `resources` on a `0.1.0` session fails with `version_field_mismatch`.
 - **Internal bridges:** bridges that open sessions on a client's behalf (such as the MCP edge) request `"0.2.0"` explicitly on a `0.2.0` server rather than relying on an omitted `protocol_version`.
@@ -158,10 +158,10 @@ A profile is a named, versioned contract: a fixed set of methods, frames and fie
 
 **Negotiation:**
 
-- **Request:** `profiles: { "<name>": ["<major.minor>", …] }`. Omitted means every **policy-enabled** profile on the host (which may be a subset of compiled-in profiles), at its highest version. Each version string must be `<major>.<minor>` of ASCII digits; malformed strings fail with `invalid_params` (`-32602`).
+- **Request:** `profiles: { "<name>": ["<major.minor>", …] }`. Omitted means every **policy-enabled** profile on the host (which may be a subset of compiled-in profiles), at its highest version. Each version string must be `<major>.<minor>` of ASCII digits; malformed strings fail with `invalid_params` (`-32602`). Version matching is exact (`0.2` does not implicitly match `0.1`).
 - **Required profiles:** `required_profiles: Vec<String>` (omitted means none required beyond `axp.core`). When `profiles` is explicitly provided, every name in `required_profiles` must appear in `profiles` (otherwise `session.open` fails with `invalid_params` (`-32602`), so `required_profiles` cannot widen an explicit client restriction). When `profiles` is omitted, `required_profiles` requires those profiles from the host's policy-enabled set at their highest version. If any required profile is unavailable or has no overlapping version, `session.open` fails closed with `invalid_params` (`-32602`), reason `profile_unavailable`, with `details.missing` listing the unmet names.
-- **Response:** `profiles: { "<name>": { "version": "<major.minor>", "optional": [ … ] } }`. The server picks the highest version both sides list.
-- **`axp.core`:** always present. A client cannot opt out of it.
+- **Response:** `profiles: { "<name>": { "version": "<major.minor>", "optional": [ … ] } }`. The server picks the highest version present in both lists.
+- **`axp.core`:** always present at the session's negotiated minor version. A client cannot opt out of it.
 - **Optional mismatch:** a non-required profile that the server does not support, or whose versions do not overlap, is left out of the response. The client checks the response before relying on it.
 - **Session-bound version:** each session binds one negotiated version per profile at `session.open`. Later calls carry no per-call profile version and always execute under the negotiated version.
 - **Vendor profiles:** `x-<vendor>.<name>`, for example `x-calibr.cad`. Names starting `axp.` are reserved for RFCs.
@@ -197,14 +197,14 @@ pub struct GrantReport {
 
 **Initial guarantee registry:**
 
-| Guarantee | Scope & property | Does not guarantee | `0.2.0` runtime |
-| --- | --- | --- | --- |
-| `fs.read_scope` | Sandboxed child processes read only `fs.read` paths (`0.1.0` sessions also allow the workspace root). | Does not sandbox trusted in-process callbacks. | `os` under `kernel-lsm` and `process-token` |
-| `fs.write_scope` | Sandboxed child processes write only `fs.write` paths within the OS sandbox boundary (inheritable fds closed on spawn). | Does not sandbox trusted in-process callbacks or prevent host-side side effects outside the child process. | `os` under `kernel-lsm` and `process-token` |
-| `proc.spawn_gate` | Runtime starts a `command` job only when `proc.spawn` is granted. | Does not prevent a started process from spawning descendants unless the OS sandbox restricts it. | `runtime` |
-| `tool.gate` | Runtime invokes a `capability` job only when `tool:<name>` is granted. | Does not sandbox the implementation or side effects of a trusted in-process callback. | `runtime` |
-| `artifact.read_gate` | Artifact HTTP/RPC reads require a matching `artifact.read` grant. | Does not govern external access to the underlying storage backend outside AXP. | `runtime` when artifact-read enforcement is on |
-| `net.egress_scope` | Sandboxed child processes connect only to `net.connect` domains. | Does not restrict trusted in-process callbacks. | Not offered |
+| Guarantee | Applies to | Scope & property | Does not guarantee | `0.2.0` runtime |
+| --- | --- | --- | --- | --- |
+| `fs.read_scope` | `fs.read(...)` | Sandboxed child processes read only `fs.read` paths (`0.1.0` sessions also allow the workspace root). | Does not sandbox trusted in-process callbacks. | `os` under `kernel-lsm` and `process-token` |
+| `fs.write_scope` | `fs.write(...)` | Sandboxed child processes write only `fs.write` paths within the OS sandbox boundary (inheritable fds closed on spawn). | Does not sandbox trusted in-process callbacks or prevent host-side side effects outside the child process. | `os` under `kernel-lsm` and `process-token` |
+| `proc.spawn_gate` | `proc.spawn` | Runtime starts a `command` job only when `proc.spawn` is granted. | Does not prevent a started process from spawning descendants unless the OS sandbox restricts it. | `runtime` |
+| `tool.gate` | `tool:*` | Runtime invokes a `capability` job only when `tool:<name>` is granted. | Does not sandbox the implementation or side effects of a trusted in-process callback. | `runtime` |
+| `artifact.read_gate` | `artifact.read(...)` | Artifact HTTP/RPC reads require a matching `artifact.read` grant. | Does not govern external access to the underlying storage backend outside AXP. | `runtime` when artifact-read enforcement is on |
+| `net.egress_scope` | `net.connect(...)` | Sandboxed child processes connect only to `net.connect` domains. | Does not restrict trusted in-process callbacks. | Not offered |
 
 - **New names:** core names need an RFC. Vendor names use `x-<vendor>.<name>`.
 - **Conformance and backend qualification:** each core guarantee has black-box conformance tests (including symlink and traversal escape attempts for `fs.write_scope`). A host may advertise a guarantee only when its actual enforcement backend satisfies those tests — never by sandbox tier name alone. Platforms or best-effort backends that cannot satisfy a guarantee omit it rather than advertising it.
@@ -229,7 +229,7 @@ pub struct GrantReport {
 **Independent lifetimes:**
 
 - **Connection loss** does not end a session and does not cancel a job.
-- **Stream loss and replay gaps:** a dropped `job/attach` or `state/subscribe` stream leaves the job or subscription intact, and the client resumes with `Last-Event-ID`. Replay buffers are bounded (and ephemeral across non-durable restarts). If `Last-Event-ID + 1` falls behind the retained window or across a sequence reset after restart, the host fails the resume with `conflict` (`-32005` / HTTP `409`), reason `replay_gap`, reporting `details.earliest_seq` and `details.latest_seq` so the client re-snapshots (`state.list` / `state.read`) rather than silently missing events or stalling.
+- **Stream loss and replay gaps:** a dropped `job/attach` or `state/subscribe` stream leaves the job or subscription intact, and the client resumes with `Last-Event-ID`. Replay buffers are bounded (and ephemeral across non-durable restarts). A durable host either keeps `seq` monotonic across restarts or fails any pre-restart `Last-Event-ID` with `replay_gap`; in all cases, if `Last-Event-ID + 1` falls outside the retained window, the host fails the resume with `conflict` (`-32005` / HTTP `409`), reason `replay_gap`, reporting `details.earliest_seq` and `details.latest_seq` so the client re-snapshots (`state.list` / `state.read`) rather than silently missing events or stalling.
 - **Session end:** a session ends by `session.close`, expiry, parent revocation or a host idle timeout. Ending a session rejects new calls (`unauthorized`), cancels in-flight jobs, rejects pending approvals, closes active streams and cascades recursively to child sessions.
 - **Idle timeout:** a host with an idle timeout reports it as `lifecycle.idle_timeout_ms`.
 - **`0.2.0` runtime:** it already behaves this way. Sessions live in server memory, independent of HTTP connections, and the attach handler has no cancel path.
@@ -255,7 +255,7 @@ pub struct GrantReport {
 
 **Storage rules for durable hosts:**
 
-- **Idempotency entries:** a host persists each `(idempotency_key, request_fingerprint)` entry atomically with its `pending` job record before dispatch. A host that persists jobs after dispatch, without keys, or without request fingerprints breaks at-most-once admission.
+- **Idempotency entries:** a host persists each `(session_id, idempotency_key, request_fingerprint)` entry atomically with its `pending` job record before dispatch, and retains it for the lifetime of the session (purged only when the session ends, never silently evicted while the session is live). A host that persists jobs after dispatch, without keys, or without request fingerprints breaks at-most-once admission.
 - **Tokens, expiry and revocation:** a host stores only a one-way cryptographic hash (such as SHA-256 or a keyed digest) of each high-entropy `cap_token`, verified in constant time — never the raw token. Persisted sessions record `expires_at` (enforced on reload); closed or revoked sessions are deleted or tombstoned and never revived; revoking a parent session cascades to persisted child sessions.
 
 ### 6. Error reasons
@@ -268,7 +268,7 @@ All new errors use existing `ErrorKind` values and existing JSON-RPC error codes
 | `version_field_mismatch` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
 | `profile_unavailable` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
 | `not_implemented` | `-32003` (`NOT_IMPLEMENTED`) | `invalid_params` |
-| `resource_unavailable` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `resource_unavailable` | `-32005` (`CONFLICT`) | `conflict` |
 | `resource_kind_unsupported` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
 | `resource_limit` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
 | `workspace_required` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
