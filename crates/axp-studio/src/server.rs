@@ -1,8 +1,9 @@
 //! Loopback HTTP glue for the unified AXP/MCP router over an in-process studio runtime.
 //!
-//! Rejects non-loopback `Host`/`Origin` headers (DNS-rebinding guard), enables
-//! in-process studio providers by default, and caps request bodies at
-//! [`MAX_AXP_HTTP_BODY_BYTES`].
+//! Relies on `axp-transport`'s built-in security middleware (loopback `Host` enforcement,
+//! strict `Origin` rejection per AXP HTTP security policy, and `Content-Type` validation),
+//! enables in-process studio providers by default, and sets the default request body cap to
+//! [`MAX_AXP_HTTP_BODY_BYTES`] (16 MiB).
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -11,16 +12,14 @@ use std::path::Path;
 use axp_core::AxpRuntime;
 use axp_transport::{AppState, ServerPolicy};
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::Response;
 use tokio::sync::oneshot;
 
 use crate::error::{Error, Result};
 
-/// Maximum HTTP request body accepted by the loopback router (16 MiB).
+/// Default maximum HTTP request body accepted by [`default_loopback_policy`] (16 MiB).
 pub const MAX_AXP_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Generates a fresh random bearer token for a loopback listener.
 ///
 /// # Errors
@@ -64,8 +63,12 @@ pub fn is_loopback_host(host: &str) -> bool {
     host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1" || host_only == "::1"
 }
 
-/// Checks that the request has exactly one loopback `Host` and at most one
-/// plain-`http` loopback `Origin`.
+/// Standalone header helper for custom non-AXP loopback routes: checks that the request
+/// has exactly one loopback `Host` and at most one plain-`http` loopback `Origin`.
+///
+/// Note: routers built with [`build_loopback_router`] and [`build_loopback_router_with_policy`]
+/// use `axp-transport`'s stricter security middleware, which rejects **all** `Origin` headers
+/// with `403 Forbidden` (RFC 0000 §6).
 ///
 /// # Errors
 ///
@@ -106,17 +109,10 @@ pub fn check_loopback_host_and_origin(headers: &HeaderMap) -> std::result::Resul
     Ok(())
 }
 
-async fn dns_rebinding_guard(
-    req: Request,
-    next: Next,
-) -> std::result::Result<Response, StatusCode> {
-    check_loopback_host_and_origin(req.headers())?;
-    Ok(next.run(req).await)
-}
-
 /// Builds the default loopback [`ServerPolicy`] for a desktop studio:
-/// bootstrap bearer auth, confinement to `workspace_root`, and
-/// `allow_in_process_providers(true)` so studio capabilities execute over HTTP.
+/// bootstrap bearer auth, confinement to `workspace_root`,
+/// `allow_in_process_providers(true)` so studio capabilities execute over HTTP, and
+/// `max_request_body_bytes(MAX_AXP_HTTP_BODY_BYTES)` (16 MiB).
 ///
 /// Chain additional [`ServerPolicy`] builders (such as `with_title`, `with_summary`,
 /// `with_default_workspace_shared`, `with_default_sandbox_tier`, or
@@ -132,20 +128,21 @@ pub fn default_loopback_policy(
     Ok(ServerPolicy::default()
         .with_bootstrap_token(token)?
         .with_workspace_roots(vec![workspace_root.as_ref().to_path_buf()])?
-        .with_allow_in_process_providers(true))
+        .with_allow_in_process_providers(true)
+        .with_max_request_body_bytes(MAX_AXP_HTTP_BODY_BYTES))
 }
 
-/// Builds the AXP/MCP JSON-RPC router over `runtime` using an explicit [`ServerPolicy`],
-/// guarded against DNS rebinding and capped at [`MAX_AXP_HTTP_BODY_BYTES`].
+/// Builds the AXP/MCP JSON-RPC router over `runtime` using an explicit [`ServerPolicy`].
+///
+/// Enforces `axp-transport`'s security middleware (strict `Host` check, `403` on any
+/// `Origin` header, and `policy.max_request_body_bytes` body limit).
 pub fn build_loopback_router_with_policy(runtime: AxpRuntime, policy: ServerPolicy) -> Router {
     axp_transport::build_router(AppState::with_runtime(runtime).with_policy(policy))
-        .layer(DefaultBodyLimit::max(MAX_AXP_HTTP_BODY_BYTES))
-        .layer(middleware::from_fn(dns_rebinding_guard))
 }
 
 /// Builds the AXP/MCP JSON-RPC router over `runtime`, authenticated with the
 /// bootstrap `token`, confined to `workspace_root`, with in-process providers
-/// enabled, guarded against DNS rebinding, and capped at [`MAX_AXP_HTTP_BODY_BYTES`].
+/// enabled and body limit set to [`MAX_AXP_HTTP_BODY_BYTES`].
 ///
 /// # Errors
 ///

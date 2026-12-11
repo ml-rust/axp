@@ -26,9 +26,6 @@ use crate::{
     state::AppState,
 };
 
-/// Maximum JSON-RPC request body size accepted by the router (8 MiB).
-const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
-
 /// Bind `listener` and serve the AXP router until the process is terminated.
 ///
 /// This is the single place that calls `axum::serve`, keeping `axum` an
@@ -119,8 +116,9 @@ pub fn build_router(state: AppState) -> axum::Router {
         );
     }
 
+    let max_body = state.policy.max_request_body_bytes;
     router
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(max_body))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_middleware,

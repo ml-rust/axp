@@ -179,13 +179,18 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           BASE: ${{ needs.validate-version.outputs.base_version }}
+          IS_FULL_RELEASE: ${{ needs.validate-version.outputs.is_full_release }}
         run: |
           set -euo pipefail
           # `-l` is required: `git tag` with a pattern but no list flag is the
           # create form, which errors out and leaves the notes silently
-          # missing their compare link.
-          PREVIOUS_TAG=$(git tag -l --sort=-v:refname 'v*' | grep -v "^${TAG}$" | head -n 1 || true)
-
+          # missing their compare link. For full releases, skip prerelease tags
+          # so the compare link diffs against the previous stable release.
+          if [[ "$IS_FULL_RELEASE" == "true" ]]; then
+            PREVIOUS_TAG=$(git tag -l --sort=-v:refname 'v*' | grep -v "^${TAG}$" | grep -v '-' | head -n 1 || true)
+          else
+            PREVIOUS_TAG=$(git tag -l --sort=-v:refname 'v*' | grep -v "^${TAG}$" | head -n 1 || true)
+          fi
           bash scripts/ci/changelog_section.sh "$BASE" /tmp/changelog-section.md
 
           {

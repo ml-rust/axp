@@ -1936,3 +1936,66 @@ async fn client_run_tool_sync_and_start_job_wait_handle_fast_and_slow_paths() {
         .await
         .expect("close");
 }
+
+#[tokio::test]
+async fn client_start_job_wait_errors_on_premature_sse_eof_when_job_still_running() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while handled < 3 {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let response = if req.starts_with("POST ") && req.contains("\"job.start\"") {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"job_id":"j_stuck","status":{"status":"running"}}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else if req.starts_with("GET /job/attach") {
+                // Clean EOF with zero terminal frames.
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else if req.starts_with("POST ") && req.contains("\"job.status\"") {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"job_id":"j_stuck","status":{"status":"running"},"seq":0}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                panic!("unexpected request: {req}");
+            };
+            socket.write_all(response.as_bytes()).await.expect("write");
+            handled += 1;
+        }
+    });
+
+    let client = Client::new(format!("http://{addr}")).expect("client");
+    let err = client
+        .start_job_wait(&JobStartRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "ct_1".into(),
+            payload: JobPayload::Command {
+                command: "sleep 60".into(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(10),
+        })
+        .await
+        .expect_err("premature SSE EOF while Running must error");
+    assert!(
+        matches!(err, Error::InvalidRpcResponse(ref msg) if msg.contains("closed before terminal status")),
+        "unexpected error: {err:?}"
+    );
+    server.await.expect("server join");
+}

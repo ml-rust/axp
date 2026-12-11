@@ -2,7 +2,7 @@
 
 |                    |                 |
 | ------------------ | --------------- |
-| **Status**         | Draft           |
+| **Status**         | Accepted        |
 | **Author(s)**      | AXP Maintainers |
 | **Created**        | 2026-12-10      |
 | **Tracking issue** | —               |

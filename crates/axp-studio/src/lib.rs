@@ -25,10 +25,10 @@ mod sanitize;
 pub mod server;
 
 pub use activity::{
-    ACTIVITY_RING_CAPACITY, ActivityBus, ActivityEvent, ActivityPhase, ActivitySink,
-    ActivitySnapshot, ActivityStateProvider, HUMAN_ACTIVE_TTL_MS, STATE_URI_STUDIO_ACTIVITY,
-    STATE_URI_STUDIO_STATE, STATE_URI_STUDIO_UI_TREE, StudioActor, UiElementRect, UiTreeSnapshot,
-    WindowGeometry, now_unix_ms,
+    ACTIVITY_RING_CAPACITY, ACTIVITY_STATE_PROVIDER_ID, ActivityBus, ActivityEvent, ActivityPhase,
+    ActivitySink, ActivitySnapshot, ActivityStateProvider, HUMAN_ACTIVE_TTL_MS,
+    STATE_URI_STUDIO_ACTIVITY, STATE_URI_STUDIO_STATE, STATE_URI_STUDIO_UI_TREE, StudioActor,
+    UiElementRect, UiTreeSnapshot, WindowGeometry, now_unix_ms,
 };
 pub use config::{
     DEFAULT_CONTEXT_LIMIT_TOKENS, DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_TEMPERATURE, HTTP_CHAT_TIMEOUT,

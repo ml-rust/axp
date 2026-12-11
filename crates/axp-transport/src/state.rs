@@ -26,6 +26,9 @@ fn static_mcp_bridge_args() -> Vec<String> {
     vec!["call".to_owned()]
 }
 
+/// Default maximum HTTP request body size accepted by the router (8 MiB).
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// Default workspace mode used when `session.open` (or MCP auto-session) omits `workspace`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultWorkspace {
@@ -108,6 +111,10 @@ pub struct ServerPolicy {
     /// Explicit loopback-only opt-in allowing MCP auto-session `initialize` when `bootstrap_token`
     /// is `None` (default `false`; fail closed).
     pub allow_unauthenticated_mcp_auto_session: bool,
+
+    /// Maximum HTTP request body size in bytes accepted by the router
+    /// (defaults to [`DEFAULT_MAX_REQUEST_BODY_BYTES`], 8 MiB).
+    pub max_request_body_bytes: usize,
 }
 
 impl Default for ServerPolicy {
@@ -132,6 +139,7 @@ impl Default for ServerPolicy {
             mcp_session_idle_ttl: Duration::from_secs(30 * 60),
             mcp_session_max_ttl: Duration::from_secs(24 * 60 * 60),
             allow_unauthenticated_mcp_auto_session: false,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
         }
     }
 }
@@ -309,6 +317,11 @@ impl ServerPolicy {
         self
     }
 
+    /// Configure the maximum HTTP request body size in bytes accepted by the router.
+    pub fn with_max_request_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_request_body_bytes = bytes;
+        self
+    }
     /// Parse wire-format capability strings and configure default session capabilities.
     pub fn with_default_capabilities_wire(
         mut self,

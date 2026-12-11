@@ -415,18 +415,9 @@ impl Client {
     /// returned [`JobStartResponse`].
     pub async fn start_job_wait(&self, request: &JobStartRequest) -> Result<JobStartResponse> {
         let mut resp = self.start_job(request).await?;
-        if matches!(
-            resp.status,
-            Some(
-                JobStatusProto::Exited { .. }
-                    | JobStatusProto::Failed { .. }
-                    | JobStatusProto::Killed
-                    | JobStatusProto::AwaitingApproval { .. }
-            )
-        ) {
+        if is_settled_status(resp.status.as_ref()) {
             return Ok(resp);
         }
-
         let mut stream = self
             .attach_job_events_stream(&JobAttachRequest {
                 session_id: request.session_id.clone(),
@@ -481,15 +472,19 @@ impl Client {
             }
         }
 
-        if resp.status.is_none() {
-            let st = self
-                .job_status(&JobStatusRequest {
-                    session_id: request.session_id.clone(),
-                    cap_token: request.cap_token.clone(),
-                    job_id: resp.job_id.clone(),
-                })
-                .await?;
-            resp.status = Some(st.status);
+        let st = self
+            .job_status(&JobStatusRequest {
+                session_id: request.session_id.clone(),
+                cap_token: request.cap_token.clone(),
+                job_id: resp.job_id.clone(),
+            })
+            .await?;
+        resp.status = Some(st.status);
+        if !is_settled_status(resp.status.as_ref()) {
+            return Err(Error::InvalidRpcResponse(format!(
+                "structured event stream for job {} closed before terminal status (current: {:?})",
+                resp.job_id.0, resp.status
+            )));
         }
         Ok(resp)
     }
@@ -838,6 +833,18 @@ impl Client {
 
         Ok(response)
     }
+}
+
+fn is_settled_status(status: Option<&JobStatusProto>) -> bool {
+    matches!(
+        status,
+        Some(
+            JobStatusProto::Exited { .. }
+                | JobStatusProto::Failed { .. }
+                | JobStatusProto::Killed
+                | JobStatusProto::AwaitingApproval { .. }
+        )
+    )
 }
 
 #[cfg(test)]

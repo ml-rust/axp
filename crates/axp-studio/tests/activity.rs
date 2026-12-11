@@ -198,9 +198,15 @@ fn host_presence_and_attach_state_store_serve_lazy_snapshots_and_notify() -> Tes
     let human_p = bus.host_presence_at(1_500);
     assert_eq!(human_p.actor, HostActor::Human);
     assert!(human_p.busy);
+    assert_eq!(
+        human_p.reason.as_deref(),
+        Some("Pointer dragging slider"),
+        "human presence reason must reflect the human step, not the active AI step"
+    );
     // After human TTL expires, falls back to active agent.
     let expired_human_p = bus.host_presence_at(3_500);
     assert_eq!(expired_human_p.actor, HostActor::Agent);
+    assert_eq!(expired_human_p.reason.as_deref(), Some("Extruding profile"));
 
     // State and UI tree mutations bump revisions and materialize lazily on read.
     bus.set_studio_state(State {
@@ -226,4 +232,27 @@ fn host_presence_and_attach_state_store_serve_lazy_snapshots_and_notify() -> Tes
     assert_eq!(ui.revision, 1);
     assert_eq!(ui.value["window_geometry"]["w"], 1280);
     Ok(())
+}
+
+#[test]
+fn attach_state_store_does_not_leak_arc_cycle_when_bus_drops() {
+    use axp_core::HostStateStore;
+    use axp_proto::HOST_PRESENCE_URI;
+    use axp_studio::STATE_URI_STUDIO_STATE;
+
+    let bus = std::sync::Arc::new(ActivityBus::<Actor, State>::new());
+    let weak = std::sync::Arc::downgrade(&bus);
+    let store = HostStateStore::new();
+    bus.attach_state_store(store.clone());
+
+    assert_eq!(std::sync::Arc::strong_count(&bus), 1);
+    assert!(store.read(HOST_PRESENCE_URI).is_some());
+
+    drop(bus);
+    assert!(
+        weak.upgrade().is_none(),
+        "ActivityBus leaked through HostStateStore Arc cycle"
+    );
+    assert!(store.list(None).is_empty());
+    assert!(store.read(STATE_URI_STUDIO_STATE).is_none());
 }

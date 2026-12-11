@@ -308,6 +308,26 @@ async fn loopback_router_runs_in_process_tools_streams_activity_state_and_omits_
     assert!(sse.contains(STATE_URI_STUDIO_ACTIVITY), "{sse}");
     assert!(sse.contains(HOST_PRESENCE_URI), "{sse}");
 
+    // 6. Default 16 MiB body limit is genuinely applied (9 MiB artifact exceeds axp-transport's 8 MiB default).
+    let nine_mib = vec![b'x'; 9 * 1024 * 1024];
+    let upload = client
+        .put(format!("{base}/artifacts"))
+        .bearer_auth(tok)
+        .header("x-axp-session-id", sid)
+        .header("content-type", "application/octet-stream")
+        .body(nine_mib)
+        .send()
+        .await?;
+    assert_eq!(upload.status(), StatusCode::CREATED);
+
+    // 7. Strict AXP Origin rejection applies on the loopback router (including loopback Origins).
+    let origin_resp = client
+        .get(format!("{base}/"))
+        .header("origin", "http://localhost:3000")
+        .send()
+        .await?;
+    assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+
     handle.shutdown().await?;
     Ok(())
 }

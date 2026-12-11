@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_core::{HostStateStore, StateProvider};
@@ -23,7 +23,7 @@ pub const STATE_URI_STUDIO_UI_TREE: &str = "state://studio/ui-tree";
 pub const STATE_URI_STUDIO_STATE: &str = "state://studio/state";
 
 /// Provider identifier used when registering [`ActivityStateProvider`] on a [`HostStateStore`].
-const ACTIVITY_STATE_PROVIDER_ID: &str = "axp-studio:activity";
+pub const ACTIVITY_STATE_PROVIDER_ID: &str = "axp-studio:activity";
 
 const JSON_CONTENT_TYPE: &str = "application/json";
 /// Capacity of the in-memory [`ActivityEvent`] ring buffer used for SSE replay.
@@ -408,9 +408,17 @@ impl<A: StudioActor, S: Clone + Default> ActivityBus<A, S> {
     pub fn snapshot_at(&self, now_ms: u64) -> ActivitySnapshot<A> {
         let guard = self.lock_state();
         let last_seq = self.seq.load(Ordering::Acquire);
+        Self::snapshot_from_guard(&guard, last_seq, self.human_ttl_ms, now_ms)
+    }
 
+    fn snapshot_from_guard(
+        guard: &BusState<A, S>,
+        last_seq: u64,
+        human_ttl_ms: u64,
+        now_ms: u64,
+    ) -> ActivitySnapshot<A> {
         let human_active = guard.actors.get(&A::HUMAN).is_some_and(|rec| {
-            rec.phase.is_active() && now_ms.saturating_sub(rec.ts_ms) < self.human_ttl_ms
+            rec.phase.is_active() && now_ms.saturating_sub(rec.ts_ms) < human_ttl_ms
         });
 
         let mut ai_active = false;
@@ -475,24 +483,53 @@ impl<A: StudioActor, S: Clone + Default> ActivityBus<A, S> {
     /// is actively interacting with the studio UI.
     #[must_use]
     pub fn host_presence_at(&self, now_ms: u64) -> HostPresence {
-        let snap = self.snapshot_at(now_ms);
-        let last_event_ms = self.lock_state().last_event_ms;
-        let (actor, busy) = if snap.human_active {
-            (HostActor::Human, true)
-        } else if snap.ai_active {
-            (HostActor::Agent, true)
+        let guard = self.lock_state();
+        Self::host_presence_from_guard(&guard, self.human_ttl_ms, now_ms)
+    }
+
+    fn host_presence_from_guard(
+        guard: &BusState<A, S>,
+        human_ttl_ms: u64,
+        now_ms: u64,
+    ) -> HostPresence {
+        let human_record = guard
+            .actors
+            .get(&A::HUMAN)
+            .filter(|rec| rec.phase.is_active() && now_ms.saturating_sub(rec.ts_ms) < human_ttl_ms);
+        let (actor, busy, reason) = if let Some(rec) = human_record {
+            (HostActor::Human, true, rec.phase.step_label())
         } else {
-            (HostActor::Idle, false)
+            let mut ai_active = false;
+            let mut latest_ai_step: Option<(u64, String)> = None;
+            for (&actor_id, rec) in &guard.actors {
+                if !(actor_id.is_ai() && rec.phase.is_active()) {
+                    continue;
+                }
+                ai_active = true;
+                if let Some(label) = rec.phase.step_label() {
+                    let replace = latest_ai_step
+                        .as_ref()
+                        .is_none_or(|(prev_ts, _)| rec.ts_ms >= *prev_ts);
+                    if replace {
+                        latest_ai_step = Some((rec.ts_ms, label));
+                    }
+                }
+            }
+            if ai_active {
+                (HostActor::Agent, true, latest_ai_step.map(|(_, l)| l))
+            } else {
+                (HostActor::Idle, false, None)
+            }
         };
         HostPresence {
             actor,
             busy,
-            updated_at_millis: if last_event_ms == 0 {
+            updated_at_millis: if guard.last_event_ms == 0 {
                 now_ms
             } else {
-                last_event_ms
+                guard.last_event_ms
             },
-            reason: snap.current_step,
+            reason,
         }
     }
 
@@ -572,34 +609,48 @@ where
     /// [`STATE_URI_STUDIO_ACTIVITY`], [`STATE_URI_STUDIO_UI_TREE`], and
     /// [`STATE_URI_STUDIO_STATE`].
     ///
-    /// Subsequent mutations on the bus push lightweight change notifications via
-    /// [`HostStateStore::notify_changed`] without eagerly serializing payloads.
+    /// The registered provider holds a [`Weak`] reference back to the bus so attaching a
+    /// state store never creates an `Arc` reference cycle. Subsequent mutations on the bus
+    /// push lightweight change notifications via [`HostStateStore::notify_changed`] without
+    /// eagerly serializing payloads.
     pub fn attach_state_store(self: &Arc<Self>, store: HostStateStore) {
         store.register_provider(
             ACTIVITY_STATE_PROVIDER_ID,
-            Arc::new(ActivityStateProvider::new(Arc::clone(self))),
+            Arc::new(ActivityStateProvider::from_bus(self)),
         );
         self.lock_state().state_store = Some(store);
     }
 }
 
-/// Lazy AXP [`StateProvider`] backed by an [`ActivityBus`].
+/// Lazy AXP [`StateProvider`] backed by a [`Weak`] handle to an [`ActivityBus`].
 ///
 /// Serves four URIs on demand without eager per-frame serialization:
 /// - [`HOST_PRESENCE_URI`] (`state://host/presence`)
 /// - [`STATE_URI_STUDIO_ACTIVITY`] (`state://studio/activity`)
 /// - [`STATE_URI_STUDIO_STATE`] (`state://studio/state`)
 /// - [`STATE_URI_STUDIO_UI_TREE`] (`state://studio/ui-tree`)
+///
+/// Holding [`Weak`] prevents an `Arc` cycle when the bus also stores the [`HostStateStore`]
+/// for change notifications; once the bus is dropped, `list` returns empty and `read`
+/// returns `None`.
 #[derive(Debug)]
 pub struct ActivityStateProvider<A, S> {
-    bus: Arc<ActivityBus<A, S>>,
+    bus: Weak<ActivityBus<A, S>>,
 }
 
 impl<A, S> ActivityStateProvider<A, S> {
-    /// Creates a lazy [`StateProvider`] reading snapshots from `bus`.
+    /// Creates a lazy [`StateProvider`] from a [`Weak`] reference to an [`ActivityBus`].
     #[must_use]
-    pub fn new(bus: Arc<ActivityBus<A, S>>) -> Self {
+    pub fn new(bus: Weak<ActivityBus<A, S>>) -> Self {
         Self { bus }
+    }
+
+    /// Creates a lazy [`StateProvider`] by downgrading `bus` to a [`Weak`] reference.
+    #[must_use]
+    pub fn from_bus(bus: &Arc<ActivityBus<A, S>>) -> Self {
+        Self {
+            bus: Arc::downgrade(bus),
+        }
     }
 }
 
@@ -609,8 +660,11 @@ where
     S: Serialize + Clone + Default + Send + Sync + 'static,
 {
     fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+        let Some(bus) = self.bus.upgrade() else {
+            return Vec::new();
+        };
         let (presence_rev, activity_rev, studio_state_rev, ui_tree_rev) = {
-            let guard = self.bus.lock_state();
+            let guard = bus.lock_state();
             (
                 guard.presence_rev,
                 guard.activity_rev,
@@ -635,26 +689,51 @@ where
     }
 
     fn read(&self, uri: &str) -> Option<StateEntry> {
+        let bus = self.bus.upgrade()?;
         let (revision, value) = match uri {
             HOST_PRESENCE_URI => {
-                let rev = self.bus.lock_state().presence_rev;
-                let val = serde_json::to_value(self.bus.host_presence()).ok()?;
-                (rev, val)
+                let (rev, presence) = {
+                    let guard = bus.lock_state();
+                    (
+                        guard.presence_rev,
+                        ActivityBus::host_presence_from_guard(
+                            &guard,
+                            bus.human_ttl_ms,
+                            now_unix_ms(),
+                        ),
+                    )
+                };
+                (rev, serde_json::to_value(presence).ok()?)
             }
             STATE_URI_STUDIO_ACTIVITY => {
-                let rev = self.bus.lock_state().activity_rev;
-                let val = serde_json::to_value(self.bus.snapshot()).ok()?;
-                (rev, val)
+                let (rev, snap) = {
+                    let guard = bus.lock_state();
+                    let last_seq = bus.seq.load(Ordering::Acquire);
+                    (
+                        guard.activity_rev,
+                        ActivityBus::snapshot_from_guard(
+                            &guard,
+                            last_seq,
+                            bus.human_ttl_ms,
+                            now_unix_ms(),
+                        ),
+                    )
+                };
+                (rev, serde_json::to_value(snap).ok()?)
             }
             STATE_URI_STUDIO_UI_TREE => {
-                let rev = self.bus.lock_state().ui_tree_rev;
-                let val = serde_json::to_value(self.bus.ui_tree()).ok()?;
-                (rev, val)
+                let (rev, tree) = {
+                    let guard = bus.lock_state();
+                    (guard.ui_tree_rev, guard.ui_tree.clone())
+                };
+                (rev, serde_json::to_value(tree).ok()?)
             }
             STATE_URI_STUDIO_STATE => {
-                let rev = self.bus.lock_state().studio_state_rev;
-                let val = serde_json::to_value(self.bus.studio_state()).ok()?;
-                (rev, val)
+                let (rev, state) = {
+                    let guard = bus.lock_state();
+                    (guard.studio_state_rev, guard.studio_state.clone())
+                };
+                (rev, serde_json::to_value(state).ok()?)
             }
             _ => return None,
         };
