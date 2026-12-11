@@ -15,17 +15,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `state`: add resumable SSE host-state subscriptions, on-demand state providers, and a standard host presence URI.
 - `artifacts`: add pluggable disk-backed artifact storage, optional artifact filenames, read-grant checks, and streaming SHA-256-verified downloads.
 - `mcp`: add automatic MCP sessions with `DELETE /mcp` teardown, protocol version negotiation, and a browser-friendly page on `GET /mcp`.
-- `cli`: add `axp connect`, `index`, `describe`, `run`, `artifact get`, and `disconnect` commands, plus opt-in `rustls` TLS support in `axp-client`.
-- `policy`: add configurable server defaults and ceilings for workspaces, sandbox tiers, and capability grants.
+- `cli`: add `axp connect`, `index`, `describe`, `run`, `artifact get`, and `disconnect` commands.
+- `client`: add opt-in `rustls` TLS support and synchronous one-round-trip tool execution helpers.
+- `policy`: add configurable server defaults, capability ceilings, and request body size limits.
 
 ### Changed
 
-- `protocol`: make workspace, sandbox tier, and capability grants optional on `session.open` so clients can use server defaults, and serve discovery on `GET` at the base endpoint.
+- `protocol`: make workspace, sandbox tier, and capability grants optional on `session.open`, advertise `discovery`, `state-subscribe`, and `wait-ms` features, and serve discovery on `GET` at the base endpoint.
 
 ### Fixed
 
 - `runtime`: return immediately from synchronous job waits when approval is required, reclaim finished jobs when a session closes, and report in-process capability errors without a misleading process-spawn prefix.
-- `client`: fix quadratic scanning on large multi-chunk SSE lines and add synchronous tool-call helpers (`start_job_wait`, `run_tool_sync`).
+- `client`: fix quadratic scanning on large multi-chunk SSE lines.
 
 ### Security
 
