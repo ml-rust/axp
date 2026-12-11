@@ -710,6 +710,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
             .with_bootstrap_token("boot-secret")
             .expect("token");
         let router = build_router(AppState::new().with_policy(policy));

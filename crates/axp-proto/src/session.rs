@@ -207,7 +207,7 @@ impl std::fmt::Debug for SessionAuditRequest {
 }
 
 /// `session.audit` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
     feature = "rkyv",
@@ -219,7 +219,7 @@ pub struct SessionAuditResponse {
 }
 
 /// A serializable audit event recorded for a session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
     feature = "rkyv",
@@ -234,7 +234,7 @@ pub struct SessionAuditEvent {
 }
 
 /// Serializable audit event payloads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
     feature = "rkyv",

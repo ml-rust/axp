@@ -574,14 +574,23 @@ pub(crate) async fn job_respond(
 
 // ── Artifact data plane handlers ───────────────────────────────────────────────
 
-/// Build a JSON error response with an HTTP `status` and `{ error: { code, message } }` body.
+/// Build a JSON error response with an HTTP `status` and `{ error: { code, message, data? } }` body.
 pub(crate) fn artifact_error_response(status: StatusCode, code: i64, message: &str) -> Response {
-    crate::codec::json_response(
-        status,
-        &serde_json::json!({
-            "error": { "code": code, "message": message }
-        }),
-    )
+    artifact_error_response_with_detail(status, code, message, None)
+}
+
+/// Build a JSON error response with an HTTP `status` and optional structured [`axp_proto::ErrorDetail`].
+pub(crate) fn artifact_error_response_with_detail(
+    status: StatusCode,
+    code: i64,
+    message: &str,
+    detail: Option<axp_proto::ErrorDetail>,
+) -> Response {
+    let error = match detail.and_then(|d| serde_json::to_value(d).ok()) {
+        Some(data) => serde_json::json!({ "code": code, "message": message, "data": data }),
+        None => serde_json::json!({ "code": code, "message": message }),
+    };
+    crate::codec::json_response(status, &serde_json::json!({ "error": error }))
 }
 
 /// Authenticate an HTTP request using `Authorization: Bearer <token>` and `x-axp-session-id`.
@@ -913,7 +922,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_open_returns_session_id_with_s_prefix() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let v = call(
             &state,
@@ -934,7 +944,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_close_invalidates_session() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session(&state, &dir).await;
 
@@ -961,7 +972,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_close_bad_token_returns_unauthorized() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, _token) = open_session(&state, &dir).await;
 
@@ -980,7 +992,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_close_cancels_running_jobs() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session(&state, &dir).await;
 
@@ -1034,7 +1047,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_audit_includes_open_and_job_events() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session(&state, &dir).await;
 
@@ -1100,7 +1114,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_audit_bad_token_returns_unauthorized() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, _token) = open_session(&state, &dir).await;
 
@@ -1119,7 +1134,8 @@ mod tests {
 
     #[tokio::test]
     async fn index_valid_session_returns_builtin_entries() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) =
             open_session_with_capabilities(&state, &dir, &["tool:git_diff", "tool:git_log"]).await;
@@ -1147,7 +1163,8 @@ mod tests {
 
     #[tokio::test]
     async fn index_proc_spawn_alone_returns_empty_entries() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session(&state, &dir).await;
 
@@ -1183,7 +1200,8 @@ mod tests {
         // Unknown session at an authenticated endpoint is deliberately
         // indistinguishable from a bad token: both yield UNAUTHORIZED (no
         // existence oracle).
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let v = call(
             &state,
             "axp.index",
@@ -1198,7 +1216,8 @@ mod tests {
 
     #[tokio::test]
     async fn index_tool_grant_returns_only_matching_capability() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session_with_capabilities(&state, &dir, &["tool:git_diff"]).await;
 
@@ -1224,7 +1243,8 @@ mod tests {
 
     #[tokio::test]
     async fn describe_unknown_capability_returns_not_found() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session(&state, &dir).await;
 
@@ -1243,7 +1263,8 @@ mod tests {
 
     #[tokio::test]
     async fn describe_bad_token_returns_unauthorized() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, _token) = open_session(&state, &dir).await;
 
@@ -1262,7 +1283,8 @@ mod tests {
 
     #[tokio::test]
     async fn describe_tool_grant_returns_matching_capability_detail() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session_with_capabilities(&state, &dir, &["tool:git_diff"]).await;
 
@@ -1281,7 +1303,8 @@ mod tests {
 
     #[tokio::test]
     async fn describe_tool_grant_hides_other_capabilities() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session_with_capabilities(&state, &dir, &["tool:git_diff"]).await;
 
@@ -1302,7 +1325,8 @@ mod tests {
 
     #[tokio::test]
     async fn job_start_returns_job_id() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session(&state, &dir).await;
 
@@ -1329,7 +1353,8 @@ mod tests {
 
     #[tokio::test]
     async fn job_start_malformed_params_returns_invalid_params() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let v = call(
             &state,
             "job.start",
@@ -1346,7 +1371,8 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_method_returns_method_not_found() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let v = call(&state, "frobnicate", json!(null)).await;
         assert_eq!(
             v["error"]["code"], METHOD_NOT_FOUND,
@@ -1356,7 +1382,8 @@ mod tests {
 
     #[tokio::test]
     async fn job_attach_directs_to_streaming_endpoint() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let v = call(&state, "job.attach", json!(null)).await;
         assert_eq!(
             v["error"]["code"], INVALID_REQUEST,
@@ -1366,7 +1393,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_open_negotiates_version_and_features() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
 
         let default_open = call(
@@ -1419,7 +1447,8 @@ mod tests {
 
     #[tokio::test]
     async fn index_supports_namespace_pagination_and_rejects_bad_cursor() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = open_session_with_capabilities(
             &state,
@@ -1494,7 +1523,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_delegate_and_state_dispatch_end_to_end() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         state.runtime.state().set(
             "state://project/mesh",
             "application/json",
@@ -1651,7 +1681,8 @@ mod tests {
         registry
             .register(Arc::new(provider))
             .expect("register provider");
-        let state = AppState::with_registry(registry);
+        let state = AppState::with_registry(registry)
+            .with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
         let (sid, token) = state
             .runtime
@@ -1777,6 +1808,7 @@ mod tests {
             .register(Arc::new(provider))
             .expect("register provider");
         AppState::with_registry(registry)
+            .with_policy(crate::ServerPolicy::default().with_allow_dev_none(true))
     }
 
     #[tokio::test]
@@ -1951,7 +1983,8 @@ mod tests {
 
     #[tokio::test]
     async fn state_read_batch_returns_entries_and_rejects_missing_or_oversized() {
-        let state = AppState::new();
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         state.runtime.state().set(
             "state://project/mesh",
             "application/json",

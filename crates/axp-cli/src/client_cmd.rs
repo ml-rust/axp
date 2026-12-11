@@ -751,7 +751,7 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         Some(JobStatusProto::Exited { code }) => {
             Err(format!("job {} exited with code {code}", started.job_id.0).into())
         }
-        Some(JobStatusProto::Failed { reason }) => {
+        Some(JobStatusProto::Failed { reason, .. }) => {
             Err(format!("job {} failed: {reason}", started.job_id.0).into())
         }
         Some(JobStatusProto::Killed) => Err(format!("job {} was killed", started.job_id.0).into()),

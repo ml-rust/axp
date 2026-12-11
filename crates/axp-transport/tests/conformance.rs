@@ -427,7 +427,11 @@ async fn zero_existence_oracle_across_runtime_and_http() {
         )
         .expect("delegate ttl=0 session");
 
-    let state = AppState::with_runtime(runtime.clone());
+    let state = AppState::with_runtime(runtime.clone()).with_policy(
+        axp_transport::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_enforce_artifact_read_grant(false),
+    );
     let base = spawn_server_with(state).await;
     let client = Client::new();
 
@@ -478,6 +482,7 @@ async fn zero_existence_oracle_across_runtime_and_http() {
     let expected_rpc_error = json!({
         "code": UNAUTHORIZED,
         "message": "unauthorized",
+        "data": { "kind": "unauthorized", "retryable": false },
     });
     let expected_http_error = json!({
         "error": {
@@ -908,7 +913,11 @@ async fn last_event_id_lossless_reconnect_legacy_and_structured() {
         )
         .expect("open session");
 
-    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let base = spawn_server_with(
+        AppState::with_runtime(runtime.clone())
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await;
     let client = Client::new();
     let token = tok.expose();
 
@@ -1340,7 +1349,11 @@ async fn job_level_capability_attenuation_runtime_and_http() {
         )
         .expect("open S2");
 
-    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let base = spawn_server_with(
+        AppState::with_runtime(runtime.clone())
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await;
     let client = Client::new();
 
     // 3A. Widening via AxpRuntime::start_job and HTTP job.start returns CapabilityDenied / DENIED.
@@ -1607,7 +1620,8 @@ async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
         )
         .expect("open in-process root");
 
-    let state = AppState::with_runtime(runtime.clone());
+    let state = AppState::with_runtime(runtime.clone())
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
     let base = spawn_server_with(state).await;
     let client = Client::new();
 
@@ -2108,7 +2122,11 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
         )
         .expect("open other session");
 
-    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let base = spawn_server_with(
+        AppState::with_runtime(runtime.clone())
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await;
     let client = Client::new();
 
     // 5A. AxpRuntime path for Approve and Reject.
@@ -2200,7 +2218,7 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
             }
             ApprovalDecision::Reject => {
                 assert!(
-                    matches!(&terminal_proto, JobStatusProto::Failed { reason } if reason.contains("approval_rejected")),
+                    matches!(&terminal_proto, JobStatusProto::Failed { reason, .. } if reason.contains("approval_rejected")),
                     "expected Failed(approval_rejected), got {terminal_proto:?}"
                 );
             }
@@ -2379,7 +2397,7 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
             }
             ApprovalDecision::Reject => {
                 assert!(
-                    matches!(&terminal_proto, JobStatusProto::Failed { reason } if reason.contains("approval_rejected")),
+                    matches!(&terminal_proto, JobStatusProto::Failed { reason, .. } if reason.contains("approval_rejected")),
                     "expected Failed(approval_rejected), got {terminal_proto:?}"
                 );
             }
@@ -2586,7 +2604,11 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
         )
         .expect("open HTTP session");
 
-    let base = spawn_server_with(AppState::with_runtime(runtime.clone())).await;
+    let base = spawn_server_with(
+        AppState::with_runtime(runtime.clone())
+            .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true)),
+    )
+    .await;
     let client = Client::new();
     let token = http_tok.expose().to_owned();
 
@@ -3190,7 +3212,8 @@ impl axp_core::StateProvider for LazySceneProvider {
 async fn state_subscribe_sse_replays_resumes_filters_and_closes_on_session_close() {
     let dir = tempfile::tempdir().expect("tempdir");
     let reads = Arc::new(AtomicUsize::new(0));
-    let state = AppState::new();
+    let state = AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
     state.runtime.state().register_provider(
         "scene",
         Arc::new(LazySceneProvider {
@@ -3332,6 +3355,7 @@ async fn policy_defaults_distinguish_omitted_vs_explicit_empty_caps_and_clean_up
         .with_workspace_roots([root_dir.path()])
         .expect("workspace roots")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_allow_dev_none(true)
         .with_default_capabilities(axp_core::CapabilitySet::new(vec![RuntimeCapability::Tool(
             "read_file".into(),
         )]))
@@ -3503,6 +3527,7 @@ async fn l0_discovery_output_is_identical_with_or_without_server_defaults() {
         .with_default_workspace_per_session(dir.path())
         .expect("ws")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_allow_dev_none(true)
         .with_default_capabilities(axp_core::CapabilitySet::new(vec![RuntimeCapability::Tool(
             "read_file".into(),
         )]));
@@ -3575,6 +3600,7 @@ async fn mcp_auto_session_csprng_auth_first_cap_ttl_approval_and_delete() {
         .with_default_workspace_per_session(ws_root.path())
         .expect("ws")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_allow_dev_none(true)
         .with_default_capabilities(CapabilitySet::new(vec![
             RuntimeCapability::Tool("extrude".into()),
             RuntimeCapability::Tool("confirm_delete".into()),
@@ -3794,6 +3820,7 @@ async fn malformed_caps_do_not_leak_ephemeral_dir_and_mcp_idle_ttl_expires_and_e
         .with_default_workspace_per_session(ws_root.path())
         .expect("ws")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_allow_dev_none(true)
         .with_default_capabilities(CapabilitySet::new(vec![RuntimeCapability::Tool(
             "read_file".into(),
         )]))

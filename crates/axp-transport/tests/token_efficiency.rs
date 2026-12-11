@@ -456,7 +456,8 @@ async fn verify_discovery_efficiency_at_scale(n: usize) {
         .expect("open session");
     let token = cap_token.expose().to_owned();
 
-    let state = AppState::with_runtime(runtime);
+    let state = AppState::with_runtime(runtime)
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
     let router = build_router(state);
 
     // 1. AXP paginated discovery path (`limit: Some(50)` with cursor).

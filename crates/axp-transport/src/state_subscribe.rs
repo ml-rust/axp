@@ -60,7 +60,7 @@ impl IntoResponse for SubscribeError {
         crate::codec::json_response(
             status,
             &serde_json::json!({
-                "error": { "code": err.code, "message": err.message }
+                "error": { "code": err.code, "message": err.message, "data": err.data }
             }),
         )
     }

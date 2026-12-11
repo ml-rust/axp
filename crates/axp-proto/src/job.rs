@@ -151,7 +151,7 @@ pub struct JobStartResponse {
 }
 
 /// Wire-format job status. Internally tagged on `status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
     feature = "rkyv",
@@ -175,7 +175,11 @@ pub enum JobStatusProto {
     /// Process was killed (signal/cancel).
     Killed,
     /// Job failed before/around execution (capability denial, spawn error, buffer overflow, …).
-    Failed { reason: String },
+    Failed {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ErrorDetail>,
+    },
 }
 
 /// Which standard stream a log frame came from (wire form).
@@ -270,7 +274,7 @@ impl std::fmt::Debug for JobStatusRequest {
 }
 
 /// `job.status` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
     feature = "rkyv",
@@ -406,8 +410,77 @@ pub enum ErrorKind {
     Internal,
 }
 
+#[cfg(feature = "rkyv")]
+mod rkyv_json_opt {
+    use rkyv::{
+        Archive, Place,
+        option::ArchivedOption,
+        rancor::{Fallible, Source},
+        ser::{Allocator, Writer},
+        string::{ArchivedString, StringResolver},
+        with::{ArchiveWith, DeserializeWith, SerializeWith},
+    };
+
+    pub struct JsonOpt;
+
+    impl ArchiveWith<Option<serde_json::Value>> for JsonOpt {
+        type Archived = ArchivedOption<ArchivedString>;
+        type Resolver = Option<StringResolver>;
+
+        fn resolve_with(
+            field: &Option<serde_json::Value>,
+            resolver: Self::Resolver,
+            out: Place<Self::Archived>,
+        ) {
+            let as_str: Option<String> = field.as_ref().map(|v| v.to_string());
+            as_str.resolve(resolver, out);
+        }
+    }
+
+    impl<S> SerializeWith<Option<serde_json::Value>, S> for JsonOpt
+    where
+        S: Fallible + Allocator + Writer + ?Sized,
+        S::Error: Source,
+    {
+        fn serialize_with(
+            field: &Option<serde_json::Value>,
+            serializer: &mut S,
+        ) -> Result<Self::Resolver, S::Error> {
+            let as_str: Option<String> = field
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(S::Error::new)?;
+            rkyv::Serialize::serialize(&as_str, serializer)
+        }
+    }
+
+    impl<D> DeserializeWith<ArchivedOption<ArchivedString>, Option<serde_json::Value>, D> for JsonOpt
+    where
+        D: Fallible + ?Sized,
+        D::Error: Source,
+    {
+        fn deserialize_with(
+            field: &ArchivedOption<ArchivedString>,
+            _deserializer: &mut D,
+        ) -> Result<Option<serde_json::Value>, D::Error> {
+            match field.as_ref() {
+                None => Ok(None),
+                Some(s) => serde_json::from_str(s.as_str())
+                    .map(Some)
+                    .map_err(D::Error::new),
+            }
+        }
+    }
+}
+
 /// Typed structured error detail carried in JSON-RPC error `data` or job failures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 pub struct ErrorDetail {
     /// Machine-readable error classification.
     pub kind: ErrorKind,
@@ -422,6 +495,7 @@ pub struct ErrorDetail {
     pub field_path: Option<String>,
     /// Optional additional structured error metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "rkyv", rkyv(with = rkyv_json_opt::JsonOpt))]
     pub details: Option<serde_json::Value>,
 }
 
@@ -689,7 +763,11 @@ mod tests {
 
     #[test]
     fn job_status_proto_failed_serializes() {
-        let val = serde_json::to_value(JobStatusProto::Failed { reason: "x".into() }).unwrap();
+        let val = serde_json::to_value(JobStatusProto::Failed {
+            reason: "x".into(),
+            detail: None,
+        })
+        .unwrap();
         assert_eq!(val, serde_json::json!({"status": "failed", "reason": "x"}));
     }
 
@@ -711,10 +789,46 @@ mod tests {
 
     #[test]
     fn job_status_proto_failed_round_trips() {
-        let orig = JobStatusProto::Failed { reason: "x".into() };
+        let orig = JobStatusProto::Failed {
+            reason: "x".into(),
+            detail: None,
+        };
         let val = serde_json::to_value(&orig).unwrap();
         let back: JobStatusProto = serde_json::from_value(val).unwrap();
         assert_eq!(orig, back);
+    }
+
+    #[test]
+    fn job_status_proto_failed_with_detail_round_trips() {
+        let orig = JobStatusProto::Failed {
+            reason: "denied".into(),
+            detail: Some(ErrorDetail {
+                kind: ErrorKind::Forbidden,
+                retryable: false,
+                retry_after_ms: None,
+                field_path: Some("/foo".into()),
+                details: Some(serde_json::json!({"reason": "grant_unenforced"})),
+            }),
+        };
+        let val = serde_json::to_value(&orig).unwrap();
+        assert_eq!(val["status"], "failed");
+        assert_eq!(val["reason"], "denied");
+        assert_eq!(val["detail"]["kind"], "forbidden");
+        let back: JobStatusProto = serde_json::from_value(val).unwrap();
+        assert_eq!(orig, back);
+    }
+
+    #[test]
+    fn job_status_proto_failed_legacy_json_defaults_detail_to_none() {
+        let back: JobStatusProto =
+            serde_json::from_value(serde_json::json!({"status": "failed", "reason": "x"})).unwrap();
+        assert_eq!(
+            back,
+            JobStatusProto::Failed {
+                reason: "x".into(),
+                detail: None,
+            }
+        );
     }
 
     #[test]
