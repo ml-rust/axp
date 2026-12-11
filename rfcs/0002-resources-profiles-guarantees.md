@@ -43,6 +43,7 @@ This RFC changes the specification only. Transports, SDKs and storage backends a
     "sandbox_tier": "kernel-lsm",
     "capabilities": ["fs.write(/projects/sim-case/out)", "proc.spawn", "tool:solve_mesh"],
     "profiles": { "axp.execution": ["0.2"], "axp.state": ["0.2"] },
+    "required_profiles": ["axp.execution"],
     "required_guarantees": ["fs.write_scope"]
   }
 }
@@ -87,7 +88,7 @@ A CAD host with no directory opens a session with `"resources": []` and runs cap
 - **Version:** `axp_proto::PROTOCOL_VERSION` becomes `"0.2.0"`. The protocol version is independent of crate versions. Release `0.3.0` ships protocol `0.2.0`.
 - **Previous version:** a `0.2.0` server also accepts `protocol_version: "0.1.0"` requests and answers them in the `0.1.0` shape. An omitted `protocol_version` means `"0.1.0"`.
 - **Strict version matching:** a `0.2.0` server accepts only `"0.1.0"` and `"0.2.0"`. Any other value fails with `invalid_params` (`-32602`), reason `unsupported_protocol_version`.
-- **No mixed-version fields:** sending `resources`, `profiles` or `required_guarantees` with `"0.1.0"` or an omitted `protocol_version` fails with `invalid_params` (`-32602`), reason `version_field_mismatch`. Sending `workspace` or `features` with `"0.2.0"` fails the same way. A server never silently ignores a field from the other version, so omitting `protocol_version` can never silently drop `required_guarantees`.
+- **No mixed-version fields:** sending `resources`, `profiles`, `required_profiles` or `required_guarantees` with `"0.1.0"` or an omitted `protocol_version` fails with `invalid_params` (`-32602`), reason `version_field_mismatch`. Sending `workspace` or `features` with `"0.2.0"` fails the same way. A server never silently ignores a field from the other version, so omitting `protocol_version` can never silently drop `required_profiles` or `required_guarantees`.
 - **Session-scoped version:** a session remembers its negotiated protocol version. Later methods (such as `session.delegate`) validate requests and format responses for that version; sending `resources` on a `0.1.0` session fails with `version_field_mismatch`.
 - **Internal bridges:** bridges that open sessions on a client's behalf (such as the MCP edge) request `"0.2.0"` explicitly on a `0.2.0` server rather than relying on an omitted `protocol_version`.
 - **Before 1.0:** each protocol minor version can break the previous one. A server supports the current and the previous minor version.
@@ -113,8 +114,8 @@ pub struct ResourceRef {
 - **Omitted `host`:** the server resolves it to its own `host_id` on receipt. The response and all later messages carry the resolved value.
 - **`kind`:** a lower-case token. Core defines one kind, `workspace`. Profiles define others. A vendor kind uses `x-<vendor>.<kind>`.
 - **`id`:** unique within (`host`, `kind`). It is opaque to the client. For `workspace`, the client can pass an absolute path as `id`.
-- **Binding:** `session.open` resolves each reference to one object and binds the session to it. A workspace path is canonicalized at this point.
-- **No rebinding:** the binding never changes during the session. If the object disappears, operations on it fail with reason `resource_unavailable`. The session never binds a new object that reuses the same `id`.
+- **Binding and stable identity:** `session.open` resolves each reference to one object, records a provider-side stable object identity or generation (for `workspace`, device/inode or an open directory handle; for future kinds, a stable handle or UUID), and binds the session to it. A workspace path is canonicalized at this point.
+- **No rebinding:** the binding never changes during the session. The host verifies the recorded object identity before use; if the object disappears, cannot be verified, or is replaced by another object reusing the same `id`, operations fail closed with reason `resource_unavailable`.
 - **Server-chosen default:** when the server picks the workspace, the response `id` is an opaque server-assigned value. The server path never appears on the wire — neither in `resources` nor in `grants`.
 - **Workspace-relative capability paths:** in `0.2.0`, `fs.read(...)` and `fs.write(...)` accept `$workspace` and `$workspace/<relpath>` (no `..`, no leading `/`) in addition to absolute paths. The server resolves `$workspace` against the session's bound workspace (failing with `workspace_required` if the session has none). Any `fs.*` grant targeting a server-chosen default workspace is reported on the wire in `$workspace` form so the physical host path never leaks through `grants`, and delegations on that session can narrow it with `$workspace/<relpath>`.
 
@@ -152,23 +153,26 @@ A profile is a named, versioned contract: a fixed set of methods, frames and fie
 | `axp.state` | `state.list`, `state.read`, `state.read_batch`, `state.subscribe` | `state`, `state-subscribe` |
 | `axp.artifact` | `PUT <base>/artifacts`, `GET <base>/artifacts/{id}`, artifact frames | `artifacts` |
 
-**Optional members:** `axp.execution` has three optional members, one per `JobPayload` kind: `command`, `code` and `capability`. The response lists the members the host implements in `optional`. Every other profile member is required.
+**Optional members:** `axp.execution` has three optional members, one per `JobPayload` kind: `command`, `code` and `capability`. The response `optional` list is server-advertised per session (not separately negotiated by the client); invoking a `JobPayload` kind not listed in `optional` fails with `not_implemented`. Every other profile member is required.
 
 **Negotiation:**
 
-- **Request:** `profiles: { "<name>": ["<major.minor>", …] }`. Omitted means every profile the host supports, at its highest version.
+- **Request:** `profiles: { "<name>": ["<major.minor>", …] }`. Omitted means every profile the host supports, at its highest version. Each version string must be `<major>.<minor>` of ASCII digits; malformed strings fail with `invalid_params` (`-32602`).
+- **Required profiles:** `required_profiles: Vec<String>` (omitted means none required beyond `axp.core`). If any required profile is unsupported or has no version overlapping `profiles[<name>]`, `session.open` fails closed with `invalid_params` (`-32602`), reason `profile_unavailable`, with `details.missing` listing the unmet names. Naming a profile in `required_profiles` without listing it in `profiles` accepts any server-supported version (picking the server's highest).
 - **Response:** `profiles: { "<name>": { "version": "<major.minor>", "optional": [ … ] } }`. The server picks the highest version both sides list.
 - **`axp.core`:** always present. A client cannot opt out of it.
-- **Unsupported request:** a profile the server does not support is left out of the response. The client checks the response before relying on a profile.
+- **Optional mismatch:** a non-required profile that the server does not support, or whose versions do not overlap, is left out of the response. The client checks the response before relying on it.
+- **Session-bound version:** each session binds one negotiated version per profile at `session.open`. Later calls carry no per-call profile version and always execute under the negotiated version.
 - **Vendor profiles:** `x-<vendor>.<name>`, for example `x-calibr.cad`. Names starting `axp.` are reserved for RFCs.
 
 **Discovery placement:** profiles appear only in the authenticated `session.open` response. RFC 0000 L0 discovery stays unchanged and never lists profiles.
 
-**Errors:**
+**Errors and check precedence:**
 
+- Request checks run in order: transport/envelope → authentication (`401` / `-32004`) → negotiated profile availability (`501` / `-32003`) → capability authorization (`403` / `-32002`) → parameter and resource validation.
 - **Method or route outside negotiated profiles:** fails with JSON-RPC code `-32003` (`NOT_IMPLEMENTED`), `ErrorDetail` kind `invalid_params`, reason `not_implemented`. Non-JSON-RPC HTTP routes (such as `/artifacts`, `/job/attach`, `/state/subscribe`) return HTTP `501` with the same `ErrorDetail` payload.
 - **Implemented method, missing grant:** fails with JSON-RPC code `-32002` (`DENIED`), `ErrorDetail` kind `forbidden`.
-- Both errors come after authentication, so neither reveals host details to an unauthenticated caller.
+- Profile and grant errors come after authentication, so neither reveals host details to an unauthenticated caller.
 
 ### 4. Security guarantees
 
@@ -188,20 +192,21 @@ pub struct GrantReport {
   - `provider`: an external provider enforces it, for example a VM sandbox service.
   - `none`: nothing enforces it.
 - **`guarantees`:** names of properties the host promises for this grant. A client compares names, never `enforced_by` values.
+- **Authority over `granted_tier`:** `grants` is authoritative for enforcement and guarantees. `granted_tier` describes the OS sandbox tier applied to process execution and does not imply that every grant is OS-enforced.
 
 **Initial guarantee registry:**
 
-| Guarantee | Property | `0.2.0` runtime |
-| --- | --- | --- |
-| `fs.read_scope` | A job reads only the workspace root and `fs.read` paths. | `os` under `kernel-lsm` and `process-token` |
-| `fs.write_scope` | A job writes only `fs.write` paths. | `os` under `kernel-lsm` and `process-token` |
-| `proc.spawn_gate` | A `command` job starts only with `proc.spawn`. | `runtime` |
-| `tool.gate` | A `capability` job invokes only granted `tool:<name>` values. | `runtime` |
-| `artifact.read_gate` | Artifact reads need a matching `artifact.read` grant. | `runtime` when artifact-read enforcement is on |
-| `net.egress_scope` | A job connects only to `net.connect` domains. | Not offered |
+| Guarantee | Scope & property | Does not guarantee | `0.2.0` runtime |
+| --- | --- | --- | --- |
+| `fs.read_scope` | Sandboxed child processes read only the bound workspace root (implicit, unless `resources: []`) and `fs.read` paths. | Does not sandbox trusted in-process callbacks. | `os` under `kernel-lsm` and `process-token` |
+| `fs.write_scope` | Sandboxed child processes write only `fs.write` paths within the OS sandbox boundary (inheritable fds closed on spawn). | Does not sandbox trusted in-process callbacks or prevent host-side side effects outside the child process. | `os` under `kernel-lsm` and `process-token` |
+| `proc.spawn_gate` | Runtime starts a `command` job only when `proc.spawn` is granted. | Does not prevent a started process from spawning descendants unless the OS sandbox restricts it. | `runtime` |
+| `tool.gate` | Runtime invokes a `capability` job only when `tool:<name>` is granted. | Does not sandbox the implementation or side effects of a trusted in-process callback. | `runtime` |
+| `artifact.read_gate` | Artifact HTTP/RPC reads require a matching `artifact.read` grant. | Does not govern external access to the underlying storage backend outside AXP. | `runtime` when artifact-read enforcement is on |
+| `net.egress_scope` | Sandboxed child processes connect only to `net.connect` domains. | Does not restrict trusted in-process callbacks. | Not offered |
 
 - **New names:** core names need an RFC. Vendor names use `x-<vendor>.<name>`.
-- **Conformance:** each core guarantee has a black-box test. For example, the `fs.write_scope` test writes outside the granted path and expects the write to fail.
+- **Conformance:** each core guarantee has black-box tests run against hosts that advertise it (including symlink and traversal escape attempts for `fs.write_scope`). Platforms where OS sandboxing fails closed omit those guarantees rather than advertising them.
 
 **Grant states:**
 
@@ -214,16 +219,16 @@ pub struct GrantReport {
 **Required guarantees:**
 
 - **Request field:** `required_guarantees: Vec<String>`. Omitted means none required.
-- **Rule:** if any required guarantee is missing from the resulting grants, `session.open` fails with kind `forbidden`, reason `guarantee_unavailable`. `details.missing` lists the missing names.
+- **Rule:** a required guarantee holds only when **every** resulting grant in its capability class carries that guarantee, and at least one such grant is present. Otherwise `session.open` fails with kind `forbidden`, reason `guarantee_unavailable`, and `details.missing` lists the missing names.
 - **`dev-none`:** a `dev-none` session offers no `fs.*` guarantees. A client that requires `fs.write_scope` never gets a `dev-none` session.
-- **Delegation:** a child session inherits its parent's tier, so each inherited grant keeps the same report.
+- **Delegation:** a child session inherits its parent's tier, and each delegated grant is re-evaluated against the child's bound resources and enforcement context rather than blindly copied.
 
 ### 5. Session and job lifecycle
 
 **Independent lifetimes:**
 
 - **Connection loss** does not end a session and does not cancel a job.
-- **Stream loss:** a dropped `job/attach` or `state/subscribe` stream leaves the job or subscription intact. The client resumes with `Last-Event-ID`.
+- **Stream loss and replay gaps:** a dropped `job/attach` or `state/subscribe` stream leaves the job or subscription intact, and the client resumes with `Last-Event-ID`. Replay buffers are bounded (and ephemeral across non-durable restarts). If `Last-Event-ID + 1` falls behind the retained window or across a sequence reset after restart, the host fails the resume with `conflict` (`-32005` / HTTP `409`), reason `replay_gap`, reporting `details.earliest_seq` and `details.latest_seq` so the client re-snapshots (`state.list` / `state.read`) rather than silently missing events or stalling.
 - **Session end:** a session ends only by `session.close`, expiry, parent revocation or a host idle timeout.
 - **Idle timeout:** a host with an idle timeout reports it as `lifecycle.idle_timeout_ms`.
 - **`0.2.0` runtime:** it already behaves this way. Sessions live in server memory, independent of HTTP connections, and the attach handler has no cancel path.
@@ -231,24 +236,26 @@ pub struct GrantReport {
 **Host restart:**
 
 - **`lifecycle.durable: false`:** all sessions end on restart. Their tokens then fail like any unknown token.
-- **`lifecycle.durable: true`:** the host follows the recovery rules below.
+- **`lifecycle.durable: true`:** the host provides **at-most-once dispatch** per `idempotency_key` (not exactly-once external effects) and follows the write-ahead and recovery rules below.
+- **Write-ahead dispatch order:** before spawning or invoking a job, a durable host atomically persists `(job = pending, idempotency_key)`, then transitions the job to `running` once started.
 
 | State at restart | Recovery rule |
 | --- | --- |
-| Live session | Restored with the same `session_id` and token, subject to expiry and host policy. |
+| Live session | Restored with the same `session_id` and token verifier, subject to expiry and host policy. |
 | Expired, closed or revoked session | Stays ended. Restart never revives it. |
 | Terminal job | Status, result and artifact references stay readable. |
+| Job pending (dispatch uncertain) | Terminal status `interrupted`. Never re-run. |
 | Job running, process survived | Reattach is allowed if the host supports it. The `0.2.0` runtime does not. |
 | Job running, process lost | Terminal status `interrupted`. Never reported as `running`. Never re-run. |
 | Job awaiting approval | Terminal status `interrupted`. A pending approval is never approved by recovery. |
 | `job.start` retried with a known `idempotency_key` | Returns the recorded job, including an `interrupted` one. Never starts new work. |
 
-**New terminal status:** `JobStatusProto::Interrupted` means the outcome is unknown. The job can have made changes before it stopped, and the client decides whether to retry under a new `idempotency_key`.
+**New terminal status:** `JobStatusProto::Interrupted` means the outcome is unknown. The job can have started or made changes before stopping; the client reconciles domain state (for example via `state.read` and `expected_revision`) before deciding whether to retry under a new `idempotency_key`.
 
 **Storage rules for durable hosts:**
 
-- **Idempotency entries:** a host stores each `idempotency_key` entry atomically with the job it names. A host that persists jobs but not keys breaks the "never re-run" rule.
-- **Tokens:** a host stores a hash of each `cap_token`, never the token.
+- **Idempotency entries:** a host persists each `idempotency_key` entry atomically with its `pending` job record before dispatch. A host that persists jobs after dispatch or without keys breaks at-most-once dispatch.
+- **Tokens, expiry and revocation:** a host stores only a one-way cryptographic hash (such as SHA-256 or a keyed digest) of each high-entropy `cap_token`, verified in constant time — never the raw token. Persisted sessions record `expires_at` (enforced on reload); closed or revoked sessions are deleted or tombstoned and never revived; revoking a parent session cascades to persisted child sessions.
 
 ### 6. Error reasons
 
@@ -258,6 +265,7 @@ All new errors use existing `ErrorKind` values and existing JSON-RPC error codes
 | --- | --- | --- |
 | `unsupported_protocol_version` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
 | `version_field_mismatch` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
+| `profile_unavailable` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
 | `not_implemented` | `-32003` (`NOT_IMPLEMENTED`) | `invalid_params` |
 | `resource_unavailable` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
 | `resource_kind_unsupported` | `-32602` (`INVALID_PARAMS`) | `invalid_params` |
@@ -267,12 +275,13 @@ All new errors use existing `ErrorKind` values and existing JSON-RPC error codes
 | `grant_unenforced` | `-32002` (`DENIED`) | `forbidden` |
 | `grant_unimplemented` | `-32002` (`DENIED`) | `forbidden` |
 | `guarantee_unavailable` | `-32002` (`DENIED`) | `forbidden` |
+| `replay_gap` | `-32005` (`CONFLICT`) / HTTP `409` | `conflict` |
 
 ### 7. Wire changes and Rust crate impact
 
 | Message | Change |
 | --- | --- |
-| `SessionOpenRequest` | Adds `resources`, `profiles`, `required_guarantees`. `workspace` and `features` are accepted only under `0.1.0`; mixing versions fails with `version_field_mismatch`. |
+| `SessionOpenRequest` | Adds `resources`, `profiles`, `required_profiles`, `required_guarantees`. `workspace` and `features` are accepted only under `0.1.0`; mixing versions fails with `version_field_mismatch`. |
 | `SessionOpenResponse` | Adds `host_id`, `resources`, `profiles`, `grants`, `lifecycle`. `features` is sent only under `0.1.0`. |
 | `SessionDelegateRequest` | Adds `resources` (`0.2.0` sessions only). |
 | `SessionDelegateResponse` | Adds `resources`, `grants` (`0.2.0` sessions only). |
@@ -328,7 +337,7 @@ All new errors use existing `ErrorKind` values and existing JSON-RPC error codes
 
 ## Unresolved questions
 
-- **`host_id` format:** a free string, or a constrained token.
+- **`host_id` format and federation:** whether `host_id` is a free string or constrained token, and how a future federation RFC namespaces `host_id` under an authority context.
 - **Vendor names:** whether `x-<vendor>` needs a registry or reverse-DNS form.
 - **Patch versions in profiles:** profiles carry `major.minor` only. Whether patch levels need reporting is open.
 - **Further resource kinds:** `terminal`, `display` and others come with the profile RFCs that use them.
