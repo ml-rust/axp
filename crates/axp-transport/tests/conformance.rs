@@ -5768,3 +5768,144 @@ async fn rfc0002_session_ttl_expiry_cancels_inflight_job_and_closes_attach() {
         .expect("json");
     assert_eq!(after_status["error"]["code"], UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn vendor_profile_negotiation_respects_policy_and_version() {
+    let bootstrap = "boot-vendor";
+    let enabled_policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_empty()
+        .with_enabled_profiles(vec!["axp.core".to_owned(), "x-calibr.cad".to_owned()]);
+    let base = spawn_server_with(AppState::new().with_policy(enabled_policy)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Omitted profiles negotiates enabled vendor profile at 0.2.
+    let omitted: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none"
+            }
+        }))
+        .send()
+        .await
+        .expect("omitted profiles")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        omitted["result"]["profiles"]["x-calibr.cad"]["version"],
+        "0.2"
+    );
+
+    // 2. Explicit profiles + required_profiles succeeds when 0.2 is requested.
+    let explicit: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": {
+                    "axp.core": ["0.2"],
+                    "x-calibr.cad": ["0.2"]
+                },
+                "required_profiles": ["x-calibr.cad"]
+            }
+        }))
+        .send()
+        .await
+        .expect("explicit vendor profile")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        explicit["result"]["profiles"]["x-calibr.cad"]["version"],
+        "0.2"
+    );
+
+    // 3. Unsupported version fails closed with ProfileUnavailable.
+    let bad_version: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": {
+                    "axp.core": ["0.2"],
+                    "x-calibr.cad": ["9.9"]
+                },
+                "required_profiles": ["x-calibr.cad"]
+            }
+        }))
+        .send()
+        .await
+        .expect("unsupported vendor version")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(bad_version["error"]["code"], -32602);
+    assert_eq!(
+        bad_version["error"]["data"]["details"]["reason"],
+        "profile_unavailable"
+    );
+    assert_eq!(
+        bad_version["error"]["data"]["details"]["missing"],
+        json!(["x-calibr.cad"])
+    );
+
+    // 4. Unenabled vendor profile fails closed with ProfileUnavailable.
+    let disabled_policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_default_workspace_empty()
+        .with_enabled_profiles(vec!["axp.core".to_owned()]);
+    let disabled_base = spawn_server_with(AppState::new().with_policy(disabled_policy)).await;
+    let unenabled: Value = client
+        .post(format!("{disabled_base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "profiles": {
+                    "axp.core": ["0.2"],
+                    "x-calibr.cad": ["0.2"]
+                },
+                "required_profiles": ["x-calibr.cad"]
+            }
+        }))
+        .send()
+        .await
+        .expect("unenabled vendor profile")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(unenabled["error"]["code"], -32602);
+    assert_eq!(
+        unenabled["error"]["data"]["details"]["reason"],
+        "profile_unavailable"
+    );
+    assert_eq!(
+        unenabled["error"]["data"]["details"]["missing"],
+        json!(["x-calibr.cad"])
+    );
+}
