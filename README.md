@@ -190,7 +190,7 @@ Each session declares a sandbox tier. A job stops with an error when the host ca
 | `proc.spawn` | AXP runtime | Required for `command` jobs. The seccomp filter does not block `execve`. |
 | `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. |
 | `artifact.read(<sha256>\|*)` | Transport check | Checked on `GET <base>/artifacts/{id}` and MCP `artifact://` reads. |
-| `net.connect(<domain>)` | Only on `dev-none` | Stops `session.open` with `grant_unenforced` on every other tier. |
+| `net.connect(<host>[:<port>])` | Egress proxy + OS sandbox (`kernel-lsm`, `process-token`) | Enforces `net.egress_scope` via a per-tree HTTP/SOCKS5 proxy and OS network confinement; fails closed (`grant_unenforced`) when unavailable. |
 | `pty.open` | AXP runtime + OS sandbox (Linux/macOS) | Expands to terminal channel grants when `axp.terminal` `0.1` is negotiated on Linux/macOS; stops `session.open` with `grant_unimplemented` without `axp.terminal` or on Windows. |
 
 Paths in grants can use `$workspace` and `$workspace/<relpath>`. A job can request only grants its session holds.
@@ -232,7 +232,6 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 
 ## Not available yet
 
-- Network allowlists for `net.connect(<domain>)` outside `dev-none`.
 - Interactive terminals on Windows (ConPTY); Linux and macOS interactive PTY channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1`. Non-terminal interactive channel profiles are not specified yet.
 
 - Sandboxing on Windows, and the `container` tier.

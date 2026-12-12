@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Per-tree HTTP and SOCKS5 egress proxy enforcing `net.connect` grants (`net.egress_scope` guarantee) on Linux (`kernel-lsm`) and macOS (`process-token`) across command jobs, subprocess tools, and terminal channels.
+- Extended `net.connect` grant syntax supporting `:port`, `=host` exact matching, and IPv4/IPv6 literals.
+- Private-address blocking (with opt-in `egress_private_hosts`), configurable connection, lookup, and rate limits, and `egress_denied`, `egress_summary`, and `egress_audit_truncated` audit events.
+
+### Changed
+
+- Sandboxed `0.1.0` sessions with `net.connect` are now proxied (or fail closed when no backend is available) instead of receiving unfiltered network access.
+- Sandboxed tiers now reject `localhost`, wildcards, single-label names, non-ASCII names, and public suffixes in `net.connect` grants.
+- macOS `process-token` profiles now restrict `mach-lookup` to a minimal non-networking allowlist.
+- `SandboxCapabilities` is now `#[non_exhaustive]`.
+
+### Security
+
+- Linux `kernel-lsm` now enforces Landlock ABI 9 Unix socket resolution restrictions (falling back to blocking `socket(AF_UNIX)` on proxied trees on older kernels), drops all capabilities after namespace setup, and removes `/etc/resolv.conf` and `/etc/hosts` from proxied trees.
+- IP literal capability attenuation now uses exact matching instead of dot-suffix matching.
+
 ### Fixed
 
 - `sandbox`: spawned processes no longer inherit descriptors that the AXP process holds without close-on-exec. They start with stdio only. No action needed.
