@@ -1,0 +1,42 @@
+[workspace]
+
+[package]
+name = "axp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+axp-core = { path = "../crates/axp-core" }
+
+[[bin]]
+name = "egress_http_head"
+path = "fuzz_targets/egress_http_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_socks5"
+path = "fuzz_targets/egress_socks5.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_tls_client_hello"
+path = "fuzz_targets/egress_tls_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_grant_parse"
+path = "fuzz_targets/egress_grant_parse.rs"
+test = false
+doc = false
+bench = false

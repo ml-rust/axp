@@ -6,6 +6,7 @@ research/
 
 # Rust build artifacts (Cargo.lock is intentionally committed — this workspace ships a binary)
 /target/
+fuzz/target/
 
 # scratch / temp
 *.tmp
