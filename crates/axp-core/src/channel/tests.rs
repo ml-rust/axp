@@ -1,13 +1,16 @@
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 
-use axp_proto::{
-    Capability, ChannelDirectionSpec, DeliveryClass, EnforcementTier, NegotiatedProfile,
-};
+#[cfg(unix)]
+use axp_proto::{Capability, NegotiatedProfile};
+use axp_proto::{ChannelDirectionSpec, DeliveryClass, EnforcementTier};
 
 use super::*;
+#[cfg(unix)]
 use crate::{AxpRuntime, SessionOptions, Workspace};
 
+#[cfg(unix)]
 fn v0_2_terminal_options() -> SessionOptions {
     let mut profiles = BTreeMap::new();
     profiles.insert(
@@ -55,10 +58,52 @@ fn full_terminal_caps() -> CapabilitySet {
     ])
 }
 
+#[cfg(unix)]
 fn make_workspace() -> (tempfile::TempDir, Workspace) {
     let dir = tempfile::tempdir().expect("tempdir");
     let ws = Workspace::new(dir.path()).expect("workspace");
     (dir, ws)
+}
+
+#[tokio::test]
+async fn zero_max_up_frames_rejected() {
+    let policy = ChannelLimitsPolicy {
+        max_up_frames: 0,
+        ..ChannelLimitsPolicy::default()
+    };
+    assert!(matches!(
+        policy.validate(),
+        Err(Error::InvalidParams { .. })
+    ));
+
+    let sessions = SessionStore::new();
+    let source = MockSource::new();
+    let res = Channel::new(
+        ChannelId("c_zero".to_owned()),
+        "terminal".to_owned(),
+        SessionId("s_owner".to_owned()),
+        None,
+        ChannelDirections {
+            down: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+            up: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+        },
+        ChannelBindingSpec {
+            binding: "ws".to_owned(),
+            path: Some("/channel/attach".to_owned()),
+            params: None,
+        },
+        policy,
+        source,
+        sessions,
+        None,
+        None,
+        false,
+    );
+    assert!(matches!(res, Err(Error::InvalidParams { .. })));
 }
 
 /// Deterministic in-memory mock source for testing `up` apply/dedup/failure,

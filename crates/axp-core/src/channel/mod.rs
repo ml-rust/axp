@@ -21,11 +21,15 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+#[cfg(any(unix, test))]
+use std::sync::Weak;
 use std::sync::{
-    Arc, Mutex, MutexGuard, RwLock, Weak,
+    Arc, Mutex, MutexGuard, RwLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(any(unix, test))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_proto::{
     ChannelAttachmentInfo, ChannelBindingSpec, ChannelCloseReason, ChannelDirections, ChannelId,
@@ -138,6 +142,18 @@ impl Default for ChannelLimitsPolicy {
 }
 
 impl ChannelLimitsPolicy {
+    /// Validate that this policy's limits are well-formed.
+    ///
+    /// Rejects `max_up_frames == 0`, which would reject every input frame.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_up_frames == 0 {
+            return Err(Error::InvalidParams {
+                reason: "channel max_up_frames must be at least 1".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Convert this policy to the wire [`ChannelLimits`] reported in `channel.open` and `hello`.
     #[must_use]
     pub fn to_proto_limits(&self) -> ChannelLimits {
@@ -344,6 +360,7 @@ impl Channel {
         resize_hook: Option<TerminalResizeHook>,
         has_background_source: bool,
     ) -> crate::Result<(Arc<Self>, watch::Receiver<Option<ChannelCloseReason>>)> {
+        limits.validate()?;
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
             crate::Error::ResourceUnavailable {
                 reason: "channel requires an active Tokio runtime".to_owned(),

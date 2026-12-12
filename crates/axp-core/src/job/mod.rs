@@ -9,6 +9,7 @@ pub use engine::{
     DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
     JobEngine, JobEventStream, JobLogStream,
 };
+#[cfg(unix)]
 pub(crate) use engine::{build_sandbox_policy, sanitize_env};
 pub use log::{
     AppendLogEvent, DEFAULT_LOG_BYTE_CAP, FileJobReplayLog, JobReplayLog, LogBuffer, LogEvent,
