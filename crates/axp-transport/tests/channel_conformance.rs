@@ -762,6 +762,79 @@ async fn rfc0003_03b_disconnect_with_unacked_input() {
     );
 }
 
+#[tokio::test]
+async fn rfc0003_03c_full_input_queue_does_not_stall_output() {
+    let policy = ChannelLimitsPolicy {
+        window_bytes: 16 * 1024,
+        max_frame_bytes: 4096,
+        ..ChannelLimitsPolicy::default()
+    };
+    let server = TestServer::start(policy, ServerPolicy::default().with_allow_dev_none(true)).await;
+    let (sid, tok) = server.open_terminal_session(&[], false).await;
+
+    // Script emits TICK0..TICK29 every 50ms without reading stdin.
+    let script = "stty -echo; i=0; while [ $i -lt 30 ]; do echo \"TICK${i}\"; i=$((i+1)); sleep 0.05; done; sleep 5";
+    let cid = server
+        .open_terminal_channel(&sid, &tok, &["/bin/sh", "-c", script])
+        .await;
+
+    let mut ctrl = server
+        .attach_ws(&cid, "control", &sid, &tok, Some(0))
+        .await
+        .expect("controller attach");
+    ctrl.expect_hello().await;
+
+    // Verify initial TICK arrives.
+    let initial = ctrl
+        .recv_data_containing("TICK0", true, Duration::from_secs(5))
+        .await;
+    assert!(initial.contains("TICK0"));
+
+    // Send 8 × 4 KiB frames (32 KiB > 16 KiB window_bytes), stopping on send
+    // error so we don't trigger a TCP RST before reading the server's 1013 close.
+    let chunk = vec![b'A'; 4096];
+    for seq in 0..8u64 {
+        if ctrl
+            .ws
+            .send(Message::Binary(encode_bin_frame(seq, &chunk).into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    // Host must NOT deadlock: it must promptly close the overloaded controller
+    // with 1013 after sending a `slow_consumer` error frame.
+    let (frames, close_code) = ctrl.recv_until_close(Duration::from_secs(5)).await;
+    assert_eq!(
+        close_code,
+        Some(1013),
+        "overloaded controller must close with 1013; frames={frames:?}"
+    );
+    let err_frame = frames
+        .iter()
+        .find(|f| f["type"] == "error")
+        .unwrap_or_else(|| panic!("expected error frame before 1013 close; got {frames:?}"));
+    assert_eq!(err_frame["details"]["reason"], "slow_consumer");
+    drop(ctrl);
+
+    // Output must continue flowing without stalling: attach an observer and
+    // verify later TICK frames arrive.
+    let mut obs = server
+        .attach_ws(&cid, "observe", &sid, &tok, Some(0))
+        .await
+        .expect("observer attach");
+    obs.expect_hello().await;
+    let out = obs
+        .recv_data_containing("TICK29", true, Duration::from_secs(5))
+        .await;
+    assert!(
+        out.contains("TICK29"),
+        "output must continue flowing after input-window overflow"
+    );
+}
+
 // ── 4. Order across reconnect ──────────────────────────────────────────────────
 
 #[tokio::test]

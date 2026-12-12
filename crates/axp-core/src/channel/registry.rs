@@ -418,7 +418,7 @@ impl ChannelRegistry {
                 down_hook,
                 resize_hook,
                 true,
-            );
+            )?;
 
             // Insert channel into map and release the open reservation atomically.
             {

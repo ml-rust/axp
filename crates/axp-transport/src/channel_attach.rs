@@ -315,13 +315,28 @@ async fn send_rate_limited_and_close(socket: &mut WebSocket) {
     send_close(socket, 1008, "rate limited").await;
 }
 
-const UP_ACK_QUEUE_CAPACITY: usize = 256;
+const UP_ACK_QUEUE_CAPACITY: usize = 512;
 const MAX_TEXT_CONTROL_FRAME_BYTES: usize = 4096;
 
 enum UpWorkResult {
     Ack(u64),
     SourceFailed { last_applied_seq: Option<u64> },
     Stop,
+}
+
+async fn send_up_queue_full_and_close(socket: &mut WebSocket) {
+    let err_frame = ChannelControlFrame::Error(ErrorDetail {
+        kind: ErrorKind::Conflict,
+        retryable: true,
+        retry_after_ms: None,
+        field_path: None,
+        details: Some(serde_json::json!({
+            "reason": "slow_consumer",
+            "message": "channel input window full",
+        })),
+    });
+    let _ = send_control_frame(socket, &err_frame).await;
+    send_close(socket, 1013, "try again later").await;
 }
 
 async fn handle_up_enqueue(
@@ -335,17 +350,32 @@ async fn handle_up_enqueue(
                 send_close(socket, 1008, "observer cannot send upstream frames").await;
                 return false;
             };
-            tx.send(ack_rx).await.is_ok()
+            match tx.try_send(ack_rx) {
+                Ok(()) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    send_up_queue_full_and_close(socket).await;
+                    false
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            }
         }
         Ok(UpEnqueueOutcome::Duplicate { ack_seq }) => {
-            send_control_frame(
-                socket,
-                &ChannelControlFrame::Ack {
-                    dir: ChannelDirection::Up,
-                    seq: ack_seq,
-                },
-            )
-            .await
+            if let Some(seq) = ack_seq {
+                send_control_frame(
+                    socket,
+                    &ChannelControlFrame::Ack {
+                        dir: ChannelDirection::Up,
+                        seq,
+                    },
+                )
+                .await
+            } else {
+                true
+            }
+        }
+        Err(UpFrameError::QueueFull) => {
+            send_up_queue_full_and_close(socket).await;
+            false
         }
         Err(UpFrameError::Malformed { .. }) => {
             send_close(socket, 1002, "malformed upstream frame").await;
@@ -374,7 +404,7 @@ async fn handle_up_control(
         send_close(socket, 1008, "observer cannot send upstream frames").await;
         return false;
     }
-    let outcome = attachment.enqueue_up_control(seq, ctrl).await;
+    let outcome = attachment.try_enqueue_up_control(seq, ctrl);
     handle_up_enqueue(socket, ack_tx, outcome).await
 }
 
@@ -428,7 +458,10 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
             while let Some(oneshot_rx) = ack_rx.recv().await {
                 let mapped = match oneshot_rx.await {
                     Ok(UpApplyOutcome::Applied { seq })
-                    | Ok(UpApplyOutcome::Duplicate { ack_seq: seq }) => UpWorkResult::Ack(seq),
+                    | Ok(UpApplyOutcome::Duplicate { ack_seq: Some(seq) }) => {
+                        UpWorkResult::Ack(seq)
+                    }
+                    Ok(UpApplyOutcome::Duplicate { ack_seq: None }) => continue,
                     Ok(UpApplyOutcome::SourceFailed { last_applied_seq }) => {
                         UpWorkResult::SourceFailed { last_applied_seq }
                     }
@@ -546,7 +579,7 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                             break;
                         }
                         let payload = raw.slice(BINARY_FRAME_HEADER_LEN..);
-                        let outcome = attachment.enqueue_up_data(seq, payload).await;
+                        let outcome = attachment.try_enqueue_up_data(seq, payload);
                         if !handle_up_enqueue(&mut socket, up_ack_tx.as_ref(), outcome).await {
                             break;
                         }

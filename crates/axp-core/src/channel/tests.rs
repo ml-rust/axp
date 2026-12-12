@@ -134,7 +134,8 @@ fn make_mock_channel(
         None,
         None,
         false,
-    );
+    )
+    .expect("channel requires active tokio runtime");
     (ch, source)
 }
 
@@ -192,7 +193,7 @@ async fn up_apply_dedup_malformed_too_large_and_partial_failure() {
     // Duplicate seq 0 discarded idempotently without re-writing to source.
     assert_eq!(
         ctl.apply_up_data(0, Bytes::from_static(b"abc")).await,
-        Ok(UpApplyOutcome::Duplicate { ack_seq: 0 })
+        Ok(UpApplyOutcome::Duplicate { ack_seq: Some(0) })
     );
     assert_eq!(src.written.lock().unwrap().len(), 1);
 
@@ -220,7 +221,7 @@ async fn up_apply_dedup_malformed_too_large_and_partial_failure() {
     assert_eq!(
         ctl.apply_up_control(1, TerminalControl::Signal(TerminalSignal::Int))
             .await,
-        Ok(UpApplyOutcome::Duplicate { ack_seq: 1 })
+        Ok(UpApplyOutcome::Duplicate { ack_seq: Some(1) })
     );
     assert_eq!(src.controls.lock().unwrap().len(), 1);
 
@@ -236,6 +237,116 @@ async fn up_apply_dedup_malformed_too_large_and_partial_failure() {
     assert_eq!(status.state, ChannelState::Closed);
     assert_eq!(status.close_reason, Some(ChannelCloseReason::Error));
     assert_eq!(status.detail.as_ref().unwrap()["last_applied_seq"], 1);
+}
+
+#[tokio::test]
+async fn duplicate_up_frame_never_acks_beyond_last_applied_seq() {
+    struct GatedSource {
+        gate: Arc<Notify>,
+    }
+
+    impl ChannelSource for GatedSource {
+        fn write_all<'a>(&'a self, _data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
+            let gate = Arc::clone(&self.gate);
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(())
+            })
+        }
+
+        fn apply_control<'a>(
+            &'a self,
+            _ctrl: TerminalControl,
+        ) -> SourceFuture<'a, std::io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_hup(&self) {}
+    }
+
+    let sessions = SessionStore::new();
+    let owner = SessionId("s_1".to_owned());
+    sessions
+        .open(
+            owner.clone(),
+            None,
+            EnforcementTier::DevNone,
+            full_terminal_caps(),
+            crate::CapToken::generate().expect("token"),
+        )
+        .expect("open session");
+
+    let gate = Arc::new(Notify::new());
+    let source = Arc::new(GatedSource {
+        gate: Arc::clone(&gate),
+    });
+    let policy = ChannelLimitsPolicy {
+        window_bytes: 8,
+        max_frame_bytes: 8,
+        ..ChannelLimitsPolicy::default()
+    };
+    let (ch, _rx) = Channel::new(
+        ChannelId("c_gated".to_owned()),
+        "terminal".to_owned(),
+        owner.clone(),
+        None,
+        ChannelDirections {
+            down: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+            up: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+        },
+        ChannelBindingSpec::ws(),
+        policy,
+        source,
+        sessions,
+        None,
+        None,
+        false,
+    )
+    .expect("channel requires active tokio runtime");
+
+    let ctl = ch
+        .attach(owner, ChannelRole::Control, None)
+        .expect("attach control");
+
+    // Enqueue seq 0 (6 bytes); writer blocks on `gate` before applying it.
+    let rx0 = match ctl
+        .try_enqueue_up_data(0, Bytes::from_static(b"123456"))
+        .expect("enqueue seq 0")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+
+    // Resending seq 0 while it is still queued must NOT ack seq 0 yet.
+    assert!(matches!(
+        ctl.try_enqueue_up_data(0, Bytes::from_static(b"123456")),
+        Ok(UpEnqueueOutcome::Duplicate { ack_seq: None })
+    ));
+
+    // Exceeding `window_bytes` (6 + 4 > 8) must fail with QueueFull without advancing up_next_seq.
+    assert_eq!(
+        ctl.try_enqueue_up_data(1, Bytes::from_static(b"abcd"))
+            .unwrap_err(),
+        UpFrameError::QueueFull
+    );
+    assert_eq!(ch.status_snapshot().up_seq, 1);
+
+    // Release gate so seq 0 finishes applying.
+    gate.notify_one();
+    assert_eq!(
+        rx0.await.expect("seq 0 apply"),
+        UpApplyOutcome::Applied { seq: 0 }
+    );
+
+    // Duplicate seq 0 now acks Some(0) (== last_applied_seq).
+    assert!(matches!(
+        ctl.try_enqueue_up_data(0, Bytes::from_static(b"123456")),
+        Ok(UpEnqueueOutcome::Duplicate { ack_seq: Some(0) })
+    ));
 }
 
 #[tokio::test]

@@ -62,8 +62,8 @@ pub enum UpApplyOutcome {
     },
     /// The frame was a duplicate (`seq < up_next_seq`) and was discarded idempotently.
     Duplicate {
-        /// Cumulative applied sequence number (`up_next_seq - 1`).
-        ack_seq: u64,
+        /// Highest sequence number fully applied to the source so far, if any.
+        ack_seq: Option<u64>,
     },
     /// Applying the frame failed partway; the channel was closed with `Error` and
     /// `detail.last_applied_seq`.
@@ -79,11 +79,11 @@ pub enum UpEnqueueOutcome {
     /// Frame was accepted and queued on the channel's FIFO `up` writer;
     /// await the receiver to observe the apply outcome.
     Queued(oneshot::Receiver<UpApplyOutcome>),
-    /// Frame had `seq < up_next_seq` and was already received; immediately
-    /// acknowledge `ack_seq` without re-applying.
+    /// Frame had `seq < up_next_seq` and was already received; acknowledge
+    /// `ack_seq` (if `Some`) without re-applying.
     Duplicate {
-        /// Highest accepted `up` sequence number (`up_next_seq - 1`).
-        ack_seq: u64,
+        /// Highest sequence number fully applied to the source so far, if any.
+        ack_seq: Option<u64>,
     },
 }
 
@@ -104,6 +104,9 @@ pub enum UpFrameError {
         /// Configured maximum frame length in bytes.
         max: u64,
     },
+    /// Upstream queue or input window is full (WebSocket close `1013`).
+    #[error("upstream input window or queue is full")]
+    QueueFull,
     /// An `observe` attachment attempted to send an upstream frame (WebSocket close `1008`).
     #[error("observer attachment cannot send upstream frames")]
     ReadOnly,
@@ -154,13 +157,14 @@ impl ChannelUpWriter {
         }
     }
 
-    /// Validate and enqueue a sequenced upstream data frame (`up` direction)
-    /// onto the channel's FIFO writer.
+    /// Synchronously validate and enqueue a sequenced upstream data frame (`up`
+    /// direction) onto the channel's FIFO writer without blocking.
     ///
     /// Advances `up_next_seq` atomically on enqueue so that once accepted, the
     /// frame is guaranteed to apply even if this controller disconnects before
-    /// the source write completes.
-    pub async fn enqueue_up_data(
+    /// the source write completes. Returns [`UpFrameError::QueueFull`] without
+    /// advancing `up_next_seq` if the input window or queue is full.
+    pub fn try_enqueue_up_data(
         &self,
         seq: u64,
         payload: Bytes,
@@ -171,19 +175,21 @@ impl ChannelUpWriter {
         if self.is_detached() {
             return Err(UpFrameError::Detached);
         }
-        if (payload.len() as u64) > self.channel.limits.max_frame_bytes {
+        let payload_bytes = payload.len() as u64;
+        if payload_bytes > self.channel.limits.max_frame_bytes {
             return Err(UpFrameError::TooLarge {
                 len: payload.len(),
                 max: self.channel.limits.max_frame_bytes,
             });
         }
         self.touch_activity();
-        self.enqueue_up_item(seq, QueuedUpKind::Data(payload)).await
+        self.try_enqueue_up_item(seq, QueuedUpKind::Data(payload), payload_bytes)
     }
 
-    /// Validate and enqueue a sequenced upstream source control frame (`resize`
-    /// or `signal`) onto the channel's FIFO writer.
-    pub async fn enqueue_up_control(
+    /// Synchronously validate and enqueue a sequenced upstream source control
+    /// frame (`resize` or `signal`) onto the channel's FIFO writer without
+    /// blocking.
+    pub fn try_enqueue_up_control(
         &self,
         seq: u64,
         ctrl: TerminalControl,
@@ -203,25 +209,15 @@ impl ChannelUpWriter {
             });
         }
         self.touch_activity();
-        self.enqueue_up_item(seq, QueuedUpKind::Control(ctrl)).await
+        self.try_enqueue_up_item(seq, QueuedUpKind::Control(ctrl), 0)
     }
 
-    async fn enqueue_up_item(
+    fn try_enqueue_up_item(
         &self,
         seq: u64,
         kind: QueuedUpKind,
+        payload_bytes: u64,
     ) -> std::result::Result<UpEnqueueOutcome, UpFrameError> {
-        // Reserve a slot in the channel's bounded FIFO queue before acquiring
-        // the synchronous state lock so backpressure never holds a lock across
-        // `.await` and `up_next_seq` never diverges from queue order.
-        let permit = self
-            .channel
-            .up_tx
-            .clone()
-            .reserve_owned()
-            .await
-            .map_err(|_| UpFrameError::ChannelClosed)?;
-
         let mut st = self.channel.lock_state();
         if st.state == ChannelState::Closed {
             return Err(UpFrameError::ChannelClosed);
@@ -239,15 +235,31 @@ impl ChannelUpWriter {
         }
         if seq < st.up_next_seq {
             return Ok(UpEnqueueOutcome::Duplicate {
-                ack_seq: st.up_next_seq.saturating_sub(1),
+                ack_seq: st.last_applied_seq,
             });
         }
+        if st.up_queued_bytes > 0
+            && st.up_queued_bytes.saturating_add(payload_bytes) > self.channel.limits.window_bytes
+        {
+            return Err(UpFrameError::QueueFull);
+        }
+        let permit = match self.channel.up_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                return Err(UpFrameError::QueueFull);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                return Err(UpFrameError::ChannelClosed);
+            }
+        };
         st.up_next_seq = st.up_next_seq.saturating_add(1);
+        st.up_queued_bytes = st.up_queued_bytes.saturating_add(payload_bytes);
         let (ack_tx, ack_rx) = oneshot::channel();
         permit.send(QueuedUpItem {
             seq,
             kind,
-            ack_tx: Some(ack_tx),
+            payload_bytes,
+            ack_tx,
         });
         Ok(UpEnqueueOutcome::Queued(ack_rx))
     }
@@ -258,7 +270,7 @@ impl ChannelUpWriter {
         seq: u64,
         payload: Bytes,
     ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
-        match self.enqueue_up_data(seq, payload).await? {
+        match self.try_enqueue_up_data(seq, payload)? {
             UpEnqueueOutcome::Duplicate { ack_seq } => Ok(UpApplyOutcome::Duplicate { ack_seq }),
             UpEnqueueOutcome::Queued(ack_rx) => {
                 ack_rx.await.map_err(|_| UpFrameError::ChannelClosed)
@@ -273,7 +285,7 @@ impl ChannelUpWriter {
         seq: u64,
         ctrl: TerminalControl,
     ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
-        match self.enqueue_up_control(seq, ctrl).await? {
+        match self.try_enqueue_up_control(seq, ctrl)? {
             UpEnqueueOutcome::Duplicate { ack_seq } => Ok(UpApplyOutcome::Duplicate { ack_seq }),
             UpEnqueueOutcome::Queued(ack_rx) => {
                 ack_rx.await.map_err(|_| UpFrameError::ChannelClosed)
@@ -394,24 +406,25 @@ impl ChannelAttachment {
         }
     }
 
-    /// Validate and enqueue a sequenced upstream data frame (`up` direction)
-    /// onto the channel's FIFO writer.
-    pub async fn enqueue_up_data(
+    /// Synchronously validate and enqueue a sequenced upstream data frame (`up`
+    /// direction) onto the channel's FIFO writer without blocking.
+    pub fn try_enqueue_up_data(
         &self,
         seq: u64,
         payload: Bytes,
     ) -> std::result::Result<UpEnqueueOutcome, UpFrameError> {
-        self.up_writer().enqueue_up_data(seq, payload).await
+        self.up_writer().try_enqueue_up_data(seq, payload)
     }
 
-    /// Validate and enqueue a sequenced upstream source control frame (`resize`
-    /// or `signal`) onto the channel's FIFO writer.
-    pub async fn enqueue_up_control(
+    /// Synchronously validate and enqueue a sequenced upstream source control
+    /// frame (`resize` or `signal`) onto the channel's FIFO writer without
+    /// blocking.
+    pub fn try_enqueue_up_control(
         &self,
         seq: u64,
         ctrl: TerminalControl,
     ) -> std::result::Result<UpEnqueueOutcome, UpFrameError> {
-        self.up_writer().enqueue_up_control(seq, ctrl).await
+        self.up_writer().try_enqueue_up_control(seq, ctrl)
     }
 
     /// Returns `true` if this attachment has been detached.
