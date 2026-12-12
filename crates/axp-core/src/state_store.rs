@@ -439,16 +439,16 @@ impl StateEventStream {
             if let Some((sessions, sid)) = &self.session_guard {
                 let status = sessions.get(sid).map(|handle| {
                     let s = handle.read().unwrap_or_else(|p| p.into_inner());
-                    (!s.closing && !s.is_expired(), s.expires_at)
+                    (!s.closing && !s.is_expired(), s.remaining_lifetime())
                 });
-                let Some((true, expires_at)) = status else {
+                let Some((true, remaining)) = status else {
                     return None;
                 };
-                if let Some(exp) = expires_at {
-                    match exp.duration_since(SystemTime::now()) {
-                        Ok(rem) if !rem.is_zero() => wait_budget = Some(rem),
-                        _ => return None,
+                if let Some(rem) = remaining {
+                    if rem.is_zero() {
+                        return None;
                     }
+                    wait_budget = Some(rem);
                 }
             }
 

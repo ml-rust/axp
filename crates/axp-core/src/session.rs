@@ -20,8 +20,9 @@
 //! recovery cannot expose inconsistent state.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use axp_proto::{
     ApprovalDecision, EnforcementTier, JobId, JobStatusProto, NegotiatedProfile, ResourceRef,
@@ -117,11 +118,17 @@ pub struct Session {
     pub parent_session_id: Option<SessionId>,
     /// Optional wall-clock expiration timestamp after which the session is invalid.
     pub expires_at: Option<SystemTime>,
+    /// Optional sliding inactivity timeout after which the session expires.
+    pub idle_timeout: Option<Duration>,
     /// The unforgeable credential proving authority over this session;
     /// possession is authority.
     pub(crate) cap_token: CapToken,
     /// The wall-clock time at which this session was created.
     pub created_at: SystemTime,
+    /// Monotonic creation instant used to compute elapsed inactivity without write locks.
+    created_instant: Instant,
+    /// Nanoseconds since `created_instant` of the last authenticated activity.
+    last_activity_ns: AtomicU64,
     /// Whether this session is in the process of closing (rejects new jobs).
     pub(crate) closing: bool,
     /// Bounded ordered audit log (drops oldest events when full).
@@ -153,8 +160,11 @@ impl Session {
             current_revision: None,
             parent_session_id: None,
             expires_at: None,
+            idle_timeout: None,
             cap_token,
             created_at: SystemTime::now(),
+            created_instant: Instant::now(),
+            last_activity_ns: AtomicU64::new(0),
             closing: false,
             audit_events: VecDeque::new(),
             max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
@@ -185,10 +195,52 @@ impl Session {
         self.closing
     }
 
-    /// Returns `true` when this session has an expiration timestamp at or before now.
+    /// Record authenticated activity on this session, resetting its sliding idle window.
+    pub fn touch(&self) {
+        let elapsed_ns = self
+            .created_instant
+            .elapsed()
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.last_activity_ns.store(elapsed_ns, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when this session has expired by wall-clock TTL or idle timeout.
     pub fn is_expired(&self) -> bool {
-        self.expires_at
-            .is_some_and(|expires_at| SystemTime::now() >= expires_at)
+        let ttl_expired = self
+            .expires_at
+            .is_some_and(|expires_at| SystemTime::now() >= expires_at);
+        let idle_expired = self.idle_timeout.is_some_and(|idle| {
+            let last_ns = self.last_activity_ns.load(Ordering::Relaxed);
+            self.created_instant
+                .elapsed()
+                .saturating_sub(Duration::from_nanos(last_ns))
+                >= idle
+        });
+        ttl_expired || idle_expired
+    }
+
+    /// Returns the minimum remaining lifetime across `expires_at` and `idle_timeout`,
+    /// or `None` if neither is configured.
+    pub fn remaining_lifetime(&self) -> Option<Duration> {
+        let ttl_rem = self.expires_at.map(|exp| {
+            exp.duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO)
+        });
+        let idle_rem = self.idle_timeout.map(|idle| {
+            let last_ns = self.last_activity_ns.load(Ordering::Relaxed);
+            let elapsed_since_activity = self
+                .created_instant
+                .elapsed()
+                .saturating_sub(Duration::from_nanos(last_ns));
+            idle.saturating_sub(elapsed_since_activity)
+        });
+        match (ttl_rem, idle_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Enable or disable execution of `TrustedInProcess` providers in this session.
@@ -239,6 +291,8 @@ pub struct SessionOptions {
     pub resources: Vec<ResourceRef>,
     /// Whether workspace paths must remain opaque (`$workspace`) on the wire.
     pub opaque_workspace: bool,
+    /// Optional sliding inactivity timeout after which the session expires.
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Default for SessionOptions {
@@ -249,6 +303,7 @@ impl Default for SessionOptions {
             negotiated_profiles: BTreeMap::new(),
             resources: Vec::new(),
             opaque_workspace: false,
+            idle_timeout: None,
         }
     }
 }
@@ -341,6 +396,7 @@ impl SessionStore {
         );
         session.parent_session_id = init.parent_session_id;
         session.expires_at = init.expires_at;
+        session.idle_timeout = init.options.idle_timeout;
         session.allow_in_process_providers = init.options.allow_in_process_providers;
         session.protocol_version = init.options.protocol_version;
         session.negotiated_profiles = init.options.negotiated_profiles;
@@ -419,7 +475,13 @@ impl SessionStore {
         match self.get(id) {
             Some(handle) => {
                 let session = handle.read().unwrap_or_else(|p| p.into_inner());
-                !session.closing && !session.is_expired() && session.cap_token.verify(presented)
+                if !session.closing && !session.is_expired() && session.cap_token.verify(presented)
+                {
+                    session.touch();
+                    true
+                } else {
+                    false
+                }
             }
             None => false,
         }
@@ -954,6 +1016,7 @@ mod tests {
                     negotiated_profiles: profiles,
                     resources: Vec::new(),
                     opaque_workspace: true,
+                    idle_timeout: None,
                 },
             )
             .expect("open v0.2 session without workspace");
@@ -967,5 +1030,70 @@ mod tests {
         assert!(!session.has_profile(axp_proto::PROFILE_STATE));
         assert!(session.supports_execution_member("capability"));
         assert!(!session.supports_execution_member("command"));
+    }
+
+    #[test]
+    fn idle_timeout_sliding_window_and_invalid_token_behavior() {
+        let store = SessionStore::new();
+        let id = SessionId("s_idle_slide".into());
+        let cap = CapToken::generate().unwrap();
+        let presented = cap.expose().to_owned();
+
+        store
+            .open_with_options(
+                id.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                cap,
+                SessionOptions {
+                    idle_timeout: Some(Duration::from_millis(80)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Sleep 50ms, then authenticate -> resets idle window.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(store.authorize(&id, &presented));
+
+        // Sleep another 50ms (100ms total, 50ms since touch) -> still alive.
+        std::thread::sleep(Duration::from_millis(50));
+        // Invalid token must NOT reset the idle timer.
+        assert!(!store.authorize(&id, "cap_wrong_token"));
+        assert!(store.authorize(&id, &presented));
+
+        // Wait past idle timeout without activity -> authorize rejects.
+        std::thread::sleep(Duration::from_millis(95));
+        assert!(!store.authorize(&id, &presented));
+    }
+
+    #[test]
+    fn idle_timeout_zero_fails_closed() {
+        let store = SessionStore::new();
+        let id = SessionId("s_idle_zero".into());
+        let cap = CapToken::generate().unwrap();
+        let presented = cap.expose().to_owned();
+
+        let handle = store
+            .open_with_options(
+                id.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                cap,
+                SessionOptions {
+                    idle_timeout: Some(Duration::ZERO),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(handle.read().unwrap().is_expired());
+        assert_eq!(
+            handle.read().unwrap().remaining_lifetime(),
+            Some(Duration::ZERO)
+        );
+        assert!(!store.authorize(&id, &presented));
     }
 }

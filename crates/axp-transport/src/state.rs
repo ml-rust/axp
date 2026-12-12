@@ -127,6 +127,9 @@ pub struct ServerPolicy {
     /// Policy-enabled v0.2 protocol profile identifiers (defaults to all profiles in
     /// [`axp_proto::SUPPORTED_PROFILES`]).
     pub enabled_profiles: Vec<String>,
+
+    /// Optional sliding inactivity timeout applied to opened AXP sessions.
+    pub session_idle_timeout: Option<Duration>,
 }
 
 impl Default for ServerPolicy {
@@ -158,6 +161,7 @@ impl Default for ServerPolicy {
                 .iter()
                 .map(|profile| (*profile).to_owned())
                 .collect(),
+            session_idle_timeout: None,
         }
     }
 }
@@ -166,6 +170,12 @@ impl ServerPolicy {
     /// Set whether `dev-none` sessions are allowed.
     pub fn with_allow_dev_none(mut self, allow: bool) -> Self {
         self.allow_dev_none = allow;
+        self
+    }
+
+    /// Set the sliding inactivity timeout applied to opened AXP sessions.
+    pub fn with_session_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.session_idle_timeout = timeout;
         self
     }
 
@@ -542,6 +552,17 @@ impl AppState {
             let _ = self.runtime.close_session(&sid);
             self.cleanup_ephemeral_workspace(&sid);
         }
+    }
+
+    /// Reap expired AXP sessions (TTL or idle timeout) and clean up any ephemeral
+    /// workspaces associated with them.
+    pub fn reap_expired_sessions(&self) -> usize {
+        let reaped = self.runtime.reap_expired_session_ids();
+        let count = reaped.len();
+        for sid in reaped {
+            self.cleanup_ephemeral_workspace(&sid);
+        }
+        count
     }
 
     /// Close all active MCP auto-sessions (called on server shutdown).

@@ -252,6 +252,7 @@ impl AxpRuntime {
             parent_caps,
             parent_allow_in_process,
             parent_expires_at,
+            parent_idle_timeout,
             parent_protocol_version,
             parent_profiles,
             parent_resources,
@@ -272,6 +273,7 @@ impl AxpRuntime {
                 guard.capabilities.clone(),
                 guard.allow_in_process_providers,
                 guard.expires_at,
+                guard.idle_timeout,
                 guard.protocol_version.clone(),
                 guard.negotiated_profiles.clone(),
                 guard.resources.clone(),
@@ -364,6 +366,7 @@ impl AxpRuntime {
                 negotiated_profiles: parent_profiles,
                 resources: child_resources.clone(),
                 opaque_workspace: parent_opaque_workspace,
+                idle_timeout: parent_idle_timeout,
             },
             child_expires_at,
         )?;
@@ -437,18 +440,25 @@ impl AxpRuntime {
         Ok(total_cancelled)
     }
 
-    /// Scan live sessions and close any whose `expires_at` deadline has passed.
+    /// Scan live sessions and close any whose `expires_at` or `idle_timeout` has elapsed.
     ///
-    /// Returns the number of expired sessions closed.
-    pub fn reap_expired_sessions(&self) -> usize {
+    /// Returns the identifiers of the expired sessions that were closed.
+    pub fn reap_expired_session_ids(&self) -> Vec<SessionId> {
         let expired = self.sessions.expired_session_ids();
-        let mut closed = 0usize;
+        let mut closed = Vec::new();
         for sid in expired {
             if self.close_session(&sid).is_ok() {
-                closed += 1;
+                closed.push(sid);
             }
         }
         closed
+    }
+
+    /// Scan live sessions and close any whose `expires_at` or `idle_timeout` has elapsed.
+    ///
+    /// Returns the number of expired sessions closed.
+    pub fn reap_expired_sessions(&self) -> usize {
+        self.reap_expired_session_ids().len()
     }
 
     fn purge_idempotency_for_session(&self, session_id: &SessionId) {
@@ -481,6 +491,7 @@ impl AxpRuntime {
         if guard.closing || guard.is_expired() {
             return Err(Error::SessionNotFound(session_id.clone()));
         }
+        guard.touch();
         drop(guard);
         Ok(session)
     }
@@ -2881,6 +2892,7 @@ mod tests {
                     negotiated_profiles: BTreeMap::new(),
                     resources: vec![bound_ref.clone()],
                     opaque_workspace: true,
+                    idle_timeout: None,
                 },
             )
             .expect("open v0.2 parent");
@@ -3043,5 +3055,82 @@ mod tests {
             runtime.sessions().get(&delegated.session_id).is_none(),
             "expired delegated session should be closed"
         );
+    }
+
+    #[tokio::test]
+    async fn delegated_session_inherits_idle_timeout_and_reap_cascades_to_children_and_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = crate::Workspace::new(dir.path()).unwrap();
+        let runtime = AxpRuntime::new();
+        let idle = std::time::Duration::from_millis(90);
+        let (parent_id, _parent_token) = runtime
+            .open_session(
+                Some(ws),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                SessionOptions {
+                    idle_timeout: Some(idle),
+                    ..Default::default()
+                },
+            )
+            .expect("open parent");
+
+        let delegated = runtime
+            .delegate_session_with_resources(
+                &parent_id,
+                &[axp_proto::Capability("proc.spawn".into())],
+                None,
+                None,
+                None,
+                false,
+            )
+            .expect("delegate child");
+
+        let child_handle = runtime
+            .sessions()
+            .get(&delegated.session_id)
+            .expect("child session exists");
+        assert_eq!(child_handle.read().unwrap().idle_timeout, Some(idle));
+
+        // Start a long-running job on the child session.
+        let job_id = runtime
+            .start_job(&JobStartRequest {
+                session_id: delegated.session_id.clone(),
+                cap_token: delegated.cap_token.expose().to_owned(),
+                payload: JobPayload::Command {
+                    command: "sleep 10".to_owned(),
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                dry_run: false,
+                wait_ms: None,
+                idempotency_key: None,
+                expected_revision: None,
+            })
+            .await
+            .expect("start sleep job");
+
+        let mut stream = runtime
+            .attach_job(&delegated.session_id, &job_id, 0)
+            .expect("attach job");
+
+        // Wait past idle timeout, then reap.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let reaped = runtime.reap_expired_session_ids();
+        assert!(
+            reaped.contains(&parent_id),
+            "expected parent session to be reaped, got: {reaped:?}"
+        );
+        assert!(runtime.sessions().get(&parent_id).is_none());
+        assert!(
+            runtime.sessions().get(&delegated.session_id).is_none(),
+            "child session should cascade-close when parent is reaped"
+        );
+
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while stream.next().await.is_some() {}
+        })
+        .await;
+        assert!(drain.is_ok(), "child job stream should close on cascade");
     }
 }

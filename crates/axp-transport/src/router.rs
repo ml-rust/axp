@@ -49,15 +49,34 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let router = build_router(state.clone());
+    let reaper_handle = state.policy.session_idle_timeout.map(|idle| {
+        let interval = (idle / 2).clamp(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(30),
+        );
+        let reaper_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                reaper_state.reap_expired_sessions();
+            }
+        })
+    });
     let signal = async move {
         shutdown.await;
         state.close_all_mcp_sessions();
         state.runtime.shutdown();
         state.cleanup_all_ephemeral_workspaces();
     };
-    axum::serve(listener, router)
+    let result = axum::serve(listener, router)
         .with_graceful_shutdown(signal)
-        .await
+        .await;
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+    }
+    result
 }
 
 /// Build the axum [`Router`](axum::Router) for the AXP endpoints.

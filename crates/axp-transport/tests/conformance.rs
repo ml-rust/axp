@@ -6023,3 +6023,146 @@ async fn rfc0002_job_attach_replay_gap() {
         assert_eq!(gap_json["error"]["data"]["details"]["latest_seq"], last_seq);
     }
 }
+
+#[tokio::test]
+async fn rfc0002_session_idle_timeout() {
+    let client = Client::new();
+
+    // 1. Omitted idle timeout -> lifecycle.idle_timeout_ms is null.
+    let no_idle_state = AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
+    let no_idle_base = spawn_server_with(no_idle_state).await;
+    let open_no_idle: Value = client
+        .post(&no_idle_base)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        }))
+        .send()
+        .await
+        .expect("session.open without idle timeout")
+        .json()
+        .await
+        .expect("json");
+    assert!(open_no_idle["result"]["lifecycle"]["idle_timeout_ms"].is_null());
+
+    // 2. Configured idle timeout + PerSessionSubdir ephemeral workspace.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_session_idle_timeout(Some(std::time::Duration::from_millis(120)));
+    policy.default_workspace = Some(axp_transport::DefaultWorkspace::PerSessionSubdir(
+        temp.path().to_path_buf(),
+    ));
+    let state = AppState::new().with_policy(policy);
+    let base = spawn_server_with(state.clone()).await;
+
+    let open_resp: Value = client
+        .post(&base)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        }))
+        .send()
+        .await
+        .expect("session.open with idle timeout")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        open_resp["result"]["lifecycle"]["idle_timeout_ms"],
+        json!(120)
+    );
+    let sid = open_resp["result"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let token = open_resp["result"]["cap_token"]
+        .as_str()
+        .expect("cap_token")
+        .to_owned();
+
+    // Ephemeral workspace directory should exist while session is active.
+    let entries_before: Vec<_> = std::fs::read_dir(temp.path()).expect("read_dir").collect();
+    assert_eq!(entries_before.len(), 1);
+
+    // Authenticated call before timeout keeps the session alive.
+    tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+    let ping_ok = client
+        .post(&base)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "axp.index",
+            "params": { "session_id": sid }
+        }))
+        .send()
+        .await
+        .expect("axp.index");
+    assert_eq!(ping_ok.status(), StatusCode::OK);
+    let ping_ok_body: Value = ping_ok.json().await.expect("json");
+    assert!(ping_ok_body["result"].is_object());
+
+    // Wait another 70ms (140ms total, 70ms since axp.index) -> still alive.
+    tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+    let ping_still_ok = client
+        .post(&base)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "axp.index",
+            "params": { "session_id": sid }
+        }))
+        .send()
+        .await
+        .expect("axp.index 2");
+    assert_eq!(ping_still_ok.status(), StatusCode::OK);
+    let ping_still_ok_body: Value = ping_still_ok.json().await.expect("json");
+    assert!(ping_still_ok_body["result"].is_object());
+
+    // Wait past idle_timeout -> subsequent RPC fails with JSON-RPC UNAUTHORIZED (-32004).
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let ping_expired = client
+        .post(&base)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "axp.index",
+            "params": { "session_id": sid }
+        }))
+        .send()
+        .await
+        .expect("axp.index expired");
+    assert_eq!(ping_expired.status(), StatusCode::OK);
+    let ping_expired_body: Value = ping_expired.json().await.expect("json");
+    assert_eq!(ping_expired_body["error"]["code"], json!(-32004));
+
+    // Reaping tears down the session and removes the PerSessionSubdir ephemeral workspace.
+    state.reap_expired_sessions();
+    assert!(
+        state
+            .sessions
+            .get(&axp_proto::SessionId(sid.to_owned()))
+            .is_none()
+    );
+    let entries_after: Vec<_> = std::fs::read_dir(temp.path()).expect("read_dir").collect();
+    assert!(
+        entries_after.is_empty(),
+        "ephemeral workspace should be removed after reaping"
+    );
+}
