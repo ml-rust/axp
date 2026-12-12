@@ -692,5 +692,48 @@ mod rkyv_tests {
                     .expect("deserialize SessionAuditEventKind");
             assert_eq!(event, back);
         }
+
+        let dest = EgressDestinationSummary {
+            host: "api.github.com".into(),
+            port: 443,
+            allowed: 3,
+            denied: 1,
+            bytes_up: 1024,
+            bytes_down: 8192,
+        };
+        let dest_bytes =
+            rkyv::to_bytes::<Error>(&dest).expect("serialize EgressDestinationSummary");
+        let dest_archived = rkyv::access::<ArchivedEgressDestinationSummary, Error>(&dest_bytes)
+            .expect("access EgressDestinationSummary");
+        let dest_back: EgressDestinationSummary =
+            rkyv::deserialize::<EgressDestinationSummary, Error>(dest_archived)
+                .expect("deserialize EgressDestinationSummary");
+        assert_eq!(dest, dest_back);
+
+        let egress_events = [
+            SessionAuditEventKind::EgressDenied {
+                job_id: Some(JobId("j_1".into())),
+                channel_id: None,
+                host: "blocked.example.com".into(),
+                port: 8443,
+                reason: "not_granted".into(),
+            },
+            SessionAuditEventKind::EgressSummary {
+                job_id: None,
+                channel_id: Some(ChannelId("ch_1".into())),
+                destinations: vec![dest],
+                truncated: true,
+            },
+            SessionAuditEventKind::EgressAuditTruncated,
+        ];
+        for event in egress_events {
+            let bytes = rkyv::to_bytes::<Error>(&event).expect("serialize SessionAuditEventKind");
+            let archived = rkyv::access::<ArchivedSessionAuditEventKind, Error>(&bytes)
+                .expect("access SessionAuditEventKind");
+            let back: SessionAuditEventKind =
+                rkyv::deserialize::<SessionAuditEventKind, Error>(archived)
+                    .expect("deserialize SessionAuditEventKind");
+            assert_eq!(event, back);
+        }
     }
 }
