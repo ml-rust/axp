@@ -163,6 +163,25 @@ fn ensure_unix_socket_parent_dir(parent: &std::path::Path) -> std::io::Result<()
                 .recursive(true)
                 .mode(0o700)
                 .create(parent)?;
+            let meta = std::fs::symlink_metadata(parent)?;
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to use symlinked unix socket parent directory {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "unix socket parent path is not a directory: {}",
+                        parent.display()
+                    ),
+                ));
+            }
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             Ok(())
         }
@@ -339,8 +358,8 @@ pub fn build_router(state: AppState) -> axum::Router {
         .with_state(state)
 }
 
-/// Request extension carrying the request URI with any `ticket=` query
-/// parameter redacted, suitable for safe diagnostics and logging.
+/// Request extension carrying the request URI with any `ticket=` or `cap_token=`
+/// query parameters redacted, suitable for safe diagnostics and logging.
 #[derive(Clone, Debug)]
 pub struct RedactedUri(pub String);
 
@@ -357,7 +376,7 @@ async fn security_middleware(
     next: Next,
 ) -> Response {
     if req.uri().query().is_some() {
-        let redacted = redact_query_ticket(&req.uri().to_string()).into_owned();
+        let redacted = redact_query_secrets(&req.uri().to_string()).into_owned();
         req.extensions_mut().insert(RedactedUri(redacted));
     }
 
@@ -660,10 +679,8 @@ pub(crate) async fn dispatch_with_headers(
     }
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────────────
-
-/// Redact any `ticket=...` query parameter from a URI string before logging.
-pub(crate) fn redact_query_ticket(uri: &str) -> std::borrow::Cow<'_, str> {
+/// Redact any `ticket=...` or `cap_token=...` query parameters from a URI string before logging.
+pub(crate) fn redact_query_secrets(uri: &str) -> std::borrow::Cow<'_, str> {
     let Some(query_start) = uri.find('?') else {
         return std::borrow::Cow::Borrowed(uri);
     };
@@ -671,7 +688,14 @@ pub(crate) fn redact_query_ticket(uri: &str) -> std::borrow::Cow<'_, str> {
     let mut changed = false;
     let mut out = String::new();
     for (idx, part) in query.split('&').enumerate() {
-        if part.starts_with("ticket=") {
+        let replacement = if part.starts_with("ticket=") {
+            Some("ticket=[REDACTED]")
+        } else if part.starts_with("cap_token=") {
+            Some("cap_token=[REDACTED]")
+        } else {
+            None
+        };
+        if let Some(redacted) = replacement {
             if !changed {
                 out.reserve(uri.len());
                 out.push_str(path);
@@ -683,7 +707,7 @@ pub(crate) fn redact_query_ticket(uri: &str) -> std::borrow::Cow<'_, str> {
             } else {
                 out.push('&');
             }
-            out.push_str("ticket=[REDACTED]");
+            out.push_str(redacted);
         } else if changed {
             out.push('&');
             out.push_str(part);
@@ -695,6 +719,8 @@ pub(crate) fn redact_query_ticket(uri: &str) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(uri)
     }
 }
+
+// ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1449,18 +1475,26 @@ mod tests {
     }
 
     #[test]
-    fn redact_query_ticket_masks_ticket_param() {
+    fn redact_query_secrets_masks_ticket_and_cap_token_params() {
         assert_eq!(
-            redact_query_ticket("/job/attach?job_id=j_1"),
+            redact_query_secrets("/job/attach?job_id=j_1"),
             "/job/attach?job_id=j_1"
         );
         assert_eq!(
-            redact_query_ticket("/job/attach?job_id=j_1&ticket=ct_secret123&from_offset=0"),
+            redact_query_secrets("/job/attach?job_id=j_1&ticket=ct_secret123&from_offset=0"),
             "/job/attach?job_id=j_1&ticket=[REDACTED]&from_offset=0"
         );
         assert_eq!(
-            redact_query_ticket("/state/subscribe?ticket=ct_secret123"),
+            redact_query_secrets("/state/subscribe?ticket=ct_secret123"),
             "/state/subscribe?ticket=[REDACTED]"
+        );
+        assert_eq!(
+            redact_query_secrets("/job/attach?job_id=j_1&cap_token=tok_secret&from_offset=0"),
+            "/job/attach?job_id=j_1&cap_token=[REDACTED]&from_offset=0"
+        );
+        assert_eq!(
+            redact_query_secrets("/job/attach?ticket=ct_1&cap_token=tok_2&job_id=j_1"),
+            "/job/attach?ticket=[REDACTED]&cap_token=[REDACTED]&job_id=j_1"
         );
     }
 

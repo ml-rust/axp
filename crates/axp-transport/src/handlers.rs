@@ -526,11 +526,22 @@ pub(crate) fn open_session_with_policy(
             }
         }
         if let Some(max_caps) = &state.policy.max_capabilities {
-            for grant in caps.grants() {
-                if !grant.to_string().contains("$workspace") && !max_caps.permits(grant) {
-                    return Err(TransportError::PolicyDenied(format!(
-                        "capability `{grant}` exceeds server policy ceiling"
-                    )));
+            let max_has_workspace = max_caps
+                .grants()
+                .iter()
+                .any(|g| g.to_string().contains("$workspace"));
+            let has_workspace = req
+                .resources
+                .as_ref()
+                .is_some_and(|rs| rs.iter().any(|r| r.kind == "workspace"))
+                || (req.resources.is_none() && state.policy.default_workspace.is_some());
+            if !(max_has_workspace && has_workspace) {
+                for grant in caps.grants() {
+                    if !grant.to_string().contains("$workspace") && !max_caps.permits(grant) {
+                        return Err(TransportError::PolicyDenied(format!(
+                            "capability `{grant}` exceeds server policy ceiling"
+                        )));
+                    }
                 }
             }
         }
@@ -2938,6 +2949,61 @@ mod tests {
         assert_eq!(
             resp["error"]["data"]["details"]["reason"],
             "profile_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_open_max_capabilities_workspace_allows_resolved_path_and_rejects_outside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_path = dir.path().canonicalize().expect("canonicalize");
+        let ws_str = ws_path.to_string_lossy().into_owned();
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let outside_path = outside_dir.path().canonicalize().expect("canonicalize");
+        let outside_str = outside_path.to_string_lossy().into_owned();
+
+        let max_caps = axp_core::CapabilitySet::from_wire(&[axp_proto::Capability(
+            "fs.read($workspace)".to_owned(),
+        )])
+        .expect("parse max_capabilities");
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_max_capabilities(max_caps);
+        let state = AppState::new().with_policy(policy);
+
+        // Requesting the resolved workspace path directly must be permitted once
+        // max_capabilities resolves `$workspace`.
+        let allowed = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "resources": [{ "kind": "workspace", "id": ws_str }],
+                "capabilities": [format!("fs.read({ws_str})")],
+                "sandbox_tier": "dev-none"
+            }),
+        )
+        .await;
+        assert!(
+            allowed.get("error").is_none(),
+            "expected resolved workspace grant to be allowed: {allowed}"
+        );
+
+        // Requesting a path outside the workspace must still be rejected.
+        let denied = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "resources": [{ "kind": "workspace", "id": ws_str }],
+                "capabilities": [format!("fs.read({outside_str})")],
+                "sandbox_tier": "dev-none"
+            }),
+        )
+        .await;
+        assert_eq!(
+            denied["error"]["code"],
+            crate::jsonrpc::DENIED,
+            "expected outside-workspace grant to be denied: {denied}"
         );
     }
 }

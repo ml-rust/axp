@@ -12,7 +12,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -319,9 +319,12 @@ fn stream_attach(
                     }
                 }
             };
-            Ok(Sse::new(body)
+            let mut resp = Sse::new(body)
                 .keep_alive(KeepAlive::default())
-                .into_response())
+                .into_response();
+            resp.headers_mut()
+                .insert("x-accel-buffering", HeaderValue::from_static("no"));
+            Ok(resp)
         }
         Some("structured") => {
             let mut stream = state.engine.attach_events(req)?;
@@ -332,9 +335,12 @@ fn stream_attach(
                     }
                 }
             };
-            Ok(Sse::new(body)
+            let mut resp = Sse::new(body)
                 .keep_alive(KeepAlive::default())
-                .into_response())
+                .into_response();
+            resp.headers_mut()
+                .insert("x-accel-buffering", HeaderValue::from_static("no"));
+            Ok(resp)
         }
         Some(other) => Err(AttachError::from(TransportError::InvalidParams(format!(
             "unsupported attach format `{other}`"
