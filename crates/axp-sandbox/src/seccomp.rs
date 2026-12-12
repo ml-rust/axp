@@ -33,17 +33,19 @@
 //! - `!policy.allow_network`: denies `socket` and `socketpair` when arg 0
 //!   (`Dword`) matches `AF_INET`, `AF_INET6`, `AF_PACKET`, `AF_NETLINK`, or
 //!   `AF_VSOCK`; `AF_UNIX` remains allowed.
+//! - Every policy: denies `clone` when `arg 0` sets any `CLONE_NEW*`
+//!   namespace flag, and installs a secondary filter on `clone3` returning
+//!   `-ENOSYS` so glibc falls back to `clone`, whose flags seccomp can read.
 //! - `!policy.allow_proc_spawn`: denies `clone` when `(arg 0 as u32 &
-//!   CLONE_THREAD) == 0` (allowing threads while blocking process forks),
-//!   denies `fork`/`vfork` on `x86_64`, and installs a secondary filter on
-//!   `clone3` returning `-ENOSYS` so glibc falls back to `clone` for threads.
+//!   CLONE_THREAD) == 0` (allowing threads while blocking process forks), and
+//!   denies `fork`/`vfork` on `x86_64`.
 //!
 //! # Safety
 //! The `pre_exec` closure runs post-fork, pre-exec in the child, so it must be
 //! async-signal-safe. It performs ONLY the `apply_filter` syscalls (prctl +
 //! seccomp) on BPF programs fully built before the fork, and it is
 //! allocation-free on every path: it borrows the already-built `main_prog` and
-//! optional `clone3_prog` (moved into the closure) and on error returns an
+//! `clone3_prog` (moved into the closure) and on error returns an
 //! `io::Error` built from a bare `ErrorKind` (no formatted or boxed message).
 //! It holds no locks and touches no shared state.
 #[cfg(target_arch = "x86_64")]
@@ -195,6 +197,38 @@ fn prepend_x32_guard(prog: &mut BpfProgram) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// `clone` flags that create a namespace. `CLONE_NEWTIME` is absent: `clone`
+/// cannot set it (its bit is part of the exit-signal byte), only `clone3` and
+/// `unshare` can, and both are denied.
+const NAMESPACE_CLONE_FLAGS: [libc::c_int; 7] = [
+    libc::CLONE_NEWNS,
+    libc::CLONE_NEWCGROUP,
+    libc::CLONE_NEWUTS,
+    libc::CLONE_NEWIPC,
+    libc::CLONE_NEWUSER,
+    libc::CLONE_NEWPID,
+    libc::CLONE_NEWNET,
+];
+
+/// Build OR-bound `clone` rules, one per namespace flag, each matching when
+/// that bit is set in `arg 0`.
+fn build_namespace_clone_rules() -> Result<Vec<SeccompRule>, SandboxError> {
+    let mut rules = Vec::with_capacity(NAMESPACE_CLONE_FLAGS.len());
+    for flag in NAMESPACE_CLONE_FLAGS {
+        let bit = u64::from(flag as u32);
+        let cond =
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::MaskedEq(bit), bit)
+                .map_err(|e| SandboxError::Apply {
+                    reason: format!("seccomp clone namespace condition failed: {e}"),
+                })?;
+        let rule = SeccompRule::new(vec![cond]).map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp clone namespace rule failed: {e}"),
+        })?;
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
 /// Build OR-bound rules matching blocked network address families in `arg 0`
 /// (`Dword` to defeat upper-32-bit padding bypasses).
 fn build_blocked_socket_rules() -> Result<Vec<SeccompRule>, SandboxError> {
@@ -220,10 +254,10 @@ fn build_blocked_socket_rules() -> Result<Vec<SeccompRule>, SandboxError> {
     Ok(rules)
 }
 
-/// Build the primary `-EPERM` filter and optional secondary `-ENOSYS` `clone3`
+/// Build the primary `-EPERM` filter and the secondary `-ENOSYS` `clone3`
 /// fallback filter for `policy` in the parent process.
 #[allow(clippy::unnecessary_cast)]
-fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, Option<BpfProgram>), SandboxError> {
+fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, BpfProgram), SandboxError> {
     // Resolve the target architecture in the parent. Failure means seccompiler
     // does not know this host's arch — fail loudly.
     let target_arch: TargetArch =
@@ -249,6 +283,10 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, Option<BpfProgra
         }
     }
 
+    // `unshare` and `setns` are baseline-denied, so `clone` must not create
+    // namespaces either. These rules apply on every policy.
+    let mut clone_rules = build_namespace_clone_rules()?;
+
     if !policy.allow_proc_spawn {
         // Allow thread creation (`CLONE_THREAD` set) while blocking process forks.
         let clone_cond = SeccompCondition::new(
@@ -263,7 +301,7 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, Option<BpfProgra
         let clone_rule = SeccompRule::new(vec![clone_cond]).map_err(|e| SandboxError::Apply {
             reason: format!("seccomp clone rule failed: {e}"),
         })?;
-        rules.insert(libc::SYS_clone as i64, vec![clone_rule]);
+        clone_rules.push(clone_rule);
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -271,6 +309,8 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, Option<BpfProgra
             rules.insert(libc::SYS_vfork as i64, vec![]);
         }
     }
+
+    rules.insert(libc::SYS_clone as i64, clone_rules);
 
     // mismatch_action (not matched) = Allow; match_action (matched) = -EPERM.
     let filter = SeccompFilter::new(
@@ -291,9 +331,11 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, Option<BpfProgra
     #[cfg(target_arch = "x86_64")]
     prepend_x32_guard(&mut main_prog)?;
 
-    let clone3_prog = if !policy.allow_proc_spawn {
-        // Return ENOSYS for `clone3` so glibc falls back to `clone`, where
-        // `CLONE_THREAD` can be inspected in register `arg 0`.
+    // Return ENOSYS for `clone3` on every policy so glibc falls back to
+    // `clone`. seccomp cannot read `clone3`'s flags (they sit behind a
+    // pointer), but it can read `clone`'s flags in register `arg 0`, where the
+    // namespace and `CLONE_THREAD` rules above apply.
+    let clone3_prog = {
         let mut clone3_rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         clone3_rules.insert(libc::SYS_clone3 as i64, vec![]);
         let clone3_filter = SeccompFilter::new(
@@ -308,9 +350,7 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, Option<BpfProgra
         let prog: BpfProgram = clone3_filter.try_into().map_err(|e| SandboxError::Apply {
             reason: format!("seccomp clone3 BPF compile failed: {e}"),
         })?;
-        Some(prog)
-    } else {
-        None
+        prog
     };
 
     Ok((main_prog, clone3_prog))
@@ -336,11 +376,7 @@ pub(crate) fn apply(
     // message), so it stays async-signal-safe even when `apply_filter` fails.
     unsafe {
         cmd.pre_exec(move || {
-            if apply_filter(&main_prog).is_err()
-                || clone3_prog
-                    .as_ref()
-                    .is_some_and(|c3| apply_filter(c3).is_err())
-            {
+            if apply_filter(&main_prog).is_err() || apply_filter(&clone3_prog).is_err() {
                 return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
             }
             Ok(())
@@ -370,10 +406,9 @@ mod tests {
                 let (main_prog, clone3_prog) =
                     build_filters(&policy).expect("filter build should succeed");
                 assert!(!main_prog.is_empty(), "main BPF program must not be empty");
-                assert_eq!(
-                    clone3_prog.is_some(),
-                    !allow_proc_spawn,
-                    "clone3 fallback filter must exist iff allow_proc_spawn is false"
+                assert!(
+                    !clone3_prog.is_empty(),
+                    "clone3 fallback filter must exist on every policy"
                 );
 
                 let mut cmd = tokio::process::Command::new("true");

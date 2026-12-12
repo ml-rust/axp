@@ -206,6 +206,64 @@ fn probe_proc_spawn_denied() {
     assert_eq!(joined, 42);
 }
 
+/// With `allow_proc_spawn == true`, `clone` with any namespace flag fails
+/// with `EPERM` and `clone3` returns `ENOSYS`, while a plain process spawn
+/// still works. `unshare` and `setns` are baseline-denied, so `clone` must not
+/// create namespaces either.
+#[cfg(target_os = "linux")]
+fn probe_namespace_clone_denied() {
+    let sigchld = libc::SIGCHLD as libc::c_int;
+    for (label, flag) in [
+        ("CLONE_NEWUSER", libc::CLONE_NEWUSER),
+        ("CLONE_NEWNET", libc::CLONE_NEWNET),
+        ("CLONE_NEWNS", libc::CLONE_NEWNS),
+        ("CLONE_NEWPID", libc::CLONE_NEWPID),
+        ("CLONE_NEWUTS", libc::CLONE_NEWUTS),
+        ("CLONE_NEWIPC", libc::CLONE_NEWIPC),
+        ("CLONE_NEWCGROUP", libc::CLONE_NEWCGROUP),
+    ] {
+        let flags = usize::try_from(flag | sigchld).expect("clone flags fit in usize");
+        // SAFETY: seccomp intercepts `SYS_clone` with a namespace flag before
+        // the kernel creates a task. Null pointers are never dereferenced.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                flags,
+                0usize,
+                std::ptr::null::<libc::c_void>(),
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: only reachable if seccomp failed to block the clone; the
+            // new child exits at once.
+            unsafe { libc::_exit(1) };
+        }
+        assert_eperm(&format!("SYS_clone({label} | SIGCHLD)"), rc);
+    }
+
+    // SAFETY: `SYS_clone3` is intercepted by the secondary filter with ENOSYS
+    // before reading `cl_args`.
+    let c3_rc =
+        unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize) };
+    let c3_err = std::io::Error::last_os_error();
+    assert_eq!(c3_rc, -1, "expected SYS_clone3 to return -1");
+    assert_eq!(
+        c3_err.raw_os_error(),
+        Some(libc::ENOSYS),
+        "expected ENOSYS from SYS_clone3 with allow_proc_spawn=true, got {c3_err:?}"
+    );
+
+    let status = std::process::Command::new("true")
+        .status()
+        .expect("Command::status must still succeed without namespace flags");
+    assert!(
+        status.success(),
+        "expected `true` to exit 0, got {status:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn probe_proc_spawn_allowed() {
     let status = std::process::Command::new("true")
@@ -253,6 +311,11 @@ fn seccomp_probe_child() {
             assert_eq!(mode, 2, "expected seccomp mode 2 (filter active)");
             probe_proc_spawn_allowed();
             println!("SECCOMP_PROBE_PROC_ALLOW_OK");
+        }
+        "ns_deny" => {
+            assert_eq!(mode, 2, "expected seccomp mode 2 (filter active)");
+            probe_namespace_clone_denied();
+            println!("SECCOMP_PROBE_NS_DENY_OK");
         }
         "none" => {
             assert_eq!(mode, 0, "expected seccomp mode 0 (disabled) under DevNone");
@@ -379,6 +442,21 @@ async fn seccomp_allows_proc_spawn_when_enabled() {
     #[cfg(target_os = "linux")]
     {
         run_kernel_lsm_probe(true, false, "proc_allow", "SECCOMP_PROBE_PROC_ALLOW_OK").await;
+    }
+}
+
+/// `clone` with a namespace flag fails and `clone3` returns `ENOSYS` even
+/// when `allow_proc_spawn == true`.
+#[tokio::test]
+async fn seccomp_denies_namespace_clone_with_proc_spawn() {
+    if !axp_sandbox::landlock_available() {
+        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_kernel_lsm_probe(true, true, "ns_deny", "SECCOMP_PROBE_NS_DENY_OK").await;
     }
 }
 
