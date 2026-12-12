@@ -4,7 +4,8 @@ use std::path::Path;
 
 use axp_proto::{
     BINARY_FRAME_HEADER_LEN, ChannelControlFrame, ChannelDirection, ChannelId, ChannelLimits,
-    ChannelRole, SessionId, TerminalSignal, decode_binary_frame, encode_binary_frame,
+    ChannelRole, LeaseId, PendingLeaseView, SessionId, TerminalSignal, decode_binary_frame,
+    encode_binary_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -34,6 +35,87 @@ pub struct ChannelHello {
     pub up_next_seq: u64,
     /// Negotiated flow-control and liveness limits.
     pub limits: ChannelLimits,
+    /// Current control epoch, if `axp.lease` is active.
+    pub control_epoch: Option<u64>,
+    /// Final upstream sequence number of the prior control epoch, if known.
+    pub prior_epoch_end_seq: Option<u64>,
+    /// Whether the prior epoch's end sequence is unknown (`true` when lost from history).
+    pub prior_epoch_unknown: Option<bool>,
+    /// Active lease identifier for this attachment, if any.
+    pub lease_id: Option<LeaseId>,
+    /// Pending lease requests on this channel (for controller attachments).
+    pub pending: Option<Vec<PendingLeaseView>>,
+}
+
+impl ChannelHello {
+    /// Settle an unacknowledged upstream sequence number from a prior control epoch
+    /// using [`Self::prior_epoch_end_seq`] and [`Self::prior_epoch_unknown`] (RFC 0004 §4).
+    pub fn settle_prior_up_seq(&self, seq: u64) -> Option<UpFrameSettlement> {
+        settle_up_seq(
+            seq,
+            self.prior_epoch_end_seq,
+            self.prior_epoch_unknown.unwrap_or(false),
+        )
+    }
+}
+
+/// Settlement outcome for an unacknowledged upstream frame from a prior control epoch (RFC 0004 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpFrameSettlement {
+    /// The host applied this sequence number before the epoch ended.
+    Applied,
+    /// The host discarded this sequence number at or after the epoch boundary.
+    Discarded,
+    /// The prior epoch's end sequence is no longer retained by the host.
+    Unknown,
+}
+
+/// Settle a single unacknowledged upstream sequence number against `epoch_end_seq` and
+/// `prior_epoch_unknown` (RFC 0004 §4).
+///
+/// Returns `None` when neither `epoch_end_seq` nor `prior_epoch_unknown` is present
+/// (the attachment is in the same epoch and standard RFC 0003 resend rules apply).
+pub fn settle_up_seq(
+    seq: u64,
+    epoch_end_seq: Option<u64>,
+    prior_epoch_unknown: bool,
+) -> Option<UpFrameSettlement> {
+    if prior_epoch_unknown {
+        return Some(UpFrameSettlement::Unknown);
+    }
+    epoch_end_seq.map(|end_seq| {
+        if seq < end_seq {
+            UpFrameSettlement::Applied
+        } else {
+            UpFrameSettlement::Discarded
+        }
+    })
+}
+
+/// Partition unacknowledged upstream `(seq, item)` frames into `(applied, discarded, unknown)`
+/// according to `epoch_end_seq` and `prior_epoch_unknown` (RFC 0004 §4).
+///
+/// Returns `None` when neither `epoch_end_seq` nor `prior_epoch_unknown` is present.
+#[allow(clippy::type_complexity)]
+pub fn settle_unacked_up_frames<T>(
+    frames: impl IntoIterator<Item = (u64, T)>,
+    epoch_end_seq: Option<u64>,
+    prior_epoch_unknown: bool,
+) -> Option<(Vec<(u64, T)>, Vec<(u64, T)>, Vec<(u64, T)>)> {
+    if !prior_epoch_unknown && epoch_end_seq.is_none() {
+        return None;
+    }
+    let mut applied = Vec::new();
+    let mut discarded = Vec::new();
+    let mut unknown = Vec::new();
+    for (seq, item) in frames {
+        match settle_up_seq(seq, epoch_end_seq, prior_epoch_unknown)? {
+            UpFrameSettlement::Applied => applied.push((seq, item)),
+            UpFrameSettlement::Discarded => discarded.push((seq, item)),
+            UpFrameSettlement::Unknown => unknown.push((seq, item)),
+        }
+    }
+    Some((applied, discarded, unknown))
 }
 
 /// A frame received from an attached channel data plane.
@@ -116,10 +198,12 @@ impl ChannelStream {
 pub struct ChannelConnection {
     stream: ChannelStream,
     hello: ChannelHello,
+    current_role: ChannelRole,
+    control_epoch: Option<u64>,
 }
 
 impl ChannelConnection {
-    async fn from_stream(mut stream: ChannelStream) -> Result<Self> {
+    async fn from_stream(mut stream: ChannelStream, requested_role: ChannelRole) -> Result<Self> {
         loop {
             match stream.next_message().await {
                 Some(Ok(Message::Text(text))) => {
@@ -131,9 +215,13 @@ impl ChannelConnection {
                             down_next_seq,
                             up_next_seq,
                             limits,
-                            ..
+                            control_epoch,
+                            prior_epoch_end_seq,
+                            prior_epoch_unknown,
+                            lease_id,
+                            pending,
                         } => {
-                            return Ok(Self {
+                            let mut conn = Self {
                                 stream,
                                 hello: ChannelHello {
                                     channel_id,
@@ -141,8 +229,21 @@ impl ChannelConnection {
                                     down_next_seq,
                                     up_next_seq,
                                     limits,
+                                    control_epoch,
+                                    prior_epoch_end_seq,
+                                    prior_epoch_unknown,
+                                    lease_id,
+                                    pending,
                                 },
-                            });
+                                current_role: role,
+                                control_epoch,
+                            };
+                            if conn.hello.role != requested_role {
+                                if let Some(epoch) = conn.hello.control_epoch {
+                                    conn.send_role_ack(epoch).await?;
+                                }
+                            }
+                            return Ok(conn);
                         }
                         other => {
                             return Err(Error::InvalidRpcResponse(format!(
@@ -175,9 +276,27 @@ impl ChannelConnection {
         &self.hello
     }
 
+    /// Return the attachment's current role, updated as `role` control frames arrive.
+    pub fn role(&self) -> ChannelRole {
+        self.current_role
+    }
+
+    /// Return the latest observed `control_epoch` for this attachment, if any.
+    pub fn control_epoch(&self) -> Option<u64> {
+        self.control_epoch
+    }
+
+    /// Send a `role_ack` control frame acknowledging a role transition for `control_epoch`.
+    pub async fn send_role_ack(&mut self, control_epoch: u64) -> Result<()> {
+        self.send_control(&ChannelControlFrame::RoleAck { control_epoch })
+            .await
+    }
+
     /// Receive the next data or control frame from the channel.
     ///
-    /// Returns `Ok(None)` when the WebSocket stream closes cleanly.
+    /// When a [`ChannelControlFrame::Role`] frame arrives, this updates the connection's
+    /// tracked role and control epoch and automatically sends `role_ack` before returning
+    /// the frame. Returns `Ok(None)` when the WebSocket stream closes cleanly.
     pub async fn recv(&mut self) -> Result<Option<ChannelFrame>> {
         loop {
             match self.stream.next_message().await {
@@ -195,6 +314,20 @@ impl ChannelConnection {
                 }
                 Some(Ok(Message::Text(text))) => {
                     let frame: ChannelControlFrame = serde_json::from_str(text.as_str())?;
+                    if let ChannelControlFrame::Role {
+                        role,
+                        control_epoch,
+                        ref lease_id,
+                        ..
+                    } = frame
+                    {
+                        self.current_role = role;
+                        self.hello.role = role;
+                        self.control_epoch = Some(control_epoch);
+                        self.hello.control_epoch = Some(control_epoch);
+                        self.hello.lease_id = lease_id.clone();
+                        self.send_role_ack(control_epoch).await?;
+                    }
                     return Ok(Some(ChannelFrame::Control(frame)));
                 }
                 Some(Ok(Message::Ping(_))) => {
@@ -267,6 +400,7 @@ pub(crate) fn build_ws_url(
     role: ChannelRole,
     auth: &ChannelAttachAuth<'_>,
     from_seq: Option<u64>,
+    control_epoch: Option<u64>,
 ) -> Result<reqwest::Url> {
     let mut url = base_url
         .join("channel/attach")
@@ -302,6 +436,9 @@ pub(crate) fn build_ws_url(
         if let Some(seq) = from_seq {
             pairs.append_pair("from_seq", &seq.to_string());
         }
+        if let Some(epoch) = control_epoch {
+            pairs.append_pair("control_epoch", &epoch.to_string());
+        }
     }
     Ok(url)
 }
@@ -313,8 +450,9 @@ pub(crate) async fn connect(
     role: ChannelRole,
     auth: ChannelAttachAuth<'_>,
     from_seq: Option<u64>,
+    control_epoch: Option<u64>,
 ) -> Result<ChannelConnection> {
-    let ws_url = build_ws_url(base_url, channel_id, role, &auth, from_seq)?;
+    let ws_url = build_ws_url(base_url, channel_id, role, &auth, from_seq, control_epoch)?;
     let mut request = ws_url
         .as_str()
         .into_client_request()
@@ -331,7 +469,7 @@ pub(crate) async fn connect(
         let (ws, _) = tokio_tungstenite::client_async(request, stream)
             .await
             .map_err(map_ws_error)?;
-        return ChannelConnection::from_stream(ChannelStream::Unix(ws)).await;
+        return ChannelConnection::from_stream(ChannelStream::Unix(ws), role).await;
     }
 
     #[cfg(not(unix))]
@@ -358,7 +496,7 @@ pub(crate) async fn connect(
             let (ws, _) = tokio_tungstenite::client_async(request, stream)
                 .await
                 .map_err(map_ws_error)?;
-            ChannelConnection::from_stream(ChannelStream::Tcp(ws)).await
+            ChannelConnection::from_stream(ChannelStream::Tcp(ws), role).await
         }
         "wss" => {
             #[cfg(feature = "tls")]
@@ -366,7 +504,7 @@ pub(crate) async fn connect(
                 let (ws, _) = tokio_tungstenite::connect_async(request)
                     .await
                     .map_err(map_ws_error)?;
-                ChannelConnection::from_stream(ChannelStream::Tls(Box::new(ws))).await
+                ChannelConnection::from_stream(ChannelStream::Tls(Box::new(ws)), role).await
             }
             #[cfg(not(feature = "tls"))]
             {
@@ -410,6 +548,7 @@ mod tests {
                 cap_token: "secret",
             },
             Some(12),
+            None,
         )
         .expect("ws url");
         assert_eq!(
@@ -421,6 +560,23 @@ mod tests {
             "cap_token must never appear in query string"
         );
 
+        let epoch_url = build_ws_url(
+            &base,
+            &ch,
+            ChannelRole::Control,
+            &ChannelAttachAuth::Bearer {
+                session_id: &sid,
+                cap_token: "secret",
+            },
+            Some(12),
+            Some(3),
+        )
+        .expect("ws url with epoch");
+        assert_eq!(
+            epoch_url.as_str(),
+            "ws://127.0.0.1:8080/axp/channel/attach?channel_id=ch_42&role=control&session_id=s_1&from_seq=12&control_epoch=3"
+        );
+
         let tls_base = reqwest::Url::parse("https://example.test/").expect("url");
         let ticket_url = build_ws_url(
             &tls_base,
@@ -428,11 +584,100 @@ mod tests {
             ChannelRole::Observe,
             &ChannelAttachAuth::Ticket { ticket: "tk_99" },
             None,
+            Some(0),
         )
         .expect("wss url");
         assert_eq!(
             ticket_url.as_str(),
-            "wss://example.test/channel/attach?channel_id=ch_42&role=observe&ticket=tk_99"
+            "wss://example.test/channel/attach?channel_id=ch_42&role=observe&ticket=tk_99&control_epoch=0"
+        );
+    }
+
+    #[test]
+    fn settle_up_seq_and_partition_handle_all_rfc_0004_cases() {
+        assert_eq!(settle_up_seq(10, None, false), None);
+        assert_eq!(
+            settle_up_seq(417, Some(418), false),
+            Some(UpFrameSettlement::Applied)
+        );
+        assert_eq!(
+            settle_up_seq(418, Some(418), false),
+            Some(UpFrameSettlement::Discarded)
+        );
+        assert_eq!(
+            settle_up_seq(425, Some(418), false),
+            Some(UpFrameSettlement::Discarded)
+        );
+        assert_eq!(
+            settle_up_seq(0, Some(0), false),
+            Some(UpFrameSettlement::Discarded)
+        );
+        assert_eq!(
+            settle_up_seq(417, None, true),
+            Some(UpFrameSettlement::Unknown)
+        );
+        assert_eq!(
+            settle_up_seq(417, Some(418), true),
+            Some(UpFrameSettlement::Unknown)
+        );
+
+        assert_eq!(
+            settle_unacked_up_frames(vec![(1, "a"), (2, "b")], None, false),
+            None
+        );
+        assert_eq!(
+            settle_unacked_up_frames(
+                vec![(416, "a"), (417, "b"), (418, "c"), (419, "d")],
+                Some(418),
+                false,
+            ),
+            Some((
+                vec![(416, "a"), (417, "b")],
+                vec![(418, "c"), (419, "d")],
+                vec![],
+            ))
+        );
+        assert_eq!(
+            settle_unacked_up_frames(vec![(416, "a"), (418, "b")], None, true),
+            Some((vec![], vec![], vec![(416, "a"), (418, "b")]))
+        );
+        assert_eq!(
+            settle_unacked_up_frames(Vec::<(u64, &str)>::new(), Some(418), false),
+            Some((vec![], vec![], vec![]))
+        );
+
+        let hello = ChannelHello {
+            channel_id: ChannelId("ch_1".to_owned()),
+            role: ChannelRole::Observe,
+            down_next_seq: 0,
+            up_next_seq: 426,
+            limits: ChannelLimits {
+                max_frame_bytes: 65536,
+                window_bytes: 262144,
+                max_up_frames: 256,
+                replay_bytes: 1048576,
+                max_observers: 8,
+                controller_stall_ms: 5000,
+                ping_interval_ms: 15000,
+                max_lease_ttl_ms: None,
+                max_lease_depth: None,
+                max_lease_requests: None,
+                lease_request_timeout_ms: None,
+                max_takeovers_per_minute: None,
+            },
+            control_epoch: Some(2),
+            prior_epoch_end_seq: Some(418),
+            prior_epoch_unknown: None,
+            lease_id: None,
+            pending: None,
+        };
+        assert_eq!(
+            hello.settle_prior_up_seq(417),
+            Some(UpFrameSettlement::Applied)
+        );
+        assert_eq!(
+            hello.settle_prior_up_seq(418),
+            Some(UpFrameSettlement::Discarded)
         );
     }
 
@@ -446,6 +691,7 @@ mod tests {
             &ChannelId("ch_1".to_owned()),
             ChannelRole::Observe,
             ChannelAttachAuth::Ticket { ticket: "tk_1" },
+            None,
             None,
         )
         .await
