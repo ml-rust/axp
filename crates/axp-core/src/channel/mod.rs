@@ -851,6 +851,7 @@ impl Channel {
                         return Err(Error::ChannelControllerBusy {
                             channel_id: self.channel_id.clone(),
                             attached_at_millis: existing.attached_at_millis,
+                            lease: None,
                         });
                     }
                 }

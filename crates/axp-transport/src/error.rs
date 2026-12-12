@@ -247,16 +247,47 @@ impl TransportError {
                     details: Some(serde_json::json!({ "reason": "binding_unsupported" })),
                 },
                 CoreError::ChannelControllerBusy {
-                    attached_at_millis, ..
-                } => ErrorDetail {
+                    attached_at_millis,
+                    lease,
+                    ..
+                } => {
+                    let mut details = serde_json::json!({
+                        "reason": "channel_controller_busy",
+                        "attached_at_millis": attached_at_millis,
+                    });
+                    if let Some(lease) = lease
+                        && let Some(obj) = details.as_object_mut()
+                    {
+                        obj.insert("lease".into(), serde_json::json!(lease));
+                    }
+                    ErrorDetail {
+                        kind: ErrorKind::Conflict,
+                        retryable: false,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: Some(details),
+                    }
+                }
+                CoreError::LeaseNotHeld { .. } => ErrorDetail {
                     kind: ErrorKind::Conflict,
                     retryable: false,
                     retry_after_ms: None,
                     field_path: None,
-                    details: Some(serde_json::json!({
-                        "reason": "channel_controller_busy",
-                        "attached_at_millis": attached_at_millis,
-                    })),
+                    details: Some(serde_json::json!({ "reason": "lease_not_held" })),
+                },
+                CoreError::LeaseUnsupported { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "lease_unsupported" })),
+                },
+                CoreError::LeaseNotFound { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "not_found" })),
                 },
                 CoreError::ChannelClosed { .. } => ErrorDetail {
                     kind: ErrorKind::Conflict,
@@ -335,13 +366,17 @@ impl TransportError {
                 | CoreError::ResourceLimit { .. }
                 | CoreError::WorkspaceRequired
                 | CoreError::ChannelKindUnsupported { .. }
-                | CoreError::BindingUnsupported { .. } => INVALID_PARAMS,
+                | CoreError::BindingUnsupported { .. }
+                | CoreError::LeaseUnsupported { .. } => INVALID_PARAMS,
+
+                CoreError::LeaseNotFound { .. } => NOT_FOUND,
 
                 CoreError::ResourceUnavailable { .. }
                 | CoreError::IdempotencyConflict
                 | CoreError::ReplayGap { .. }
                 | CoreError::ChannelControllerBusy { .. }
-                | CoreError::ChannelClosed { .. } => CONFLICT,
+                | CoreError::ChannelClosed { .. }
+                | CoreError::LeaseNotHeld { .. } => CONFLICT,
 
                 CoreError::DelegationWidens { .. }
                 | CoreError::GrantUnenforced { .. }
@@ -723,6 +758,7 @@ mod tests {
                 axp_core::Error::ChannelControllerBusy {
                     channel_id: axp_proto::ChannelId("c_1".into()),
                     attached_at_millis: 1_700_000_000_000,
+                    lease: None,
                 },
                 CONFLICT,
                 ErrorKind::Conflict,
@@ -730,6 +766,64 @@ mod tests {
                     "reason": "channel_controller_busy",
                     "attached_at_millis": 1_700_000_000_000_u64,
                 }),
+            ),
+            (
+                axp_core::Error::ChannelControllerBusy {
+                    channel_id: axp_proto::ChannelId("c_1".into()),
+                    attached_at_millis: 1_700_000_000_000,
+                    lease: Some(Box::new(axp_proto::LeaseStateView {
+                        status: axp_proto::LeaseStatus::Held,
+                        control_epoch: 1,
+                        holder: Some(axp_proto::LeaseHolderRelation::Other),
+                        actor: Some(axp_proto::LeaseActor::Agent),
+                        note: None,
+                        origin: Some(axp_proto::LeaseOrigin::Implicit),
+                        acquired_at_millis: Some(1_700_000_000_000),
+                        expires_at_millis: None,
+                        depth: 1,
+                        pending: vec![],
+                    })),
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({
+                    "reason": "channel_controller_busy",
+                    "attached_at_millis": 1_700_000_000_000_u64,
+                    "lease": {
+                        "status": "held",
+                        "control_epoch": 1,
+                        "holder": "other",
+                        "actor": "agent",
+                        "origin": "implicit",
+                        "acquired_at_millis": 1_700_000_000_000_u64,
+                        "depth": 1,
+                        "pending": [],
+                    },
+                }),
+            ),
+            (
+                axp_core::Error::LeaseNotHeld {
+                    lease_id: axp_proto::LeaseId("lease_1".into()),
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({ "reason": "lease_not_held" }),
+            ),
+            (
+                axp_core::Error::LeaseUnsupported {
+                    channel_id: axp_proto::ChannelId("c_1".into()),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "lease_unsupported" }),
+            ),
+            (
+                axp_core::Error::LeaseNotFound {
+                    lease_id: axp_proto::LeaseId("lease_1".into()),
+                },
+                NOT_FOUND,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "not_found" }),
             ),
             (
                 axp_core::Error::ChannelClosed {

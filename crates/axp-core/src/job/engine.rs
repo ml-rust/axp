@@ -1735,7 +1735,8 @@ pub(crate) fn build_sandbox_policy(
             | RuntimeCapability::ArtifactRead(_)
             | RuntimeCapability::ChannelOpen { .. }
             | RuntimeCapability::ChannelControl { .. }
-            | RuntimeCapability::ChannelObserve { .. } => {}
+            | RuntimeCapability::ChannelObserve { .. }
+            | RuntimeCapability::ChannelTakeover { .. } => {}
         }
     }
     SandboxPolicy::from_parts(tier, fs_read, fs_write, allow_proc_spawn, allow_network)
