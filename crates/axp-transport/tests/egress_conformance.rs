@@ -1580,19 +1580,15 @@ fi
         )
         .await;
     assert!(bad_ch.get("error").is_some(), "expected error: {bad_ch}");
-    let bad_reason = bad_ch["error"]["data"]["details"]["reason"]
-        .as_str()
-        .unwrap_or("");
-    let bad_cause = bad_ch["error"]["data"]["details"]["cause"]
-        .as_str()
-        .unwrap_or("");
-    assert_ne!(
-        bad_reason, "grant_unenforced",
-        "misspelled program must not report grant_unenforced: {bad_ch}"
+    let bad_kind = bad_ch["error"]["data"]["kind"].as_str().unwrap_or("");
+    let bad_msg = bad_ch["error"]["message"].as_str().unwrap_or("");
+    assert_eq!(
+        bad_kind, "internal",
+        "misspelled program on proxied terminal must report internal spawn error, not forbidden/grant_unenforced: {bad_ch}"
     );
-    assert_ne!(
-        bad_cause, "egress_setup_failed",
-        "misspelled program must not report egress_setup_failed: {bad_ch}"
+    assert!(
+        bad_msg.contains("No such file") || bad_msg.contains("os error 2"),
+        "misspelled program error must preserve ENOENT spawn message: {bad_ch}"
     );
 
     // dev-none job with net.connect receives NO proxy env vars
