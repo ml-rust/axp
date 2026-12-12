@@ -843,7 +843,7 @@ pub(crate) async fn session_close(
         .close_session(&req.session_id)
         .map_err(|_| TransportError::Unauthorized)?;
     state.cleanup_ephemeral_workspace(&req.session_id);
-    state.purge_attach_tickets(&req.session_id);
+    state.purge_inactive_attach_tickets();
     to_value(&SessionCloseResponse { ok: true })
 }
 
