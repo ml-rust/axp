@@ -6,10 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
 ### Added
 
 - `protocol`: implement RFC 0002 (`0.2.0`) with `ResourceRef` bindings, `$workspace` paths, profile/guarantee negotiation, `GrantReport`, `SessionLifecycle`, `interrupted` job status, and structured `ErrorDetail` responses.
 - `transport` / `client`: add `job.attach_ticket` (30s single-use, session-bound, log-redacted tickets for `GET <base>/job/attach` and `GET <base>/state/subscribe`), `POST <base>/job/attach`, `POST <base>/state/subscribe`, and `Client::attach_ticket`.
+- `client` / `cli`: add Unix domain socket support via `Client::new_unix` and `unix://` URLs in `axp-client`, and `axp connect --socket <PATH>` (defaulting to the local UDS on Unix when bare).
 - `proto` / `studio`: add `SessionOpenRequest::v0_2` and `ResourceRef::workspace` builders on `axp-proto`, and `StudioHost::open_session_without_workspace` on `axp-studio`.
 - `runtime`: add `session_idle_timeout` reaping and `replay_gap` (`409 Conflict` / `-32005`) reporting with `earliest_seq` and `latest_seq` bounds.
 
