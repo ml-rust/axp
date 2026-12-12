@@ -68,7 +68,7 @@ A CAD application can implement core, execution, state and artifacts. A remote d
 
 In this example, AXP defines how a client discovers a desktop, requests access, negotiates a stream, obtains control and loses it on revocation. The product implements capture, encoding, rendering, networking, OS integration and the user experience. Any AXP client can then drive any compatible desktop product.
 
-`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`, `axp.channel` (`0.1`), and `axp.terminal` (`0.1`) exist today. The desktop, browser, environment and filesystem profiles are not specified yet.
+`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`, `axp.channel` (`0.1`), `axp.terminal` (`0.1`), and `axp.lease` (`0.1`) exist today. The desktop, browser, environment and filesystem profiles are not specified yet.
 
 ### 1.4 Design principles
 
@@ -118,7 +118,7 @@ The control plane governs access and interaction. The data plane carries high-vo
   <img src="assets/axp-control-data-plane.svg" alt="An AXP client talks to a host over two planes. The control plane carries authentication, capabilities, session management, channel negotiation, grants and revocation. The data plane carries video and audio, terminal I/O, binary transfers, telemetry and interactive input." width="440">
 </p>
 
-Today, the control plane runs over HTTP JSON-RPC, job logs and state events stream over SSE, and interactive channels (`axp.channel` `0.1` / `axp.terminal` `0.1`) use WebSocket upgrades on `GET <base>/channel/attach` for the data plane.
+Today, the control plane runs over HTTP JSON-RPC, job logs and state events stream over SSE, and interactive channels (`axp.channel` `0.1` / `axp.terminal` `0.1` / `axp.lease` `0.1`) use WebSocket upgrades on `GET <base>/channel/attach` for the data plane.
 
 ### 1.7 Non-goals
 
@@ -206,7 +206,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 
 ## 5. Execution model: structured async jobs
 
-Execution uses a structured async **job** with a streaming log. This matches how agents reason over discrete, finite results. Live interactive sessions, such as a terminal, use `axp.channel` `0.1` and `axp.terminal` `0.1` over `GET <base>/channel/attach` (§1.6).
+Execution uses a structured async **job** with a streaming log. This matches how agents reason over discrete, finite results. Live interactive sessions, such as a terminal, use `axp.channel` `0.1`, `axp.terminal` `0.1`, and `axp.lease` `0.1` (control leases, takeover, return stack, and `state://channel/<id>/lease`) over `GET <base>/channel/attach` (§1.6).
 
 ```text
 job.start { kind, ..., capabilities[], cwd }  → { job_id }
