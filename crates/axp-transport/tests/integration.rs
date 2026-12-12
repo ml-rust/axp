@@ -476,15 +476,14 @@ async fn attach_resume_past_end_yields_no_frames() {
         .send()
         .await
         .expect("GET /job/attach (from_offset)");
-    assert_eq!(resp_qp.status(), 200);
-    let body_qp = resp_qp.text().await.expect("body text (from_offset)");
-    assert!(
-        collected_log_bytes(&body_qp).is_empty(),
-        "resume past last seq via from_offset must yield no frames, got: {body_qp}"
-    );
+    assert_eq!(resp_qp.status(), 409);
+    let json_qp: serde_json::Value = resp_qp.json().await.expect("json (from_offset)");
+    assert_eq!(json_qp["error"]["data"]["details"]["reason"], "replay_gap");
+    assert!(json_qp["error"]["data"]["details"]["earliest_seq"].is_u64());
+    assert!(json_qp["error"]["data"]["details"]["latest_seq"].is_u64());
 
-    // 2b. Same offset via `Last-Event-ID` header (with from_offset=0 so the
-    //     header override is the only thing suppressing replay).
+    // 2b. Same out-of-window offset via `Last-Event-ID` header (with from_offset=0
+    //     so the header override is what triggers replay_gap).
     let resp_hdr = client
         .get(format!(
             "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}&from_offset=0"
@@ -493,12 +492,11 @@ async fn attach_resume_past_end_yields_no_frames() {
         .send()
         .await
         .expect("GET /job/attach (Last-Event-ID)");
-    assert_eq!(resp_hdr.status(), 200);
-    let body_hdr = resp_hdr.text().await.expect("body text (Last-Event-ID)");
-    assert!(
-        collected_log_bytes(&body_hdr).is_empty(),
-        "Last-Event-ID must override from_offset and suppress replay, got: {body_hdr}"
-    );
+    assert_eq!(resp_hdr.status(), 409);
+    let json_hdr: serde_json::Value = resp_hdr.json().await.expect("json (Last-Event-ID)");
+    assert_eq!(json_hdr["error"]["data"]["details"]["reason"], "replay_gap");
+    assert!(json_hdr["error"]["data"]["details"]["earliest_seq"].is_u64());
+    assert!(json_hdr["error"]["data"]["details"]["latest_seq"].is_u64());
 }
 
 // ── Test: code-mode WASM component runs over HTTP without proc.spawn ──────────

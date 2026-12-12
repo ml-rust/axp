@@ -1556,6 +1556,23 @@ impl JobEngine {
         let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
         let notify = {
             let j = handle.read().unwrap_or_else(|p| p.into_inner());
+            if req.from_offset > 0 {
+                let next_seq = j.replay_log.next_seq();
+                if next_seq == 0 {
+                    return Err(Error::ReplayGap {
+                        earliest_seq: 0,
+                        latest_seq: 0,
+                    });
+                }
+                let earliest_seq = j.replay_log.earliest_seq();
+                let latest_seq = next_seq - 1;
+                if req.from_offset < earliest_seq || req.from_offset > next_seq {
+                    return Err(Error::ReplayGap {
+                        earliest_seq,
+                        latest_seq,
+                    });
+                }
+            }
             j.replay_log.subscribe()
         };
         Ok(JobLogStream {
@@ -1577,6 +1594,20 @@ impl JobEngine {
         let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
         let notify = {
             let j = handle.read().unwrap_or_else(|p| p.into_inner());
+            if req.from_offset > 0 {
+                let latest_seq = j.next_event_seq.saturating_sub(1);
+                let earliest_seq = j
+                    .structured_events
+                    .first()
+                    .map_or(j.next_event_seq, |f| f.seq());
+                if req.from_offset < earliest_seq || req.from_offset > latest_seq.saturating_add(1)
+                {
+                    return Err(Error::ReplayGap {
+                        earliest_seq,
+                        latest_seq,
+                    });
+                }
+            }
             Arc::clone(&j.structured_notify)
         };
         Ok(JobEventStream {

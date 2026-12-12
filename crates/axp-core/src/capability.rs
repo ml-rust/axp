@@ -397,8 +397,10 @@ pub fn evaluate_grants(
                         axp_proto::EnforcedBy::Runtime,
                         vec!["artifact.read_gate".to_owned()],
                     )
-                } else {
+                } else if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
+                } else {
+                    return Err(Error::GrantUnenforced { grant: wire.0 });
                 }
             }
         };
@@ -1150,6 +1152,35 @@ mod tests {
         assert!(matches!(
             evaluate_grants(&set, axp_proto::EnforcementTier::KernelLsm, None, false, false, &[]),
             Err(Error::GrantUnenforced { ref grant }) if grant == "net.connect(example.com)"
+        ));
+    }
+
+    #[test]
+    fn evaluate_grants_artifact_read_unenforced_rejected_outside_dev_none() {
+        let set = CapabilitySet::new(vec![RuntimeCapability::ArtifactRead(None)]);
+        let reports = evaluate_grants(
+            &set,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].enforced_by, axp_proto::EnforcedBy::None);
+        assert!(reports[0].guarantees.is_empty());
+
+        assert!(matches!(
+            evaluate_grants(
+                &set,
+                axp_proto::EnforcementTier::KernelLsm,
+                None,
+                false,
+                false,
+                &[]
+            ),
+            Err(Error::GrantUnenforced { ref grant }) if grant == "artifact.read(*)"
         ));
     }
 

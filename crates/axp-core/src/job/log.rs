@@ -162,6 +162,11 @@ pub trait JobReplayLog: std::fmt::Debug + Send + Sync {
     /// The next sequence number that will be assigned by a successful append.
     fn next_seq(&self) -> Seq;
 
+    /// Earliest sequence number currently retained in this log.
+    fn earliest_seq(&self) -> Seq {
+        0
+    }
+
     /// The number of events currently available for replay.
     fn len(&self) -> usize;
 
