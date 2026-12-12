@@ -2748,3 +2748,543 @@ async fn client_drives_terminal_channel_over_unix_socket() {
         "socket file should be removed on shutdown"
     );
 }
+
+#[cfg(unix)]
+async fn run_lease_lifecycle_scenario(client: &Client, ws_str: &str) {
+    use axp_client::{ChannelFrame, UpFrameSettlement};
+    use axp_proto::{
+        ChannelAttachTicketRequest, ChannelBindingSpec, ChannelCloseRequest, ChannelControlFrame,
+        ChannelDirection, ChannelOpenRequest, ChannelRole, LeaseAcquireRequest, LeaseActor,
+        LeaseMode, LeaseReleaseRequest, LeaseRenewRequest, LeaseRoleReason, LeaseState,
+        PROFILE_CHANNEL, PROFILE_CORE, PROFILE_LEASE, PROFILE_TERMINAL, TerminalOpenParams,
+    };
+
+    let mut profiles = std::collections::BTreeMap::new();
+    profiles.insert(PROFILE_CORE.to_owned(), vec!["0.2".to_owned()]);
+    profiles.insert(PROFILE_CHANNEL.to_owned(), vec!["0.1".to_owned()]);
+    profiles.insert(PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()]);
+    profiles.insert(PROFILE_LEASE.to_owned(), vec!["0.1".to_owned()]);
+
+    let human = client
+        .open_session(
+            &SessionOpenRequest::v0_2()
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
+                    Capability("proc.spawn".to_owned()),
+                    Capability("pty.open".to_owned()),
+                    Capability("channel.takeover(terminal)".to_owned()),
+                ])
+                .with_workspace_resource(ws_str)
+                .with_profiles(profiles)
+                .with_required_profiles(vec![
+                    PROFILE_CORE.to_owned(),
+                    PROFILE_CHANNEL.to_owned(),
+                    PROFILE_TERMINAL.to_owned(),
+                    PROFILE_LEASE.to_owned(),
+                ]),
+        )
+        .await
+        .expect("open human session");
+
+    let agent = client
+        .delegate_session(&SessionDelegateRequest {
+            session_id: human.session_id.clone(),
+            cap_token: human.cap_token.clone(),
+            capabilities: vec![
+                Capability("proc.spawn".to_owned()),
+                Capability("channel.control(terminal)".to_owned()),
+                Capability("channel.observe(terminal)".to_owned()),
+            ],
+            ttl_secs: Some(60),
+            allow_in_process_providers: None,
+            resources: None,
+        })
+        .await
+        .expect("delegate agent session");
+
+    let open_params = serde_json::to_value(TerminalOpenParams {
+        argv: Some(vec!["/bin/sh".to_owned(), "-i".to_owned()]),
+        cols: Some(80),
+        rows: Some(24),
+        ..TerminalOpenParams::default()
+    })
+    .expect("serialize TerminalOpenParams");
+
+    let opened = client
+        .channel_open(&ChannelOpenRequest {
+            session_id: human.session_id.clone(),
+            cap_token: human.cap_token.clone(),
+            kind: "terminal".to_owned(),
+            resource: None,
+            params: Some(open_params),
+            bindings: vec![ChannelBindingSpec::ws()],
+            idempotency_key: None,
+        })
+        .await
+        .expect("channel_open");
+
+    // 1. Agent acquires lease with mode=if_free and attaches as controller.
+    let agent_lease = client
+        .lease_acquire(&LeaseAcquireRequest {
+            session_id: agent.session_id.clone(),
+            cap_token: Some(agent.cap_token.clone()),
+            channel_id: opened.channel_id.clone(),
+            mode: LeaseMode::IfFree,
+            ttl_ms: Some(30_000),
+            actor: Some(LeaseActor::Agent),
+            note: Some("running command".to_owned()),
+        })
+        .await
+        .expect("lease_acquire if_free");
+    assert_eq!(agent_lease.state, LeaseState::Held);
+    assert_eq!(agent_lease.channel_id, opened.channel_id);
+    assert_eq!(agent_lease.control_epoch, 1);
+    assert_eq!(agent_lease.depth, Some(1));
+    assert!(agent_lease.expires_at_millis.is_some());
+
+    let mut agent_conn = client
+        .channel_attach(
+            &agent.session_id,
+            &agent.cap_token,
+            &opened.channel_id,
+            ChannelRole::Control,
+            None,
+        )
+        .await
+        .expect("agent channel_attach control");
+    assert_eq!(agent_conn.role(), ChannelRole::Control);
+    assert_eq!(agent_conn.control_epoch(), Some(1));
+    assert_eq!(agent_conn.hello().role, ChannelRole::Control);
+    assert_eq!(agent_conn.hello().control_epoch, Some(1));
+    assert_eq!(
+        agent_conn.hello().lease_id.as_ref(),
+        Some(&agent_lease.lease_id)
+    );
+
+    let agent_cmd_seq = agent_conn.hello().up_next_seq;
+    agent_conn
+        .send_data(agent_cmd_seq, b"echo lease_agent_\"\"ok\n")
+        .await
+        .expect("agent send_data");
+
+    let mut agent_out = Vec::new();
+    let mut saw_agent_ack = false;
+    while !(saw_agent_ack && String::from_utf8_lossy(&agent_out).contains("lease_agent_ok")) {
+        match recv_channel_frame_with_timeout(&mut agent_conn).await {
+            Some(ChannelFrame::Data { seq, payload }) => {
+                agent_out.extend_from_slice(&payload);
+                agent_conn
+                    .send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("agent send_ack");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Ack {
+                dir: ChannelDirection::Up,
+                seq,
+            })) if seq == agent_cmd_seq => {
+                saw_agent_ack = true;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("agent channel closed before initial output"),
+        }
+    }
+
+    // 2. Human takes over the lease; agent is demoted in-place and auto-acks.
+    let human_lease = client
+        .lease_acquire(&LeaseAcquireRequest {
+            session_id: human.session_id.clone(),
+            cap_token: Some(human.cap_token.clone()),
+            channel_id: opened.channel_id.clone(),
+            mode: LeaseMode::Takeover,
+            ttl_ms: Some(30_000),
+            actor: Some(LeaseActor::Human),
+            note: Some("human takeover".to_owned()),
+        })
+        .await
+        .expect("lease_acquire takeover");
+    assert_eq!(human_lease.state, LeaseState::Held);
+    assert_eq!(human_lease.control_epoch, 2);
+    assert_eq!(human_lease.depth, Some(2));
+
+    let agent_epoch1_end_seq;
+    loop {
+        match recv_channel_frame_with_timeout(&mut agent_conn).await {
+            Some(ChannelFrame::Data { seq, .. }) => {
+                agent_conn
+                    .send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("agent send_ack during demotion");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Role {
+                role,
+                reason,
+                control_epoch,
+                epoch_end_seq,
+                ..
+            })) => {
+                assert_eq!(role, ChannelRole::Observe);
+                assert_eq!(reason, LeaseRoleReason::Takeover);
+                assert_eq!(control_epoch, 2);
+                agent_epoch1_end_seq = epoch_end_seq.expect("demotion carries epoch_end_seq");
+                assert_eq!(agent_epoch1_end_seq, agent_cmd_seq + 1);
+                break;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("agent channel closed before Role demotion frame"),
+        }
+    }
+    assert_eq!(agent_conn.role(), ChannelRole::Observe);
+    assert_eq!(agent_conn.control_epoch(), Some(2));
+    assert_eq!(agent_conn.hello().role, ChannelRole::Observe);
+    assert_eq!(agent_conn.hello().control_epoch, Some(2));
+    assert_eq!(agent_conn.hello().lease_id, None);
+
+    // 3. Human attaches as controller, sends input, renews lease, and releases with restore=true.
+    let mut human_conn = client
+        .channel_attach(
+            &human.session_id,
+            &human.cap_token,
+            &opened.channel_id,
+            ChannelRole::Control,
+            None,
+        )
+        .await
+        .expect("human channel_attach control");
+    assert_eq!(human_conn.role(), ChannelRole::Control);
+    assert_eq!(human_conn.control_epoch(), Some(2));
+    assert_eq!(
+        human_conn.hello().lease_id.as_ref(),
+        Some(&human_lease.lease_id)
+    );
+
+    let human_cmd_seq = human_conn.hello().up_next_seq;
+    assert!(human_cmd_seq >= agent_epoch1_end_seq);
+    human_conn
+        .send_data(human_cmd_seq, b"echo lease_human_\"\"ok\n")
+        .await
+        .expect("human send_data");
+
+    let mut human_out = Vec::new();
+    let mut saw_human_ack = false;
+    while !(saw_human_ack && String::from_utf8_lossy(&human_out).contains("lease_human_ok")) {
+        match recv_channel_frame_with_timeout(&mut human_conn).await {
+            Some(ChannelFrame::Data { seq, payload }) => {
+                human_out.extend_from_slice(&payload);
+                human_conn
+                    .send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("human send_ack");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Ack {
+                dir: ChannelDirection::Up,
+                seq,
+            })) if seq == human_cmd_seq => {
+                saw_human_ack = true;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("human channel closed before output"),
+        }
+    }
+
+    // Demoted agent continues receiving output as observer (proving role_ack succeeded).
+    let mut agent_obs_out = Vec::new();
+    while !String::from_utf8_lossy(&agent_obs_out).contains("lease_human_ok") {
+        match recv_channel_frame_with_timeout(&mut agent_conn).await {
+            Some(ChannelFrame::Data { seq, payload }) => {
+                agent_obs_out.extend_from_slice(&payload);
+                agent_conn
+                    .send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("agent observer send_ack");
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("demoted agent closed before observing human output"),
+        }
+    }
+
+    let renewed = client
+        .lease_renew(&LeaseRenewRequest {
+            session_id: human.session_id.clone(),
+            cap_token: Some(human.cap_token.clone()),
+            lease_id: human_lease.lease_id.clone(),
+            ttl_ms: Some(45_000),
+        })
+        .await
+        .expect("lease_renew");
+    assert_eq!(renewed.lease_id, human_lease.lease_id);
+    assert!(renewed.expires_at_millis >= human_lease.expires_at_millis.unwrap_or(0));
+
+    let released = client
+        .lease_release(&LeaseReleaseRequest {
+            session_id: human.session_id.clone(),
+            cap_token: Some(human.cap_token.clone()),
+            lease_id: human_lease.lease_id.clone(),
+            restore: true,
+        })
+        .await
+        .expect("lease_release restore=true");
+    assert!(released.ok);
+    assert_eq!(released.control_epoch, 3);
+
+    // Human connection receives Released demotion; agent connection receives Restored upgrade.
+    let human_epoch2_end_seq;
+    loop {
+        match recv_channel_frame_with_timeout(&mut human_conn).await {
+            Some(ChannelFrame::Data { seq, .. }) => {
+                human_conn
+                    .send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("human send_ack during release");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Role {
+                role,
+                reason,
+                control_epoch,
+                epoch_end_seq,
+                ..
+            })) => {
+                assert_eq!(role, ChannelRole::Observe);
+                assert_eq!(reason, LeaseRoleReason::Released);
+                assert_eq!(control_epoch, 3);
+                human_epoch2_end_seq = epoch_end_seq.expect("released role carries epoch_end_seq");
+                assert_eq!(human_epoch2_end_seq, human_cmd_seq + 1);
+                break;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("human channel closed before Released Role frame"),
+        }
+    }
+    assert_eq!(human_conn.role(), ChannelRole::Observe);
+    assert_eq!(human_conn.control_epoch(), Some(3));
+
+    let restored_up_next_seq;
+    let restored_lease_id;
+    loop {
+        match recv_channel_frame_with_timeout(&mut agent_conn).await {
+            Some(ChannelFrame::Data { seq, .. }) => {
+                agent_conn
+                    .send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("agent send_ack before restore");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Role {
+                role,
+                reason,
+                control_epoch,
+                up_next_seq,
+                lease_id,
+                ..
+            })) => {
+                assert_eq!(role, ChannelRole::Control);
+                assert_eq!(reason, LeaseRoleReason::Restored);
+                assert_eq!(control_epoch, 3);
+                restored_up_next_seq = up_next_seq;
+                restored_lease_id = lease_id.expect("restored Role carries lease_id");
+                break;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("agent channel closed before Restored Role frame"),
+        }
+    }
+    assert_eq!(agent_conn.role(), ChannelRole::Control);
+    assert_eq!(agent_conn.control_epoch(), Some(3));
+    assert_eq!(agent_conn.hello().role, ChannelRole::Control);
+    assert_eq!(agent_conn.hello().control_epoch, Some(3));
+    assert_eq!(
+        agent_conn.hello().lease_id.as_ref(),
+        Some(&restored_lease_id)
+    );
+
+    // Sending input as the restored controller only succeeds if recv() auto-sent role_ack(3).
+    agent_conn
+        .send_data(restored_up_next_seq, b"echo lease_restored_\"\"ok\n")
+        .await
+        .expect("restored agent send_data");
+
+    let mut restored_out = Vec::new();
+    let mut saw_restored_ack = false;
+    while !(saw_restored_ack
+        && String::from_utf8_lossy(&restored_out).contains("lease_restored_ok"))
+    {
+        match recv_channel_frame_with_timeout(&mut agent_conn).await {
+            Some(ChannelFrame::Data { seq, payload }) => {
+                restored_out.extend_from_slice(&payload);
+                agent_conn
+                    .send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("restored agent send_ack");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Ack {
+                dir: ChannelDirection::Up,
+                seq,
+            })) if seq == restored_up_next_seq => {
+                saw_restored_ack = true;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("restored agent channel closed before output"),
+        }
+    }
+
+    // 4. Reattach with prior control_epoch via bearer and ticket; settle unacked seqs.
+    let mut epoch1_reattach = client
+        .channel_attach_with_epoch(
+            &agent.session_id,
+            &agent.cap_token,
+            &opened.channel_id,
+            ChannelRole::Observe,
+            None,
+            Some(1),
+        )
+        .await
+        .expect("channel_attach_with_epoch");
+    assert_eq!(epoch1_reattach.hello().control_epoch, Some(3));
+    assert_eq!(
+        epoch1_reattach.hello().prior_epoch_end_seq,
+        Some(agent_epoch1_end_seq)
+    );
+    assert_eq!(epoch1_reattach.hello().prior_epoch_unknown, None);
+    assert_eq!(
+        epoch1_reattach.hello().settle_prior_up_seq(agent_cmd_seq),
+        Some(UpFrameSettlement::Applied)
+    );
+    assert_eq!(
+        epoch1_reattach
+            .hello()
+            .settle_prior_up_seq(agent_epoch1_end_seq),
+        Some(UpFrameSettlement::Discarded)
+    );
+
+    let obs_ticket = client
+        .channel_attach_ticket(&ChannelAttachTicketRequest {
+            session_id: human.session_id.clone(),
+            cap_token: human.cap_token.clone(),
+            channel_id: opened.channel_id.clone(),
+            role: ChannelRole::Observe,
+        })
+        .await
+        .expect("channel_attach_ticket observe");
+    let mut epoch2_reattach = client
+        .channel_attach_ticket_with_epoch(
+            &opened.channel_id,
+            ChannelRole::Observe,
+            &obs_ticket.ticket,
+            None,
+            Some(2),
+        )
+        .await
+        .expect("channel_attach_ticket_with_epoch");
+    assert_eq!(epoch2_reattach.hello().control_epoch, Some(3));
+    assert_eq!(
+        epoch2_reattach.hello().prior_epoch_end_seq,
+        Some(human_epoch2_end_seq)
+    );
+    assert_eq!(
+        epoch2_reattach.hello().settle_prior_up_seq(human_cmd_seq),
+        Some(UpFrameSettlement::Applied)
+    );
+    assert_eq!(
+        epoch2_reattach
+            .hello()
+            .settle_prior_up_seq(human_epoch2_end_seq),
+        Some(UpFrameSettlement::Discarded)
+    );
+
+    epoch1_reattach.close().await.expect("close epoch1");
+    epoch2_reattach.close().await.expect("close epoch2");
+    human_conn.close().await.expect("close human");
+    agent_conn.close().await.expect("close agent");
+
+    let closed = client
+        .channel_close(&ChannelCloseRequest {
+            session_id: human.session_id.clone(),
+            cap_token: human.cap_token.clone(),
+            channel_id: opened.channel_id,
+        })
+        .await
+        .expect("channel_close");
+    assert!(closed.ok);
+
+    client
+        .close_session(&SessionCloseRequest {
+            session_id: agent.session_id,
+            cap_token: agent.cap_token,
+        })
+        .await
+        .expect("close agent session");
+    client
+        .close_session(&SessionCloseRequest {
+            session_id: human.session_id,
+            cap_token: human.cap_token,
+        })
+        .await
+        .expect("close human session");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn client_drives_control_lease_lifecycle_over_tcp() {
+    let base = spawn_server().await;
+    let client = Client::new(base).expect("client");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let ws_str = workspace
+        .path()
+        .canonicalize()
+        .expect("canonicalize")
+        .to_string_lossy()
+        .into_owned();
+    run_lease_lifecycle_scenario(&client, &ws_str).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn client_drives_control_lease_lifecycle_over_unix_socket() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_dir = tmp.path().join("run");
+    std::fs::create_dir(&sock_dir).expect("create sock dir");
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700");
+    let sock_path = sock_dir.join("axp.sock");
+
+    let state = axp_transport::AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_path = sock_path.clone();
+    let server = tokio::spawn(async move {
+        axp_transport::serve_unix_with_shutdown(&serve_path, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut ready = false;
+    for _ in 0..100 {
+        if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "Unix socket server did not start listening");
+
+    let client = Client::new_unix(&sock_path).expect("Client::new_unix");
+    let ws_str = tmp
+        .path()
+        .canonicalize()
+        .expect("canonicalize")
+        .to_string_lossy()
+        .into_owned();
+
+    run_lease_lifecycle_scenario(&client, &ws_str).await;
+
+    let _ = shutdown_tx.send(());
+    server
+        .await
+        .expect("server task join")
+        .expect("serve_unix_with_shutdown returned Ok");
+    assert!(
+        !sock_path.exists(),
+        "socket file should be removed on shutdown"
+    );
+}

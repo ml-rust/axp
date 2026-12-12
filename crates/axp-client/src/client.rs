@@ -11,12 +11,13 @@ use axp_proto::{
     DescribeResponse, DiscoveryDocument, IndexRequest, IndexResponse, JobAttachRequest,
     JobAttachTicketRequest, JobAttachTicketResponse, JobCancelRequest, JobCancelResponse,
     JobEventFrame, JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest,
-    JobStartResponse, JobStatusProto, JobStatusRequest, JobStatusResponse, LogEventFrame,
-    SessionAuditRequest, SessionAuditResponse, SessionCloseRequest, SessionCloseResponse,
-    SessionDelegateRequest, SessionDelegateResponse, SessionId, SessionOpenRequest,
-    SessionOpenResponse, StateChangeEvent, StateListRequest, StateListResponse,
-    StateReadBatchRequest, StateReadBatchResponse, StateReadRequest, StateReadResponse,
-    StateSubscribeRequest,
+    JobStartResponse, JobStatusProto, JobStatusRequest, JobStatusResponse, LeaseAcquireRequest,
+    LeaseAcquireResponse, LeaseReleaseRequest, LeaseReleaseResponse, LeaseRenewRequest,
+    LeaseRenewResponse, LogEventFrame, SessionAuditRequest, SessionAuditResponse,
+    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
+    SessionId, SessionOpenRequest, SessionOpenResponse, StateChangeEvent, StateListRequest,
+    StateListResponse, StateReadBatchRequest, StateReadBatchResponse, StateReadRequest,
+    StateReadResponse, StateSubscribeRequest,
 };
 
 use crate::{ChannelConnection, Error, Result, channel, rpc};
@@ -504,6 +505,27 @@ impl Client {
         self.rpc("channel.attach_ticket", request).await
     }
 
+    /// Acquire, request, or take over a control lease on a channel (`lease.acquire`).
+    pub async fn lease_acquire(
+        &self,
+        request: &LeaseAcquireRequest,
+    ) -> Result<LeaseAcquireResponse> {
+        self.rpc("lease.acquire", request).await
+    }
+
+    /// Renew a held control lease (`lease.renew`).
+    pub async fn lease_renew(&self, request: &LeaseRenewRequest) -> Result<LeaseRenewResponse> {
+        self.rpc("lease.renew", request).await
+    }
+
+    /// Release a held control lease or cancel a pending lease request (`lease.release`).
+    pub async fn lease_release(
+        &self,
+        request: &LeaseReleaseRequest,
+    ) -> Result<LeaseReleaseResponse> {
+        self.rpc("lease.release", request).await
+    }
+
     /// Attach to a channel's WebSocket data plane using bearer authentication (`session_id` + `cap_token`).
     pub async fn channel_attach(
         &self,
@@ -512,6 +534,21 @@ impl Client {
         channel_id: &ChannelId,
         role: ChannelRole,
         from_seq: Option<u64>,
+    ) -> Result<ChannelConnection> {
+        self.channel_attach_with_epoch(session_id, cap_token, channel_id, role, from_seq, None)
+            .await
+    }
+
+    /// Attach to a channel's WebSocket data plane using bearer authentication and an optional
+    /// prior `control_epoch` for RFC 0004 §4 unacknowledged frame settlement.
+    pub async fn channel_attach_with_epoch(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        channel_id: &ChannelId,
+        role: ChannelRole,
+        from_seq: Option<u64>,
+        control_epoch: Option<u64>,
     ) -> Result<ChannelConnection> {
         channel::connect(
             &self.base_url,
@@ -523,6 +560,7 @@ impl Client {
                 cap_token,
             },
             from_seq,
+            control_epoch,
         )
         .await
     }
@@ -535,6 +573,20 @@ impl Client {
         ticket: &str,
         from_seq: Option<u64>,
     ) -> Result<ChannelConnection> {
+        self.channel_attach_ticket_with_epoch(channel_id, role, ticket, from_seq, None)
+            .await
+    }
+
+    /// Attach to a channel's WebSocket data plane using a single-use attach ticket and an
+    /// optional prior `control_epoch` for RFC 0004 §4 unacknowledged frame settlement.
+    pub async fn channel_attach_ticket_with_epoch(
+        &self,
+        channel_id: &ChannelId,
+        role: ChannelRole,
+        ticket: &str,
+        from_seq: Option<u64>,
+        control_epoch: Option<u64>,
+    ) -> Result<ChannelConnection> {
         channel::connect(
             &self.base_url,
             self.unix_socket.as_deref(),
@@ -542,6 +594,7 @@ impl Client {
             role,
             channel::ChannelAttachAuth::Ticket { ticket },
             from_seq,
+            control_epoch,
         )
         .await
     }
