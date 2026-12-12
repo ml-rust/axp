@@ -236,5 +236,42 @@ mod rkyv_tests {
         let req_back: IndexRequest = rkyv::deserialize::<IndexRequest, Error>(req_archived)
             .expect("deserialize IndexRequest");
         assert_eq!(index_req, req_back);
+
+        for target in [
+            AttachTicketTarget::Job {
+                job_id: JobId("j_1".into()),
+            },
+            AttachTicketTarget::StateSubscribe {
+                prefix: Some("ui/".into()),
+            },
+            AttachTicketTarget::StateSubscribe { prefix: None },
+        ] {
+            let ticket_req = JobAttachTicketRequest {
+                session_id: SessionId("s_1".into()),
+                cap_token: "ct_tok".into(),
+                target,
+            };
+            let bytes =
+                rkyv::to_bytes::<Error>(&ticket_req).expect("serialize JobAttachTicketRequest");
+            let archived = rkyv::access::<ArchivedJobAttachTicketRequest, Error>(&bytes)
+                .expect("access JobAttachTicketRequest");
+            let back: JobAttachTicketRequest =
+                rkyv::deserialize::<JobAttachTicketRequest, Error>(archived)
+                    .expect("deserialize JobAttachTicketRequest");
+            assert_eq!(ticket_req, back);
+        }
+
+        let ticket_resp = JobAttachTicketResponse {
+            ticket: "ct_ticket".into(),
+            expires_at_millis: 1_700_000_030_000,
+        };
+        let bytes =
+            rkyv::to_bytes::<Error>(&ticket_resp).expect("serialize JobAttachTicketResponse");
+        let archived = rkyv::access::<ArchivedJobAttachTicketResponse, Error>(&bytes)
+            .expect("access JobAttachTicketResponse");
+        let back: JobAttachTicketResponse =
+            rkyv::deserialize::<JobAttachTicketResponse, Error>(archived)
+                .expect("deserialize JobAttachTicketResponse");
+        assert_eq!(ticket_resp, back);
     }
 }

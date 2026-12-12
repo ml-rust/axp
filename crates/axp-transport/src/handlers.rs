@@ -843,6 +843,7 @@ pub(crate) async fn session_close(
         .close_session(&req.session_id)
         .map_err(|_| TransportError::Unauthorized)?;
     state.cleanup_ephemeral_workspace(&req.session_id);
+    state.purge_attach_tickets(&req.session_id);
     to_value(&SessionCloseResponse { ok: true })
 }
 
@@ -1045,6 +1046,32 @@ pub(crate) async fn job_status(
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.status(&req)?;
+    to_value(&resp)
+}
+
+/// Handle `job.attach_ticket`: mint a short-lived, single-use ticket for `GET` SSE streams.
+pub(crate) async fn job_attach_ticket(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<axp_proto::JobAttachTicketRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    match &req.target {
+        axp_proto::AttachTicketTarget::Job { job_id } => {
+            require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
+            let _ = state.engine.status(&JobStatusRequest {
+                session_id: req.session_id.clone(),
+                cap_token: req.cap_token.clone(),
+                job_id: job_id.clone(),
+            })?;
+        }
+        axp_proto::AttachTicketTarget::StateSubscribe { .. } => {
+            require_session_profile(state, &req.session_id, PROFILE_STATE)?;
+        }
+    }
+    let resp = state
+        .mint_attach_ticket(req.session_id, req.target)
+        .map_err(TransportError::from)?;
     to_value(&resp)
 }
 

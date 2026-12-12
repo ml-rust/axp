@@ -5,13 +5,14 @@ use std::collections::VecDeque;
 use axp_proto::{
     ArtifactMeta, ArtifactRef, DescribeBatchRequest, DescribeBatchResponse, DescribeRequest,
     DescribeResponse, DiscoveryDocument, IndexRequest, IndexResponse, JobAttachRequest,
-    JobCancelRequest, JobCancelResponse, JobEventFrame, JobPayload, JobRespondRequest,
-    JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusProto, JobStatusRequest,
-    JobStatusResponse, LogEventFrame, SessionAuditRequest, SessionAuditResponse,
-    SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse,
-    SessionId, SessionOpenRequest, SessionOpenResponse, StateChangeEvent, StateListRequest,
-    StateListResponse, StateReadBatchRequest, StateReadBatchResponse, StateReadRequest,
-    StateReadResponse, StateSubscribeRequest,
+    JobAttachTicketRequest, JobAttachTicketResponse, JobCancelRequest, JobCancelResponse,
+    JobEventFrame, JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest,
+    JobStartResponse, JobStatusProto, JobStatusRequest, JobStatusResponse, LogEventFrame,
+    SessionAuditRequest, SessionAuditResponse, SessionCloseRequest, SessionCloseResponse,
+    SessionDelegateRequest, SessionDelegateResponse, SessionId, SessionOpenRequest,
+    SessionOpenResponse, StateChangeEvent, StateListRequest, StateListResponse,
+    StateReadBatchRequest, StateReadBatchResponse, StateReadRequest, StateReadResponse,
+    StateSubscribeRequest,
 };
 
 use crate::{Error, Result, rpc};
@@ -351,25 +352,22 @@ impl Client {
         request: &StateSubscribeRequest,
         options: AttachJobOptions,
     ) -> Result<StateSubscription> {
-        let mut url = self
+        let url = self
             .base_url
             .join("state/subscribe")
             .map_err(|e| Error::Url(e.to_string()))?;
-        {
-            let mut query = url.query_pairs_mut();
-            query
-                .append_pair("session_id", request.session_id.as_str())
-                .append_pair("from_seq", &request.from_seq.to_string());
-            if let Some(prefix) = &request.prefix {
-                query.append_pair("prefix", prefix);
-            }
-        }
+
+        let body = serde_json::json!({
+            "prefix": request.prefix,
+            "from_seq": request.from_seq,
+        });
 
         let mut builder = self
             .http
-            .get(url)
+            .post(url)
             .bearer_auth(&request.cap_token)
-            .header("x-axp-session-id", request.session_id.as_str());
+            .header("x-axp-session-id", request.session_id.as_str())
+            .json(&body);
         if let Some(last_event_id) = options.last_event_id {
             builder = builder.header("Last-Event-ID", last_event_id.to_string());
         }
@@ -404,6 +402,14 @@ impl Client {
     /// Start a job.
     pub async fn start_job(&self, request: &JobStartRequest) -> Result<JobStartResponse> {
         self.rpc("job.start", request).await
+    }
+
+    /// Mint a short-lived, single-use SSE attach ticket (`job.attach_ticket`).
+    pub async fn attach_ticket(
+        &self,
+        request: &JobAttachTicketRequest,
+    ) -> Result<JobAttachTicketResponse> {
+        self.rpc("job.attach_ticket", request).await
     }
 
     /// Start a job and wait for it to reach a terminal state or pause on `AwaitingApproval`.
@@ -785,26 +791,23 @@ impl Client {
         options: AttachJobOptions,
         format: Option<&str>,
     ) -> Result<reqwest::Response> {
-        let mut url = self
+        let url = self
             .base_url
             .join("job/attach")
             .map_err(|e| Error::Url(e.to_string()))?;
-        {
-            let mut query = url.query_pairs_mut();
-            query
-                .append_pair("session_id", request.session_id.as_str())
-                .append_pair("job_id", request.job_id.as_str())
-                .append_pair("from_offset", &request.from_offset.to_string());
-            if let Some(format) = format {
-                query.append_pair("format", format);
-            }
-        }
+
+        let body = serde_json::json!({
+            "job_id": request.job_id,
+            "from_offset": request.from_offset,
+            "format": format,
+        });
 
         let mut builder = self
             .http
-            .get(url)
+            .post(url)
             .bearer_auth(&request.cap_token)
-            .header("x-axp-session-id", request.session_id.as_str());
+            .header("x-axp-session-id", request.session_id.as_str())
+            .json(&body);
         if let Some(last_event_id) = options.last_event_id {
             builder = builder.header("Last-Event-ID", last_event_id.to_string());
         }

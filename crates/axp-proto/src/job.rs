@@ -249,6 +249,79 @@ impl std::fmt::Debug for JobAttachRequest {
     }
 }
 
+/// Target stream for a single-use `job.attach_ticket`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttachTicketTarget {
+    /// Attach to a job's SSE log/event stream (`GET /job/attach`).
+    Job {
+        /// The job to attach to.
+        job_id: JobId,
+    },
+    /// Subscribe to session-scoped state mutations (`GET /state/subscribe`).
+    StateSubscribe {
+        /// Optional key prefix filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+    },
+}
+
+/// `job.attach_ticket` request: mint a short-lived, single-use SSE attach ticket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct JobAttachTicketRequest {
+    /// The session the caller is operating within.
+    pub session_id: SessionId,
+    /// Opaque capability token proving authority over the session (from session.open).
+    #[serde(default)]
+    pub cap_token: String,
+    /// Target stream (`job` or `state_subscribe`).
+    #[serde(flatten)]
+    pub target: AttachTicketTarget,
+}
+
+impl std::fmt::Debug for JobAttachTicketRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobAttachTicketRequest")
+            .field("session_id", &self.session_id)
+            .field("cap_token", &"[REDACTED]")
+            .field("target", &self.target)
+            .finish()
+    }
+}
+
+/// `job.attach_ticket` response: short-lived, single-use ticket for `GET` SSE endpoints.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct JobAttachTicketResponse {
+    /// Opaque single-use ticket to pass as `?ticket=...` on `GET /job/attach` or `GET /state/subscribe`.
+    pub ticket: String,
+    /// Unix epoch timestamp in milliseconds when the ticket expires.
+    pub expires_at_millis: u64,
+}
+
+impl std::fmt::Debug for JobAttachTicketResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobAttachTicketResponse")
+            .field("ticket", &"[REDACTED]")
+            .field("expires_at_millis", &self.expires_at_millis)
+            .finish()
+    }
+}
+
 /// `job.status` request.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]

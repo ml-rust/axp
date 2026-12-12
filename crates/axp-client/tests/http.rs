@@ -746,7 +746,7 @@ async fn attach_sends_bearer_auth_and_omits_query_cap_token() {
         .expect("captured request");
     let request_line = raw_req.lines().next().unwrap_or("");
     assert!(
-        request_line.starts_with("GET /job/attach?"),
+        request_line.starts_with("POST /job/attach"),
         "unexpected request line: {request_line}"
     );
     assert!(
@@ -1274,13 +1274,14 @@ async fn client_attach_job_events_stream_and_respond_job_hitl_over_http() {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let (headers, body) = read_http_request(&mut stream).await;
             let request_line = headers.lines().next().unwrap_or("");
-            if request_line.starts_with("GET /job/attach?") {
+            if request_line.starts_with("POST /job/attach") {
+                let body_str = String::from_utf8_lossy(&body);
                 assert!(
-                    request_line.contains("format=structured"),
-                    "expected format=structured in {request_line}"
+                    body_str.contains("\"format\":\"structured\""),
+                    "expected format=structured in {body_str}"
                 );
-                assert!(request_line.contains("session_id=s_hitl"));
-                assert!(request_line.contains("job_id=j_hitl"));
+                assert!(body_str.contains("\"job_id\":\"j_hitl\""));
+                assert!(has_header_value(&headers, "x-axp-session-id", "s_hitl"));
                 assert!(has_header_value(
                     &headers,
                     "authorization",
@@ -2012,7 +2013,7 @@ async fn client_start_job_wait_errors_on_premature_sse_eof_when_job_still_runnin
                     body.len(),
                     body
                 )
-            } else if req.starts_with("GET /job/attach") {
+            } else if req.starts_with("POST /job/attach") {
                 // Clean EOF with zero terminal frames.
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_owned()
