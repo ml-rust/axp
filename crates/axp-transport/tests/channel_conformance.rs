@@ -764,75 +764,216 @@ async fn rfc0003_03b_disconnect_with_unacked_input() {
 
 #[tokio::test]
 async fn rfc0003_03c_full_input_queue_does_not_stall_output() {
-    let policy = ChannelLimitsPolicy {
-        window_bytes: 16 * 1024,
-        max_frame_bytes: 4096,
-        ..ChannelLimitsPolicy::default()
-    };
-    let server = TestServer::start(policy, ServerPolicy::default().with_allow_dev_none(true)).await;
-    let (sid, tok) = server.open_terminal_session(&[], false).await;
+    // Part 1: overflow `window_bytes`.
+    {
+        let policy = ChannelLimitsPolicy {
+            window_bytes: 16 * 1024,
+            max_frame_bytes: 4096,
+            ..ChannelLimitsPolicy::default()
+        };
+        let server =
+            TestServer::start(policy, ServerPolicy::default().with_allow_dev_none(true)).await;
+        let (sid, tok) = server.open_terminal_session(&[], false).await;
 
-    // Script emits TICK0..TICK29 every 50ms without reading stdin.
-    let script = "stty -echo; i=0; while [ $i -lt 30 ]; do echo \"TICK${i}\"; i=$((i+1)); sleep 0.05; done; sleep 5";
-    let cid = server
-        .open_terminal_channel(&sid, &tok, &["/bin/sh", "-c", script])
-        .await;
+        // Script emits TICK0..TICK29 every 50ms without reading stdin.
+        let script = "stty -echo; i=0; while [ $i -lt 30 ]; do echo \"TICK${i}\"; i=$((i+1)); sleep 0.05; done; sleep 5";
+        let open_resp = server
+            .rpc(
+                "channel.open",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "kind": "terminal",
+                    "params": { "argv": ["/bin/sh", "-c", script] },
+                }),
+            )
+            .await;
+        assert!(
+            open_resp.get("error").is_none(),
+            "channel.open failed: {open_resp}"
+        );
+        assert_eq!(
+            open_resp["result"]["limits"]["max_up_frames"],
+            json!(axp_core::DEFAULT_MAX_UP_FRAMES),
+            "channel.open must report limits.max_up_frames"
+        );
+        let cid = open_resp["result"]["channel_id"]
+            .as_str()
+            .expect("channel_id")
+            .to_owned();
 
-    let mut ctrl = server
-        .attach_ws(&cid, "control", &sid, &tok, Some(0))
-        .await
-        .expect("controller attach");
-    ctrl.expect_hello().await;
-
-    // Verify initial TICK arrives.
-    let initial = ctrl
-        .recv_data_containing("TICK0", true, Duration::from_secs(5))
-        .await;
-    assert!(initial.contains("TICK0"));
-
-    // Send 8 × 4 KiB frames (32 KiB > 16 KiB window_bytes), stopping on send
-    // error so we don't trigger a TCP RST before reading the server's 1013 close.
-    let chunk = vec![b'A'; 4096];
-    for seq in 0..8u64 {
-        if ctrl
-            .ws
-            .send(Message::Binary(encode_bin_frame(seq, &chunk).into()))
+        let mut ctrl = server
+            .attach_ws(&cid, "control", &sid, &tok, Some(0))
             .await
-            .is_err()
-        {
-            break;
+            .expect("controller attach");
+        let hello = ctrl.expect_hello().await;
+        assert_eq!(
+            hello["limits"]["max_up_frames"],
+            json!(axp_core::DEFAULT_MAX_UP_FRAMES),
+            "hello must report limits.max_up_frames"
+        );
+
+        // Verify initial TICK arrives.
+        let initial = ctrl
+            .recv_data_containing("TICK0", true, Duration::from_secs(5))
+            .await;
+        assert!(initial.contains("TICK0"));
+
+        // Send 8 × 4 KiB frames (32 KiB > 16 KiB window_bytes), stopping on send
+        // error so we don't trigger a TCP RST before reading the server's 1013 close.
+        let chunk = vec![b'A'; 4096];
+        for seq in 0..8u64 {
+            if ctrl
+                .ws
+                .send(Message::Binary(encode_bin_frame(seq, &chunk).into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
+
+        // Host must NOT deadlock: it must promptly close the overloaded controller
+        // with 1013 after sending an `up_window_full` error frame with `up_next_seq`.
+        let (frames, close_code) = ctrl.recv_until_close(Duration::from_secs(5)).await;
+        assert_eq!(
+            close_code,
+            Some(1013),
+            "overloaded controller must close with 1013; frames={frames:?}"
+        );
+        let err_frame = frames
+            .iter()
+            .find(|f| f["type"] == "error")
+            .unwrap_or_else(|| panic!("expected error frame before 1013 close; got {frames:?}"));
+        assert_eq!(err_frame["kind"], "conflict");
+        assert_eq!(err_frame["details"]["reason"], "up_window_full");
+        assert!(
+            err_frame["details"]["up_next_seq"].as_u64().is_some(),
+            "up_window_full error must include details.up_next_seq; got {err_frame}"
+        );
+        drop(ctrl);
+
+        // Output must continue flowing without stalling: attach an observer and
+        // verify later TICK frames arrive.
+        let mut obs = server
+            .attach_ws(&cid, "observe", &sid, &tok, Some(0))
+            .await
+            .expect("observer attach");
+        obs.expect_hello().await;
+        let out = obs
+            .recv_data_containing("TICK29", true, Duration::from_secs(5))
+            .await;
+        assert!(
+            out.contains("TICK29"),
+            "output must continue flowing after input-window overflow"
+        );
     }
 
-    // Host must NOT deadlock: it must promptly close the overloaded controller
-    // with 1013 after sending a `slow_consumer` error frame.
-    let (frames, close_code) = ctrl.recv_until_close(Duration::from_secs(5)).await;
-    assert_eq!(
-        close_code,
-        Some(1013),
-        "overloaded controller must close with 1013; frames={frames:?}"
-    );
-    let err_frame = frames
-        .iter()
-        .find(|f| f["type"] == "error")
-        .unwrap_or_else(|| panic!("expected error frame before 1013 close; got {frames:?}"));
-    assert_eq!(err_frame["details"]["reason"], "slow_consumer");
-    drop(ctrl);
+    // Part 2: overflow `max_up_frames` with tiny frames while `window_bytes` has ample room.
+    {
+        let policy = ChannelLimitsPolicy {
+            window_bytes: 64 * 1024,
+            max_up_frames: 4,
+            max_frame_bytes: 4096,
+            ..ChannelLimitsPolicy::default()
+        };
+        let server =
+            TestServer::start(policy, ServerPolicy::default().with_allow_dev_none(true)).await;
+        let (sid, tok) = server.open_terminal_session(&[], false).await;
 
-    // Output must continue flowing without stalling: attach an observer and
-    // verify later TICK frames arrive.
-    let mut obs = server
-        .attach_ws(&cid, "observe", &sid, &tok, Some(0))
-        .await
-        .expect("observer attach");
-    obs.expect_hello().await;
-    let out = obs
-        .recv_data_containing("TICK29", true, Duration::from_secs(5))
-        .await;
-    assert!(
-        out.contains("TICK29"),
-        "output must continue flowing after input-window overflow"
-    );
+        let script = "stty -echo; i=0; while [ $i -lt 30 ]; do echo \"TINY${i}\"; i=$((i+1)); sleep 0.05; done; sleep 5";
+        let open_resp = server
+            .rpc(
+                "channel.open",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "kind": "terminal",
+                    "params": { "argv": ["/bin/sh", "-c", script] },
+                }),
+            )
+            .await;
+        assert!(
+            open_resp.get("error").is_none(),
+            "channel.open failed: {open_resp}"
+        );
+        assert_eq!(open_resp["result"]["limits"]["max_up_frames"], json!(4));
+        let cid = open_resp["result"]["channel_id"]
+            .as_str()
+            .expect("channel_id")
+            .to_owned();
+
+        let mut ctrl = server
+            .attach_ws(&cid, "control", &sid, &tok, Some(0))
+            .await
+            .expect("controller attach");
+        let hello = ctrl.expect_hello().await;
+        assert_eq!(hello["limits"]["max_up_frames"], json!(4));
+
+        let initial = ctrl
+            .recv_data_containing("TINY0", true, Duration::from_secs(5))
+            .await;
+        assert!(initial.contains("TINY0"));
+
+        // Saturate the kernel PTY input buffer with two 4 KiB frames (8 KiB << 64 KiB window_bytes),
+        // then send tiny 1-byte frames until `max_up_frames` (4) is exceeded.
+        let fill = vec![b'B'; 4096];
+        for seq in 0..2u64 {
+            if ctrl
+                .ws
+                .send(Message::Binary(encode_bin_frame(seq, &fill).into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        for seq in 2..16u64 {
+            if ctrl
+                .ws
+                .send(Message::Binary(encode_bin_frame(seq, b"x").into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        let (frames, close_code) = ctrl.recv_until_close(Duration::from_secs(5)).await;
+        assert_eq!(
+            close_code,
+            Some(1013),
+            "exceeding max_up_frames must close with 1013; frames={frames:?}"
+        );
+        let err_frame = frames
+            .iter()
+            .find(|f| f["type"] == "error")
+            .unwrap_or_else(|| panic!("expected error frame before 1013 close; got {frames:?}"));
+        assert_eq!(err_frame["kind"], "conflict");
+        assert_eq!(err_frame["details"]["reason"], "up_window_full");
+        let up_next_seq = err_frame["details"]["up_next_seq"]
+            .as_u64()
+            .expect("details.up_next_seq must be u64");
+        assert!(
+            up_next_seq >= 1,
+            "at least one frame should have been accepted before overflow"
+        );
+        drop(ctrl);
+
+        // Output must continue flowing without stalling.
+        let mut obs = server
+            .attach_ws(&cid, "observe", &sid, &tok, Some(0))
+            .await
+            .expect("observer attach");
+        obs.expect_hello().await;
+        let out = obs
+            .recv_data_containing("TINY29", true, Duration::from_secs(5))
+            .await;
+        assert!(
+            out.contains("TINY29"),
+            "output must continue flowing after max_up_frames overflow"
+        );
+    }
 }
 
 // ── 4. Order across reconnect ──────────────────────────────────────────────────

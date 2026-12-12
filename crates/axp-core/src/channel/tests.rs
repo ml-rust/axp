@@ -239,31 +239,31 @@ async fn up_apply_dedup_malformed_too_large_and_partial_failure() {
     assert_eq!(status.detail.as_ref().unwrap()["last_applied_seq"], 1);
 }
 
+struct GatedSource {
+    gate: Arc<Notify>,
+}
+
+impl ChannelSource for GatedSource {
+    fn write_all<'a>(&'a self, _data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
+        let gate = Arc::clone(&self.gate);
+        Box::pin(async move {
+            gate.notified().await;
+            Ok(())
+        })
+    }
+
+    fn apply_control<'a>(
+        &'a self,
+        _ctrl: TerminalControl,
+    ) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_hup(&self) {}
+}
+
 #[tokio::test]
 async fn duplicate_up_frame_never_acks_beyond_last_applied_seq() {
-    struct GatedSource {
-        gate: Arc<Notify>,
-    }
-
-    impl ChannelSource for GatedSource {
-        fn write_all<'a>(&'a self, _data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
-            let gate = Arc::clone(&self.gate);
-            Box::pin(async move {
-                gate.notified().await;
-                Ok(())
-            })
-        }
-
-        fn apply_control<'a>(
-            &'a self,
-            _ctrl: TerminalControl,
-        ) -> SourceFuture<'a, std::io::Result<()>> {
-            Box::pin(async { Ok(()) })
-        }
-
-        fn send_hup(&self) {}
-    }
-
     let sessions = SessionStore::new();
     let owner = SessionId("s_1".to_owned());
     sessions
@@ -327,11 +327,11 @@ async fn duplicate_up_frame_never_acks_beyond_last_applied_seq() {
         Ok(UpEnqueueOutcome::Duplicate { ack_seq: None })
     ));
 
-    // Exceeding `window_bytes` (6 + 4 > 8) must fail with QueueFull without advancing up_next_seq.
+    // Exceeding `window_bytes` (6 + 4 > 8) must fail with UpWindowFull without advancing up_next_seq.
     assert_eq!(
         ctl.try_enqueue_up_data(1, Bytes::from_static(b"abcd"))
             .unwrap_err(),
-        UpFrameError::QueueFull
+        UpFrameError::UpWindowFull { up_next_seq: 1 }
     );
     assert_eq!(ch.status_snapshot().up_seq, 1);
 
@@ -347,6 +347,107 @@ async fn duplicate_up_frame_never_acks_beyond_last_applied_seq() {
         ctl.try_enqueue_up_data(0, Bytes::from_static(b"123456")),
         Ok(UpEnqueueOutcome::Duplicate { ack_seq: Some(0) })
     ));
+}
+
+#[tokio::test]
+async fn max_up_frames_enforced_with_small_frames() {
+    let sessions = SessionStore::new();
+    let owner = SessionId("s_1".to_owned());
+    sessions
+        .open(
+            owner.clone(),
+            None,
+            EnforcementTier::DevNone,
+            full_terminal_caps(),
+            crate::CapToken::generate().expect("token"),
+        )
+        .expect("open session");
+
+    let gate = Arc::new(Notify::new());
+    let source = Arc::new(GatedSource {
+        gate: Arc::clone(&gate),
+    });
+    let policy = ChannelLimitsPolicy {
+        window_bytes: 65_536,
+        max_up_frames: 2,
+        max_frame_bytes: 64,
+        ..ChannelLimitsPolicy::default()
+    };
+    let (ch, _rx) = Channel::new(
+        ChannelId("c_max_up_frames".to_owned()),
+        "terminal".to_owned(),
+        owner.clone(),
+        None,
+        ChannelDirections {
+            down: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+            up: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+        },
+        ChannelBindingSpec::ws(),
+        policy,
+        source,
+        sessions,
+        None,
+        None,
+        false,
+    )
+    .expect("channel requires active tokio runtime");
+
+    let ctl = ch
+        .attach(owner, ChannelRole::Control, None)
+        .expect("attach control");
+
+    let rx0 = match ctl
+        .try_enqueue_up_data(0, Bytes::from_static(b"a"))
+        .expect("enqueue seq 0")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    let rx1 = match ctl
+        .try_enqueue_up_data(1, Bytes::from_static(b"b"))
+        .expect("enqueue seq 1")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+
+    // 3rd 1-byte frame must fail with UpWindowFull { up_next_seq: 2 } even though window_bytes has ample room.
+    assert_eq!(
+        ctl.try_enqueue_up_data(2, Bytes::from_static(b"c"))
+            .unwrap_err(),
+        UpFrameError::UpWindowFull { up_next_seq: 2 }
+    );
+    assert_eq!(ch.status_snapshot().up_seq, 2);
+
+    // Release gate so queued frames drain and decrement up_queued_frames.
+    gate.notify_one();
+    assert_eq!(
+        rx0.await.expect("seq 0 apply"),
+        UpApplyOutcome::Applied { seq: 0 }
+    );
+    gate.notify_one();
+    assert_eq!(
+        rx1.await.expect("seq 1 apply"),
+        UpApplyOutcome::Applied { seq: 1 }
+    );
+
+    // Now seq 2 succeeds.
+    let rx2 = match ctl
+        .try_enqueue_up_data(2, Bytes::from_static(b"c"))
+        .expect("enqueue seq 2 after drain")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    gate.notify_one();
+    assert_eq!(
+        rx2.await.expect("seq 2 apply"),
+        UpApplyOutcome::Applied { seq: 2 }
+    );
 }
 
 #[tokio::test]

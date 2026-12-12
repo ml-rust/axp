@@ -185,6 +185,8 @@ pub struct ChannelLimits {
     pub max_frame_bytes: u64,
     /// Flow-control credit window in bytes.
     pub window_bytes: u64,
+    /// Maximum number of queued/in-flight upstream frames.
+    pub max_up_frames: u32,
     /// Server-side replay buffer capacity in bytes.
     pub replay_bytes: u64,
     /// Maximum concurrent observer attachments.
@@ -694,7 +696,9 @@ mod tests {
         let limits = ChannelLimits {
             max_frame_bytes: 65_536,
             window_bytes: 262_144,
+            max_up_frames: 256,
             replay_bytes: 1_048_576,
+
             max_observers: 4,
             controller_stall_ms: 10_000,
             ping_interval_ms: 15_000,

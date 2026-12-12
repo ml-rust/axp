@@ -56,11 +56,11 @@ pub use channel::{
     ChannelLimitsPolicy, ChannelOpenHook, ChannelRegistry, ChannelRingBuffer, ChannelUpWriter,
     DEFAULT_CLOSE_GRACE_MS, DEFAULT_CONTROLLER_STALL_MS, DEFAULT_MAX_BUFFERED_BYTES_PER_SESSION,
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAMES_PER_SEC, DEFAULT_MAX_OBSERVERS,
-    DEFAULT_MAX_OPEN_CHANNELS_PER_SESSION, DEFAULT_PING_INTERVAL_MS, DEFAULT_REPLAY_BYTES,
-    DEFAULT_TERM, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, DEFAULT_WINDOW_BYTES,
-    DEFAULT_WS_BINDING_PATH, DownChunkHook, DownEvent, DownFrame, TerminalControl,
-    TerminalResizeHook, TerminalScreenStore, UpApplyOutcome, UpEnqueueOutcome, UpFrameError,
-    is_session_reachable, parse_channel_state_uri, screen_uri,
+    DEFAULT_MAX_OPEN_CHANNELS_PER_SESSION, DEFAULT_MAX_UP_FRAMES, DEFAULT_PING_INTERVAL_MS,
+    DEFAULT_REPLAY_BYTES, DEFAULT_TERM, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS,
+    DEFAULT_WINDOW_BYTES, DEFAULT_WS_BINDING_PATH, DownChunkHook, DownEvent, DownFrame,
+    TerminalControl, TerminalResizeHook, TerminalScreenStore, UpApplyOutcome, UpEnqueueOutcome,
+    UpFrameError, is_session_reachable, parse_channel_state_uri, screen_uri,
 };
 pub use error::{Error, Result};
 pub use job::{

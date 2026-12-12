@@ -54,6 +54,9 @@ pub const DEFAULT_MAX_FRAME_BYTES: u64 = 65_536;
 /// Default per-attachment flow-control window in bytes (1 MiB).
 pub const DEFAULT_WINDOW_BYTES: u64 = 1_048_576;
 
+/// Default maximum number of queued/in-flight upstream frames per channel.
+pub const DEFAULT_MAX_UP_FRAMES: u32 = 256;
+
 /// Default per-channel downstream replay retention capacity in bytes (1 MiB).
 pub const DEFAULT_REPLAY_BYTES: u64 = 1_048_576;
 
@@ -88,6 +91,8 @@ pub struct ChannelLimitsPolicy {
     pub max_frame_bytes: u64,
     /// Flow-control credit window in bytes per attachment and direction.
     pub window_bytes: u64,
+    /// Maximum number of queued/in-flight upstream frames per channel.
+    pub max_up_frames: u32,
     /// Server-side downstream replay buffer capacity in bytes per channel.
     pub replay_bytes: u64,
     /// Maximum concurrent `observe` attachments per channel.
@@ -118,6 +123,7 @@ impl Default for ChannelLimitsPolicy {
         Self {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             window_bytes: DEFAULT_WINDOW_BYTES,
+            max_up_frames: DEFAULT_MAX_UP_FRAMES,
             replay_bytes: DEFAULT_REPLAY_BYTES,
             max_observers: DEFAULT_MAX_OBSERVERS,
             controller_stall_ms: DEFAULT_CONTROLLER_STALL_MS,
@@ -138,6 +144,7 @@ impl ChannelLimitsPolicy {
         ChannelLimits {
             max_frame_bytes: self.max_frame_bytes,
             window_bytes: self.window_bytes,
+            max_up_frames: self.max_up_frames,
             replay_bytes: self.replay_bytes,
             max_observers: self.max_observers,
             controller_stall_ms: self.controller_stall_ms,
@@ -247,9 +254,6 @@ pub(crate) fn required_grant_string(
     }
 }
 
-/// Bounded capacity of each channel's FIFO upstream (`up`) writer queue.
-pub(crate) const CHANNEL_UP_QUEUE_CAPACITY: usize = 256;
-
 pub(crate) enum QueuedUpKind {
     Data(Bytes),
     Control(TerminalControl),
@@ -284,6 +288,7 @@ pub(crate) struct ChannelStateInner {
     pub(crate) up_next_seq: u64,
     pub(crate) last_applied_seq: Option<u64>,
     pub(crate) up_queued_bytes: u64,
+    pub(crate) up_queued_frames: u32,
     pub(crate) controller: Option<AttachmentState>,
     pub(crate) observers: HashMap<u64, AttachmentState>,
     pub(crate) next_attachment_id: u64,
@@ -345,7 +350,8 @@ impl Channel {
             }
         })?;
         let (shutdown_tx, shutdown_rx) = watch::channel(None);
-        let (up_tx, mut up_rx) = mpsc::channel::<QueuedUpItem>(CHANNEL_UP_QUEUE_CAPACITY);
+        let up_queue_cap = usize::try_from(limits.max_up_frames).unwrap_or(256).max(1);
+        let (up_tx, mut up_rx) = mpsc::channel::<QueuedUpItem>(up_queue_cap);
         let ring_cap = usize::try_from(limits.replay_bytes).unwrap_or(usize::MAX);
         let channel = Arc::new(Self {
             channel_id,
@@ -363,6 +369,7 @@ impl Channel {
                 up_next_seq: 0,
                 last_applied_seq: None,
                 up_queued_bytes: 0,
+                up_queued_frames: 0,
                 controller: None,
                 observers: HashMap::new(),
                 next_attachment_id: 1,
@@ -430,6 +437,7 @@ impl Channel {
                 {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
+                    st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     st.last_applied_seq = Some(seq);
                 }
                 if let Some((cols, rows)) = resize_dims {
@@ -448,8 +456,10 @@ impl Channel {
                 let last_applied_seq = {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
+                    st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     st.last_applied_seq
                 };
+
                 self.transition_closed(
                     ChannelCloseReason::Error,
                     Some(serde_json::json!({
@@ -686,6 +696,7 @@ impl Channel {
                 st.close_reason = Some(reason);
                 st.detail = detail;
                 st.up_queued_bytes = 0;
+                st.up_queued_frames = 0;
                 true
             }
         };
