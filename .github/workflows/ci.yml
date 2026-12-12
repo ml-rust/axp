@@ -68,3 +68,20 @@ jobs:
           cargo check -p axp-transport --no-default-features --features sonic --all-targets
       - name: Test axp-sandbox
         run: cargo nextest run -p axp-sandbox
+
+  fuzz:
+    name: Fuzz Egress Parsers (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run egress fuzz targets
+        run: |
+          cargo fuzz run egress_http_head -- -max_total_time=10
+          cargo fuzz run egress_socks5 -- -max_total_time=10
+          cargo fuzz run egress_tls_client_hello -- -max_total_time=10
+          cargo fuzz run egress_grant_parse -- -max_total_time=10
