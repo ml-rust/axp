@@ -258,7 +258,8 @@ pub(crate) enum QueuedUpKind {
 pub(crate) struct QueuedUpItem {
     pub(crate) seq: u64,
     pub(crate) kind: QueuedUpKind,
-    pub(crate) ack_tx: Option<oneshot::Sender<UpApplyOutcome>>,
+    pub(crate) payload_bytes: u64,
+    pub(crate) ack_tx: oneshot::Sender<UpApplyOutcome>,
 }
 
 pub(crate) struct AttachmentState {
@@ -282,6 +283,7 @@ pub(crate) struct ChannelStateInner {
     pub(crate) ring: ChannelRingBuffer,
     pub(crate) up_next_seq: u64,
     pub(crate) last_applied_seq: Option<u64>,
+    pub(crate) up_queued_bytes: u64,
     pub(crate) controller: Option<AttachmentState>,
     pub(crate) observers: HashMap<u64, AttachmentState>,
     pub(crate) next_attachment_id: u64,
@@ -336,7 +338,12 @@ impl Channel {
         down_chunk_hook: Option<DownChunkHook>,
         resize_hook: Option<TerminalResizeHook>,
         has_background_source: bool,
-    ) -> (Arc<Self>, watch::Receiver<Option<ChannelCloseReason>>) {
+    ) -> crate::Result<(Arc<Self>, watch::Receiver<Option<ChannelCloseReason>>)> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            crate::Error::ResourceUnavailable {
+                reason: "channel requires an active Tokio runtime".to_owned(),
+            }
+        })?;
         let (shutdown_tx, shutdown_rx) = watch::channel(None);
         let (up_tx, mut up_rx) = mpsc::channel::<QueuedUpItem>(CHANNEL_UP_QUEUE_CAPACITY);
         let ring_cap = usize::try_from(limits.replay_bytes).unwrap_or(usize::MAX);
@@ -355,6 +362,7 @@ impl Channel {
                 ring: ChannelRingBuffer::new(ring_cap),
                 up_next_seq: 0,
                 last_applied_seq: None,
+                up_queued_bytes: 0,
                 controller: None,
                 observers: HashMap::new(),
                 next_attachment_id: 1,
@@ -375,39 +383,35 @@ impl Channel {
         // reference so it never creates an `Arc` cycle, and it runs
         // independently of controller attachment lifetime so already-received
         // frames always apply even after a controller disconnects.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let weak: Weak<Self> = Arc::downgrade(&channel);
-            handle.spawn(async move {
-                while let Some(item) = up_rx.recv().await {
-                    let Some(ch) = weak.upgrade() else {
-                        break;
-                    };
-                    if !ch.is_open() {
-                        break;
-                    }
-                    let (res, resize_dims) = match item.kind {
-                        QueuedUpKind::Data(payload) => (ch.source.write_all(&payload).await, None),
-                        QueuedUpKind::Control(ctrl) => {
-                            let dims = match ctrl {
-                                TerminalControl::Resize { cols, rows } => Some((cols, rows)),
-                                TerminalControl::Signal(_) => None,
-                            };
-                            (ch.source.apply_control(ctrl).await, dims)
-                        }
-                    };
-                    let outcome = ch.finish_up_apply(item.seq, res, resize_dims);
-                    let is_err = matches!(outcome, UpApplyOutcome::SourceFailed { .. });
-                    if let Some(ack_tx) = item.ack_tx {
-                        let _ = ack_tx.send(outcome);
-                    }
-                    if is_err {
-                        break;
-                    }
+        let weak: Weak<Self> = Arc::downgrade(&channel);
+        handle.spawn(async move {
+            while let Some(item) = up_rx.recv().await {
+                let Some(ch) = weak.upgrade() else {
+                    break;
+                };
+                if !ch.is_open() {
+                    break;
                 }
-            });
-        }
+                let (res, resize_dims) = match item.kind {
+                    QueuedUpKind::Data(payload) => (ch.source.write_all(&payload).await, None),
+                    QueuedUpKind::Control(ctrl) => {
+                        let dims = match ctrl {
+                            TerminalControl::Resize { cols, rows } => Some((cols, rows)),
+                            TerminalControl::Signal(_) => None,
+                        };
+                        (ch.source.apply_control(ctrl).await, dims)
+                    }
+                };
+                let outcome = ch.finish_up_apply(item.seq, item.payload_bytes, res, resize_dims);
+                let is_err = matches!(outcome, UpApplyOutcome::SourceFailed { .. });
+                let _ = item.ack_tx.send(outcome);
+                if is_err {
+                    break;
+                }
+            }
+        });
 
-        (channel, shutdown_rx)
+        Ok((channel, shutdown_rx))
     }
 
     pub(crate) fn lock_state(&self) -> MutexGuard<'_, ChannelStateInner> {
@@ -417,6 +421,7 @@ impl Channel {
     pub(crate) fn finish_up_apply(
         &self,
         seq: u64,
+        payload_bytes: u64,
         res: std::io::Result<()>,
         resize_dims: Option<(u16, u16)>,
     ) -> UpApplyOutcome {
@@ -424,6 +429,7 @@ impl Channel {
             Ok(()) => {
                 {
                     let mut st = self.lock_state();
+                    st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.last_applied_seq = Some(seq);
                 }
                 if let Some((cols, rows)) = resize_dims {
@@ -440,7 +446,8 @@ impl Channel {
             }
             Err(err) => {
                 let last_applied_seq = {
-                    let st = self.lock_state();
+                    let mut st = self.lock_state();
+                    st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.last_applied_seq
                 };
                 self.transition_closed(
@@ -678,6 +685,7 @@ impl Channel {
                 st.state = ChannelState::Closed;
                 st.close_reason = Some(reason);
                 st.detail = detail;
+                st.up_queued_bytes = 0;
                 true
             }
         };
