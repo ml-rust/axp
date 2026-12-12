@@ -4410,6 +4410,7 @@ async fn rfc0002_grants_and_required_guarantees_fail_closed() {
             "params": {
                 "protocol_version": "0.2.0",
                 "sandbox_tier": "dev-none",
+                "profiles": { "axp.core": ["0.2"] },
                 "capabilities": ["pty.open"]
             }
         }))
