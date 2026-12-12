@@ -500,6 +500,31 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
             lease_id: lease_id.clone(),
             end_reason: *end_reason,
         },
+        AuditEventKind::EgressDenied {
+            job_id,
+            channel_id,
+            host,
+            port,
+            reason,
+        } => SessionAuditEventKind::EgressDenied {
+            job_id: job_id.clone(),
+            channel_id: channel_id.clone(),
+            host: host.clone(),
+            port: *port,
+            reason: reason.clone(),
+        },
+        AuditEventKind::EgressSummary {
+            job_id,
+            channel_id,
+            destinations,
+            truncated,
+        } => SessionAuditEventKind::EgressSummary {
+            job_id: job_id.clone(),
+            channel_id: channel_id.clone(),
+            destinations: destinations.clone(),
+            truncated: *truncated,
+        },
+        AuditEventKind::EgressAuditTruncated => SessionAuditEventKind::EgressAuditTruncated,
         other => {
             return Err(TransportError::Internal(format!(
                 "unsupported session audit event kind: {other:?}"
@@ -654,10 +679,7 @@ pub(crate) fn open_session_with_policy(
         if sandbox_tier != EnforcementTier::DevNone {
             for g in caps.grants() {
                 if matches!(g, axp_core::RuntimeCapability::NetConnect(_)) {
-                    return Err(axp_core::Error::GrantUnenforced {
-                        grant: g.to_string(),
-                    }
-                    .into());
+                    return Err(axp_core::Error::grant_unenforced(g.to_string()).into());
                 }
             }
         }
@@ -850,6 +872,7 @@ pub(crate) fn open_session_with_policy(
                 resources,
                 opaque_workspace,
                 idle_timeout: state.policy.session_idle_timeout,
+                max_egress_audit_events: state.policy.max_egress_audit_events,
             },
         )?;
         if let Some(dir) = ephemeral_guard.0.take() {
@@ -926,6 +949,7 @@ pub(crate) fn open_session_with_policy(
             resources: Vec::new(),
             opaque_workspace: false,
             idle_timeout: state.policy.session_idle_timeout,
+            max_egress_audit_events: state.policy.max_egress_audit_events,
         },
     )?;
     if let Some(dir) = ephemeral_guard.0.take() {

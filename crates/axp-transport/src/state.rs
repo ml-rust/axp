@@ -11,8 +11,9 @@ use crate::discovery::{
     MAX_DISCOVERY_TITLE_BYTES, validate_discovery_text,
 };
 use axp_core::{
-    AxpRuntime, CapToken, CapabilitySet, JobEngine, McpBridgeCommand, McpToolDescriptor,
-    McpToolProvider, ProviderRegistry, SessionStore, Workspace, builtin_registry,
+    AxpRuntime, CapToken, CapabilitySet, EgressPolicy, JobEngine, McpBridgeCommand,
+    McpToolDescriptor, McpToolProvider, NetConnectTarget, ProviderRegistry, RuntimeCapability,
+    SessionStore, Workspace, builtin_registry,
 };
 use axp_proto::{AttachTicketTarget, EnforcementTier, JobAttachTicketResponse, SessionId};
 fn static_mcp_schema() -> serde_json::Value {
@@ -140,6 +141,33 @@ pub struct ServerPolicy {
     /// Channel kinds governed by control leases even when the opening session
     /// did not negotiate `axp.lease` (defaults to `["terminal"]`).
     pub lease_managed_kinds: Vec<String>,
+
+    /// Private/internal destinations explicitly exempted from the egress private-IP blocklist.
+    pub egress_private_hosts: Vec<NetConnectTarget>,
+    /// Maximum concurrent outbound egress connections per job/channel.
+    pub max_egress_connections: usize,
+    /// Maximum concurrent outbound egress connections per session.
+    pub max_egress_connections_per_session: usize,
+    /// Maximum concurrent outbound egress connections across the runtime.
+    pub max_egress_connections_total: usize,
+    /// Maximum concurrent in-flight handshakes.
+    pub max_egress_handshakes: usize,
+    /// Sustained outbound connection rate limit per session (connections/sec).
+    pub egress_connect_rate_per_second: u32,
+    /// Maximum concurrent DNS lookups per session.
+    pub max_egress_lookups: usize,
+    /// Maximum concurrent DNS lookups across the runtime.
+    pub max_egress_lookups_total: usize,
+    /// Request header timeout in milliseconds.
+    pub egress_request_timeout_ms: u64,
+    /// DNS resolution timeout in milliseconds.
+    pub egress_resolve_timeout_ms: u64,
+    /// Upstream TCP connect timeout in milliseconds.
+    pub egress_connect_timeout_ms: u64,
+    /// Idle connection timeout in milliseconds.
+    pub egress_idle_timeout_ms: u64,
+    /// Per-session cap on egress audit events.
+    pub max_egress_audit_events: usize,
 }
 
 impl Default for ServerPolicy {
@@ -174,6 +202,20 @@ impl Default for ServerPolicy {
                 .collect(),
             session_idle_timeout: None,
             lease_managed_kinds: vec!["terminal".to_owned()],
+            egress_private_hosts: Vec::new(),
+            max_egress_connections: axp_core::DEFAULT_MAX_EGRESS_CONNECTIONS,
+            max_egress_connections_per_session:
+                axp_core::DEFAULT_MAX_EGRESS_CONNECTIONS_PER_SESSION,
+            max_egress_connections_total: axp_core::DEFAULT_MAX_EGRESS_CONNECTIONS_TOTAL,
+            max_egress_handshakes: axp_core::DEFAULT_MAX_EGRESS_HANDSHAKES,
+            egress_connect_rate_per_second: axp_core::DEFAULT_EGRESS_CONNECT_RATE_PER_SECOND,
+            max_egress_lookups: axp_core::DEFAULT_MAX_EGRESS_LOOKUPS,
+            max_egress_lookups_total: axp_core::DEFAULT_MAX_EGRESS_LOOKUPS_TOTAL,
+            egress_request_timeout_ms: axp_core::DEFAULT_EGRESS_REQUEST_TIMEOUT_MS,
+            egress_resolve_timeout_ms: axp_core::DEFAULT_EGRESS_RESOLVE_TIMEOUT_MS,
+            egress_connect_timeout_ms: axp_core::DEFAULT_EGRESS_CONNECT_TIMEOUT_MS,
+            egress_idle_timeout_ms: axp_core::DEFAULT_EGRESS_IDLE_TIMEOUT_MS,
+            max_egress_audit_events: axp_core::EGRESS_DEFAULT_MAX_AUDIT_EVENTS,
         }
     }
 }
@@ -447,6 +489,151 @@ impl ServerPolicy {
         self.default_capabilities = Some(CapabilitySet::from_wire(caps)?);
         Ok(self)
     }
+
+    /// Configure explicitly permitted private egress destinations.
+    pub fn with_egress_private_hosts(mut self, hosts: Vec<NetConnectTarget>) -> Self {
+        self.egress_private_hosts = hosts;
+        self
+    }
+
+    /// Parse and configure explicitly permitted private egress destinations.
+    pub fn with_egress_private_hosts_strs<I, S>(mut self, hosts: I) -> Result<Self, TransportError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut parsed = Vec::new();
+        for h in hosts {
+            let target = NetConnectTarget::parse(h.as_ref())?;
+            parsed.push(target);
+        }
+        self.egress_private_hosts = parsed;
+        Ok(self)
+    }
+
+    /// Configure maximum concurrent outbound egress connections per job/channel.
+    pub fn with_max_egress_connections(mut self, max: usize) -> Self {
+        self.max_egress_connections = max;
+        self
+    }
+
+    /// Configure maximum concurrent outbound egress connections per session.
+    pub fn with_max_egress_connections_per_session(mut self, max: usize) -> Self {
+        self.max_egress_connections_per_session = max;
+        self
+    }
+
+    /// Configure maximum concurrent outbound egress connections across the runtime.
+    pub fn with_max_egress_connections_total(mut self, max: usize) -> Self {
+        self.max_egress_connections_total = max;
+        self
+    }
+
+    /// Configure maximum concurrent in-flight egress handshakes.
+    pub fn with_max_egress_handshakes(mut self, max: usize) -> Self {
+        self.max_egress_handshakes = max;
+        self
+    }
+
+    /// Configure sustained outbound egress connection rate limit per session (connections/sec).
+    pub fn with_egress_connect_rate_per_second(mut self, rate: u32) -> Self {
+        self.egress_connect_rate_per_second = rate;
+        self
+    }
+
+    /// Configure maximum concurrent DNS lookups per session.
+    pub fn with_max_egress_lookups(mut self, max: usize) -> Self {
+        self.max_egress_lookups = max;
+        self
+    }
+
+    /// Configure maximum concurrent DNS lookups across the runtime.
+    pub fn with_max_egress_lookups_total(mut self, max: usize) -> Self {
+        self.max_egress_lookups_total = max;
+        self
+    }
+
+    /// Configure egress request header timeout in milliseconds.
+    pub fn with_egress_request_timeout_ms(mut self, ms: u64) -> Self {
+        self.egress_request_timeout_ms = ms;
+        self
+    }
+
+    /// Configure egress DNS resolution timeout in milliseconds.
+    pub fn with_egress_resolve_timeout_ms(mut self, ms: u64) -> Self {
+        self.egress_resolve_timeout_ms = ms;
+        self
+    }
+
+    /// Configure egress upstream TCP connect timeout in milliseconds.
+    pub fn with_egress_connect_timeout_ms(mut self, ms: u64) -> Self {
+        self.egress_connect_timeout_ms = ms;
+        self
+    }
+
+    /// Configure egress idle connection timeout in milliseconds.
+    pub fn with_egress_idle_timeout_ms(mut self, ms: u64) -> Self {
+        self.egress_idle_timeout_ms = ms;
+        self
+    }
+
+    /// Configure per-session cap on egress audit events.
+    pub fn with_max_egress_audit_events(mut self, max: usize) -> Self {
+        self.max_egress_audit_events = max;
+        self
+    }
+
+    /// Build an [`EgressPolicy`] snapshot from this server policy's egress fields.
+    pub fn egress_policy(&self) -> EgressPolicy {
+        EgressPolicy {
+            egress_private_hosts: self.egress_private_hosts.clone(),
+            max_egress_connections: self.max_egress_connections,
+            max_egress_connections_per_session: self.max_egress_connections_per_session,
+            max_egress_connections_total: self.max_egress_connections_total,
+            max_egress_handshakes: self.max_egress_handshakes,
+            egress_connect_rate_per_second: self.egress_connect_rate_per_second,
+            max_egress_lookups: self.max_egress_lookups,
+            max_egress_lookups_total: self.max_egress_lookups_total,
+            egress_request_timeout_ms: self.egress_request_timeout_ms,
+            egress_resolve_timeout_ms: self.egress_resolve_timeout_ms,
+            egress_connect_timeout_ms: self.egress_connect_timeout_ms,
+            egress_idle_timeout_ms: self.egress_idle_timeout_ms,
+            max_egress_audit_events: self.max_egress_audit_events,
+        }
+    }
+
+    /// Validate startup invariants before serving requests.
+    ///
+    /// When the server allows sandboxed tiers, rejects any `Legacy` `net.connect`
+    /// grant in `default_capabilities` or `max_capabilities`, and verifies that
+    /// `egress_private_hosts` entries are valid strict DNS names or IP literals.
+    pub fn validate_startup(&self) -> Result<(), String> {
+        // Sandboxed tiers are always permitted by ServerPolicy (dev-none is opt-in).
+        for (field_name, cap_set) in [
+            ("default_capabilities", self.default_capabilities.as_ref()),
+            ("max_capabilities", self.max_capabilities.as_ref()),
+        ] {
+            if let Some(caps) = cap_set {
+                for grant in caps.grants() {
+                    if let RuntimeCapability::NetConnect(target) = grant
+                        && let Some(reason) = target.strict_net_connect_error()
+                    {
+                        return Err(format!(
+                            "{field_name} contains legacy grant `{grant}`: {reason}"
+                        ));
+                    }
+                }
+            }
+        }
+        for target in &self.egress_private_hosts {
+            if let Some(reason) = target.strict_net_connect_error() {
+                return Err(format!(
+                    "egress_private_hosts contains invalid target `{target}`: {reason}"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn normalize_allowed_host(raw: &str) -> Option<String> {
@@ -564,8 +751,15 @@ impl AppState {
         let mut channel_policy = self.runtime.channels().policy();
         channel_policy.lease_managed_kinds = policy.lease_managed_kinds.clone();
         self.runtime.set_channel_policy(channel_policy);
+        self.runtime.set_egress_policy(policy.egress_policy());
         self.policy = policy;
         self
+    }
+
+    /// Validate `policy` via [`ServerPolicy::validate_startup`] and attach it to this state.
+    pub fn try_with_policy(self, policy: ServerPolicy) -> Result<Self, String> {
+        policy.validate_startup()?;
+        Ok(self.with_policy(policy))
     }
 
     pub(crate) fn register_ephemeral_workspace(&self, sid: SessionId, path: PathBuf) {
@@ -1230,5 +1424,38 @@ mod tests {
                 .is_empty(),
             "closing parent session must immediately purge cascaded child attach tickets"
         );
+    }
+
+    #[test]
+    fn validate_startup_rejects_legacy_net_connect_in_defaults_and_ceiling() {
+        let legacy_caps =
+            CapabilitySet::from_wire(&[axp_proto::Capability("net.connect(localhost)".to_owned())])
+                .expect("parse legacy grant");
+
+        let default_err = ServerPolicy::default()
+            .with_default_capabilities(legacy_caps.clone())
+            .validate_startup()
+            .expect_err("legacy grant in default_capabilities must fail startup");
+        assert!(default_err.contains("net.connect(localhost)"));
+        assert!(default_err.contains("default_capabilities"));
+
+        let max_err = ServerPolicy::default()
+            .with_max_capabilities(legacy_caps)
+            .validate_startup()
+            .expect_err("legacy grant in max_capabilities must fail startup");
+        assert!(max_err.contains("net.connect(localhost)"));
+        assert!(max_err.contains("max_capabilities"));
+
+        let strict_caps = CapabilitySet::from_wire(&[axp_proto::Capability(
+            "net.connect(github.com:443)".to_owned(),
+        )])
+        .expect("parse strict grant");
+        ServerPolicy::default()
+            .with_default_capabilities(strict_caps.clone())
+            .with_max_capabilities(strict_caps)
+            .with_egress_private_hosts_strs(["10.0.4.20", "internal.corp:8443"])
+            .expect("valid private hosts")
+            .validate_startup()
+            .expect("strict net.connect and valid private hosts should pass");
     }
 }

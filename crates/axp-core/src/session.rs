@@ -170,12 +170,41 @@ pub enum AuditEventKind {
         /// Why the lease ended.
         end_reason: axp_proto::LeaseEndReason,
     },
+    /// An outbound network egress attempt was denied by policy.
+    EgressDenied {
+        /// The id of the job that attempted egress, if any.
+        job_id: Option<JobId>,
+        /// The id of the channel that attempted egress, if any.
+        channel_id: Option<ChannelId>,
+        /// Target hostname or IP literal.
+        host: String,
+        /// Target TCP port.
+        port: u16,
+        /// Machine-readable denial reason.
+        reason: String,
+    },
+    /// Aggregated outbound network egress summary emitted on session close or flush.
+    EgressSummary {
+        /// The id of the job associated with this summary, if any.
+        job_id: Option<JobId>,
+        /// The id of the channel associated with this summary, if any.
+        channel_id: Option<ChannelId>,
+        /// Per-destination traffic and decision counters.
+        destinations: Vec<axp_proto::EgressDestinationSummary>,
+        /// Whether destination entries were truncated due to per-summary limits.
+        truncated: bool,
+    },
+    /// Per-session egress audit cap was reached; subsequent egress audit events were dropped.
+    EgressAuditTruncated,
 }
 
 // ── Session ───────────────────────────────────────────────────────────────────
 
 /// Default maximum number of audit events retained per session.
 pub const DEFAULT_MAX_AUDIT_EVENTS: usize = 10_000;
+
+/// Default maximum number of egress audit events recorded per session (RFC 0005 §9).
+pub const DEFAULT_MAX_EGRESS_AUDIT_EVENTS: usize = 1024;
 
 /// A live agent session binding an identity, workspace, enforcement tier, and
 /// capability grants into a single auditable unit.
@@ -222,6 +251,12 @@ pub struct Session {
     pub(crate) audit_events: VecDeque<AuditEvent>,
     /// Maximum number of audit events retained on this session.
     pub(crate) max_audit_events: usize,
+    /// Maximum number of egress audit events recorded on this session.
+    pub(crate) max_egress_audit_events: usize,
+    /// Number of egress audit events recorded on this session so far.
+    pub(crate) egress_audit_count: usize,
+    /// Whether the per-session egress audit cap has been reached.
+    pub(crate) egress_audit_truncated: bool,
 }
 
 impl Session {
@@ -255,6 +290,9 @@ impl Session {
             closing: false,
             audit_events: VecDeque::new(),
             max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
+            max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
+            egress_audit_count: 0,
+            egress_audit_truncated: false,
         }
     }
 
@@ -344,12 +382,40 @@ impl Session {
         }
     }
 
-    /// Append an audit event to this session's log, dropping the oldest entry
-    /// when the log has reached `max_audit_events`.
+    /// Override the maximum number of egress audit events recorded on this session.
+    pub fn set_max_egress_audit_events(&mut self, max: usize) {
+        self.max_egress_audit_events = max;
+    }
+
+    /// Append an audit event to this session's log, enforcing the per-session
+    /// egress audit cap (RFC 0005 §9) and dropping the oldest entry when the
+    /// overall log has reached `max_audit_events`.
     pub fn record_audit(&mut self, kind: AuditEventKind) {
         if self.max_audit_events == 0 {
             return;
         }
+        let kind = match kind {
+            AuditEventKind::EgressDenied { .. } | AuditEventKind::EgressSummary { .. } => {
+                if self.egress_audit_truncated {
+                    return;
+                }
+                if self.egress_audit_count >= self.max_egress_audit_events {
+                    self.egress_audit_truncated = true;
+                    AuditEventKind::EgressAuditTruncated
+                } else {
+                    self.egress_audit_count += 1;
+                    kind
+                }
+            }
+            AuditEventKind::EgressAuditTruncated => {
+                if self.egress_audit_truncated {
+                    return;
+                }
+                self.egress_audit_truncated = true;
+                kind
+            }
+            other => other,
+        };
         while self.audit_events.len() >= self.max_audit_events {
             self.audit_events.pop_front();
         }
@@ -380,6 +446,8 @@ pub struct SessionOptions {
     pub opaque_workspace: bool,
     /// Optional sliding inactivity timeout after which the session expires.
     pub idle_timeout: Option<Duration>,
+    /// Maximum number of egress audit events recorded on this session (RFC 0005 §9).
+    pub max_egress_audit_events: usize,
 }
 
 impl Default for SessionOptions {
@@ -391,6 +459,7 @@ impl Default for SessionOptions {
             resources: Vec::new(),
             opaque_workspace: false,
             idle_timeout: None,
+            max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
         }
     }
 }
@@ -489,6 +558,7 @@ impl SessionStore {
         session.negotiated_profiles = init.options.negotiated_profiles;
         session.resources = init.options.resources;
         session.opaque_workspace = init.options.opaque_workspace;
+        session.max_egress_audit_events = init.options.max_egress_audit_events;
         session.record_audit(AuditEventKind::SessionOpened);
 
         let handle = Arc::new(RwLock::new(session));
@@ -1104,6 +1174,7 @@ mod tests {
                     resources: Vec::new(),
                     opaque_workspace: true,
                     idle_timeout: None,
+                    max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
                 },
             )
             .expect("open v0.2 session without workspace");
@@ -1182,5 +1253,76 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert!(!store.authorize(&id, &presented));
+    }
+
+    #[test]
+    fn egress_audit_cap_emits_single_truncation_marker_and_preserves_lifecycle() {
+        let store = SessionStore::new();
+        let id = SessionId("s_egress_cap".into());
+        let cap = CapToken::generate().unwrap();
+
+        let handle = store
+            .open_with_options(
+                id.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                cap,
+                SessionOptions {
+                    max_egress_audit_events: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        {
+            let mut s = handle.write().unwrap();
+            s.record_audit(AuditEventKind::EgressDenied {
+                job_id: Some(JobId("j_1".into())),
+                channel_id: None,
+                host: "a.example.com".into(),
+                port: 443,
+                reason: "not_granted".into(),
+            });
+            s.record_audit(AuditEventKind::EgressSummary {
+                job_id: None,
+                channel_id: None,
+                destinations: vec![],
+                truncated: false,
+            });
+            // 3rd egress event exceeds cap of 2 -> emits single EgressAuditTruncated.
+            s.record_audit(AuditEventKind::EgressDenied {
+                job_id: None,
+                channel_id: None,
+                host: "b.example.com".into(),
+                port: 443,
+                reason: "not_granted".into(),
+            });
+            // 4th egress event is dropped silently.
+            s.record_audit(AuditEventKind::EgressDenied {
+                job_id: None,
+                channel_id: None,
+                host: "c.example.com".into(),
+                port: 443,
+                reason: "not_granted".into(),
+            });
+            // Lifecycle event is still recorded after egress truncation.
+            s.record_audit(AuditEventKind::JobStarted {
+                job_id: JobId("j_2".into()),
+            });
+        }
+
+        let s = handle.read().unwrap();
+        let events: Vec<_> = s.audit_events().iter().map(|e| &e.kind).collect();
+        // SessionOpened + 2 egress + 1 EgressAuditTruncated + 1 JobStarted = 5 events.
+        assert_eq!(events.len(), 5);
+        assert!(matches!(events[0], AuditEventKind::SessionOpened));
+        assert!(matches!(
+            events[1],
+            AuditEventKind::EgressDenied { host, .. } if host == "a.example.com"
+        ));
+        assert!(matches!(events[2], AuditEventKind::EgressSummary { .. }));
+        assert!(matches!(events[3], AuditEventKind::EgressAuditTruncated));
+        assert!(matches!(events[4], AuditEventKind::JobStarted { .. }));
     }
 }

@@ -142,6 +142,7 @@ pub struct AxpRuntime {
     state: HostStateStore,
     channels: ChannelRegistry,
     terminal_screens: Arc<TerminalScreenStore>,
+    egress_policy: Arc<RwLock<crate::EgressPolicy>>,
     session_counter: Arc<AtomicU64>,
     idempotency: Arc<Mutex<IdempotencyMap>>,
     channel_idempotency: Arc<Mutex<ChannelIdempotencyMap>>,
@@ -217,6 +218,7 @@ impl AxpRuntime {
             state,
             channels,
             terminal_screens,
+            egress_policy: Arc::new(RwLock::new(crate::EgressPolicy::default())),
             session_counter: Arc::new(AtomicU64::new(1)),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
             channel_idempotency: Arc::new(Mutex::new(HashMap::new())),
@@ -252,6 +254,29 @@ impl AxpRuntime {
     /// Validate and replace the runtime's active [`ChannelLimitsPolicy`] for newly opened channels.
     pub fn try_set_channel_policy(&self, policy: ChannelLimitsPolicy) -> Result<()> {
         self.channels.try_set_policy(policy)
+    }
+
+    /// Configure the runtime's [`EgressPolicy`](crate::EgressPolicy) (builder form).
+    #[must_use]
+    pub fn with_egress_policy(self, policy: crate::EgressPolicy) -> Self {
+        self.set_egress_policy(policy);
+        self
+    }
+
+    /// Read a snapshot of the runtime's active [`EgressPolicy`](crate::EgressPolicy).
+    pub fn egress_policy(&self) -> crate::EgressPolicy {
+        self.egress_policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Replace the runtime's active [`EgressPolicy`](crate::EgressPolicy).
+    pub fn set_egress_policy(&self, policy: crate::EgressPolicy) {
+        *self
+            .egress_policy
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = policy;
     }
 
     /// Borrow the runtime's [`ChannelRegistry`].
@@ -529,6 +554,7 @@ impl AxpRuntime {
                 resources: child_resources.clone(),
                 opaque_workspace: parent_opaque_workspace,
                 idle_timeout: parent_idle_timeout,
+                max_egress_audit_events: self.egress_policy().max_egress_audit_events,
             },
             child_expires_at,
         )?;
@@ -3568,6 +3594,7 @@ mod tests {
                     resources: vec![bound_ref.clone()],
                     opaque_workspace: true,
                     idle_timeout: None,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open v0.2 parent");

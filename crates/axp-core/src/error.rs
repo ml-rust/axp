@@ -263,6 +263,8 @@ pub enum Error {
     GrantUnenforced {
         /// Wire representation of the unenforced capability grant.
         grant: String,
+        /// Optional machine-readable cause (e.g. `"egress_backend_unavailable"`).
+        cause: Option<String>,
     },
 
     /// A requested capability grant is not implemented on this runtime.
@@ -381,6 +383,22 @@ impl Error {
         Self::ResourceLimit {
             limit: limit.into(),
             reason: reason.into(),
+        }
+    }
+
+    /// Construct a [`Error::GrantUnenforced`] without a machine-readable `cause`.
+    pub fn grant_unenforced(grant: impl Into<String>) -> Self {
+        Self::GrantUnenforced {
+            grant: grant.into(),
+            cause: None,
+        }
+    }
+
+    /// Construct a [`Error::GrantUnenforced`] with a machine-readable `cause`.
+    pub fn grant_unenforced_with_cause(grant: impl Into<String>, cause: impl Into<String>) -> Self {
+        Self::GrantUnenforced {
+            grant: grant.into(),
+            cause: Some(cause.into()),
         }
     }
 }
