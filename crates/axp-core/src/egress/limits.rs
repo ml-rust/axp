@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axp_proto::SessionId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -75,14 +75,54 @@ pub fn detect_soft_nofile() -> Option<u64> {
     }
 }
 
-#[derive(Debug)]
+fn compute_caps(policy: &EgressPolicy, soft_nofile: Option<u64>) -> (Option<usize>, usize) {
+    match soft_nofile {
+        Some(soft) => {
+            let eff = effective_max_connections_total(policy, soft);
+            let fd_cap = soft
+                .saturating_sub(RESERVED_RUNTIME_FDS)
+                .saturating_sub(policy.max_egress_lookups_total as u64);
+            let fd_cap = usize::try_from(fd_cap).unwrap_or(usize::MAX);
+            (eff, fd_cap)
+        }
+        None => {
+            let eff = if policy.max_egress_connections_total < MIN_EFFECTIVE_CONNECTIONS_TOTAL {
+                None
+            } else {
+                Some(policy.max_egress_connections_total)
+            };
+            let fd_cap = policy
+                .max_egress_connections_total
+                .saturating_mul(FDS_PER_CONNECTION);
+            (eff, fd_cap)
+        }
+    }
+}
+
 struct EgressRuntimeInner {
-    effective_connections_total: Option<usize>,
+    soft_nofile: Option<u64>,
+    effective_connections_total: RwLock<Option<usize>>,
     connections_total: AtomicUsize,
     budgeted_fds_used: AtomicUsize,
-    budgeted_fds_cap: usize,
+    budgeted_fds_cap: AtomicUsize,
     connections_per_session: Mutex<HashMap<SessionId, usize>>,
-    lookups_total: Arc<Semaphore>,
+    lookups_total: RwLock<Arc<Semaphore>>,
+    resolver: RwLock<Arc<dyn DnsResolver>>,
+}
+
+impl std::fmt::Debug for EgressRuntimeInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressRuntimeInner")
+            .field("soft_nofile", &self.soft_nofile)
+            .field(
+                "effective_connections_total",
+                &self.effective_connections_total,
+            )
+            .field("connections_total", &self.connections_total)
+            .field("budgeted_fds_used", &self.budgeted_fds_used)
+            .field("budgeted_fds_cap", &self.budgeted_fds_cap)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Process-wide egress runtime resource accounting shared across all proxied trees.
@@ -103,48 +143,85 @@ impl EgressRuntimeState {
     /// When `soft_nofile` is `None`, uses `policy.max_egress_connections_total`
     /// (requiring at least `16`) and a descriptor budget of `2 * cap`.
     pub fn with_soft_nofile(policy: &EgressPolicy, soft_nofile: Option<u64>) -> Self {
-        let (effective_connections_total, budgeted_fds_cap) = match soft_nofile {
-            Some(soft) => {
-                let eff = effective_max_connections_total(policy, soft);
-                let fd_cap = soft
-                    .saturating_sub(RESERVED_RUNTIME_FDS)
-                    .saturating_sub(policy.max_egress_lookups_total as u64);
-                let fd_cap = usize::try_from(fd_cap).unwrap_or(usize::MAX);
-                (eff, fd_cap)
-            }
-            None => {
-                let eff = if policy.max_egress_connections_total < MIN_EFFECTIVE_CONNECTIONS_TOTAL {
-                    None
-                } else {
-                    Some(policy.max_egress_connections_total)
-                };
-                let fd_cap = policy
-                    .max_egress_connections_total
-                    .saturating_mul(FDS_PER_CONNECTION);
-                (eff, fd_cap)
-            }
-        };
+        let (effective_connections_total, budgeted_fds_cap) = compute_caps(policy, soft_nofile);
 
         Self {
             inner: Arc::new(EgressRuntimeInner {
-                effective_connections_total,
+                soft_nofile,
+                effective_connections_total: RwLock::new(effective_connections_total),
                 connections_total: AtomicUsize::new(0),
                 budgeted_fds_used: AtomicUsize::new(0),
-                budgeted_fds_cap,
+                budgeted_fds_cap: AtomicUsize::new(budgeted_fds_cap),
                 connections_per_session: Mutex::new(HashMap::new()),
-                lookups_total: Arc::new(Semaphore::new(policy.max_egress_lookups_total)),
+                lookups_total: RwLock::new(Arc::new(Semaphore::new(
+                    policy.max_egress_lookups_total,
+                ))),
+                resolver: RwLock::new(Arc::new(SystemDnsResolver)),
             }),
         }
     }
 
+    /// Override the DNS resolver used by newly spawned egress proxies (builder form).
+    #[must_use]
+    pub fn with_resolver(self, resolver: Arc<dyn DnsResolver>) -> Self {
+        self.set_resolver(resolver);
+        self
+    }
+
+    /// Replace the DNS resolver used by newly spawned egress proxies.
+    pub fn set_resolver(&self, resolver: Arc<dyn DnsResolver>) {
+        *self
+            .inner
+            .resolver
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = resolver;
+    }
+
+    /// Return the active DNS resolver handle.
+    pub fn resolver(&self) -> Arc<dyn DnsResolver> {
+        Arc::clone(
+            &self
+                .inner
+                .resolver
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
+    /// Update policy-derived connection caps, descriptor budget, and lookup semaphore.
+    pub fn update_policy(&self, policy: &EgressPolicy) {
+        let (eff, fd_cap) = compute_caps(policy, self.inner.soft_nofile);
+        *self
+            .inner
+            .effective_connections_total
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = eff;
+        self.inner.budgeted_fds_cap.store(fd_cap, Ordering::Release);
+        *self
+            .inner
+            .lookups_total
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) =
+            Arc::new(Semaphore::new(policy.max_egress_lookups_total));
+    }
+
     /// Returns `true` when the process descriptor budget supports egress proxying.
     pub fn is_available(&self) -> bool {
-        self.inner.effective_connections_total.is_some()
+        self.effective_connections_total().is_some()
+    }
+
+    /// Returns `true` when the process descriptor budget is too small for egress proxying.
+    pub fn is_unavailable(&self) -> bool {
+        !self.is_available()
     }
 
     /// Returns the effective process-wide connection cap, or `None` if unavailable.
     pub fn effective_connections_total(&self) -> Option<usize> {
-        self.inner.effective_connections_total
+        *self
+            .inner
+            .effective_connections_total
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Current number of budgeted egress file descriptors in use.
@@ -154,13 +231,12 @@ impl EgressRuntimeState {
 
     /// Total capacity of the egress descriptor budget.
     pub fn budgeted_fds_cap(&self) -> usize {
-        self.inner.budgeted_fds_cap
+        self.inner.budgeted_fds_cap.load(Ordering::Acquire)
     }
 
     /// Remaining free descriptors in the egress descriptor budget.
     pub fn budgeted_fds_free(&self) -> usize {
-        self.inner
-            .budgeted_fds_cap
+        self.budgeted_fds_cap()
             .saturating_sub(self.budgeted_fds_used())
     }
 
@@ -185,7 +261,7 @@ impl EgressRuntimeState {
     /// Fails (`None`) if egress is unavailable or fewer than `max(3, listener_count)`
     /// budgeted descriptors are free.
     pub fn try_reserve_tree(&self, listener_count: usize) -> Option<FdBudgetGuard> {
-        self.inner.effective_connections_total?;
+        self.effective_connections_total()?;
         let min_free = MIN_FREE_FDS_FOR_TREE.max(listener_count);
         self.try_reserve_fds(listener_count, min_free)
     }
@@ -196,7 +272,7 @@ impl EgressRuntimeState {
     }
 
     fn try_reserve_fds(&self, count: usize, min_free_required: usize) -> Option<FdBudgetGuard> {
-        let cap = self.inner.budgeted_fds_cap;
+        let cap = self.budgeted_fds_cap();
         let mut used = self.inner.budgeted_fds_used.load(Ordering::Acquire);
         loop {
             let free = cap.checked_sub(used)?;
@@ -223,7 +299,7 @@ impl EgressRuntimeState {
 
     /// Acquire a process-wide egress connection slot, checked at accept.
     pub fn try_acquire_total_connection(&self) -> Option<TotalConnectionGuard> {
-        let cap = self.inner.effective_connections_total?;
+        let cap = self.effective_connections_total()?;
         let mut cur = self.inner.connections_total.load(Ordering::Acquire);
         loop {
             if cur >= cap {
@@ -270,9 +346,14 @@ impl EgressRuntimeState {
 
     /// Try to acquire a process-wide DNS lookup slot without queueing.
     pub fn try_acquire_lookup_slot(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.inner.lookups_total)
-            .try_acquire_owned()
-            .ok()
+        let sem = Arc::clone(
+            &self
+                .inner
+                .lookups_total
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        sem.try_acquire_owned().ok()
     }
 }
 

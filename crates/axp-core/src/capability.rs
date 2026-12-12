@@ -655,8 +655,23 @@ pub fn expand_channel_capabilities(
     CapabilitySet::new(expanded)
 }
 
+/// Runtime availability of outbound network egress enforcement (RFC 0005 §§1, 7, 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressAvailability {
+    /// Both OS confinement and the runtime descriptor budget are available.
+    Available,
+    /// The OS sandbox backend cannot enforce egress confinement at this tier.
+    BackendUnavailable,
+    /// The process descriptor budget is exhausted or too small for egress proxying.
+    DescriptorLimit,
+}
+
 /// Evaluate granted capabilities against the session's enforcement tier and
 /// client-required security guarantees (RFC 0002 §4, RFC 0003 §4).
+///
+/// Defaults `egress` to [`EgressAvailability::BackendUnavailable`]; callers with
+/// an [`EgressRuntimeState`](crate::EgressRuntimeState) and async probe result
+/// should use [`evaluate_grants_with_egress`].
 pub fn evaluate_grants(
     caps: &CapabilitySet,
     tier: axp_proto::EnforcementTier,
@@ -665,6 +680,31 @@ pub fn evaluate_grants(
     enforce_artifact_read_grant: bool,
     has_terminal_profile: bool,
     required_guarantees: &[String],
+) -> Result<Vec<axp_proto::GrantReport>> {
+    evaluate_grants_with_egress(
+        caps,
+        tier,
+        workspace,
+        opaque_workspace,
+        enforce_artifact_read_grant,
+        has_terminal_profile,
+        required_guarantees,
+        EgressAvailability::BackendUnavailable,
+    )
+}
+
+/// Evaluate granted capabilities against the session's enforcement tier,
+/// client-required security guarantees, and egress availability (RFC 0005).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_grants_with_egress(
+    caps: &CapabilitySet,
+    tier: axp_proto::EnforcementTier,
+    workspace: Option<&Workspace>,
+    opaque_workspace: bool,
+    enforce_artifact_read_grant: bool,
+    has_terminal_profile: bool,
+    required_guarantees: &[String],
+    egress: EgressAvailability,
 ) -> Result<Vec<axp_proto::GrantReport>> {
     let mut os_enforced: Option<bool> = None;
 
@@ -734,7 +774,21 @@ pub fn evaluate_grants(
                 } else if let Some(reason) = target.strict_net_connect_error() {
                     return Err(Error::InvalidParams { reason });
                 } else {
-                    return Err(Error::grant_unenforced(wire.0));
+                    match egress {
+                        EgressAvailability::Available => (
+                            axp_proto::EnforcedBy::Runtime,
+                            vec!["net.egress_scope".to_owned()],
+                        ),
+                        EgressAvailability::BackendUnavailable => {
+                            return Err(Error::grant_unenforced_with_cause(
+                                wire.0,
+                                "egress_backend_unavailable",
+                            ));
+                        }
+                        EgressAvailability::DescriptorLimit => {
+                            return Err(Error::grant_unenforced_with_cause(wire.0, "egress_limit"));
+                        }
+                    }
                 }
             }
             RuntimeCapability::FsRead(_) | RuntimeCapability::FsReadWorkspace(_) => {
@@ -1944,17 +1998,53 @@ mod tests {
         assert!(reports[0].guarantees.is_empty());
 
         assert!(matches!(
-            evaluate_grants(
+            &evaluate_grants_with_egress(
                 &set,
                 axp_proto::EnforcementTier::KernelLsm,
                 None,
                 false,
                 false,
                 false,
-                &[]
+                &[],
+                EgressAvailability::BackendUnavailable,
             ),
-            Err(Error::GrantUnenforced { ref grant, .. }) if grant == "net.connect(example.com)"
+            Err(Error::GrantUnenforced {
+                grant,
+                cause: Some(cause),
+            }) if grant == "net.connect(example.com)" && cause == "egress_backend_unavailable"
         ));
+
+        assert!(matches!(
+            &evaluate_grants_with_egress(
+                &set,
+                axp_proto::EnforcementTier::KernelLsm,
+                None,
+                false,
+                false,
+                false,
+                &[],
+                EgressAvailability::DescriptorLimit,
+            ),
+            Err(Error::GrantUnenforced {
+                grant,
+                cause: Some(cause),
+            }) if grant == "net.connect(example.com)" && cause == "egress_limit"
+        ));
+
+        let ok_reports = evaluate_grants_with_egress(
+            &set,
+            axp_proto::EnforcementTier::KernelLsm,
+            None,
+            false,
+            false,
+            false,
+            &["net.egress_scope".to_owned()],
+            EgressAvailability::Available,
+        )
+        .unwrap();
+        assert_eq!(ok_reports.len(), 1);
+        assert_eq!(ok_reports[0].enforced_by, axp_proto::EnforcedBy::Runtime);
+        assert_eq!(ok_reports[0].guarantees, vec!["net.egress_scope"]);
     }
 
     #[test]

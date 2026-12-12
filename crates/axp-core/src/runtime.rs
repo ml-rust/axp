@@ -143,6 +143,7 @@ pub struct AxpRuntime {
     channels: ChannelRegistry,
     terminal_screens: Arc<TerminalScreenStore>,
     egress_policy: Arc<RwLock<crate::EgressPolicy>>,
+    egress_state: Arc<crate::EgressRuntimeState>,
     session_counter: Arc<AtomicU64>,
     idempotency: Arc<Mutex<IdempotencyMap>>,
     channel_idempotency: Arc<Mutex<ChannelIdempotencyMap>>,
@@ -207,8 +208,19 @@ impl AxpRuntime {
             })));
         }
 
+        let default_egress_policy = crate::EgressPolicy::default();
+        let soft_nofile = axp_sandbox::raise_nofile_soft_limit().or(Some(1024));
+        let egress_state = Arc::new(crate::EgressRuntimeState::with_soft_nofile(
+            &default_egress_policy,
+            soft_nofile,
+        ));
+        let egress_policy = Arc::new(RwLock::new(default_egress_policy));
+        channels.set_egress_state(Arc::clone(&egress_state));
+
         let engine = JobEngine::new(sessions.clone(), jobs.clone(), Arc::clone(&registry))
-            .with_artifacts(artifacts.clone());
+            .with_artifacts(artifacts.clone())
+            .with_egress_policy(Arc::clone(&egress_policy))
+            .with_egress_state(Arc::clone(&egress_state));
         Self {
             sessions,
             jobs,
@@ -218,7 +230,8 @@ impl AxpRuntime {
             state,
             channels,
             terminal_screens,
-            egress_policy: Arc::new(RwLock::new(crate::EgressPolicy::default())),
+            egress_policy,
+            egress_state,
             session_counter: Arc::new(AtomicU64::new(1)),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
             channel_idempotency: Arc::new(Mutex::new(HashMap::new())),
@@ -234,7 +247,9 @@ impl AxpRuntime {
             self.jobs.clone(),
             Arc::clone(&self.registry),
         )
-        .with_artifacts(artifacts.clone());
+        .with_artifacts(artifacts.clone())
+        .with_egress_policy(Arc::clone(&self.egress_policy))
+        .with_egress_state(Arc::clone(&self.egress_state));
         self.artifacts = artifacts;
         self
     }
@@ -273,10 +288,37 @@ impl AxpRuntime {
 
     /// Replace the runtime's active [`EgressPolicy`](crate::EgressPolicy).
     pub fn set_egress_policy(&self, policy: crate::EgressPolicy) {
+        self.egress_state.update_policy(&policy);
+        self.channels.set_egress_policy(policy.clone());
         *self
             .egress_policy
             .write()
             .unwrap_or_else(|p| p.into_inner()) = policy;
+    }
+
+    /// Borrow the runtime's [`EgressRuntimeState`](crate::EgressRuntimeState).
+    pub fn egress_state(&self) -> &Arc<crate::EgressRuntimeState> {
+        &self.egress_state
+    }
+
+    /// Replace the runtime's [`EgressRuntimeState`](crate::EgressRuntimeState) (builder form).
+    #[must_use]
+    pub fn with_egress_state(mut self, state: Arc<crate::EgressRuntimeState>) -> Self {
+        self.channels.set_egress_state(Arc::clone(&state));
+        self.engine = self.engine.with_egress_state(Arc::clone(&state));
+        self.egress_state = state;
+        self
+    }
+
+    /// Query outbound egress enforcement availability for `tier` (RFC 0005 §§1, 7, 8).
+    pub async fn egress_availability(&self, tier: EnforcementTier) -> crate::EgressAvailability {
+        if self.egress_state.is_unavailable() {
+            crate::EgressAvailability::DescriptorLimit
+        } else if axp_sandbox::probe_egress(tier).await {
+            crate::EgressAvailability::Available
+        } else {
+            crate::EgressAvailability::BackendUnavailable
+        }
     }
 
     /// Borrow the runtime's [`ChannelRegistry`].
@@ -523,8 +565,21 @@ impl AxpRuntime {
             (_, Some(allow)) => allow,
             (parent_allow, None) => parent_allow,
         };
+        let egress_avail = if !is_v0_2 || tier == EnforcementTier::DevNone {
+            crate::EgressAvailability::BackendUnavailable
+        } else if self.egress_state.is_unavailable() {
+            crate::EgressAvailability::DescriptorLimit
+        } else if parent_caps
+            .grants()
+            .iter()
+            .any(|g| matches!(g, RuntimeCapability::NetConnect(_)))
+        {
+            crate::EgressAvailability::Available
+        } else {
+            crate::EgressAvailability::BackendUnavailable
+        };
         let grant_reports = if is_v0_2 {
-            crate::capability::evaluate_grants(
+            crate::capability::evaluate_grants_with_egress(
                 &child_caps,
                 tier,
                 child_workspace.as_ref(),
@@ -532,6 +587,7 @@ impl AxpRuntime {
                 enforce_artifact_read_grant,
                 parent_has_terminal_profile,
                 &[],
+                egress_avail,
             )?
         } else {
             Vec::new()
@@ -615,6 +671,45 @@ impl AxpRuntime {
 
             total_cancelled += self.engine.cancel_for_session(&current_id);
             self.channels.on_session_closed(&current_id);
+            let close_res = self.sessions.close(&current_id);
+            if is_root {
+                close_res?;
+            }
+            self.purge_idempotency_for_session(&current_id);
+            self.engine
+                .jobs()
+                .evict_terminal_for_session(&current_id, 0);
+        }
+        self.state.wake_subscribers();
+
+        Ok(total_cancelled)
+    }
+
+    /// Async session close awaiting all running jobs and channels (including
+    /// egress proxy teardown) BEFORE recording `SessionClosed` on each session.
+    pub async fn close_session_async(&self, session_id: &SessionId) -> Result<usize> {
+        self.sessions.mark_closing(session_id)?;
+
+        let mut total_cancelled = 0usize;
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        visited.insert(session_id.clone());
+        queue.push_back(session_id.clone());
+
+        while let Some(current_id) = queue.pop_front() {
+            let is_root = current_id == *session_id;
+            if !is_root {
+                let _ = self.sessions.mark_closing(&current_id);
+            }
+
+            for child_id in self.sessions.child_ids(&current_id) {
+                if visited.insert(child_id.clone()) {
+                    queue.push_back(child_id);
+                }
+            }
+
+            total_cancelled += self.engine.cancel_for_session_and_wait(&current_id).await;
+            self.channels.on_session_closed_and_wait(&current_id).await;
             let close_res = self.sessions.close(&current_id);
             if is_root {
                 close_res?;

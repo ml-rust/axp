@@ -17,7 +17,14 @@ use bytes::Bytes;
 use tokio::sync::watch;
 
 #[cfg(unix)]
-use crate::CapabilitySet;
+use crate::{
+    CapabilitySet, RuntimeCapability,
+    capability::NetConnectTarget,
+    egress::{
+        EgressPolicy, EgressProxyHandle, EgressRuntimeState, FdBudgetGuard,
+        generate_proxy_password, proxy_env_vars,
+    },
+};
 use crate::{Error, Result, Workspace};
 
 use super::ChannelLimitsPolicy;
@@ -84,6 +91,15 @@ pub(crate) fn resolve_terminal_cwd(
             }
         }
     }
+}
+
+/// Returns `true` for proxy environment variable names dropped when egress proxying is active.
+#[cfg(unix)]
+fn is_proxy_env_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("HTTP_PROXY")
+        || key.eq_ignore_ascii_case("HTTPS_PROXY")
+        || key.eq_ignore_ascii_case("ALL_PROXY")
+        || key.eq_ignore_ascii_case("NO_PROXY")
 }
 
 /// Returns `true` for environment variable names blocked by terminal host policy.
@@ -228,6 +244,15 @@ impl ChannelSource for TerminalSource {
     }
 }
 
+#[cfg(unix)]
+pub(crate) struct PreparedTerminalProxy {
+    pub(crate) listeners: Vec<tokio::net::TcpListener>,
+    pub(crate) password: String,
+    pub(crate) fd_guard: FdBudgetGuard,
+    pub(crate) grants: Vec<NetConnectTarget>,
+    pub(crate) policy: EgressPolicy,
+}
+
 /// Spawn a sandboxed PTY process for a `"terminal"` channel on Unix.
 #[cfg(unix)]
 pub(crate) fn spawn_terminal_pty(
@@ -236,7 +261,13 @@ pub(crate) fn spawn_terminal_pty(
     capabilities: &CapabilitySet,
     is_v0_2: bool,
     validated: &ValidatedTerminalParams,
-) -> Result<(Arc<dyn ChannelSource>, PtyHandle)> {
+    egress_policy: &EgressPolicy,
+    egress_state: &EgressRuntimeState,
+) -> Result<(
+    Arc<dyn ChannelSource>,
+    PtyHandle,
+    Option<PreparedTerminalProxy>,
+)> {
     let implicit_workspace_read = !is_v0_2;
     let policy = crate::job::build_sandbox_policy(
         tier,
@@ -246,6 +277,17 @@ pub(crate) fn spawn_terminal_pty(
     )
     .with_tty(true);
 
+    let use_egress = policy.egress_proxy && tier != EnforcementTier::DevNone;
+    let (fd_guard, password) = if use_egress {
+        let fd_guard = egress_state
+            .try_reserve_tree(3)
+            .ok_or_else(|| Error::grant_unenforced_with_cause("net.connect", "egress_limit"))?;
+        let password = generate_proxy_password()?;
+        (Some(fd_guard), Some(password))
+    } else {
+        (None, None)
+    };
+
     let mut cmd = tokio::process::Command::new(&validated.argv[0]);
     if validated.argv.len() > 1 {
         cmd.args(&validated.argv[1..]);
@@ -254,20 +296,102 @@ pub(crate) fn spawn_terminal_pty(
     crate::job::sanitize_env(&mut cmd, Some(workspace));
     cmd.env("TERM", &validated.term);
     for (k, v) in &validated.env {
+        if use_egress && is_proxy_env_key(k) {
+            continue;
+        }
         cmd.env(k, v);
     }
 
-    let (handle, handoff) = PtyHandle::spawn(cmd, &policy, validated.cols, validated.rows)
-        .map_err(|e| match e {
-            SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
-            _ => Error::SandboxApply { source: e },
-        })?;
-    let _listeners = handoff
-        .finish()
-        .map_err(|e| Error::SandboxApply { source: e })?;
+    let (handle, handoff) = PtyHandle::spawn_with_handoff_env(
+        cmd,
+        &policy,
+        validated.cols,
+        validated.rows,
+        |cmd, handoff| {
+            if use_egress
+                && let (Some(port), Some(pw)) = (handoff.proxy_port(), password.as_deref())
+            {
+                for (k, v) in proxy_env_vars(port, pw) {
+                    cmd.env(k, v);
+                }
+            }
+        },
+    )
+    .map_err(|e| {
+        if use_egress {
+            Error::grant_unenforced_with_cause("net.connect", "egress_setup_failed")
+        } else {
+            match e {
+                SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
+                _ => Error::SandboxApply { source: e },
+            }
+        }
+    })?;
+
+    let std_listeners = match handoff.finish() {
+        Ok(listeners) => listeners,
+        Err(e) => {
+            let _ = axp_sandbox::kill_process_group(handle.io().pgid());
+            if use_egress {
+                return Err(Error::grant_unenforced_with_cause(
+                    "net.connect",
+                    "egress_setup_failed",
+                ));
+            }
+            return Err(Error::SandboxApply { source: e });
+        }
+    };
+
+    let prepared = if use_egress {
+        if std_listeners.is_empty() {
+            let _ = axp_sandbox::kill_process_group(handle.io().pgid());
+            return Err(Error::grant_unenforced_with_cause(
+                "net.connect",
+                "egress_setup_failed",
+            ));
+        }
+        let mut listeners = Vec::with_capacity(std_listeners.len());
+        for std_listener in std_listeners {
+            if std_listener.set_nonblocking(true).is_err() {
+                let _ = axp_sandbox::kill_process_group(handle.io().pgid());
+                return Err(Error::grant_unenforced_with_cause(
+                    "net.connect",
+                    "egress_setup_failed",
+                ));
+            }
+            match tokio::net::TcpListener::from_std(std_listener) {
+                Ok(l) => listeners.push(l),
+                Err(_) => {
+                    let _ = axp_sandbox::kill_process_group(handle.io().pgid());
+                    return Err(Error::grant_unenforced_with_cause(
+                        "net.connect",
+                        "egress_setup_failed",
+                    ));
+                }
+            }
+        }
+        let grants = capabilities
+            .grants()
+            .iter()
+            .filter_map(|g| match g {
+                RuntimeCapability::NetConnect(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        Some(PreparedTerminalProxy {
+            listeners,
+            password: password.unwrap_or_default(),
+            fd_guard: fd_guard
+                .ok_or_else(|| Error::grant_unenforced_with_cause("net.connect", "egress_limit"))?,
+            grants,
+            policy: egress_policy.clone(),
+        })
+    } else {
+        None
+    };
 
     let source: Arc<dyn ChannelSource> = Arc::new(TerminalSource::new(handle.io()));
-    Ok((source, handle))
+    Ok((source, handle, prepared))
 }
 
 /// Non-Unix stub: PTY channels are unsupported and fail with [`Error::GrantUnimplemented`].
@@ -289,6 +413,7 @@ pub(crate) async fn run_terminal_pump(
     channel: Arc<Channel>,
     mut pty_handle: PtyHandle,
     mut shutdown_rx: watch::Receiver<Option<ChannelCloseReason>>,
+    egress_proxy: Option<EgressProxyHandle>,
 ) {
     let pty_io = pty_handle.io();
     let chunk_cap = usize::try_from(channel.limits().max_frame_bytes)
@@ -395,6 +520,10 @@ pub(crate) async fn run_terminal_pump(
         // Channel was already transitioned to Closed (e.g., on an `up` write error
         // or read error); ensure the child process group is torn down cleanly.
         let _ = pty_handle.close_with_grace(grace).await;
+    }
+
+    if let Some(proxy) = egress_proxy {
+        proxy.shutdown().await;
     }
 
     channel.mark_source_finished();

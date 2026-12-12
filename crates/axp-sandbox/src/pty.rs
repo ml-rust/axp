@@ -260,11 +260,26 @@ impl PtyHandle {
     /// Allocate a PTY with initial dimensions `(cols, rows)`, attach the slave
     /// to `cmd`'s stdio, apply `policy`, and spawn the child in a new session.
     pub fn spawn(
-        mut cmd: tokio::process::Command,
+        cmd: tokio::process::Command,
         policy: &SandboxPolicy,
         cols: u16,
         rows: u16,
     ) -> Result<(Self, EgressHandoff), SandboxError> {
+        Self::spawn_with_handoff_env(cmd, policy, cols, rows, |_, _| {})
+    }
+
+    /// Like [`PtyHandle::spawn`], invoking `on_handoff` with the command and
+    /// [`EgressHandoff`] after `policy.apply` and before `cmd.spawn()`.
+    pub fn spawn_with_handoff_env<F>(
+        mut cmd: tokio::process::Command,
+        policy: &SandboxPolicy,
+        cols: u16,
+        rows: u16,
+        on_handoff: F,
+    ) -> Result<(Self, EgressHandoff), SandboxError>
+    where
+        F: FnOnce(&mut tokio::process::Command, &EgressHandoff),
+    {
         let mut master_raw: libc::c_int = -1;
         let mut slave_raw: libc::c_int = -1;
         let ws = libc::winsize {
@@ -340,6 +355,7 @@ impl PtyHandle {
         }
 
         let handoff = policy.apply(&mut cmd)?;
+        on_handoff(&mut cmd, &handoff);
 
         let child = cmd.spawn().map_err(|e| SandboxError::Apply {
             reason: format!("failed to spawn PTY child: {e}"),
