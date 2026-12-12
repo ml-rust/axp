@@ -5,7 +5,7 @@
 | **Status**         | Draft                                              |
 | **Author(s)**      | AXP Maintainers                                    |
 | **Created**        | 2026-12-12                                         |
-| **Tracking issue** | To be opened                                       |
+| **Tracking issue** | https://github.com/ml-rust/axp/discussions/5       |
 | **Supersedes**     | —                                                  |
 
 ## Summary
