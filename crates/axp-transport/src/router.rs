@@ -671,6 +671,9 @@ pub(crate) async fn dispatch_with_headers(
         "channel.list" => handlers::channel_list(state, req.params).await,
         "channel.close" => handlers::channel_close(state, req.params).await,
         "channel.attach_ticket" => handlers::channel_attach_ticket(state, req.params).await,
+        "lease.acquire" => handlers::lease_acquire(state, req.params).await,
+        "lease.renew" => handlers::lease_renew(state, req.params).await,
+        "lease.release" => handlers::lease_release(state, req.params).await,
         "channel.attach" => {
             return JsonRpcResponse::error(
                 id,

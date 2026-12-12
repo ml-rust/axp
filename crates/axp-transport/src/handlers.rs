@@ -18,14 +18,14 @@ use axp_proto::{
     ChannelAttachTicketRequest, ChannelAttachTicketResponse, ChannelCloseRequest,
     ChannelListRequest, ChannelOpenRequest, ChannelRole, ChannelStatusRequest,
     DescribeBatchRequest, DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest,
-    JobPayload, JobRespondRequest, JobStartRequest, JobStatusRequest, NegotiatedProfile,
-    PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE,
-    PROFILE_TERMINAL, PROTOCOL_VERSION, PROTOCOL_VERSION_0_1, ResourceRef, SUPPORTED_FEATURES,
-    SUPPORTED_PROFILES, SUPPORTED_PROTOCOL_VERSIONS, SessionAuditEvent, SessionAuditEventKind,
-    SessionAuditRequest, SessionAuditResponse, SessionCloseRequest, SessionCloseResponse,
-    SessionDelegateRequest, SessionDelegateResponse, SessionId, SessionLifecycle,
-    SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadBatchRequest,
-    StateReadRequest, profile_version,
+    JobPayload, JobRespondRequest, JobStartRequest, JobStatusRequest, LeaseAcquireRequest,
+    LeaseReleaseRequest, LeaseRenewRequest, NegotiatedProfile, PROFILE_ARTIFACT, PROFILE_CHANNEL,
+    PROFILE_CORE, PROFILE_EXECUTION, PROFILE_LEASE, PROFILE_STATE, PROFILE_TERMINAL,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_0_1, ResourceRef, SUPPORTED_FEATURES, SUPPORTED_PROFILES,
+    SUPPORTED_PROTOCOL_VERSIONS, SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest,
+    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
+    SessionDelegateResponse, SessionId, SessionLifecycle, SessionOpenRequest, SessionOpenResponse,
+    StateListRequest, StateReadBatchRequest, StateReadRequest, profile_version,
 };
 use axum::{
     body::Body,
@@ -295,7 +295,7 @@ fn negotiate_profiles(
             for name in &policy.enabled_profiles {
                 insert_supported(&mut negotiated, name);
             }
-            if negotiated.contains_key(PROFILE_TERMINAL)
+            if (negotiated.contains_key(PROFILE_TERMINAL) || negotiated.contains_key(PROFILE_LEASE))
                 && !negotiated.contains_key(PROFILE_CHANNEL)
             {
                 insert_supported(&mut negotiated, PROFILE_CHANNEL);
@@ -333,6 +333,17 @@ fn negotiate_profiles(
                     .into());
                 }
                 negotiated.remove(PROFILE_TERMINAL);
+            }
+            if negotiated.contains_key(PROFILE_LEASE) && !negotiated.contains_key(PROFILE_CHANNEL) {
+                let lease_required =
+                    required.is_some_and(|req_names| req_names.iter().any(|r| r == PROFILE_LEASE));
+                if lease_required {
+                    return Err(axp_core::Error::ProfileUnavailable {
+                        missing: vec![PROFILE_CHANNEL.to_owned()],
+                    }
+                    .into());
+                }
+                negotiated.remove(PROFILE_LEASE);
             }
         }
     }
@@ -1382,6 +1393,73 @@ pub(crate) async fn channel_attach_ticket(
         ticket: ticket_resp.ticket,
         expires_at_millis: ticket_resp.expires_at_millis,
     };
+    to_value(&resp)
+}
+
+// ── Lease handlers (RFC 0004) ──────────────────────────────────────────────────
+
+/// Handle `lease.acquire`: acquire, request, or take over a control lease on a channel.
+pub(crate) async fn lease_acquire(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<LeaseAcquireRequest>(params)?;
+    let cap_token = req
+        .cap_token
+        .as_deref()
+        .ok_or(TransportError::Unauthorized)?;
+    require_authorized_session(state, &req.session_id, cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_LEASE)?;
+    let resp = state
+        .runtime
+        .lease_acquire(
+            &req.session_id,
+            &req.channel_id,
+            req.mode,
+            req.ttl_ms,
+            req.actor,
+            req.note,
+        )
+        .map_err(map_session_missing_to_unauthorized)?;
+    to_value(&resp)
+}
+
+/// Handle `lease.renew`: renew a held control lease.
+pub(crate) async fn lease_renew(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<LeaseRenewRequest>(params)?;
+    let cap_token = req
+        .cap_token
+        .as_deref()
+        .ok_or(TransportError::Unauthorized)?;
+    require_authorized_session(state, &req.session_id, cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_LEASE)?;
+    let resp = state
+        .runtime
+        .lease_renew(&req.session_id, &req.lease_id, req.ttl_ms)
+        .map_err(map_session_missing_to_unauthorized)?;
+    to_value(&resp)
+}
+
+/// Handle `lease.release`: release a held control lease or cancel a pending lease request.
+pub(crate) async fn lease_release(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<LeaseReleaseRequest>(params)?;
+    let cap_token = req
+        .cap_token
+        .as_deref()
+        .ok_or(TransportError::Unauthorized)?;
+    require_authorized_session(state, &req.session_id, cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_LEASE)?;
+    let resp = state
+        .runtime
+        .lease_release(&req.session_id, &req.lease_id, req.restore)
+        .await
+        .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }
 
@@ -3345,6 +3423,63 @@ mod tests {
         assert_eq!(ok["axp.channel"].version, "0.1");
         assert_eq!(ok["axp.terminal"].version, "0.1");
         assert_eq!(ok["axp.terminal"].optional, vec!["snapshot"]);
+    }
+
+    #[test]
+    fn negotiate_profiles_enforces_lease_depends_on_channel() {
+        use std::collections::BTreeMap;
+
+        use axp_proto::{PROFILE_CHANNEL, PROFILE_LEASE};
+
+        let default_policy = crate::ServerPolicy::default();
+
+        // 1. Omitted `profiles` includes `axp.lease` at "0.1".
+        let omitted = super::negotiate_profiles(&default_policy, None, None).expect("omitted");
+        assert_eq!(omitted[PROFILE_LEASE].version, "0.1");
+
+        // 2. Omitted `profiles` with only `axp.lease` enabled auto-adds `axp.channel`.
+        let lease_only_policy =
+            crate::ServerPolicy::default().with_enabled_profiles(["axp.core", PROFILE_LEASE]);
+        let auto_ch =
+            super::negotiate_profiles(&lease_only_policy, None, None).expect("auto channel");
+        assert_eq!(auto_ch[PROFILE_CHANNEL].version, "0.1");
+        assert_eq!(auto_ch[PROFILE_LEASE].version, "0.1");
+
+        // 3. Explicit `profiles` requesting `axp.lease` (optional) without `axp.channel` drops `axp.lease`.
+        let req_lease_only = BTreeMap::from([(PROFILE_LEASE.to_owned(), vec!["0.1".to_owned()])]);
+        let dropped = super::negotiate_profiles(&default_policy, Some(&req_lease_only), None)
+            .expect("optional drop");
+        assert!(!dropped.contains_key(PROFILE_LEASE));
+        assert!(!dropped.contains_key(PROFILE_CHANNEL));
+
+        // 4. Explicit `profiles` requesting `axp.lease` as required without `axp.channel` fails with missing axp.channel.
+        let required_lease = vec![PROFILE_LEASE.to_owned()];
+        let err = super::negotiate_profiles(
+            &default_policy,
+            Some(&req_lease_only),
+            Some(&required_lease),
+        )
+        .expect_err("required lease without channel must fail");
+        let rpc_err = err.to_jsonrpc_error();
+        assert_eq!(rpc_err.code, INVALID_PARAMS);
+        assert_eq!(
+            rpc_err.data.as_ref().expect("data")["details"]["reason"],
+            "profile_unavailable"
+        );
+        assert_eq!(
+            rpc_err.data.as_ref().expect("data")["details"]["missing"],
+            json!(["axp.channel"])
+        );
+
+        // 5. Both `axp.channel` and `axp.lease` at "0.1" succeed together.
+        let both = BTreeMap::from([
+            (PROFILE_CHANNEL.to_owned(), vec!["0.1".to_owned()]),
+            (PROFILE_LEASE.to_owned(), vec!["0.1".to_owned()]),
+        ]);
+        let ok = super::negotiate_profiles(&default_policy, Some(&both), Some(&required_lease))
+            .expect("both negotiate");
+        assert_eq!(ok[PROFILE_CHANNEL].version, "0.1");
+        assert_eq!(ok[PROFILE_LEASE].version, "0.1");
     }
 
     #[cfg(unix)]
