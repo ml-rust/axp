@@ -458,13 +458,12 @@ async fn seccomp_denies_network_when_disallowed() {
 /// `NETLINK_AUDIT`, and `socketpair(AF_INET)` with `EPERM`.
 #[tokio::test]
 async fn seccomp_allows_network_when_enabled() {
-    if !axp_sandbox::probe_egress(EnforcementTier::KernelLsm).await {
-        eprintln!("skipping: KernelLsm egress probe unavailable (Landlock or userns disabled)");
-        return;
-    }
-
     #[cfg(target_os = "linux")]
     {
+        if !axp_sandbox::probe_egress(EnforcementTier::KernelLsm).await {
+            eprintln!("skipping: KernelLsm egress probe unavailable (Landlock or userns disabled)");
+            return;
+        }
         run_kernel_lsm_probe(true, true, "net_allow", "SECCOMP_PROBE_NET_ALLOW_OK").await;
     }
 }
@@ -509,7 +508,7 @@ async fn seccomp_denies_namespace_clone_with_proc_spawn() {
 
     #[cfg(target_os = "linux")]
     {
-        run_kernel_lsm_probe(true, true, "ns_deny", "SECCOMP_PROBE_NS_DENY_OK").await;
+        run_kernel_lsm_probe(true, false, "ns_deny", "SECCOMP_PROBE_NS_DENY_OK").await;
     }
 }
 

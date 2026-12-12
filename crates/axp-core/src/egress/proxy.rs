@@ -878,8 +878,7 @@ async fn handle_client(
             }
         }
         None => {
-            let bind_addr = upstream.local_addr().unwrap_or_else(|_| unspec_v4());
-            let reply = socks5_reply(SOCKS5_REP_SUCCEEDED, bind_addr);
+            let reply = socks5_reply(SOCKS5_REP_SUCCEEDED, unspec_v4());
             if client.write_all(&reply).await.is_err() {
                 return;
             }
@@ -1549,6 +1548,17 @@ mod tests {
         };
         let mut tail = vec![0u8; tail_len];
         stream.read_exact(&mut tail).await.unwrap();
+        if head[1] == SOCKS5_REP_SUCCEEDED {
+            assert_eq!(
+                head[3], 0x01,
+                "SOCKS5 success reply must use IPv4 0.0.0.0:0"
+            );
+            assert_eq!(
+                tail,
+                [0, 0, 0, 0, 0, 0],
+                "SOCKS5 success reply must not leak host local addr/port"
+            );
+        }
         head[1]
     }
 

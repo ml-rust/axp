@@ -1355,6 +1355,7 @@ async fn rfc0005_05_spawn_paths_env_attenuation_and_audit_ordering() {
         .await
         != EgressAvailability::Available
     {
+        eprintln!("SKIP rfc0005_05: egress backend unavailable on this host");
         return;
     }
 
@@ -1551,11 +1552,11 @@ fi
         let events = audit_resp["result"]["events"].as_array().unwrap();
         let denied_idx = events
             .iter()
-            .position(|e| e["event"] == "egress_denied")
+            .position(|e| e["event"] == "egress_denied" && e["job_id"] == jid)
             .expect("egress_denied event");
         let summary_idx = events
             .iter()
-            .position(|e| e["event"] == "egress_summary")
+            .position(|e| e["event"] == "egress_summary" && e["job_id"] == jid)
             .expect("egress_summary event");
         assert!(denied_idx < summary_idx);
     }

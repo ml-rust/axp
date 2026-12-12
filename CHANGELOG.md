@@ -14,10 +14,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- Sandboxed `0.1.0` sessions with `net.connect` are now proxied (or fail closed when no backend is available) instead of receiving unfiltered network access.
-- Sandboxed tiers now reject `localhost`, wildcards, single-label names, non-ASCII names, and public suffixes in `net.connect` grants.
-- macOS `process-token` profiles now restrict `mach-lookup` to a minimal non-networking allowlist.
-- `SandboxCapabilities` is now `#[non_exhaustive]`.
+- Sandboxed `0.1.0` sessions with `net.connect` are now proxied (or fail closed when no backend is available) instead of receiving unfiltered network access. Update `0.1.0` callers that need unfiltered access to use `dev-none` or upgrade to `0.2.0` grants.
+- Sandboxed tiers now reject `localhost`, wildcards, single-label names, non-ASCII names, and public suffixes in `net.connect` grants. Set `ServerPolicy::with_egress_private_hosts(...)` if your deployment requires connecting to private or loopback hosts, or switch local development sessions to `dev-none`.
+- macOS `process-token` profiles now restrict `mach-lookup` to a minimal non-networking allowlist. No action needed unless custom tools require additional Mach services, in which case run them under `dev-none`.
+- `SandboxCapabilities` is now `#[non_exhaustive]`. Update exhaustive `SandboxCapabilities` struct literals and matches to include `..`.
 
 ### Security
 

@@ -748,6 +748,9 @@ impl AppState {
 
     /// Attach a [`ServerPolicy`] to this application state.
     pub fn with_policy(mut self, policy: ServerPolicy) -> Self {
+        if let Err(err) = policy.validate_startup() {
+            panic!("invalid ServerPolicy: {err}");
+        }
         let mut channel_policy = self.runtime.channels().policy();
         channel_policy.lease_managed_kinds = policy.lease_managed_kinds.clone();
         self.runtime.set_channel_policy(channel_policy);

@@ -138,6 +138,33 @@ impl EgressHandoff {
         }
     }
 
+    /// Returns `true` if the child's Linux namespace `pre_exec` hook wrote a
+    /// failure marker before `cmd.spawn()` returned an error.
+    pub fn namespace_hook_failed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let Some(h) = &self.linux else {
+                return false;
+            };
+            let mut byte = 0u8;
+            // SAFETY: `parent_fd` is a valid open `OwnedFd` and `byte` is 1-byte stack storage.
+            let n = unsafe {
+                libc::recv(
+                    h.parent_fd.as_raw_fd(),
+                    (&mut byte as *mut u8).cast::<libc::c_void>(),
+                    1,
+                    libc::MSG_DONTWAIT | libc::MSG_PEEK,
+                )
+            };
+            n == 1 && byte == b'E'
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Complete the post-spawn handoff and return non-blocking TCP listener(s)
     /// ready to accept connections from the sandboxed child tree.
     pub fn finish(self) -> Result<Vec<std::net::TcpListener>, SandboxError> {

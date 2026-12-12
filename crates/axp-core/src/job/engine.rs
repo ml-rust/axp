@@ -2085,25 +2085,31 @@ fn spawn_sandboxed_command(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let handoff = policy.apply(&mut cmd).map_err(|e| {
-        if use_egress {
-            Error::grant_unenforced_with_cause("net.connect", "egress_setup_failed")
-        } else {
-            match e {
-                SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
-                _ => Error::SandboxApply { source: e },
-            }
+    let first_net_grant = capabilities
+        .grants()
+        .iter()
+        .find_map(|g| match g {
+            RuntimeCapability::NetConnect(t) => Some(format!("net.connect({t})")),
+            _ => None,
+        })
+        .unwrap_or_else(|| "net.connect".to_owned());
+
+    let handoff = policy.apply(&mut cmd).map_err(|e| match e {
+        SandboxError::EgressSetup { .. } => {
+            Error::grant_unenforced_with_cause(&first_net_grant, "egress_setup_failed")
         }
+        SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
+        _ => Error::SandboxApply { source: e },
     })?;
 
     if use_egress {
         let Some(port) = handoff.proxy_port() else {
             return Err(Error::grant_unenforced_with_cause(
-                "net.connect",
+                &first_net_grant,
                 "egress_setup_failed",
             ));
         };
-        if let Some(ref pw) = password {
+        if let Some(pw) = &password {
             for (k, v) in proxy_env_vars(port, pw) {
                 cmd.env(k, v);
             }
@@ -2111,8 +2117,8 @@ fn spawn_sandboxed_command(
     }
 
     let mut child = cmd.spawn().map_err(|e| {
-        if use_egress {
-            Error::grant_unenforced_with_cause("net.connect", "egress_setup_failed")
+        if use_egress && handoff.namespace_hook_failed() {
+            Error::grant_unenforced_with_cause(&first_net_grant, "egress_setup_failed")
         } else {
             Error::JobSpawn {
                 reason: e.to_string(),
@@ -2126,7 +2132,7 @@ fn spawn_sandboxed_command(
             kill_child_tree(&mut child, &pg_guard);
             if use_egress {
                 return Err(Error::grant_unenforced_with_cause(
-                    "net.connect",
+                    &first_net_grant,
                     "egress_setup_failed",
                 ));
             }
@@ -2138,7 +2144,7 @@ fn spawn_sandboxed_command(
         if std_listeners.is_empty() {
             kill_child_tree(&mut child, &pg_guard);
             return Err(Error::grant_unenforced_with_cause(
-                "net.connect",
+                &first_net_grant,
                 "egress_setup_failed",
             ));
         }
@@ -2147,7 +2153,7 @@ fn spawn_sandboxed_command(
             if std_listener.set_nonblocking(true).is_err() {
                 kill_child_tree(&mut child, &pg_guard);
                 return Err(Error::grant_unenforced_with_cause(
-                    "net.connect",
+                    &first_net_grant,
                     "egress_setup_failed",
                 ));
             }
@@ -2156,7 +2162,7 @@ fn spawn_sandboxed_command(
                 Err(_) => {
                     kill_child_tree(&mut child, &pg_guard);
                     return Err(Error::grant_unenforced_with_cause(
-                        "net.connect",
+                        &first_net_grant,
                         "egress_setup_failed",
                     ));
                 }
