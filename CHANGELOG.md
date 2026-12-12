@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- `policy`: on hosts offering `axp.lease`, terminal channels are now lease-managed by default (`ServerPolicy.lease_managed_kinds = ["terminal"]`), so RFC 0003 clients can be closed with `control_taken` (`1008`) and have queued input discarded on takeover; hosts that want legacy unmanaged RFC 0003 behavior can set `ServerPolicy::with_lease_managed_kinds(vec![])`.
+- `policy`: terminal channels are lease-managed by default on hosts offering `axp.lease` (`lease_managed_kinds = ["terminal"]`), so RFC 0003 clients can be closed with `control_taken` and lose queued input on takeover. Set `ServerPolicy::with_lease_managed_kinds(vec![])` to keep legacy unmanaged behavior.
 
 ## [0.4.0] - 2026-12-12
 
