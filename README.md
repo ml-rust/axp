@@ -37,13 +37,21 @@ AXP gives AI agents a sandboxed place to run code and tools. On Linux, `kernel-l
 
 </div>
 
-AXP (Agent Execution Protocol) gives each agent a session. The session binds a workspace, capability grants, and a streamed job log. The agent reads a compact tool index and loads a tool's schema only when it selects that tool. AXP works alongside MCP.
+AXP (Agent Execution Protocol) gives each agent a session. The session binds typed resources (such as an optional workspace), capability grants, and a streamed job log. The agent reads a compact tool index and loads a tool's schema only when it selects that tool. AXP works alongside MCP.
 
 AXP is an early draft. The protocol and the runtime will change.
 
 - **What is here:** a JSON-RPC over HTTP server (`axp serve`), first-party CLI client commands (`axp connect`, `index`, `describe`, `run`, `artifact get`, `disconnect`), an embeddable runtime (`AxpRuntime`, `InProcessProvider`), shared desktop studio runtime (`axp-studio`), and `axp-client`. Agents run shell commands, WebAssembly components, and named capabilities as jobs.
 - **Language:** the runtime and client are Rust. Python is not needed. The sandbox calls Landlock and seccomp on Linux, or Seatbelt on macOS. Code mode runs WebAssembly through `wasmtime`.
 - **Built on:** `tokio`, `axum`, `landlock`, `seccompiler`, and `wasmtime`.
+
+### Versioning
+
+| Version | Meaning |
+| ------- | ------- |
+| **AXP release `0.3.0`** | Version of the software distribution (crates and CLI) |
+| **AXP protocol `0.2.0`** | Version of the negotiated wire-level contract (`protocol_version` in `session.open`) |
+| **Profile version `0.2`** | Version of an individual protocol profile (`axp.core`, `axp.execution`, etc.) |
 
 ### Not supported yet
 

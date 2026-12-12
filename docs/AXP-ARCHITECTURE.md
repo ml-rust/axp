@@ -8,6 +8,14 @@
 
 This document describes the protocol's object model, layers, and security design. It is a working draft and evolves through an open RFC process.
 
+### Versioning
+
+| Version | Meaning |
+| ------- | ------- |
+| **AXP release `0.3.0`** | Version of the software distribution (crates and CLI) |
+| **AXP protocol `0.2.0`** | Version of the negotiated wire-level contract (`protocol_version` in `session.open`) |
+| **Profile version `0.2`** | Version of an individual protocol profile (`axp.core`, `axp.execution`, etc.) |
+
 ---
 
 ## 1. Design principles
@@ -15,7 +23,7 @@ This document describes the protocol's object model, layers, and security design
 AXP uses five design principles:
 
 1. **Session-first:** every agent gets an isolated, stateful, resumable execution session.
-2. **Workspace-first:** each session binds to an isolated filesystem workspace.
+2. **Resource-first:** each session binds to explicit typed resources (such as an optional isolated filesystem `workspace`), never ambient host state.
 3. **Stream-first:** execution runs as a structured async job with streaming logs instead of atomic call/return.
 4. **Capability-first:** the agent holds explicit, least-privilege, attenuable capabilities instead of blanket access.
 5. **Sandbox-first:** a trusted supervisor enforces a kernel boundary before the session starts.
@@ -43,7 +51,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 
 | Primitive | Definition |
 | --------- | ---------- |
-| **Session** | Stateful execution context identified by `session_id`. Carries the workspace, sandbox tier, capability set, and audit stream. |
+| **Session** | Stateful execution context identified by `session_id`. Carries bound resources (including an optional `workspace`), sandbox tier, negotiated profiles, capability set, and audit stream. |
 | **Resources** | Typed `Vec<ResourceRef>` bindings (e.g. `workspace` root). Paths use `$workspace` / `$workspace/<relpath>`; default-deny outside granted paths. |
 | **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` fails closed on all tiers (`grant_unimplemented`), and `net.connect` fails closed on non-`dev-none` tiers (`grant_unenforced`). A holder can derive a weaker child grant, never a stronger one. |
 | **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
