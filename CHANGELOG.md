@@ -1,95 +1,96 @@
 # Changelog
 
-All notable changes to this project appear in this file.
+All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### Added
 
-- `proto`: add `axp.lease` `0.1` profile (`LeaseAcquireRequest`/`Response`, `LeaseRenewRequest`/`Response`, `LeaseReleaseRequest`/`Response`, `LeaseStateView`), `role`/`role_ack`/`lease_request`/`lease_granted` WS control frames, and `control_epoch` on `hello`.
-- `core`: add control-lease state machine, takeover, return stack, `channel.takeover(<kind>[,<channel_id>])` (`channel.takeover_gate`), `lease_managed_kinds`, and `state://channel/<id>/lease`.
-- `transport`: add `lease.acquire`, `lease.renew`, and `lease.release` JSON-RPC methods, `control_epoch` query param on `GET <base>/channel/attach`, and `lease_not_held`/`lease_unsupported`/`control_taken` error reasons.
-- `client`: add `lease_acquire`, `lease_renew`, `lease_release`, `role_ack`, and `control_epoch` support on `Client` and `ChannelConnection`.
+- Control leases and takeover (`axp.lease` `0.1`) so humans or higher-privilege sessions can request, take over, renew, and hand back control of a live channel without dropping the connection.
+- Explicit `channel.takeover` permission with delegation narrowing so preemption requires an explicit grant rather than coming with normal channel control.
+- Live role changes on WebSocket attachments with epoch-based input fencing so an old controller's in-flight input never bleeds into the new controller's session.
+- Per-channel lease state at `state://channel/<id>/lease` (grant-gated, showing only whether the caller or another session holds or requested control) and audit events for lease lifecycle transitions.
+- Lease RPC methods, automatic role acknowledgements, and unacknowledged input settlement helpers in the Rust client.
 
 ### Changed
 
-- `policy`: terminal channels are lease-managed by default on hosts offering `axp.lease` (`lease_managed_kinds = ["terminal"]`), so RFC 0003 clients can be closed with `control_taken` and lose queued input on takeover. Set `ServerPolicy::with_lease_managed_kinds(vec![])` to keep legacy unmanaged behavior.
+- Terminal channels are now lease-managed by default on hosts that offer `axp.lease`, so older clients without lease support can be disconnected when another session takes over and may have queued input discarded. Hosts that want the previous unmanaged behavior can set `ServerPolicy::with_lease_managed_kinds(vec![])`.
 
 ## [0.4.0] - 2026-12-12
 
 ### Added
 
-- `protocol`: add `axp.channel` `0.1` and `axp.terminal` `0.1` profiles (protocol version remains `0.2.0`), with `max_up_frames` backpressure and `up_window_full` flow-control reporting.
-- `transport`: add `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, and WebSocket `GET <base>/channel/attach` with opt-in `channel_allowed_origins`.
-- `sandbox`: add Unix PTY sandbox support (`axp-sandbox::pty`, `/dev/tty` Landlock/Seatbelt baseline, and `terminal.group_teardown`).
-- `state`: add `vt100` terminal screen snapshots (`state://channel/<id>/screen`) with grant-gated `state://channel/` access.
-- `client`: add `axp-client` channel RPC methods and WebSocket `ChannelConnection` over TCP and Unix sockets.
+- Live bidirectional channels (`axp.channel` `0.1`) and interactive terminal sessions (`axp.terminal` `0.1`) over WebSockets, with per-attachment flow control and bounded input queues.
+- Unix PTY sandbox support with Landlock and Seatbelt `/dev/tty` policies and process-group teardown.
+- Terminal screen snapshots at `state://channel/<id>/screen` for grant-authorized readers.
+- Channel RPCs and WebSocket connections over both TCP and Unix domain sockets in the Rust client, plus opt-in WebSocket origin allowlists on the server.
 
 ## [0.3.0] - 2026-12-12
 
 ### Added
 
-- `protocol`: implement RFC 0002 (`0.2.0`) with `ResourceRef` bindings, `$workspace` paths, profile/guarantee negotiation, `GrantReport`, `SessionLifecycle`, `interrupted` job status, and structured `ErrorDetail` responses.
-- `transport` / `client`: add `job.attach_ticket` (30s single-use, session-bound, log-redacted tickets for `GET <base>/job/attach` and `GET <base>/state/subscribe`), `POST <base>/job/attach`, `POST <base>/state/subscribe`, and `Client::attach_ticket`.
-- `client` / `cli`: add Unix domain socket support via `Client::new_unix` and `unix://` URLs in `axp-client`, and `axp connect --socket <PATH>` (defaulting to the local UDS on Unix when bare).
-- `proto` / `studio`: add `SessionOpenRequest::v0_2` and `ResourceRef::workspace` builders on `axp-proto`, and `StudioHost::open_session_without_workspace` on `axp-studio`.
-- `runtime`: add `session_idle_timeout` reaping and `replay_gap` (`409 Conflict` / `-32005`) reporting with `earliest_seq` and `latest_seq` bounds.
+- Protocol `0.2.0` (RFC 0002) with explicit resource bindings, `$workspace` paths, profile and guarantee negotiation, grant reports, session lifecycles, and structured error details.
+- Short-lived, single-use attach tickets and `POST` streaming endpoints for job and host-state streams so bearer tokens never appear in URLs.
+- Unix domain socket support in the Rust client (`unix://` URLs) and `axp connect --socket`.
+- Session idle-timeout reaping and explicit replay-gap reporting when a client resumes outside the retained event window.
 
 ### Changed
 
-- `protocol`: require explicit `fs.read($workspace)` in `0.2.0` while preserving `0.1.0` compatibility (rejecting mixed `0.1.0`/`0.2.0` fields with `version_field_mismatch`).
-- `cli`: default `axp serve` to a `0600` Unix domain socket (`--socket <PATH>`, inside a `0700` directory) on Unix; opt into TCP with `--addr <socket-addr>`.
+- `axp serve` now listens on a private (`0600`) Unix domain socket by default on Unix; TCP listening is opt-in via `--addr`.
+- Protocol `0.2.0` requires an explicit workspace read grant instead of granting workspace read access implicitly, while keeping `0.1.0` sessions working.
 
 ### Security
 
-- `transport`: remove query-string `cap_token` on `GET <base>/job/attach` and `GET <base>/state/subscribe` (rejected with `401 Unauthorized`) and require both a bootstrap token (`--bootstrap-token-file` / `AXP_BOOTSTRAP_TOKEN`) and `--workspace-root` on TCP listeners.
-- `policy`: default `ServerPolicy` to `allow_dev_none = false` and `enforce_artifact_read_grant = true`, and fail closed on `pty.open` (`grant_unimplemented`) and non-`dev-none` `net.connect` (`grant_unenforced`).
+- Removed query-string session tokens on job and state stream endpoints, and required both a bootstrap token and an explicit `--workspace-root` when serving over TCP.
+- Tightened default server policy to disable unsandboxed `dev-none` sessions, enforce artifact read grants, and fail closed on unimplemented or unenforced grants.
 
 ## [0.2.0] - 2026-12-11
 
 ### Added
 
-- `studio`: add the `axp-studio` crate so desktop apps share one assistant runtime (activity feed with lazy AXP state/presence streaming, LLM client, tool loop, and unified loopback AXP server).
-- `discovery`: add self-describing endpoint discovery in JSON, Markdown, plain text, and HTML, configurable base-path mounting, and local run-directory discovery for desktop hosts.
-- `state`: add resumable SSE host-state subscriptions, on-demand state providers, and a standard host presence URI.
-- `artifacts`: add pluggable disk-backed artifact storage, optional artifact filenames, read-grant checks, and streaming SHA-256-verified downloads.
-- `mcp`: add automatic MCP sessions with `DELETE /mcp` teardown, protocol version negotiation, and a browser-friendly page on `GET /mcp`.
-- `cli`: add `axp connect`, `index`, `describe`, `run`, `artifact get`, and `disconnect` commands.
-- `client`: add opt-in `rustls` TLS support and synchronous one-round-trip tool execution helpers.
-- `policy`: add configurable server defaults, capability ceilings, and request body size limits.
+- Shared desktop studio runtime (`axp-studio`) with an activity feed, lazy state/presence streaming, LLM tool loop, and loopback server.
+- Self-describing endpoint discovery in JSON, Markdown, plain text, and HTML, configurable base-path mounting, and local run-directory discovery.
+- Resumable SSE host-state subscriptions, on-demand state providers, and a standard host presence URI.
+- Pluggable disk-backed artifact storage with optional filenames, read-grant checks, and streaming SHA-256 verification.
+- Automatic MCP session lifecycle with `DELETE /mcp` teardown, protocol negotiation, and a browser landing page on `GET /mcp`.
+- CLI commands for connecting, indexing, describing, running tools, fetching artifacts, and disconnecting (`axp connect`, `index`, `describe`, `run`, `artifact get`, `disconnect`).
+- Opt-in `rustls` TLS support and synchronous single-call tool helpers in the Rust client.
+- Configurable server defaults, capability ceilings, and request body size limits.
 
 ### Changed
 
-- `protocol`: make workspace, sandbox tier, and capability grants optional on `session.open`, advertise `discovery`, `state-subscribe`, and `wait-ms` features, and serve discovery on `GET` at the base endpoint.
+- Made workspace, sandbox tier, and capability grants optional on `session.open`, and served discovery on `GET` at the base endpoint.
 
 ### Fixed
 
-- `runtime`: return immediately from synchronous job waits when approval is required, reclaim finished jobs when a session closes, and report in-process capability errors without a misleading process-spawn prefix.
-- `client`: fix quadratic scanning on large multi-chunk SSE lines.
+- Synchronous job waits now return immediately when approval is required, finished jobs are reclaimed on session close, and in-process capability errors no longer report a misleading process-spawn prefix.
+- Eliminated quadratic scanning on large multi-chunk SSE lines in the Rust client.
 
 ### Security
 
-- `http`: reject requests missing a `Host` header, and harden local discovery manifests and artifact storage against symlinks and non-loopback URLs.
+- Rejected HTTP requests without a `Host` header, and hardened local discovery manifests and artifact storage against symlinks and non-loopback URLs.
 
 ## [0.1.0] - 2026-12-07
 
 ### Added
 
-- `runtime`: add an embeddable in-process runtime, typed tool schemas, and synchronous job waiting.
-- `client`: add token login, batch discovery and state reads, approval replies, structured streams, and artifact transfers.
-- `protocol`: add v0.1 negotiation, session delegation, job approvals, dry runs, and optimistic concurrency checks.
-- `discovery`: add catalog filters, pagination, batch capability inspection, and read-only host state queries.
-- `artifacts`: add content-addressed artifact storage, byte-range downloads, and structured job event streams.
-- `mcp`: add an inbound MCP HTTP endpoint with artifact reads and a live MCP stdio client.
-- `sandbox`: add Linux resource and seccomp limits, macOS Seatbelt support, and host capability probing.
+- Embeddable in-process runtime with typed tool schemas and synchronous job waiting.
+- Rust client with token login, batch discovery and state reads, approval replies, structured streams, and artifact transfers.
+- Protocol `0.1.0` negotiation, session delegation, job approvals, dry runs, and optimistic concurrency checks.
+- Catalog filtering, pagination, batch capability inspection, and read-only host state queries.
+- Content-addressed artifact storage, byte-range downloads, and structured job event streams.
+- Inbound MCP HTTP endpoint and live MCP stdio client.
+- Linux resource and seccomp limits, macOS Seatbelt sandboxing, and host capability probing.
 
 ### Changed
 
-- `features`: allow disabling WebAssembly code mode and add optional zero-copy binary types, fast JSON parsing, and `reqwest` 0.13.
+- Made WebAssembly code mode optional and added optional zero-copy binary serialization and fast JSON parsing features.
 
 ### Security
 
-- `auth`: add bearer and session headers, bootstrap tokens, and workspace-root containment flags.
-- `http`: add `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session auth.
+- Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
+- `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
