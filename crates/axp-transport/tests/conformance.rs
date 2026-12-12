@@ -4449,7 +4449,8 @@ async fn rfc0002_grants_and_required_guarantees_fail_closed() {
     let grants = net_dev["result"]["grants"].as_array().unwrap();
     assert_eq!(grants[0]["enforced_by"], "none");
 
-    // 3. net.connect(example.com) under non-dev-none -> grant_unenforced
+    // 3. net.connect(example.com) under kernel-lsm -> net.egress_scope when probe_egress is true,
+    //    or grant_unenforced (egress_backend_unavailable) when unavailable.
     let net_os: Value = client
         .post(format!("{base}/"))
         .header("authorization", format!("Bearer {bootstrap}"))
@@ -4469,10 +4470,54 @@ async fn rfc0002_grants_and_required_guarantees_fail_closed() {
         .json()
         .await
         .expect("json");
-    assert_eq!(net_os["error"]["code"], -32002);
+    if axp_core::AxpRuntime::new()
+        .egress_availability(axp_proto::EnforcementTier::KernelLsm)
+        .await
+        == axp_core::EgressAvailability::Available
+    {
+        let grants = net_os["result"]["grants"].as_array().unwrap();
+        assert_eq!(grants[0]["enforced_by"], "runtime");
+        assert_eq!(grants[0]["guarantees"], json!(["net.egress_scope"]));
+    } else {
+        assert_eq!(net_os["error"]["code"], -32002);
+        assert_eq!(
+            net_os["error"]["data"]["details"]["reason"],
+            "grant_unenforced"
+        );
+        assert_eq!(
+            net_os["error"]["data"]["details"]["cause"],
+            "egress_backend_unavailable"
+        );
+    }
+
+    // 3b. net.connect(example.com) under container -> grant_unenforced (egress_backend_unavailable)
+    let net_container: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "container",
+                "capabilities": ["net.connect(example.com)"]
+            }
+        }))
+        .send()
+        .await
+        .expect("net container")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(net_container["error"]["code"], -32002);
     assert_eq!(
-        net_os["error"]["data"]["details"]["reason"],
+        net_container["error"]["data"]["details"]["reason"],
         "grant_unenforced"
+    );
+    assert_eq!(
+        net_container["error"]["data"]["details"]["cause"],
+        "egress_backend_unavailable"
     );
 
     // 4. required_guarantees: ["fs.write_scope"] under dev-none -> guarantee_unavailable

@@ -576,13 +576,13 @@ pub(crate) async fn session_open(
         .unwrap_or(PROTOCOL_VERSION_0_1);
     validate_effective_protocol_version(effective_version, &state.policy.min_protocol_version)?;
     check_mixed_version_fields_raw(effective_version, &normalized_params)?;
-    let resp = open_session_with_policy(state, &req)?;
+    let resp = open_session_with_policy(state, &req).await?;
     to_value(&resp)
 }
 
 /// Shared fail-closed session opener enforcing `ServerPolicy` defaults, workspace root
 /// containment, sandbox tier policy, capability ceilings, and per-session scratch dirs.
-pub(crate) fn open_session_with_policy(
+pub(crate) async fn open_session_with_policy(
     state: &AppState,
     req: &SessionOpenRequest,
 ) -> Result<SessionOpenResponse, TransportError> {
@@ -675,13 +675,6 @@ pub(crate) fn open_session_with_policy(
                 grant: "pty.open".to_owned(),
             }
             .into());
-        }
-        if sandbox_tier != EnforcementTier::DevNone {
-            for g in caps.grants() {
-                if matches!(g, axp_core::RuntimeCapability::NetConnect(_)) {
-                    return Err(axp_core::Error::grant_unenforced(g.to_string()).into());
-                }
-            }
         }
         if let Some(max_caps) = &state.policy.max_capabilities {
             let max_has_workspace = max_caps
@@ -827,8 +820,17 @@ pub(crate) fn open_session_with_policy(
             }
         }
 
+        let has_net_connect = resolved_caps
+            .grants()
+            .iter()
+            .any(|g| matches!(g, axp_core::RuntimeCapability::NetConnect(_)));
+        let egress = if sandbox_tier != EnforcementTier::DevNone && has_net_connect {
+            state.runtime.egress_availability(sandbox_tier).await
+        } else {
+            axp_core::EgressAvailability::BackendUnavailable
+        };
         let required_guarantees = req.required_guarantees.as_deref().unwrap_or(&[]);
-        let grants = axp_core::evaluate_grants(
+        let grants = axp_core::evaluate_grants_with_egress(
             &resolved_caps,
             sandbox_tier,
             workspace.as_ref(),
@@ -836,6 +838,7 @@ pub(crate) fn open_session_with_policy(
             state.policy.enforce_artifact_read_grant,
             has_terminal_profile,
             required_guarantees,
+            egress,
         )?;
 
         let id = state.next_session_id();
@@ -896,6 +899,32 @@ pub(crate) fn open_session_with_policy(
                 return Err(TransportError::PolicyDenied(format!(
                     "capability `{grant}` exceeds server policy ceiling"
                 )));
+            }
+        }
+    }
+
+    if sandbox_tier != EnforcementTier::DevNone
+        && let Some(first_net_grant) = caps
+            .grants()
+            .iter()
+            .find(|g| matches!(g, axp_core::RuntimeCapability::NetConnect(_)))
+    {
+        caps.validate_strict_net_connect()?;
+        match state.runtime.egress_availability(sandbox_tier).await {
+            axp_core::EgressAvailability::Available => {}
+            axp_core::EgressAvailability::BackendUnavailable => {
+                return Err(axp_core::Error::grant_unenforced_with_cause(
+                    first_net_grant.to_string(),
+                    "egress_backend_unavailable",
+                )
+                .into());
+            }
+            axp_core::EgressAvailability::DescriptorLimit => {
+                return Err(axp_core::Error::grant_unenforced_with_cause(
+                    first_net_grant.to_string(),
+                    "egress_limit",
+                )
+                .into());
             }
         }
     }
@@ -1019,7 +1048,8 @@ pub(crate) async fn session_close(
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     state
         .runtime
-        .close_session(&req.session_id)
+        .close_session_async(&req.session_id)
+        .await
         .map_err(|_| TransportError::Unauthorized)?;
     state.cleanup_ephemeral_workspace(&req.session_id);
     state.purge_inactive_attach_tickets();

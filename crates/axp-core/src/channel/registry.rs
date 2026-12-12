@@ -24,6 +24,9 @@ use super::{
 };
 #[cfg(unix)]
 use crate::AuditEventKind;
+#[cfg(unix)]
+use crate::egress::{EgressOwner, EgressProxyHandle};
+use crate::egress::{EgressPolicy, EgressRuntimeState};
 use crate::state_store::WeakHostStateStore;
 use crate::{
     CapabilitySet, Error, HostStateStore, Result, RuntimeCapability, SessionStore, Workspace,
@@ -109,6 +112,10 @@ pub struct ChannelRegistry {
     resize_hook: Arc<RwLock<Option<TerminalResizeHook>>>,
     open_hook: Arc<RwLock<Option<ChannelOpenHook>>>,
     close_hook: Arc<RwLock<Option<ChannelCloseHook>>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    egress_policy: Arc<RwLock<EgressPolicy>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    egress_state: Arc<RwLock<Arc<EgressRuntimeState>>>,
 }
 
 impl std::fmt::Debug for ChannelRegistry {
@@ -128,6 +135,7 @@ impl ChannelRegistry {
     /// Create a new empty registry backed by `sessions` and `policy`.
     #[must_use]
     pub fn new(sessions: SessionStore, policy: ChannelLimitsPolicy) -> Self {
+        let default_egress = EgressPolicy::default();
         Self {
             sessions,
             policy: Arc::new(RwLock::new(policy)),
@@ -142,7 +150,22 @@ impl ChannelRegistry {
             resize_hook: Arc::new(RwLock::new(None)),
             open_hook: Arc::new(RwLock::new(None)),
             close_hook: Arc::new(RwLock::new(None)),
+            egress_state: Arc::new(RwLock::new(Arc::new(EgressRuntimeState::new(
+                &default_egress,
+            )))),
+            egress_policy: Arc::new(RwLock::new(default_egress)),
         }
+    }
+
+    pub(crate) fn set_egress_policy(&self, policy: EgressPolicy) {
+        *self
+            .egress_policy
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = policy;
+    }
+
+    pub(crate) fn set_egress_state(&self, state: Arc<EgressRuntimeState>) {
+        *self.egress_state.write().unwrap_or_else(|p| p.into_inner()) = state;
     }
 
     pub(crate) fn set_state_store(&self, state: HostStateStore) {
@@ -438,8 +461,22 @@ impl ChannelRegistry {
 
         #[cfg(unix)]
         {
-            let (source, pty_handle) =
-                terminal::spawn_terminal_pty(workspace, tier, capabilities, is_v0_2, &validated)?;
+            let egress_policy = self
+                .egress_policy
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let egress_state =
+                Arc::clone(&self.egress_state.read().unwrap_or_else(|p| p.into_inner()));
+            let (source, pty_handle, prepared_proxy) = terminal::spawn_terminal_pty(
+                workspace,
+                tier,
+                capabilities,
+                is_v0_2,
+                &validated,
+                &egress_policy,
+                &egress_state,
+            )?;
 
             let channel_id = self.next_channel_id();
             let directions = ChannelDirections {
@@ -516,9 +553,26 @@ impl ChannelRegistry {
                 },
             );
 
+            let egress_proxy = prepared_proxy.map(|prep| {
+                let resolver = egress_state.resolver();
+                EgressProxyHandle::spawn(
+                    prep.listeners,
+                    EgressOwner::Channel(channel_id.clone()),
+                    session_id.clone(),
+                    self.sessions.clone(),
+                    prep.grants,
+                    prep.password,
+                    prep.policy,
+                    (*egress_state).clone(),
+                    resolver,
+                    Some(prep.fd_guard),
+                )
+            });
+
             let pump_channel = Arc::clone(&channel);
             tokio::spawn(async move {
-                terminal::run_terminal_pump(pump_channel, pty_handle, shutdown_rx).await;
+                terminal::run_terminal_pump(pump_channel, pty_handle, shutdown_rx, egress_proxy)
+                    .await;
             });
 
             Ok(channel.open_response())
@@ -823,6 +877,52 @@ impl ChannelRegistry {
 
         for ch in owned {
             ch.close_sync(ChannelCloseReason::SessionEnded);
+            if let Some(hook) = &close_hook {
+                hook(ch.id());
+            }
+        }
+
+        for ch in others {
+            ch.on_non_owner_session_closed(session_id);
+        }
+    }
+
+    /// Async session teardown hook awaiting each owned channel's source &
+    /// egress proxy shutdown so `EgressSummary` lands before `SessionClosed`.
+    pub async fn on_session_closed_and_wait(&self, session_id: &SessionId) {
+        let (owned, others): (Vec<Arc<Channel>>, Vec<Arc<Channel>>) = {
+            let mut map = self.channels.write().unwrap_or_else(|p| p.into_inner());
+            let mut owned = Vec::new();
+            let mut others = Vec::new();
+            let owned_ids: Vec<ChannelId> = map
+                .iter()
+                .filter(|(_, ch)| ch.owner_session_id() == session_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in owned_ids {
+                if let Some(ch) = map.remove(&id) {
+                    owned.push(ch);
+                }
+            }
+            for ch in map.values() {
+                others.push(Arc::clone(ch));
+            }
+            (owned, others)
+        };
+
+        self.takeover_history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
+
+        let close_hook = self
+            .close_hook
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        for ch in owned {
+            ch.close_and_wait(ChannelCloseReason::SessionEnded).await;
             if let Some(hook) = &close_hook {
                 hook(ch.id());
             }

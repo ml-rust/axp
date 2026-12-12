@@ -55,7 +55,11 @@ use super::log::{AppendLogEvent, DEFAULT_LOG_BYTE_CAP, InMemoryJobReplayLog};
 use crate::{
     ArtifactStore, Error, Result,
     builtins::validate_read_file_path,
-    capability::{CapabilitySet, RuntimeCapability},
+    capability::{CapabilitySet, NetConnectTarget, RuntimeCapability},
+    egress::{
+        EgressOwner, EgressPolicy, EgressProxyHandle, EgressRuntimeState, FdBudgetGuard,
+        generate_proxy_password, proxy_env_vars,
+    },
     job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq},
     provider::{
         ApprovalResponse, CancellationToken, ExecutionTrust, InProcessOutput, InvocationContext,
@@ -152,6 +156,9 @@ struct InProcessJobRun {
 
 #[cfg(feature = "codemode")]
 struct CodeCapabilityContext {
+    session_id: SessionId,
+    job_id: Arc<std::sync::OnceLock<JobId>>,
+    sessions: SessionStore,
     registry: Arc<RwLock<ProviderRegistry>>,
     capabilities: CapabilitySet,
     workspace: Workspace,
@@ -165,6 +172,8 @@ struct CodeCapabilityContext {
     cancel_token: CancellationToken,
     deadline: Option<std::time::Instant>,
     implicit_workspace_read: bool,
+    egress_policy: Arc<RwLock<EgressPolicy>>,
+    egress_state: Arc<EgressRuntimeState>,
 }
 
 #[cfg(feature = "codemode")]
@@ -209,6 +218,12 @@ pub struct JobEngine {
     artifacts: ArtifactStore,
     /// Pending approval responders keyed by `(job_id, approval_id)`.
     approvals: SharedApprovals,
+    /// Active job completion notifiers for `cancel_for_session_and_wait`.
+    active_tasks: Arc<Mutex<HashMap<JobId, tokio::sync::watch::Sender<bool>>>>,
+    /// Shared runtime egress policy.
+    egress_policy: Arc<RwLock<EgressPolicy>>,
+    /// Shared runtime egress resource accounting.
+    egress_state: Arc<EgressRuntimeState>,
 }
 
 impl JobEngine {
@@ -223,6 +238,7 @@ impl JobEngine {
         jobs: JobStore,
         registry: Arc<RwLock<ProviderRegistry>>,
     ) -> Self {
+        let default_policy = EgressPolicy::default();
         Self {
             sessions,
             jobs,
@@ -239,12 +255,27 @@ impl JobEngine {
             )),
             artifacts: ArtifactStore::new(),
             approvals: Arc::new(Mutex::new(HashMap::new())),
+            active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            egress_state: Arc::new(EgressRuntimeState::new(&default_policy)),
+            egress_policy: Arc::new(RwLock::new(default_policy)),
         }
     }
 
     /// Share a caller-supplied [`ArtifactStore`] with this engine.
     pub fn with_artifacts(mut self, artifacts: ArtifactStore) -> Self {
         self.artifacts = artifacts;
+        self
+    }
+
+    /// Share a caller-supplied egress policy handle with this engine.
+    pub fn with_egress_policy(mut self, egress_policy: Arc<RwLock<EgressPolicy>>) -> Self {
+        self.egress_policy = egress_policy;
+        self
+    }
+
+    /// Share a caller-supplied [`EgressRuntimeState`] with this engine.
+    pub fn with_egress_state(mut self, egress_state: Arc<EgressRuntimeState>) -> Self {
+        self.egress_state = egress_state;
         self
     }
 
@@ -544,12 +575,20 @@ impl JobEngine {
 
         // 5. Configure env/stdio/process-group, apply sandbox, and spawn.
         //    Only after a successful spawn do we create a Job.
-        let (mut child, mut pg_guard) = spawn_sandboxed_command(
+        let egress_policy = self
+            .egress_policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (mut child, mut pg_guard, prepared_proxy) = spawn_sandboxed_command(
             cmd,
             workspace.as_ref(),
             cwd.as_deref(),
             std::process::Stdio::piped(),
             &policy,
+            &effective_caps,
+            &egress_policy,
+            &self.egress_state,
         )?;
 
         // 6. Register cancellation, insert the Running job, re-check session,
@@ -558,11 +597,28 @@ impl JobEngine {
         {
             Ok(registered) => registered,
             Err(err) => {
+                drop(prepared_proxy);
                 abort_child_tree(&mut child, &mut pg_guard).await;
                 return Err(err);
             }
         };
         let id = task.job_id.clone();
+
+        let egress_proxy = prepared_proxy.map(|prep| {
+            let resolver = self.egress_state.resolver();
+            EgressProxyHandle::spawn(
+                prep.listeners,
+                EgressOwner::Job(id.clone()),
+                req.session_id.clone(),
+                self.sessions.clone(),
+                prep.grants,
+                prep.password,
+                prep.policy,
+                (*self.egress_state).clone(),
+                resolver,
+                Some(prep.fd_guard),
+            )
+        });
 
         // 7. Take the child's piped stdout/stderr.
         let stdout = child.stdout.take();
@@ -572,7 +628,15 @@ impl JobEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             engine
-                .run_to_completion(task, child, pg_guard, stdout, stderr, cancel_rx)
+                .run_to_completion(
+                    task,
+                    child,
+                    pg_guard,
+                    stdout,
+                    stderr,
+                    cancel_rx,
+                    egress_proxy,
+                )
                 .await;
         });
 
@@ -608,6 +672,11 @@ impl JobEngine {
         let id = self.next_job_id();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancels().insert(id.clone(), build_entry(cancel_tx));
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), done_tx);
 
         // Create the job in the Running state and insert it.
         let handle = self.insert_running_job(id.clone(), req, cwd);
@@ -615,6 +684,10 @@ impl JobEngine {
         // Re-check that the session is still open after registration.
         if !self.is_session_open(&req.session_id) {
             self.cancels().remove(&id);
+            self.active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
             self.jobs.remove(&id);
             return Err(Error::SessionNotFound(req.session_id.clone()));
         }
@@ -702,7 +775,11 @@ impl JobEngine {
         let host_cancel = Arc::new(HostCapabilityCancelState::default());
         let cancel_token = CancellationToken::new();
         let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
+        let job_id_slot = Arc::new(std::sync::OnceLock::new());
         let capability_context = CodeCapabilityContext {
+            session_id: req.session_id.clone(),
+            job_id: Arc::clone(&job_id_slot),
+            sessions: self.sessions.clone(),
             registry: self.registry.clone(),
             capabilities: code_job.capabilities,
             workspace: code_job.workspace,
@@ -716,6 +793,8 @@ impl JobEngine {
             cancel_token: cancel_token.clone(),
             deadline,
             implicit_workspace_read: code_job.implicit_workspace_read,
+            egress_policy: Arc::clone(&self.egress_policy),
+            egress_state: Arc::clone(&self.egress_state),
         };
         let capability_invoke: CapabilityInvokeHandler = Arc::new(move |name, params_json| {
             invoke_code_capability(&capability_context, name, params_json)
@@ -743,6 +822,7 @@ impl JobEngine {
             }
         };
         let id = task.job_id.clone();
+        let _ = job_id_slot.set(id.clone());
 
         let engine = self.clone();
         let code_run = CodeJobRun {
@@ -1055,6 +1135,7 @@ impl JobEngine {
     /// best-effort kills the child but keeps draining until both pipes hit EOF so
     /// no buffered output is lost.  If the replay log overflows, the job is killed
     /// and marked `Failed`.
+    #[allow(clippy::too_many_arguments)]
     async fn run_to_completion(
         &self,
         task: JobTask,
@@ -1063,6 +1144,7 @@ impl JobEngine {
         stdout: Option<tokio::process::ChildStdout>,
         stderr: Option<tokio::process::ChildStderr>,
         mut cancel_rx: oneshot::Receiver<()>,
+        egress_proxy: Option<EgressProxyHandle>,
     ) {
         let JobTask {
             job_id,
@@ -1171,6 +1253,10 @@ impl JobEngine {
             kill_child_tree(&mut child, &pg_guard);
         }
         pg_guard.disarm();
+
+        if let Some(proxy) = egress_proxy {
+            proxy.shutdown().await;
+        }
 
         // Compute the terminal status.
         let final_status = if overflowed {
@@ -1312,6 +1398,14 @@ impl JobEngine {
 
         // Drop the cancellation sender; the job is finished.
         self.cancels().remove(&job_id);
+        if let Some(done_tx) = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id)
+        {
+            let _ = done_tx.send(true);
+        }
 
         // Enforce per-session terminal job retention cap (0 when session is already closed so
         // finishing cancelled jobs do not leak in JobStore).
@@ -1386,6 +1480,29 @@ impl JobEngine {
             if self.kill_job(&job_id).is_ok() {
                 n += 1;
             }
+        }
+        n
+    }
+
+    /// Cancel all of a session's still-running jobs and await their completion
+    /// (including per-tree egress proxy shutdown and audit summary emission).
+    pub async fn cancel_for_session_and_wait(&self, session_id: &SessionId) -> usize {
+        let job_ids = self.jobs.list_for_session(session_id);
+        let rxs: Vec<tokio::sync::watch::Receiver<bool>> = {
+            let tasks = self.active_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            job_ids
+                .iter()
+                .filter_map(|id| tasks.get(id).map(tokio::sync::watch::Sender::subscribe))
+                .collect()
+        };
+        let mut n = 0;
+        for job_id in &job_ids {
+            if self.kill_job(job_id).is_ok() {
+                n += 1;
+            }
+        }
+        for mut rx in rxs {
+            let _ = rx.wait_for(|&done| done).await;
         }
         n
     }
@@ -1922,14 +2039,41 @@ impl JobEventStream {
     }
 }
 
+struct PreparedEgressProxy {
+    listeners: Vec<tokio::net::TcpListener>,
+    password: String,
+    fd_guard: FdBudgetGuard,
+    grants: Vec<NetConnectTarget>,
+    policy: EgressPolicy,
+}
+
 /// Configure environment, stdio, and process-group isolation, apply `policy`, and spawn `cmd`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_sandboxed_command(
     mut cmd: tokio::process::Command,
     workspace: Option<&Workspace>,
     cwd: Option<&std::path::Path>,
     stderr: std::process::Stdio,
     policy: &SandboxPolicy,
-) -> Result<(tokio::process::Child, ProcessGroupGuard)> {
+    capabilities: &CapabilitySet,
+    egress_policy: &EgressPolicy,
+    egress_state: &EgressRuntimeState,
+) -> Result<(
+    tokio::process::Child,
+    ProcessGroupGuard,
+    Option<PreparedEgressProxy>,
+)> {
+    let use_egress = policy.egress_proxy && policy.tier != EnforcementTier::DevNone;
+    let (fd_guard, password) = if use_egress {
+        let fd_guard = egress_state
+            .try_reserve_tree(3)
+            .ok_or_else(|| Error::grant_unenforced_with_cause("net.connect", "egress_limit"))?;
+        let password = generate_proxy_password()?;
+        (Some(fd_guard), Some(password))
+    } else {
+        (None, None)
+    };
+
     sanitize_env(&mut cmd, workspace);
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
@@ -1941,19 +2085,97 @@ fn spawn_sandboxed_command(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let handoff = policy.apply(&mut cmd).map_err(|e| match e {
-        SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
-        _ => Error::SandboxApply { source: e },
+    let handoff = policy.apply(&mut cmd).map_err(|e| {
+        if use_egress {
+            Error::grant_unenforced_with_cause("net.connect", "egress_setup_failed")
+        } else {
+            match e {
+                SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
+                _ => Error::SandboxApply { source: e },
+            }
+        }
     })?;
 
-    let child = cmd.spawn().map_err(|e| Error::JobSpawn {
+    if use_egress {
+        let Some(port) = handoff.proxy_port() else {
+            return Err(Error::grant_unenforced_with_cause(
+                "net.connect",
+                "egress_setup_failed",
+            ));
+        };
+        if let Some(ref pw) = password {
+            for (k, v) in proxy_env_vars(port, pw) {
+                cmd.env(k, v);
+            }
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|e| Error::JobSpawn {
         reason: e.to_string(),
     })?;
     let pg_guard = ProcessGroupGuard::new(child.id());
-    let _listeners = handoff
-        .finish()
-        .map_err(|e| Error::SandboxApply { source: e })?;
-    Ok((child, pg_guard))
+    let std_listeners = match handoff.finish() {
+        Ok(listeners) => listeners,
+        Err(e) => {
+            kill_child_tree(&mut child, &pg_guard);
+            if use_egress {
+                return Err(Error::grant_unenforced_with_cause(
+                    "net.connect",
+                    "egress_setup_failed",
+                ));
+            }
+            return Err(Error::SandboxApply { source: e });
+        }
+    };
+
+    if use_egress {
+        if std_listeners.is_empty() {
+            kill_child_tree(&mut child, &pg_guard);
+            return Err(Error::grant_unenforced_with_cause(
+                "net.connect",
+                "egress_setup_failed",
+            ));
+        }
+        let mut listeners = Vec::with_capacity(std_listeners.len());
+        for std_listener in std_listeners {
+            if std_listener.set_nonblocking(true).is_err() {
+                kill_child_tree(&mut child, &pg_guard);
+                return Err(Error::grant_unenforced_with_cause(
+                    "net.connect",
+                    "egress_setup_failed",
+                ));
+            }
+            match tokio::net::TcpListener::from_std(std_listener) {
+                Ok(l) => listeners.push(l),
+                Err(_) => {
+                    kill_child_tree(&mut child, &pg_guard);
+                    return Err(Error::grant_unenforced_with_cause(
+                        "net.connect",
+                        "egress_setup_failed",
+                    ));
+                }
+            }
+        }
+        let grants = capabilities
+            .grants()
+            .iter()
+            .filter_map(|g| match g {
+                RuntimeCapability::NetConnect(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let prepared = PreparedEgressProxy {
+            listeners,
+            password: password.unwrap_or_default(),
+            fd_guard: fd_guard
+                .ok_or_else(|| Error::grant_unenforced_with_cause("net.connect", "egress_limit"))?,
+            grants,
+            policy: egress_policy.clone(),
+        };
+        Ok((child, pg_guard, Some(prepared)))
+    } else {
+        Ok((child, pg_guard, None))
+    }
 }
 
 /// Clear the child's environment and repopulate only sanitized `PATH`, `TERM`, and optional `HOME`.
@@ -2347,6 +2569,16 @@ fn invoke_code_capability(
                 context.implicit_workspace_read,
             )?;
 
+            let egress_policy = context
+                .egress_policy
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let job_id = context
+                .job_id
+                .get()
+                .cloned()
+                .unwrap_or_else(|| JobId("j_unknown".to_owned()));
             run_resolved_command_sync(
                 &context.runtime_handle,
                 resolved,
@@ -2354,6 +2586,12 @@ fn invoke_code_capability(
                 &context.cwd,
                 context.stdout_byte_cap,
                 policy,
+                &context.capabilities,
+                &context.session_id,
+                &job_id,
+                &context.sessions,
+                egress_policy,
+                &context.egress_state,
                 &context.cancel,
             )
         }
@@ -2447,6 +2685,7 @@ async fn run_in_process_code_capability(
 }
 
 #[cfg(feature = "codemode")]
+#[allow(clippy::too_many_arguments)]
 fn run_resolved_command_sync(
     runtime_handle: &tokio::runtime::Handle,
     resolved: ResolvedCommand,
@@ -2454,6 +2693,12 @@ fn run_resolved_command_sync(
     cwd: &std::path::Path,
     stdout_byte_cap: usize,
     policy: SandboxPolicy,
+    capabilities: &CapabilitySet,
+    session_id: &SessionId,
+    job_id: &JobId,
+    sessions: &SessionStore,
+    egress_policy: EgressPolicy,
+    egress_state: &EgressRuntimeState,
     cancel: &HostCapabilityCancelState,
 ) -> Result<String> {
     runtime_handle.block_on(run_resolved_command(
@@ -2462,17 +2707,30 @@ fn run_resolved_command_sync(
         cwd,
         stdout_byte_cap,
         policy,
+        capabilities,
+        session_id,
+        job_id,
+        sessions,
+        egress_policy,
+        egress_state,
         cancel,
     ))
 }
 
 #[cfg(feature = "codemode")]
+#[allow(clippy::too_many_arguments)]
 async fn run_resolved_command(
     resolved: ResolvedCommand,
     workspace: &Workspace,
     cwd: &std::path::Path,
     stdout_byte_cap: usize,
     policy: SandboxPolicy,
+    capabilities: &CapabilitySet,
+    session_id: &SessionId,
+    job_id: &JobId,
+    sessions: &SessionStore,
+    egress_policy: EgressPolicy,
+    egress_state: &EgressRuntimeState,
     cancel: &HostCapabilityCancelState,
 ) -> Result<String> {
     if cancel.is_cancelled() {
@@ -2483,17 +2741,50 @@ async fn run_resolved_command(
 
     let mut cmd = tokio::process::Command::new(&resolved.program);
     cmd.args(&resolved.args);
-    let (mut child, mut pg_guard) = spawn_sandboxed_command(
+    let (mut child, mut pg_guard, prepared_proxy) = spawn_sandboxed_command(
         cmd,
         Some(workspace),
         Some(cwd),
         std::process::Stdio::null(),
         &policy,
+        capabilities,
+        &egress_policy,
+        egress_state,
     )?;
+    let egress_proxy = prepared_proxy.map(|prep| {
+        let resolver = egress_state.resolver();
+        EgressProxyHandle::spawn(
+            prep.listeners,
+            EgressOwner::Job(job_id.clone()),
+            session_id.clone(),
+            sessions.clone(),
+            prep.grants,
+            prep.password,
+            prep.policy,
+            egress_state.clone(),
+            resolver,
+            Some(prep.fd_guard),
+        )
+    });
+
+    let result = drive_resolved_command(&mut child, &mut pg_guard, stdout_byte_cap, cancel).await;
+    if let Some(proxy) = egress_proxy {
+        proxy.shutdown().await;
+    }
+    result
+}
+
+#[cfg(feature = "codemode")]
+async fn drive_resolved_command(
+    child: &mut tokio::process::Child,
+    pg_guard: &mut ProcessGroupGuard,
+    stdout_byte_cap: usize,
+    cancel: &HostCapabilityCancelState,
+) -> Result<String> {
     let mut stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            abort_child_tree(&mut child, &mut pg_guard).await;
+            abort_child_tree(child, pg_guard).await;
             return Err(Error::JobSpawn {
                 reason: "capability stdout pipe was not available".into(),
             });
@@ -2515,7 +2806,7 @@ async fn run_resolved_command(
             _ = poll_cancel.tick() => {
                 if !killed && cancel.is_cancelled() {
                     killed = true;
-                    kill_child_tree(&mut child, &pg_guard);
+                    kill_child_tree(child, pg_guard);
                     drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
                 }
 
@@ -2523,7 +2814,7 @@ async fn run_resolved_command(
                     Ok(Some(es)) => status = Some(es),
                     Ok(None) => {}
                     Err(e) => {
-                        abort_child_tree(&mut child, &mut pg_guard).await;
+                        abort_child_tree(child, pg_guard).await;
                         return Err(Error::JobSpawn {
                             reason: e.to_string(),
                         });
@@ -2541,7 +2832,7 @@ async fn run_resolved_command(
                     Ok(0) => stdout_done = true,
                     Ok(n) => {
                         if bytes.len().saturating_add(n) > stdout_byte_cap {
-                            abort_child_tree(&mut child, &mut pg_guard).await;
+                            abort_child_tree(child, pg_guard).await;
                             return Err(Error::LogBufferOverflow {
                                 cap: stdout_byte_cap,
                             });
@@ -2549,7 +2840,7 @@ async fn run_resolved_command(
                         bytes.extend_from_slice(&buf[..n]);
                     }
                     Err(e) => {
-                        abort_child_tree(&mut child, &mut pg_guard).await;
+                        abort_child_tree(child, pg_guard).await;
                         return Err(Error::JobSpawn {
                             reason: e.to_string(),
                         });
@@ -2566,7 +2857,7 @@ async fn run_resolved_command(
     if killed || cancel.is_cancelled() {
         if status.is_none() {
             if !killed {
-                kill_child_tree(&mut child, &pg_guard);
+                kill_child_tree(child, pg_guard);
             }
             let _ = tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await;
         }

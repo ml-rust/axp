@@ -249,7 +249,7 @@ pub(crate) async fn mcp_handler(
                     "Mcp-Session-Id header is required for non-initialize requests",
                 );
             }
-            match open_mcp_auto_session(&state) {
+            match open_mcp_auto_session(&state).await {
                 Ok((sid, mcp_id)) => (sid, Some(mcp_id)),
                 Err(resp) => return *resp,
             }
@@ -493,7 +493,7 @@ fn lookup_and_touch_mcp_session(state: &AppState, mcp_id: &str) -> Option<Sessio
     Some(binding.axp_session_id.clone())
 }
 
-fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), Box<Response>> {
+async fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), Box<Response>> {
     if state.policy.default_workspace.is_none()
         || state.policy.default_capabilities.is_none()
         || state.policy.default_sandbox_tier.is_none()
@@ -518,18 +518,20 @@ fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), Box<Re
     }
 
     let open_req = SessionOpenRequest::v0_2();
-    let opened = open_session_with_policy(state, &open_req).map_err(|err| {
-        let rpc = err.to_jsonrpc_error();
-        let status = match rpc.code {
-            UNAUTHORIZED => StatusCode::UNAUTHORIZED,
-            DENIED => StatusCode::FORBIDDEN,
-            INVALID_PARAMS => StatusCode::BAD_REQUEST,
-            crate::jsonrpc::CONFLICT => StatusCode::CONFLICT,
-            crate::jsonrpc::NOT_IMPLEMENTED => StatusCode::NOT_IMPLEMENTED,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Box::new(artifact_error_response(status, rpc.code, &rpc.message))
-    })?;
+    let opened = open_session_with_policy(state, &open_req)
+        .await
+        .map_err(|err| {
+            let rpc = err.to_jsonrpc_error();
+            let status = match rpc.code {
+                UNAUTHORIZED => StatusCode::UNAUTHORIZED,
+                DENIED => StatusCode::FORBIDDEN,
+                INVALID_PARAMS => StatusCode::BAD_REQUEST,
+                crate::jsonrpc::CONFLICT => StatusCode::CONFLICT,
+                crate::jsonrpc::NOT_IMPLEMENTED => StatusCode::NOT_IMPLEMENTED,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Box::new(artifact_error_response(status, rpc.code, &rpc.message))
+        })?;
 
     // Mint a 256-bit CSPRNG Mcp-Session-Id (never expose monotonic s_N IDs).
     let token = axp_core::CapToken::generate().map_err(|e| {
