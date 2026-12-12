@@ -395,9 +395,8 @@ async fn end_to_end_session_job_attach_status() {
     // The job is already terminal so the SSE stream drains the log buffer and
     // closes.  `.text()` is therefore safe (will not block indefinitely).
     let attach_resp = client
-        .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}"
-        ))
+        .get(format!("{base}/job/attach?session_id={sid}&job_id={jid}"))
+        .bearer_auth(token)
         .send()
         .await
         .expect("GET /job/attach");
@@ -471,8 +470,9 @@ async fn attach_resume_past_end_yields_no_frames() {
     // 2a. from_offset way past the end via query param.
     let resp_qp = client
         .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}&from_offset=1000000"
+            "{base}/job/attach?session_id={sid}&job_id={jid}&from_offset=1000000"
         ))
+        .bearer_auth(&token)
         .send()
         .await
         .expect("GET /job/attach (from_offset)");
@@ -486,8 +486,9 @@ async fn attach_resume_past_end_yields_no_frames() {
     //     so the header override is what triggers replay_gap).
     let resp_hdr = client
         .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}&from_offset=0"
+            "{base}/job/attach?session_id={sid}&job_id={jid}&from_offset=0"
         ))
+        .bearer_auth(token)
         .header("last-event-id", "1000000")
         .send()
         .await
@@ -721,9 +722,8 @@ async fn capability_invocation_over_http_runs_and_streams() {
     // ── 4. GET /job/attach — finite SSE replay must contain "hi" ──────────────
     // Poll to terminal before attaching so the stream drains and closes (safe to call .text()).
     let attach_resp = client
-        .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}"
-        ))
+        .get(format!("{base}/job/attach?session_id={sid}&job_id={jid}"))
+        .bearer_auth(token)
         .send()
         .await
         .expect("GET /job/attach");
@@ -843,9 +843,8 @@ async fn mcp_tool_invocation_over_http_runs_with_narrow_tool_grant() {
     );
 
     let attach_resp = client
-        .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}"
-        ))
+        .get(format!("{base}/job/attach?session_id={sid}&job_id={jid}"))
+        .bearer_auth(token)
         .send()
         .await
         .expect("GET /job/attach");
@@ -984,9 +983,8 @@ async fn read_file_capability_reads_file_contents_over_http() {
 
     // ── 4. GET /job/attach — SSE replay must contain the file contents ────────
     let attach_resp = client
-        .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}"
-        ))
+        .get(format!("{base}/job/attach?session_id={sid}&job_id={jid}"))
+        .bearer_auth(token)
         .send()
         .await
         .expect("GET /job/attach");
@@ -1287,9 +1285,8 @@ async fn attach_with_wrong_cap_token_does_not_stream() {
     // Valid session + valid job, but a WRONG cap_token in the query param: the
     // attach endpoint must reject before building the log stream — not a 200 SSE.
     let resp = client
-        .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token=ct_wrong_token&job_id={jid}"
-        ))
+        .get(format!("{base}/job/attach?session_id={sid}&job_id={jid}"))
+        .bearer_auth("ct_wrong_token")
         .send()
         .await
         .expect("GET /job/attach (wrong token)");
@@ -1550,9 +1547,8 @@ async fn serve_with_shutdown_cancels_active_jobs_and_drains_sse() {
         .to_owned();
 
     let attach_resp = client
-        .get(format!(
-            "{base}/job/attach?session_id={sid}&cap_token={token}&job_id={jid}"
-        ))
+        .get(format!("{base}/job/attach?session_id={sid}&job_id={jid}"))
+        .bearer_auth(token)
         .send()
         .await
         .expect("GET /job/attach");

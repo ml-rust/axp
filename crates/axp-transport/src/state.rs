@@ -14,7 +14,7 @@ use axp_core::{
     AxpRuntime, CapToken, CapabilitySet, JobEngine, McpBridgeCommand, McpToolDescriptor,
     McpToolProvider, ProviderRegistry, SessionStore, Workspace, builtin_registry,
 };
-use axp_proto::{EnforcementTier, SessionId};
+use axp_proto::{AttachTicketTarget, EnforcementTier, JobAttachTicketResponse, SessionId};
 fn static_mcp_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -450,6 +450,17 @@ pub struct AppState {
 
     /// Active MCP auto-opened session bindings keyed by CSPRNG `mcp_<64 hex>` IDs.
     pub(crate) mcp_sessions: Arc<RwLock<HashMap<String, McpSessionBinding>>>,
+
+    /// Single-use, short-lived SSE attach tickets keyed by SHA-256 hex digest.
+    pub(crate) attach_tickets: Arc<Mutex<HashMap<String, AttachTicketEntry>>>,
+}
+
+/// Entry stored for a single-use `job.attach_ticket`.
+#[derive(Debug, Clone)]
+pub(crate) struct AttachTicketEntry {
+    pub(crate) session_id: SessionId,
+    pub(crate) target: AttachTicketTarget,
+    pub(crate) expires_at: Instant,
 }
 
 impl AppState {
@@ -487,6 +498,7 @@ impl AppState {
             policy: ServerPolicy::default(),
             ephemeral_workspaces: Arc::new(Mutex::new(HashMap::new())),
             mcp_sessions: Arc::new(RwLock::new(HashMap::new())),
+            attach_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -561,8 +573,103 @@ impl AppState {
         let count = reaped.len();
         for sid in reaped {
             self.cleanup_ephemeral_workspace(&sid);
+            self.purge_attach_tickets(&sid);
         }
         count
+    }
+
+    /// Mint a short-lived (30s), single-use SSE attach ticket for `session_id` and `target`.
+    pub fn mint_attach_ticket(
+        &self,
+        session_id: SessionId,
+        target: AttachTicketTarget,
+    ) -> axp_core::Result<JobAttachTicketResponse> {
+        const TICKET_TTL: Duration = Duration::from_secs(30);
+        let token = CapToken::generate()?;
+        let raw_ticket = token.expose().to_owned();
+        let digest = axp_core::sha256_hex(raw_ticket.as_bytes());
+        let now = Instant::now();
+        let expires_at = now + TICKET_TTL;
+        let expires_at_millis = std::time::SystemTime::now()
+            .checked_add(TICKET_TTL)
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(u64::MAX);
+
+        let mut map = self
+            .attach_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, entry| {
+            entry.expires_at > now
+                && self.sessions.get(&entry.session_id).is_some_and(|handle| {
+                    let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+                    !guard.is_closing() && !guard.is_expired()
+                })
+        });
+        map.insert(
+            digest,
+            AttachTicketEntry {
+                session_id,
+                target,
+                expires_at,
+            },
+        );
+
+        Ok(JobAttachTicketResponse {
+            ticket: raw_ticket,
+            expires_at_millis,
+        })
+    }
+
+    /// Atomically redeem a single-use SSE attach ticket.
+    ///
+    /// Returns `Some(session_id)` only if the ticket exists, has not expired,
+    /// matches `expected_session` (when `Some`) and `expected_target`, and the
+    /// owning session is still live (`!closing && !is_expired()`).
+    pub fn redeem_attach_ticket(
+        &self,
+        raw_ticket: &str,
+        expected_session: Option<&SessionId>,
+        expected_target: &AttachTicketTarget,
+    ) -> Option<SessionId> {
+        let now = Instant::now();
+        let digest = axp_core::sha256_hex(raw_ticket.as_bytes());
+        let entry = {
+            let mut map = self
+                .attach_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, e| e.expires_at > now);
+            map.remove(&digest)?
+        };
+        if entry.expires_at <= now {
+            return None;
+        }
+        if let Some(expected) = expected_session {
+            if &entry.session_id != expected {
+                return None;
+            }
+        }
+        if &entry.target != expected_target {
+            return None;
+        }
+        let handle = self.sessions.get(&entry.session_id)?;
+        let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+        if guard.is_closing() || guard.is_expired() {
+            return None;
+        }
+        guard.touch();
+        Some(entry.session_id)
+    }
+
+    /// Remove all pending attach tickets belonging to `session_id`.
+    pub fn purge_attach_tickets(&self, session_id: &SessionId) {
+        let mut map = self
+            .attach_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, entry| &entry.session_id != session_id);
     }
 
     /// Close all active MCP auto-sessions (called on server shutdown).

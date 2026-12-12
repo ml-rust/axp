@@ -48,16 +48,32 @@ pub(crate) struct AttachParams {
     /// Session that owns the job (must match the job's owner).
     #[serde(default)]
     session_id: Option<String>,
-    /// Optional query-param capability token fallback (from `session.open`) for
-    /// clients such as browser `EventSource` that cannot set `Authorization`.
+    /// Deprecated query-param capability token; always rejected with 401 Unauthorized.
     #[serde(default)]
     cap_token: Option<String>,
+    /// Single-use, short-lived attach ticket from `job.attach_ticket`.
+    #[serde(default)]
+    ticket: Option<String>,
     /// Job to attach to.
     job_id: String,
     /// Resume from this sequence number. Defaults to `0` (from the beginning).
     #[serde(default)]
     from_offset: u64,
     /// Optional stream format (`"structured"` emits `JobEventFrame`; default emits `LogEventFrame`).
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// JSON body for `POST /job/attach`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct AttachPostBody {
+    #[serde(default)]
+    session_id: Option<axp_proto::SessionId>,
+    #[serde(default)]
+    cap_token: Option<String>,
+    job_id: axp_proto::JobId,
+    #[serde(default)]
+    from_offset: u64,
     #[serde(default)]
     format: Option<String>,
 }
@@ -130,14 +146,104 @@ pub(crate) async fn attach_sse(
     Query(params): Query<AttachParams>,
     headers: HeaderMap,
 ) -> Result<Response, AttachError> {
-    // Prefer `Authorization: Bearer <token>`, falling back to the `cap_token`
-    // query parameter for browser `EventSource` clients.
+    if params.cap_token.is_some() {
+        return Err(AttachError::from(TransportError::Unauthorized));
+    }
+
+    // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
+    let from_offset = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|id| id.saturating_add(1))
+        .unwrap_or(params.from_offset);
+
+    let req = if let Some(ticket) = params.ticket {
+        if headers.contains_key(header::AUTHORIZATION) {
+            return Err(AttachError::from(TransportError::Unauthorized));
+        }
+        let expected_session = match (
+            params.session_id,
+            crate::router::extract_session_id_header(&headers),
+        ) {
+            (Some(query_sid), _) => Some(axp_proto::SessionId(query_sid)),
+            (None, Some(header_sid)) => Some(axp_proto::SessionId(header_sid.to_owned())),
+            (None, None) if headers.contains_key("x-axp-session-id") => {
+                return Err(AttachError::from(TransportError::Unauthorized));
+            }
+            (None, None) => None,
+        };
+        let target = axp_proto::AttachTicketTarget::Job {
+            job_id: axp_proto::JobId(params.job_id.clone()),
+        };
+        let session_id = state
+            .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
+            .ok_or_else(|| AttachError::from(TransportError::Unauthorized))?;
+        axp_proto::JobAttachRequest {
+            session_id,
+            cap_token: String::new(),
+            job_id: axp_proto::JobId(params.job_id),
+            from_offset,
+        }
+    } else {
+        let cap_token = match crate::router::extract_bearer_token(&headers) {
+            Some(bearer) => bearer.to_owned(),
+            None if headers.contains_key(header::AUTHORIZATION) => {
+                return Err(AttachError::from(TransportError::Unauthorized));
+            }
+            None => {
+                return Err(AttachError::from(TransportError::InvalidParams(
+                    "missing cap_token".into(),
+                )));
+            }
+        };
+
+        let session_id = match (
+            params.session_id,
+            crate::router::extract_session_id_header(&headers),
+        ) {
+            (Some(query_sid), _) => query_sid,
+            (None, Some(header_sid)) => header_sid.to_owned(),
+            (None, None) if headers.contains_key("x-axp-session-id") => {
+                return Err(AttachError::from(TransportError::Unauthorized));
+            }
+            (None, None) => {
+                return Err(AttachError::from(TransportError::InvalidParams(
+                    "missing session_id".into(),
+                )));
+            }
+        };
+
+        let req = axp_proto::JobAttachRequest {
+            session_id: axp_proto::SessionId(session_id),
+            cap_token,
+            job_id: axp_proto::JobId(params.job_id),
+            from_offset,
+        };
+
+        // Authenticate BEFORE touching the engine. Unknown session and bad token are
+        // rejected identically (UNAUTHORIZED) — no existence oracle.
+        if !state.sessions.authorize(&req.session_id, &req.cap_token) {
+            return Err(AttachError::from(TransportError::Unauthorized));
+        }
+        req
+    };
+
+    stream_attach(&state, &req, params.format.as_deref())
+}
+
+/// Axum handler for `POST /job/attach`.
+pub(crate) async fn attach_sse_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<AttachPostBody>,
+) -> Result<Response, AttachError> {
     let cap_token = match (
         crate::router::extract_bearer_token(&headers),
-        params.cap_token,
+        body.cap_token,
     ) {
         (Some(bearer), _) => bearer.to_owned(),
-        (None, Some(query_token)) => query_token,
+        (None, Some(body_token)) => body_token,
         (None, None) if headers.contains_key(header::AUTHORIZATION) => {
             return Err(AttachError::from(TransportError::Unauthorized));
         }
@@ -149,11 +255,11 @@ pub(crate) async fn attach_sse(
     };
 
     let session_id = match (
-        params.session_id,
         crate::router::extract_session_id_header(&headers),
+        body.session_id,
     ) {
-        (Some(query_sid), _) => query_sid,
-        (None, Some(header_sid)) => header_sid.to_owned(),
+        (Some(header_sid), _) => axp_proto::SessionId(header_sid.to_owned()),
+        (None, Some(body_sid)) => body_sid,
         (None, None) if headers.contains_key("x-axp-session-id") => {
             return Err(AttachError::from(TransportError::Unauthorized));
         }
@@ -164,27 +270,32 @@ pub(crate) async fn attach_sse(
         }
     };
 
-    // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
     let from_offset = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .map(|id| id.saturating_add(1))
-        .unwrap_or(params.from_offset);
+        .unwrap_or(body.from_offset);
 
     let req = axp_proto::JobAttachRequest {
-        session_id: axp_proto::SessionId(session_id),
+        session_id,
         cap_token,
-        job_id: axp_proto::JobId(params.job_id),
+        job_id: body.job_id,
         from_offset,
     };
 
-    // Authenticate BEFORE touching the engine. Unknown session and bad token are
-    // rejected identically (UNAUTHORIZED) — no existence oracle.
     if !state.sessions.authorize(&req.session_id, &req.cap_token) {
         return Err(AttachError::from(TransportError::Unauthorized));
     }
 
+    stream_attach(&state, &req, body.format.as_deref())
+}
+
+fn stream_attach(
+    state: &AppState,
+    req: &axp_proto::JobAttachRequest,
+    format: Option<&str>,
+) -> Result<Response, AttachError> {
     let has_execution_profile = state.sessions.get(&req.session_id).is_some_and(|handle| {
         let guard = handle.read().unwrap_or_else(|p| p.into_inner());
         guard.has_profile(axp_proto::PROFILE_EXECUTION)
@@ -195,9 +306,9 @@ pub(crate) async fn attach_sse(
         )));
     }
 
-    match params.format.as_deref() {
+    match format {
         None | Some("log") => {
-            let mut stream = state.engine.attach(&req)?;
+            let mut stream = state.engine.attach(req)?;
             let body = async_stream::stream! {
                 while let Some(frame) = stream.next().await {
                     // A frame that fails to serialize is dropped rather than tearing down
@@ -213,7 +324,7 @@ pub(crate) async fn attach_sse(
                 .into_response())
         }
         Some("structured") => {
-            let mut stream = state.engine.attach_events(&req)?;
+            let mut stream = state.engine.attach_events(req)?;
             let body = async_stream::stream! {
                 while let Some(frame) = stream.next().await {
                     if let Some(event) = sse_json_event(frame.seq(), &frame) {
@@ -357,15 +468,13 @@ mod tests {
     async fn attach_streams_terminal_job_as_sse() {
         let (state, sid, token, jid, _dir) = finished_job().await;
         let router = build_router(state);
-        let uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}",
-            sid.0, token, jid.0
-        );
+        let uri = format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0);
         let resp = router
             .oneshot(
                 Request::builder()
                     .uri(uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -403,8 +512,8 @@ mod tests {
 
         // First attach from 0 to discover the last sequence number.
         let full_uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=0",
-            sid.0, token, jid.0
+            "/job/attach?session_id={}&job_id={}&from_offset=0",
+            sid.0, jid.0
         );
         let full_resp = router
             .clone()
@@ -412,6 +521,7 @@ mod tests {
                 Request::builder()
                     .uri(full_uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -432,8 +542,8 @@ mod tests {
 
         // Exact end-of-stream offset returns 200 OK with empty tail.
         let eos_uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset={next_seq}",
-            sid.0, token, jid.0
+            "/job/attach?session_id={}&job_id={}&from_offset={next_seq}",
+            sid.0, jid.0
         );
         let eos_resp = router
             .clone()
@@ -441,6 +551,7 @@ mod tests {
                 Request::builder()
                     .uri(eos_uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -458,14 +569,15 @@ mod tests {
 
         // Out-of-window offset returns 409 Conflict with replay_gap details.
         let gap_uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=1000000",
-            sid.0, token, jid.0
+            "/job/attach?session_id={}&job_id={}&from_offset=1000000",
+            sid.0, jid.0
         );
         let gap_resp = router
             .oneshot(
                 Request::builder()
                     .uri(gap_uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -488,8 +600,8 @@ mod tests {
 
         // Discover last_seq from offset 0.
         let uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=0",
-            sid.0, token, jid.0
+            "/job/attach?session_id={}&job_id={}&from_offset=0",
+            sid.0, jid.0
         );
         let full_resp = router
             .clone()
@@ -497,6 +609,7 @@ mod tests {
                 Request::builder()
                     .uri(&uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -521,6 +634,7 @@ mod tests {
                 Request::builder()
                     .uri(&uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header("last-event-id", last_seq.to_string())
                     .body(Body::empty())
                     .expect("request"),
@@ -543,6 +657,7 @@ mod tests {
                 Request::builder()
                     .uri(&uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header("last-event-id", "1000000")
                     .body(Body::empty())
                     .expect("request"),
@@ -564,14 +679,15 @@ mod tests {
         let (state, sid, token, jid, _dir) = finished_job().await;
         let router = build_router(state);
         let uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=0",
-            sid.0, token, jid.0
+            "/job/attach?session_id={}&job_id={}&from_offset=0",
+            sid.0, jid.0
         );
         let resp = router
             .oneshot(
                 Request::builder()
                     .uri(uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header("last-event-id", "not-a-number")
                     .body(Body::empty())
                     .expect("request"),
@@ -593,15 +709,13 @@ mod tests {
     async fn attach_unknown_job_returns_not_found() {
         let (state, sid, token, _jid, _dir) = finished_job().await;
         let router = build_router(state);
-        let uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id=j_nope",
-            sid.0, token
-        );
+        let uri = format!("/job/attach?session_id={}&job_id=j_nope", sid.0);
         let resp = router
             .oneshot(
                 Request::builder()
                     .uri(uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -635,14 +749,15 @@ mod tests {
         let (state, sid, token, jid, _dir) = finished_job().await;
         let router = build_router(state);
         let uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=not-a-number",
-            sid.0, token, jid.0
+            "/job/attach?session_id={}&job_id={}&from_offset=not-a-number",
+            sid.0, jid.0
         );
         let resp = router
             .oneshot(
                 Request::builder()
                     .uri(uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -659,11 +774,11 @@ mod tests {
         let cases = [
             (
                 "missing session_id",
-                format!("/job/attach?cap_token={}&job_id={}", token, jid.0),
+                format!("/job/attach?job_id={}", jid.0),
             ),
             (
                 "missing job_id",
-                format!("/job/attach?session_id={}&cap_token={}", sid.0, token),
+                format!("/job/attach?session_id={}", sid.0),
             ),
         ];
 
@@ -674,6 +789,7 @@ mod tests {
                     Request::builder()
                         .uri(uri)
                         .header(header::HOST, "localhost")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
                         .body(Body::empty())
                         .expect("request"),
                 )
@@ -690,15 +806,13 @@ mod tests {
         // log stream is built: the response must not be a 200 SSE stream.
         let (state, sid, _token, jid, _dir) = finished_job().await;
         let router = build_router(state);
-        let uri = format!(
-            "/job/attach?session_id={}&cap_token=ct_wrong_token&job_id={}",
-            sid.0, jid.0
-        );
+        let uri = format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0);
         let resp = router
             .oneshot(
                 Request::builder()
                     .uri(uri)
                     .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, "Bearer ct_wrong_token")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -830,10 +944,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!(
-                        "/job/attach?session_id={}&cap_token=ct_wrong&job_id={}",
-                        sid.0, jid.0
-                    ))
+                    .uri(format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0))
                     .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
@@ -846,10 +957,7 @@ mod tests {
         let wrong_bearer = router
             .oneshot(
                 Request::builder()
-                    .uri(format!(
-                        "/job/attach?session_id={}&cap_token={}&job_id={}",
-                        sid.0, token, jid.0
-                    ))
+                    .uri(format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0))
                     .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, "Bearer ct_wrong")
                     .body(Body::empty())
@@ -963,5 +1071,269 @@ mod tests {
             .expect("response");
         assert_eq!(dup.status(), StatusCode::UNAUTHORIZED);
         assert_non_sse_response(&dup);
+    }
+
+    #[tokio::test]
+    async fn query_cap_token_is_rejected_with_unauthorized_on_both_sse_endpoints() {
+        let (state, sid, token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+
+        let attach_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/job/attach?session_id={}&cap_token={}&job_id={}",
+                        sid.0, token, jid.0
+                    ))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(attach_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_non_sse_response(&attach_resp);
+
+        let sub_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/state/subscribe?session_id={}&cap_token={}",
+                        sid.0, token
+                    ))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(sub_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_non_sse_response(&sub_resp);
+    }
+
+    #[tokio::test]
+    async fn attach_ticket_single_use_and_target_scoped() {
+        let (state, sid, token, jid, _dir) = finished_job().await;
+        let router = build_router(state.clone());
+
+        // Mint job attach ticket via JSON-RPC.
+        let rpc_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "job.attach_ticket",
+                            "params": {
+                                "session_id": sid.0,
+                                "cap_token": token,
+                                "kind": "job",
+                                "job_id": jid.0
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(rpc_resp.status(), StatusCode::OK);
+        let rpc_bytes = to_bytes(rpc_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let rpc_json: serde_json::Value = serde_json::from_slice(&rpc_bytes).expect("json");
+        let job_ticket = rpc_json["result"]["ticket"]
+            .as_str()
+            .expect("ticket string")
+            .to_owned();
+
+        // Cross-endpoint use (job ticket on state/subscribe) -> 401.
+        let cross_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/state/subscribe?ticket={job_ticket}"))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(cross_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong job_id -> 401 (also consumes ticket).
+        let wrong_job_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/job/attach?job_id=j_wrong&ticket={job_ticket}"))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(wrong_job_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Mint a fresh job ticket and redeem it once -> 200 SSE, second use -> 401.
+        let fresh_ticket = state
+            .mint_attach_ticket(
+                sid.clone(),
+                axp_proto::AttachTicketTarget::Job {
+                    job_id: jid.clone(),
+                },
+            )
+            .expect("mint")
+            .ticket;
+
+        let ok_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/job/attach?job_id={}&ticket={fresh_ticket}",
+                        jid.0
+                    ))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let replay_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/job/attach?job_id={}&ticket={fresh_ticket}",
+                        jid.0
+                    ))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // StateSubscribe ticket: wrong prefix -> 401; closed session -> 401.
+        let sub_ticket_wrong_prefix = state
+            .mint_attach_ticket(
+                sid.clone(),
+                axp_proto::AttachTicketTarget::StateSubscribe {
+                    prefix: Some("ui/".into()),
+                },
+            )
+            .expect("mint")
+            .ticket;
+        let wrong_prefix_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/state/subscribe?prefix=other/&ticket={sub_ticket_wrong_prefix}"
+                    ))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(wrong_prefix_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let closed_ticket = state
+            .mint_attach_ticket(
+                sid.clone(),
+                axp_proto::AttachTicketTarget::StateSubscribe { prefix: None },
+            )
+            .expect("mint")
+            .ticket;
+        let _ = state.runtime.close_session(&sid);
+        state.purge_attach_tickets(&sid);
+        let closed_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/state/subscribe?ticket={closed_ticket}"))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(closed_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn post_attach_and_state_subscribe_with_bearer_and_last_event_id() {
+        let (state, sid, token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+
+        let post_attach = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/job/attach")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .header("last-event-id", "0")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "job_id": jid.0,
+                            "from_offset": 0
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(post_attach.status(), StatusCode::OK);
+        let ctype = post_attach
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ctype.contains("text/event-stream"), "got {ctype}");
+
+        let post_sub = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/state/subscribe")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-axp-session-id", &sid.0)
+                    .header("last-event-id", "0")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "prefix": "ui/",
+                            "from_seq": 0
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(post_sub.status(), StatusCode::OK);
+        let sub_ctype = post_sub
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(sub_ctype.contains("text/event-stream"), "got {sub_ctype}");
     }
 }

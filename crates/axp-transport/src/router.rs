@@ -104,10 +104,14 @@ pub fn build_router(state: AppState) -> axum::Router {
             base.rpc_path(),
             routing::post(rpc_handler).get(axp_get.clone()),
         )
-        .route(&base.attach_path(), routing::get(crate::attach::attach_sse))
+        .route(
+            &base.attach_path(),
+            routing::get(crate::attach::attach_sse).post(crate::attach::attach_sse_post),
+        )
         .route(
             &base.state_subscribe_path(),
-            routing::get(crate::state_subscribe::state_subscribe_sse),
+            routing::get(crate::state_subscribe::state_subscribe_sse)
+                .post(crate::state_subscribe::state_subscribe_sse_post),
         )
         .route(&base.artifacts_path(), routing::put(handlers::put_artifact))
         .route(
@@ -172,10 +176,12 @@ async fn security_middleware(
     }
 
     if req.method() == Method::POST
-        && state
+        && (state
             .policy
             .base_path
             .is_json_rpc_post_path(req.uri().path(), state.policy.mcp_enabled)
+            || req.uri().path() == state.policy.base_path.attach_path()
+            || req.uri().path() == state.policy.base_path.state_subscribe_path())
     {
         let mut content_types = req.headers().get_all(header::CONTENT_TYPE).iter();
         let Some(first_ct) = content_types.next() else {
@@ -400,6 +406,7 @@ pub(crate) async fn dispatch_with_headers(
         "state.read_batch" => handlers::state_read_batch(state, req.params).await,
         "job.start" => handlers::job_start(state, req.params).await,
         "job.status" => handlers::job_status(state, req.params).await,
+        "job.attach_ticket" => handlers::job_attach_ticket(state, req.params).await,
         "job.cancel" => handlers::job_cancel(state, req.params).await,
         "job.respond" => handlers::job_respond(state, req.params).await,
         "job.attach" => {
@@ -447,6 +454,41 @@ pub(crate) async fn dispatch_with_headers(
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
+
+/// Redact any `ticket=...` query parameter from a URI string before logging.
+#[allow(dead_code)]
+pub(crate) fn redact_query_ticket(uri: &str) -> std::borrow::Cow<'_, str> {
+    let Some(query_start) = uri.find('?') else {
+        return std::borrow::Cow::Borrowed(uri);
+    };
+    let (path, query) = uri.split_at(query_start + 1);
+    let mut changed = false;
+    let mut out = String::new();
+    for (idx, part) in query.split('&').enumerate() {
+        if part.starts_with("ticket=") {
+            if !changed {
+                out.reserve(uri.len());
+                out.push_str(path);
+                for prev in query.split('&').take(idx) {
+                    out.push_str(prev);
+                    out.push('&');
+                }
+                changed = true;
+            } else {
+                out.push('&');
+            }
+            out.push_str("ticket=[REDACTED]");
+        } else if changed {
+            out.push('&');
+            out.push_str(part);
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(uri)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1198,5 +1240,21 @@ mod tests {
         )
         .expect("json");
         assert_eq!(missing_json["error"]["code"], crate::jsonrpc::NOT_FOUND);
+    }
+
+    #[test]
+    fn redact_query_ticket_masks_ticket_param() {
+        assert_eq!(
+            redact_query_ticket("/job/attach?job_id=j_1"),
+            "/job/attach?job_id=j_1"
+        );
+        assert_eq!(
+            redact_query_ticket("/job/attach?job_id=j_1&ticket=ct_secret123&from_offset=0"),
+            "/job/attach?job_id=j_1&ticket=[REDACTED]&from_offset=0"
+        );
+        assert_eq!(
+            redact_query_ticket("/state/subscribe?ticket=ct_secret123"),
+            "/state/subscribe?ticket=[REDACTED]"
+        );
     }
 }
