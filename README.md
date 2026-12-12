@@ -48,26 +48,28 @@ AXP is an early draft. The protocol and the runtime will change.
 ### Not supported yet
 
 - Sandbox tier `container` and Windows `process-token` (fails closed). Job start fails.
-- Network filtering for `net.connect` and a PTY for `pty.open`.
+- Network filtering for `net.connect(<domain>)` (fails closed with `grant_unenforced` on non-`dev-none` tiers) and a PTY for `pty.open` (fails closed on all tiers with `grant_unimplemented`).
 - SDKs for TypeScript, Python, and Go.
 - Persistent sessions. A server restart ends all sessions and jobs.
 
 ## Protocol
 
-An agent opens a session with `session.open`. The session holds a workspace, a sandbox tier, and capability grants.
+An agent opens a session with `session.open`. In protocol `0.2.0`, the session binds `resources` (`ResourceRef` entries such as `workspace`, or `[]`), a `sandbox_tier`, negotiated `profiles`, `grants` (with `enforced_by` and `guarantees`), and `lifecycle` (`durable`, `idle_timeout_ms`, `reattach_running`).
 
 ```text
 Agent ──► session.open ──► Session
-                             ├─► Workspace     (root directory for file access)
+                             ├─► Resources     (ResourceRef workspace, or [])
                              ├─► Sandbox tier  (enforced for each job)
-                             ├─► Capabilities  (grants, checked per call, session.delegate)
+                             ├─► Profiles      (negotiated profiles & guarantees)
+                             ├─► Grants        (enforced_by + guarantees, checked per call, session.delegate)
+                             ├─► Lifecycle     (durable, idle_timeout_ms, reattach_running)
                              ├─► Discovery     (GET <base> L0, axp.index, axp.describe, axp.describe_batch)
                              ├─► Host state    (state.list, state.read, state.read_batch, state.subscribe)
                              ├─► Jobs          (command, code, capability, job.respond, artifacts)
                              └─► Audit         (session.audit)
 ```
 
-- **Capabilities.** A grant names one permission: `fs.read(<path>)`, `fs.write(<path>)`, `proc.spawn`, `tool:<name>`, `artifact.read(<sha256>|*)`, `net.connect(<domain>)`, or `pty.open`. A job can request only grants its session holds. `session.delegate` mints attenuated child sessions. The [Sandbox tiers](#sandbox-tiers) section lists what each grant enforces.
+- **Capabilities & `$workspace`.** A grant names one permission: `fs.read(<path>)`, `fs.write(<path>)`, `proc.spawn`, `tool:<name>`, `artifact.read(<sha256>|*)`, `net.connect(<domain>)`, or `pty.open`. Paths may use `$workspace` or `$workspace/<relpath>`. Protocol `0.2.0` requires explicit `fs.read($workspace)` for workspace reads, supports `required_profiles` / `required_guarantees`, and fails closed on `net.connect` (non-`dev-none`) and `pty.open`. A job can request only grants its session holds; `session.delegate` mints attenuated child sessions. The [Sandbox tiers](#sandbox-tiers) section lists what each grant enforces.
 - **Discovery.** Unauthenticated `GET`/`HEAD <base>` returns content-negotiated L0 discovery (`application/json`, `text/markdown`, `text/plain`, `text/html`). Local desktop hosts publish `0600` run-directory manifests via `LocalEndpointGuard` (`Client::connect_local`). Authenticated `axp.index` filters capabilities by `namespace`, `query`, `limit`, and `cursor`; `axp.describe` and `axp.describe_batch` return signatures, schemas, `output_schema`, and `annotations`.
 - **Host state.** `state.list`, `state.read`, `state.read_batch`, and resumable `GET <base>/state/subscribe` SSE expose read-only eager or lazy (`StateProvider`) host state URIs, including cooperative presence at `state://host/presence`.
 - **Jobs.** `job.start` runs shell commands, WebAssembly components, or named capabilities. It supports `wait_ms` synchronous results (returning early on `AwaitingApproval`), `dry_run`, `expected_revision`, and `job.respond` approvals. `GET <base>/job/attach` streams log frames or structured frames (`?format=structured`). `PUT <base>/artifacts` and `GET <base>/artifacts/{id}` store and fetch content-addressed payloads (in-memory or disk-backed `DiskArtifactBackend`).
@@ -104,8 +106,10 @@ Open a second terminal. Open a session that allows command jobs:
 ```bash
 curl -s http://127.0.0.1:7300/ \
   -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"workspace":"/absolute/path/to/project","sandbox_tier":"dev-none","capabilities":["proc.spawn"]}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"protocol_version":"0.2.0","resources":[{"kind":"workspace","id":"/absolute/path/to/project"}],"sandbox_tier":"dev-none","capabilities":["fs.read($workspace)","proc.spawn"]}}'
 ```
+
+Legacy `0.1.0` clients remain supported (omitted `protocol_version` defaults to `0.1.0` unless disabled via `min_protocol_version`).
 
 The `result` object holds `session_id` and `cap_token`. Copy both values into the next requests. The `dev-none` tier enforces no sandbox and requires `--allow-dev-none`. Use `kernel-lsm` on Linux or `process-token` on macOS to enforce one.
 
@@ -172,17 +176,17 @@ Each session declares a sandbox tier. A job fails to start when the host cannot 
 | `dev-none` | None | All systems. Requires `--allow-dev-none` on `axp serve`. |
 | `container` | Not implemented | Job start fails. |
 
-Under `kernel-lsm`, a job reads the workspace and the `fs.read` paths. It writes only to `fs.write` paths.
+Under `kernel-lsm`, a job reads only the granted `fs.read` paths (in `0.2.0`, `fs.read($workspace)` must be requested explicitly; only legacy `0.1.0` has implicit workspace-root read) and writes only to `fs.write` paths.
 
 | Grant | Enforced by | Notes |
 | ----- | ----------- | ----- |
-| `fs.read(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | The workspace root is always readable. |
+| `fs.read(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | Explicit `fs.read($workspace)` is required in `0.2.0` (only legacy `0.1.0` has implicit workspace-root read). |
 | `fs.write(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | The workspace root is read-only unless a write grant covers it. |
 | `proc.spawn` | Engine check | Required for `command` jobs. The seccomp filter does not block `execve`. |
 | `tool:<name>` | Engine check | Required for `capability` jobs. Authorizes one named capability. |
-| `artifact.read(<sha256>\|*)` | Transport check (opt-in) | Enforced on `GET <base>/artifacts/{id}` and MCP `artifact://` reads when `ServerPolicy::with_enforce_artifact_read_grant(true)` is enabled. |
-| `net.connect(<domain>)` | None | Accepted and parsed. The runtime does not filter or block network access. |
-| `pty.open` | None | Accepted and parsed. The runtime does not open a PTY. |
+| `artifact.read(<sha256>\|*)` | Transport check (default) | Enforced by default on `GET <base>/artifacts/{id}` and MCP `artifact://` reads (opt out via `ServerPolicy::with_enforce_artifact_read_grant(false)`). |
+| `net.connect(<domain>)` | None (`dev-none` only); fail-closed elsewhere | Fails closed (`grant_unenforced`) on non-`dev-none` tiers. |
+| `pty.open` | Fail-closed | Fails closed (`grant_unimplemented`) on all tiers. |
 
 Call `axp_sandbox::probe_capabilities()` to check which tiers the host enforces. Sandboxing limits what a job can reach. It does not stop prompt injection. See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md#72-kernel-sandbox-portable-contract-per-os-backends).
 
@@ -208,7 +212,7 @@ To mount one or more tools from one provider, pass a JSON file with `--mcp-confi
 
 | Area | State |
 | ---- | ----- |
-| Protocol | v0.1 draft (`0.1.0`). See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md). |
+| Protocol | `0.2.0` (RFC 0002, backward-compatible with `0.1.0`). See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md). |
 | Runtime | `axp serve` HTTP server, embeddable `AxpRuntime` (`InProcessProvider`, lazy `StateProvider`, pluggable `ArtifactBackend`), and shared `axp-studio` crate. |
 | Discovery | Unauthenticated `GET`/`HEAD <base>` L0 discovery, local run-dir `LocalEndpointGuard` + `Client::connect_local`, and authenticated `axp.index`/`axp.describe`. |
 | Sandbox | `kernel-lsm` on Linux. `process-token` on macOS (best-effort). Windows `process-token` fails closed. |

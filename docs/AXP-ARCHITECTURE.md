@@ -30,9 +30,11 @@ AXP uses five design principles:
 Client (agent host)
    │  opens
    ▼
-Session ── bound to ──► Workspace        (isolated filesystem root)
-   │                └─► SandboxTier      (declared, enforced before first job)
-   │                └─► CapabilitySet    (explicit, attenuable grants)
+Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. workspace)
+   │                ├─► SandboxTier      (declared, enforced before first job)
+   │                ├─► Profiles         (negotiated profiles & guarantees)
+   │                ├─► Grants           (GrantReport: enforced_by + guarantees)
+   │                └─► Lifecycle        (SessionLifecycle: durable, idle_timeout_ms, reattach_running)
    │
    ├── Discovery ──► CapabilityIndex (name + 1-line desc)  →  describe(name) on demand
    ├── Execution ──► Job (async, streaming logs, durable, reattachable)
@@ -42,8 +44,8 @@ Session ── bound to ──► Workspace        (isolated filesystem root)
 | Primitive | Definition |
 | --------- | ---------- |
 | **Session** | Stateful execution context identified by `session_id`. Carries the workspace, sandbox tier, capability set, and audit stream. |
-| **Workspace** | Isolated filesystem root the session touches. Default-deny outside it. |
-| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. A holder can derive a weaker child grant, never a stronger one. |
+| **Resources** | Typed `Vec<ResourceRef>` bindings (e.g. `workspace` root). Paths use `$workspace` / `$workspace/<relpath>`; default-deny outside granted paths. |
+| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` fails closed on all tiers (`grant_unimplemented`), and `net.connect` fails closed on non-`dev-none` tiers (`grant_unenforced`). A holder can derive a weaker child grant, never a stronger one. |
 | **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
 | **Provider** | Backend supplying capabilities: Native, CodeMode, MCP-Bridge, `McpStdioClientProvider`, or `InProcessProvider`. |
 | **Job** | Structured async execution (`command`, `code`, or `capability`) with an ordered, resumable log stream. |
@@ -56,7 +58,7 @@ Session ── bound to ──► Workspace        (isolated filesystem root)
 | Layer | Responsibility | Approach |
 | ----- | -------------- | -------- |
 | **L0 Transport** | Move framed messages | Streamable-HTTP (`POST`/`GET`/`HEAD <base>` under configurable `--base-path`, resumable SSE `GET <base>/job/attach` and `GET <base>/state/subscribe` with `Last-Event-ID`, `POST`/`DELETE`/`GET <base>/mcp`, `<base>/artifacts`), plus local run-dir discovery (`LocalEndpointGuard`). Optional `rkyv` zero-copy types on `axp-proto`. |
-| **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, and `session.delegate` attenuation. |
+| **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, `0.2.0` profile/guarantee negotiation, strict no-mixed-field `0.1.0` compatibility, and `session.delegate` attenuation. |
 | **L2 Discovery** | Lazy capability discovery | Compact `axp.index` catalog plus on-demand `axp.describe` and `axp.describe_batch`. Registration runs a description-quality check. |
 | **L3 Execution** | Run jobs, stream logs, reattach | Structured async jobs with durable replay buffer, `wait_ms` inline results, and `job.respond` approvals. |
 | **L4 Providers** | Supply capabilities | Native, CodeMode, `McpToolProvider`, `McpStdioClientProvider`, and `InProcessProvider` behind one `Provider` trait. |
@@ -88,19 +90,19 @@ job.start { kind, ..., capabilities[], cwd }  → { job_id }
    ↳ GET /job/attach?from_offset=...          → ordered, resumable SSE stream
 job.respond { job_id, approval_id, decision } → approve or reject paused step
 job.cancel { job_id }                         → signal running job
-job.status { job_id }                         → pending | running | awaiting_approval | exited | killed | failed
+job.status { job_id }                         → pending | running | awaiting_approval | exited | killed | failed (with optional `detail: Option<ErrorDetail>`) | interrupted
 ```
 
 **Reliability (transport-independent):**
 
 - Command lifetime is decoupled from connection lifetime.
-- **Reattach-by-job-id** replays from a bounded offset buffer via `from_offset` or `Last-Event-ID`.
+- **Reattach-by-job-id** replays from a bounded offset buffer via `from_offset` or `Last-Event-ID`, returning `409 Conflict` / `-32005` `replay_gap` (`earliest_seq`, `latest_seq`) when the requested offset falls outside the retained buffer. JSON-RPC errors carry structured `error.data: ErrorDetail`.
 - **Idempotent** job start via `idempotency_key`, plus explicit cancel and approval responses.
 - The log channel is ordered and resumable.
 
 **Code mode** (`kind: "code"`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when the `codemode` feature is enabled. Components call session capabilities without an inference round-trip per step. Disabling `codemode` makes `job.start` return `-32003` (`NOT_IMPLEMENTED`).
 
-**PTY** (`pty.open`): the grant parses and validates cleanly, while PTY allocation remains unimplemented in the current runtime.
+**PTY** (`pty.open`): fails closed on all tiers with `grant_unimplemented` because PTY allocation is not implemented.
 
 ---
 
@@ -142,7 +144,7 @@ The agent requests capabilities **abstractly**. A trusted supervisor compiles th
 
 ### 7.3 Network egress
 
-Operating systems provide no kernel primitive for domain allowlisting. The protocol design reserves `net.connect(<domain>)` for an out-of-process egress proxy. The current runtime parses and propagates `net.connect` grants, while network filtering remains unimplemented.
+Operating systems provide no kernel primitive for domain allowlisting. The protocol design reserves `net.connect(<domain>)` for an out-of-process egress proxy. The current runtime fails closed (`grant_unenforced`) on non-`dev-none` tiers.
 
 ### 7.4 Control/data-plane separation
 
@@ -178,13 +180,20 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 ## 10. Minimal message sketch (illustrative, JSON-RPC + SSE baseline)
 
 ```jsonc
-// 1. open a sandboxed session
+// 1. open a sandboxed session (0.2.0)
 → {"jsonrpc":"2.0","id":1,"method":"session.open","params":{
-     "workspace":"/proj","sandbox_tier":"kernel-lsm",
-     "capabilities":["fs.read(/proj)","fs.write(/proj)","proc.spawn"]}}
+     "protocol_version":"0.2.0",
+     "resources":[{"kind":"workspace","id":"/proj"}],
+     "sandbox_tier":"kernel-lsm",
+     "capabilities":["fs.read($workspace)","fs.write($workspace)","proc.spawn"],
+     "required_profiles":["axp.execution"],"required_guarantees":["fs.write_scope"]}}
 ← {"jsonrpc":"2.0","id":1,"result":{
      "session_id":"s_91","granted_tier":"kernel-lsm","cap_token":"ct_...",
-     "protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state","discovery","state-subscribe","wait-ms"]}}
+     "protocol_version":"0.2.0","host_id":"workstation-01",
+     "resources":[{"host":"workstation-01","kind":"workspace","id":"/proj"}],
+     "profiles":{"axp.core":{"version":"0.2"},"axp.execution":{"version":"0.2","optional":["command","capability","code"]}},
+     "grants":[{"grant":"fs.read($workspace)","enforced_by":"os","guarantees":["fs.read_scope"]},{"grant":"fs.write($workspace)","enforced_by":"os","guarantees":["fs.write_scope"]},{"grant":"proc.spawn","enforced_by":"runtime","guarantees":["proc.spawn_gate"]}],
+     "lifecycle":{"durable":false,"reattach_running":false}}}
 
 // 2. lazy discovery: compact index of authorized capabilities
 → {"jsonrpc":"2.0","id":2,"method":"axp.index","params":{"session_id":"s_91","cap_token":"ct_..."}}

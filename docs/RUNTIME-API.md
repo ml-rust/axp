@@ -40,7 +40,7 @@ When `AXP_BOOTSTRAP_TOKEN` or `--bootstrap-token-file` is set, `session.open` re
 - `POST <base>`: Pass `session_id` and `cap_token` in `params`, or via `x-axp-session-id` and `Authorization: Bearer <cap_token>` headers.
 - `GET <base>/job/attach` and `GET <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` (or `cap_token` query fallback) and `session_id` (query or `x-axp-session-id` header). Resume with `Last-Event-ID` (`id + 1`) or `from_offset`/`from_seq`.
 - `POST <base>/mcp` and `DELETE <base>/mcp`: Either explicit AXP mode (`Authorization: Bearer <cap_token>` + `x-axp-session-id` on `POST`), or MCP auto-session mode (`Authorization: Bearer <bootstrap_token>` required on `initialize` **and** on every follow-up `POST`/`DELETE` alongside `Mcp-Session-Id`, unless loopback-only `allow_unauthenticated_mcp_auto_session` is enabled). Mixing `x-axp-session-id` and `Mcp-Session-Id` returns `400 Bad Request`.
-- `PUT <base>/artifacts` and `GET <base>/artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers (plus `artifact.read(<id>)` or `artifact.read(*)` when `ServerPolicy::with_enforce_artifact_read_grant(true)` is enabled).
+- `PUT <base>/artifacts` and `GET <base>/artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers (plus `artifact.read(<id>)` or `artifact.read(*)`, enforced by default; opt out via `ServerPolicy::with_enforce_artifact_read_grant(false)`).
 
 An unknown session, expired or closing session, and wrong token return the same `UNAUTHORIZED` error. The error does not reveal whether a session exists.
 
@@ -48,8 +48,8 @@ An unknown session, expired or closing session, and wrong token return the same 
 
 | Method | Params | Result |
 | ------ | ------ | ------ |
-| `session.open` | `workspace` (optional when server default configured), `sandbox_tier` (optional when server default configured), `capabilities` (optional array; omitted uses server default, `[]` requests explicit zero grants), `protocol_version` (optional), `features` (optional array) | `session_id`, `granted_tier`, `cap_token`, `protocol_version`, `features` |
-| `session.delegate` | `session_id`, `cap_token`, `capabilities` (optional array), `ttl_secs` (optional), `allow_in_process_providers` (optional bool) | `session_id`, `granted_tier`, `cap_token` |
+| `session.open` | `0.2.0`: `protocol_version` (`"0.2.0"`), `profiles` (optional map), `required_profiles`, `required_guarantees`, `resources` (`ResourceRef[]`), `sandbox_tier`, `capabilities` (`$workspace` paths). `0.1.0` compat: `workspace`, `sandbox_tier`, `capabilities`, `features` (mixing `0.1.0` and `0.2.0` fields returns `version_field_mismatch`). | `session_id`, `granted_tier`, `cap_token`, `protocol_version`, `host_id`, `resources`, `profiles`, `grants`, `lifecycle` (`0.1.0` also returns `features`) |
+| `session.delegate` | `session_id`, `cap_token`, `capabilities` (optional array), `resources` (optional `ResourceRef[]`, `0.2.0`), `ttl_secs` (optional), `allow_in_process_providers` (optional bool) | `session_id`, `granted_tier`, `cap_token`, `resources` (`0.2.0`), `grants` (`0.2.0`) |
 | `session.close` | `session_id`, `cap_token` | `ok` |
 | `session.audit` | `session_id`, `cap_token` | `events` (each with `ts_millis`, `event`, and event fields) |
 | `axp.index` | `session_id`, `cap_token`, `namespace` (optional), `query` (optional), `limit` (optional), `cursor` (optional) | `entries` (`name`, `desc`), `next_cursor` (optional) |
@@ -59,11 +59,11 @@ An unknown session, expired or closing session, and wrong token return the same 
 | `state.read` | `session_id`, `cap_token`, `uri` | `uri`, `content_type`, `revision`, `value` |
 | `state.read_batch` | `session_id`, `cap_token`, `uris` (string array) | `entries` (map of URI to state entry) |
 | `job.start` | `session_id`, `cap_token`, payload ([Job payloads](#job-payloads)), `cwd` (optional), `capabilities` (optional), `idempotency_key` (optional), `dry_run` (optional), `expected_revision` (optional), `wait_ms` (optional) | `job_id`, plus optional `status`, `result`, `revision`, `undo_token`, `artifacts` |
-| `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status` (`pending`, `running`, `awaiting_approval`, `exited`, `killed`, `failed`), `seq` |
+| `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status` (`pending`, `running`, `awaiting_approval`, `exited`, `killed`, `failed`, `interrupted`), `seq`, optional `detail` (`ErrorDetail` on `failed`) |
 | `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
 | `job.respond` | `session_id`, `cap_token`, `job_id`, `approval_id`, `decision` (`approve` or `reject`), `input` (optional) | `ok` |
 
-`session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none`. See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
+`session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
 `job.attach` and `state.subscribe` are streaming SSE endpoints, not JSON-RPC methods. Calling them through `POST <base>` returns `INVALID_REQUEST` pointing to `GET <base>/job/attach` and `GET <base>/state/subscribe`.
 
@@ -72,13 +72,13 @@ An unknown session, expired or closing session, and wrong token return the same 
 ```bash
 curl -s http://127.0.0.1:7300/ \
   -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"workspace":"/absolute/path/to/project","sandbox_tier":"dev-none","capabilities":["proc.spawn"]}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"protocol_version":"0.2.0","resources":[{"kind":"workspace","id":"/absolute/path/to/project"}],"sandbox_tier":"dev-none","capabilities":["fs.read($workspace)","proc.spawn"]}}'
 ```
 
 The response has this shape:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>","protocol_version":"0.1.0","features":["structured-frames","artifacts","approvals","delegation","state","discovery","state-subscribe","wait-ms"]}}
+{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>","protocol_version":"0.2.0","host_id":"workstation-01","resources":[{"host":"workstation-01","kind":"workspace","id":"/absolute/path/to/project"}],"profiles":{"axp.core":{"version":"0.2"},"axp.execution":{"version":"0.2","optional":["command","capability","code"]}},"grants":[{"grant":"fs.read($workspace)","enforced_by":"none","guarantees":[]},{"grant":"proc.spawn","enforced_by":"runtime","guarantees":["proc.spawn_gate"]}],"lifecycle":{"durable":false,"reattach_running":false}}}
 ```
 
 ## Job payloads
@@ -137,7 +137,7 @@ Registration fails with a description-quality error when a description breaks a 
 | `from_offset` | No | Sequence number to resume from. Default `0`. |
 | `format` | No | `log` (default) for `LogEventFrame`, or `structured` for `JobEventFrame`. |
 
-When `Last-Event-ID` parses as a `u64`, the stream resumes at `id + 1` instead of `from_offset`.
+When `Last-Event-ID` parses as a `u64`, the stream resumes at `id + 1` instead of `from_offset`. If the requested sequence falls outside the retained buffer, the endpoint returns `409 Conflict` (`-32005` `replay_gap` with `earliest_seq` and `latest_seq`).
 
 Each SSE event sets `id` to the sequence `seq`. By default (`format=log`), `data` holds `LogEventFrame` JSON (`job_id`, `seq`, `stream`, byte-array `data`, `ts_millis`).
 
@@ -154,7 +154,7 @@ With `?format=structured`, `data` holds a `JobEventFrame` tagged by `kind`:
 
 Jobs keep running when the client disconnects. Reattach with the job id and the last `id` value received.
 
-`GET <base>/state/subscribe` streams host-state change notifications (`StateChangeEvent`: `seq`, `uri`, optional `content_type`, `revision`, `kind`: `updated` | `removed`, `ts_millis`) with optional `prefix`, `from_seq`, and `Last-Event-ID` (`id + 1`) resumption, closing automatically when the session closes/expires or the server shuts down.
+`GET <base>/state/subscribe` streams host-state change notifications (`StateChangeEvent`: `seq`, `uri`, optional `content_type`, `revision`, `kind`: `updated` | `removed`, `ts_millis`) with optional `prefix`, `from_seq`, and `Last-Event-ID` (`id + 1`) resumption (returning `409 Conflict` / `-32005` `replay_gap` with `earliest_seq` and `latest_seq` if outside the retained buffer), closing automatically when the session closes/expires or the server shuts down.
 
 ## Artifacts and MCP edge
 
@@ -190,4 +190,6 @@ The audit log does not record file writes, file reads, or network attempts.
 | -32002 | `DENIED` | The session lacks the grant or policy permission that the call requires. |
 | -32003 | `NOT_IMPLEMENTED` | The runtime does not implement the requested feature. |
 | -32004 | `UNAUTHORIZED` | The session is unknown, expired, or closing, or the `cap_token` is wrong. |
-| -32005 | `CONFLICT` | The `expected_revision` or resource state conflicts. |
+| -32005 | `CONFLICT` | The `expected_revision`, `replay_gap` (`earliest_seq`, `latest_seq`), `idempotency_conflict`, or resource state conflicts. |
+
+JSON-RPC errors include structured `error.data` (`ErrorDetail`: `kind`, `retryable`, optional `retry_after_ms`, optional `field_path`, and optional `details` such as `details.reason`, `earliest_seq`, `latest_seq`, or `missing`).
