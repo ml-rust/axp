@@ -9,9 +9,11 @@ pub use engine::{
     DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
     JobEngine, JobEventStream, JobLogStream,
 };
+pub(crate) use engine::{build_sandbox_policy, sanitize_env};
 pub use log::{
     AppendLogEvent, DEFAULT_LOG_BYTE_CAP, FileJobReplayLog, JobReplayLog, LogBuffer, LogEvent,
     LogStream, Seq,
 };
 pub use status::JobStatus;
+pub(crate) use store::resolve_cwd_with_opacity;
 pub use store::{Job, JobStore, resolve_cwd};

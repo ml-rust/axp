@@ -1689,7 +1689,7 @@ impl JobEngine {
 /// add read paths, `fs.write` grants add write paths. `proc.spawn`/`net.connect`
 /// grants set the coarse spawn/network flags (domain-level egress filtering is a
 /// later unit). `pty.open`/`tool` grants are not filesystem/sandbox concerns here.
-fn build_sandbox_policy(
+pub(crate) fn build_sandbox_policy(
     tier: EnforcementTier,
     workspace: Option<&Workspace>,
     capabilities: &CapabilitySet,
@@ -1953,7 +1953,7 @@ fn spawn_sandboxed_command(
 }
 
 /// Clear the child's environment and repopulate only sanitized `PATH`, `TERM`, and optional `HOME`.
-fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<&Workspace>) {
+pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<&Workspace>) {
     cmd.env_clear();
 
     let safe_path = std::env::var_os("PATH")
