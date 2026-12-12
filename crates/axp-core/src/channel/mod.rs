@@ -12,12 +12,13 @@
 //! recovered with `unwrap_or_else(|p| p.into_inner())`.
 
 pub mod ring;
+pub mod snapshot;
 pub mod terminal;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex, MutexGuard, RwLock,
+    Arc, Mutex, MutexGuard, RwLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,6 +39,9 @@ use crate::{
 };
 
 pub use ring::{ChannelRingBuffer, DownFrame};
+pub use snapshot::{
+    CHANNEL_STATE_URI_PREFIX, TerminalScreenStore, parse_channel_state_uri, screen_uri,
+};
 pub use terminal::{DEFAULT_TERM, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS};
 
 /// Default maximum payload length per sequenced frame (64 KiB).
@@ -1626,6 +1630,22 @@ impl ChannelRegistry {
     /// Register a global channel-removal hook invoked when a channel is purged.
     pub fn set_close_hook(&self, hook: Option<ChannelCloseHook>) {
         *self.close_hook.write().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// Weak owner-session lookup helper avoiding `Arc` cycles when captured by
+    /// a [`ChannelOpenHook`] installed on this registry.
+    pub(crate) fn weak_owner_lookup(
+        &self,
+    ) -> impl Fn(&ChannelId) -> Option<SessionId> + Send + Sync + 'static + use<> {
+        let weak_channels: Weak<RwLock<HashMap<ChannelId, Arc<Channel>>>> =
+            Arc::downgrade(&self.channels);
+        move |channel_id: &ChannelId| {
+            let map = weak_channels.upgrade()?;
+            let guard = map.read().unwrap_or_else(|p| p.into_inner());
+            guard
+                .get(channel_id)
+                .map(|ch| ch.owner_session_id().clone())
+        }
     }
 
     #[cfg(unix)]

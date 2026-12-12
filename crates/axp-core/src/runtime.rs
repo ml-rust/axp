@@ -22,10 +22,11 @@ use axp_proto::{
 use tokio::sync::Notify;
 
 use crate::{
-    ArtifactStore, AuditEvent, CapToken, CapabilitySet, ChannelAttachment, ChannelLimitsPolicy,
-    ChannelRegistry, Error, HostStateStore, JobEngine, JobEventStream, JobLogStream, JobStore,
-    Provider, ProviderRegistry, Result, RuntimeCapability, SessionOptions, SessionStore, Workspace,
-    builtin_registry,
+    ArtifactStore, AuditEvent, CHANNEL_STATE_URI_PREFIX, CapToken, CapabilitySet,
+    ChannelAttachment, ChannelLimitsPolicy, ChannelRegistry, Error, HostStateStore, JobEngine,
+    JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result, RuntimeCapability,
+    SessionOptions, SessionStore, StateUriFilter, TerminalScreenStore, Workspace, builtin_registry,
+    parse_channel_state_uri,
 };
 
 const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
@@ -139,6 +140,7 @@ pub struct AxpRuntime {
     artifacts: ArtifactStore,
     state: HostStateStore,
     channels: ChannelRegistry,
+    terminal_screens: Arc<TerminalScreenStore>,
     session_counter: Arc<AtomicU64>,
     idempotency: Arc<Mutex<IdempotencyMap>>,
     channel_idempotency: Arc<Mutex<ChannelIdempotencyMap>>,
@@ -158,6 +160,49 @@ impl AxpRuntime {
         let artifacts = ArtifactStore::new();
         let state = HostStateStore::new();
         let channels = ChannelRegistry::new(sessions.clone(), ChannelLimitsPolicy::default());
+        let terminal_screens = Arc::new(TerminalScreenStore::new(state.clone()));
+        state.register_provider("terminal_screens", terminal_screens.clone());
+
+        {
+            let screens = Arc::clone(&terminal_screens);
+            let owner_lookup = channels.weak_owner_lookup();
+            let sessions_ref = sessions.clone();
+            channels.set_open_hook(Some(Arc::new(move |channel_id, kind, cols, rows| {
+                if kind != "terminal" {
+                    return;
+                }
+                let Some(owner_id) = owner_lookup(channel_id) else {
+                    return;
+                };
+                let should_register = sessions_ref.get(&owner_id).is_some_and(|handle| {
+                    let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+                    guard.has_profile(axp_proto::PROFILE_TERMINAL)
+                        && guard.has_profile(axp_proto::PROFILE_STATE)
+                });
+                if should_register {
+                    screens.register(channel_id, cols, rows);
+                }
+            })));
+        }
+        {
+            let screens = Arc::clone(&terminal_screens);
+            channels.set_down_chunk_hook(Some(Arc::new(move |channel_id, seq, bytes| {
+                screens.on_down_chunk(channel_id, seq, bytes);
+            })));
+        }
+        {
+            let screens = Arc::clone(&terminal_screens);
+            channels.set_resize_hook(Some(Arc::new(move |channel_id, cols, rows| {
+                screens.on_resize(channel_id, cols, rows);
+            })));
+        }
+        {
+            let screens = Arc::clone(&terminal_screens);
+            channels.set_close_hook(Some(Arc::new(move |channel_id| {
+                screens.remove(channel_id);
+            })));
+        }
+
         let engine = JobEngine::new(sessions.clone(), jobs.clone(), Arc::clone(&registry))
             .with_artifacts(artifacts.clone());
         Self {
@@ -168,6 +213,7 @@ impl AxpRuntime {
             artifacts,
             state,
             channels,
+            terminal_screens,
             session_counter: Arc::new(AtomicU64::new(1)),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
             channel_idempotency: Arc::new(Mutex::new(HashMap::new())),
@@ -203,6 +249,11 @@ impl AxpRuntime {
     /// Borrow the runtime's [`ChannelRegistry`].
     pub fn channels(&self) -> &ChannelRegistry {
         &self.channels
+    }
+
+    /// Borrow the runtime's [`TerminalScreenStore`].
+    pub fn terminal_screens(&self) -> &Arc<TerminalScreenStore> {
+        &self.terminal_screens
     }
 
     /// Borrow the runtime's [`SessionStore`].
@@ -656,6 +707,18 @@ impl AxpRuntime {
         )
     }
 
+    fn can_access_channel_state(&self, session_id: &SessionId, uri: &str) -> bool {
+        can_access_channel_state_in(&self.channels, &self.sessions, session_id, uri)
+    }
+
+    fn state_uri_filter_for_session(&self, session_id: SessionId) -> StateUriFilter {
+        let channels = self.channels.clone();
+        let sessions = self.sessions.clone();
+        Arc::new(move |uri: &str| {
+            can_access_channel_state_in(&channels, &sessions, &session_id, uri)
+        })
+    }
+
     /// List read-only host state summaries for an active session, optionally filtered by `prefix`.
     pub fn list_state(
         &self,
@@ -663,14 +726,23 @@ impl AxpRuntime {
         prefix: Option<&str>,
     ) -> Result<StateListResponse> {
         self.active_session(session_id)?;
-        Ok(StateListResponse {
-            entries: self.state.list(prefix),
-        })
+        let entries = self
+            .state
+            .list(prefix)
+            .into_iter()
+            .filter(|entry| self.can_access_channel_state(session_id, &entry.uri))
+            .collect();
+        Ok(StateListResponse { entries })
     }
 
     /// Read one host state entry by `uri` for an active session.
     pub fn read_state(&self, session_id: &SessionId, uri: &str) -> Result<StateReadResponse> {
         self.active_session(session_id)?;
+        if !self.can_access_channel_state(session_id, uri) {
+            return Err(Error::StateNotFound {
+                uri: uri.to_owned(),
+            });
+        }
         self.state.read(uri).ok_or_else(|| Error::StateNotFound {
             uri: uri.to_owned(),
         })
@@ -696,6 +768,9 @@ impl AxpRuntime {
             if entries.contains_key(uri) {
                 continue;
             }
+            if !self.can_access_channel_state(session_id, uri) {
+                return Err(Error::StateNotFound { uri: uri.clone() });
+            }
             let entry = self
                 .state
                 .read(uri)
@@ -716,12 +791,11 @@ impl AxpRuntime {
         from_seq: u64,
     ) -> Result<crate::StateEventStream> {
         self.active_session(session_id)?;
-        Ok(self.state.subscribe_for_session(
-            self.sessions.clone(),
-            session_id.clone(),
-            prefix,
-            from_seq,
-        ))
+        let filter = self.state_uri_filter_for_session(session_id.clone());
+        Ok(self
+            .state
+            .subscribe_for_session(self.sessions.clone(), session_id.clone(), prefix, from_seq)
+            .with_uri_filter(filter))
     }
 
     /// Open a resumable state change stream for an active session, returning
@@ -733,8 +807,10 @@ impl AxpRuntime {
         session_id: SessionId,
     ) -> Result<crate::StateEventStream> {
         self.active_session(&session_id)?;
+        let filter = self.state_uri_filter_for_session(session_id.clone());
         self.state
             .try_subscribe_for_session(prefix, from_seq, self.sessions.clone(), session_id)
+            .map(|stream| stream.with_uri_filter(filter))
     }
 
     /// Describe a single session-visible capability by exposed catalog `name`.
@@ -1312,6 +1388,21 @@ impl Default for AxpRuntime {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn can_access_channel_state_in(
+    channels: &ChannelRegistry,
+    sessions: &SessionStore,
+    session_id: &SessionId,
+    uri: &str,
+) -> bool {
+    if !uri.starts_with(CHANNEL_STATE_URI_PREFIX) {
+        return true;
+    }
+    let Some(channel_id) = parse_channel_state_uri(uri) else {
+        return false;
+    };
+    channels.can_access_channel(sessions, session_id, &channel_id, ChannelRole::Observe)
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
