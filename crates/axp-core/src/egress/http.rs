@@ -1,6 +1,5 @@
 //! Strict HTTP forward-proxy and CONNECT head parser (RFC 0005 §3).
 
-use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -136,7 +135,7 @@ pub fn parse_http_head(buf: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> 
     let mut has_transfer_encoding = false;
     let mut last_te_coding: Option<String> = None;
     let mut auth_header: Option<String> = None;
-    let mut connection_tokens: HashSet<String> = HashSet::new();
+    let mut connection_tokens: Option<Vec<&str>> = None;
     let mut raw_headers: Vec<(&str, &str)> = Vec::new();
 
     for line_bytes in lines {
@@ -201,8 +200,11 @@ pub fn parse_http_head(buf: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> 
         } else if name.eq_ignore_ascii_case("connection") {
             for part in val_str.split(',') {
                 let token = trim_ows_str(part);
-                if !token.is_empty() {
-                    connection_tokens.insert(token.to_ascii_lowercase());
+                if !token.is_empty()
+                    && !token.eq_ignore_ascii_case("close")
+                    && !token.eq_ignore_ascii_case("keep-alive")
+                {
+                    connection_tokens.get_or_insert_with(Vec::new).push(token);
                 }
             }
         }
@@ -248,8 +250,9 @@ pub fn parse_http_head(buf: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> 
 
     for (name, val) in raw_headers {
         if is_hop_by_hop_header(name)
-            || (!connection_tokens.is_empty()
-                && connection_tokens.contains(&name.to_ascii_lowercase()))
+            || connection_tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.iter().any(|t| t.eq_ignore_ascii_case(name)))
         {
             continue;
         }

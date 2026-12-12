@@ -53,26 +53,9 @@ pub fn effective_max_connections_total(policy: &EgressPolicy, soft_nofile: u64) 
     }
 }
 
-/// Best-effort query of the current process soft `RLIMIT_NOFILE` in safe Rust.
+/// Best-effort query of the current process soft `RLIMIT_NOFILE`.
 pub fn detect_soft_nofile() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let content = std::fs::read_to_string("/proc/self/limits").ok()?;
-        for line in content.lines() {
-            if let Some(rest) = line.strip_prefix("Max open files") {
-                let soft_tok = rest.split_whitespace().next()?;
-                if soft_tok == "unlimited" {
-                    return Some(u64::MAX);
-                }
-                return soft_tok.parse::<u64>().ok();
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    axp_sandbox::raise_nofile_soft_limit()
 }
 
 fn compute_caps(policy: &EgressPolicy, soft_nofile: Option<u64>) -> (Option<usize>, usize) {

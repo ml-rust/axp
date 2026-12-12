@@ -204,9 +204,9 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 | `job_finished` | `job_id`, `status` |
 | `approval_requested` | `job_id`, `approval_id`, `summary` |
 | `approval_responded` | `job_id`, `approval_id`, `decision` |
-| `egress_denied` | `job_id`, `host`, `port`, `reason` |
-| `egress_summary` | `job_id`, `allowed_connections`, `denied_connections`, `bytes_sent`, `bytes_received` |
-| `egress_audit_truncated` | `job_id`, `dropped_events` |
+| `egress_denied` | `job_id` or `channel_id`, `host`, `port`, `reason` |
+| `egress_summary` | `job_id` or `channel_id`, `destinations` (`[{ host, port, allowed, denied, bytes_up, bytes_down }]`), `truncated` |
+| `egress_audit_truncated` | None |
 
 The audit log does not record file writes or file reads.
 

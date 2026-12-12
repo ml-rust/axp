@@ -2110,8 +2110,14 @@ fn spawn_sandboxed_command(
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| Error::JobSpawn {
-        reason: e.to_string(),
+    let mut child = cmd.spawn().map_err(|e| {
+        if use_egress {
+            Error::grant_unenforced_with_cause("net.connect", "egress_setup_failed")
+        } else {
+            Error::JobSpawn {
+                reason: e.to_string(),
+            }
+        }
     })?;
     let pg_guard = ProcessGroupGuard::new(child.id());
     let std_listeners = match handoff.finish() {
