@@ -302,7 +302,9 @@ mod rkyv_tests {
         let limits = ChannelLimits {
             max_frame_bytes: 65_536,
             window_bytes: 262_144,
+            max_up_frames: 256,
             replay_bytes: 1_048_576,
+
             max_observers: 4,
             controller_stall_ms: 10_000,
             ping_interval_ms: 15_000,

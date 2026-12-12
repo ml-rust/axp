@@ -315,7 +315,6 @@ async fn send_rate_limited_and_close(socket: &mut WebSocket) {
     send_close(socket, 1008, "rate limited").await;
 }
 
-const UP_ACK_QUEUE_CAPACITY: usize = 512;
 const MAX_TEXT_CONTROL_FRAME_BYTES: usize = 4096;
 
 enum UpWorkResult {
@@ -324,14 +323,15 @@ enum UpWorkResult {
     Stop,
 }
 
-async fn send_up_queue_full_and_close(socket: &mut WebSocket) {
+async fn send_up_window_full_and_close(socket: &mut WebSocket, up_next_seq: u64) {
     let err_frame = ChannelControlFrame::Error(ErrorDetail {
         kind: ErrorKind::Conflict,
         retryable: true,
         retry_after_ms: None,
         field_path: None,
         details: Some(serde_json::json!({
-            "reason": "slow_consumer",
+            "reason": "up_window_full",
+            "up_next_seq": up_next_seq,
             "message": "channel input window full",
         })),
     });
@@ -341,6 +341,7 @@ async fn send_up_queue_full_and_close(socket: &mut WebSocket) {
 
 async fn handle_up_enqueue(
     socket: &mut WebSocket,
+    attachment: &ChannelAttachment,
     ack_tx: Option<&tokio::sync::mpsc::Sender<tokio::sync::oneshot::Receiver<UpApplyOutcome>>>,
     outcome: Result<UpEnqueueOutcome, UpFrameError>,
 ) -> bool {
@@ -353,7 +354,7 @@ async fn handle_up_enqueue(
             match tx.try_send(ack_rx) {
                 Ok(()) => true,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    send_up_queue_full_and_close(socket).await;
+                    send_up_window_full_and_close(socket, attachment.current_up_next_seq()).await;
                     false
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
@@ -373,8 +374,8 @@ async fn handle_up_enqueue(
                 true
             }
         }
-        Err(UpFrameError::QueueFull) => {
-            send_up_queue_full_and_close(socket).await;
+        Err(UpFrameError::UpWindowFull { up_next_seq }) => {
+            send_up_window_full_and_close(socket, up_next_seq).await;
             false
         }
         Err(UpFrameError::Malformed { .. }) => {
@@ -405,7 +406,7 @@ async fn handle_up_control(
         return false;
     }
     let outcome = attachment.try_enqueue_up_control(seq, ctrl);
-    handle_up_enqueue(socket, ack_tx, outcome).await
+    handle_up_enqueue(socket, attachment, ack_tx, outcome).await
 }
 
 async fn handle_up_work_result(socket: &mut WebSocket, res: UpWorkResult) -> bool {
@@ -450,10 +451,11 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
     //    channel-owned FIFO upstream writer back to this WebSocket loop so slow
     //    source writes never stall downstream reads, acks, or keepalive pings.
     let (up_ack_tx, mut up_res_rx) = if attachment.role() == ChannelRole::Control {
+        let up_ack_queue_cap = (attachment.limits().max_up_frames as usize).saturating_add(64);
         let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<
             tokio::sync::oneshot::Receiver<UpApplyOutcome>,
-        >(UP_ACK_QUEUE_CAPACITY);
-        let (res_tx, res_rx) = tokio::sync::mpsc::channel::<UpWorkResult>(UP_ACK_QUEUE_CAPACITY);
+        >(up_ack_queue_cap);
+        let (res_tx, res_rx) = tokio::sync::mpsc::channel::<UpWorkResult>(up_ack_queue_cap);
         tokio::spawn(async move {
             while let Some(oneshot_rx) = ack_rx.recv().await {
                 let mapped = match oneshot_rx.await {
@@ -580,7 +582,9 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                         }
                         let payload = raw.slice(BINARY_FRAME_HEADER_LEN..);
                         let outcome = attachment.try_enqueue_up_data(seq, payload);
-                        if !handle_up_enqueue(&mut socket, up_ack_tx.as_ref(), outcome).await {
+                        if !handle_up_enqueue(&mut socket, &attachment, up_ack_tx.as_ref(), outcome)
+                            .await
+                        {
                             break;
                         }
                     }

@@ -105,8 +105,11 @@ pub enum UpFrameError {
         max: u64,
     },
     /// Upstream queue or input window is full (WebSocket close `1013`).
-    #[error("upstream input window or queue is full")]
-    QueueFull,
+    #[error("upstream input window or queue is full (up_next_seq={up_next_seq})")]
+    UpWindowFull {
+        /// Next upstream sequence number the server expects on reconnect.
+        up_next_seq: u64,
+    },
     /// An `observe` attachment attempted to send an upstream frame (WebSocket close `1008`).
     #[error("observer attachment cannot send upstream frames")]
     ReadOnly,
@@ -162,7 +165,7 @@ impl ChannelUpWriter {
     ///
     /// Advances `up_next_seq` atomically on enqueue so that once accepted, the
     /// frame is guaranteed to apply even if this controller disconnects before
-    /// the source write completes. Returns [`UpFrameError::QueueFull`] without
+    /// the source write completes. Returns [`UpFrameError::UpWindowFull`] without
     /// advancing `up_next_seq` if the input window or queue is full.
     pub fn try_enqueue_up_data(
         &self,
@@ -238,15 +241,21 @@ impl ChannelUpWriter {
                 ack_seq: st.last_applied_seq,
             });
         }
-        if st.up_queued_bytes > 0
-            && st.up_queued_bytes.saturating_add(payload_bytes) > self.channel.limits.window_bytes
+        if st.up_queued_frames >= self.channel.limits.max_up_frames
+            || (st.up_queued_bytes > 0
+                && st.up_queued_bytes.saturating_add(payload_bytes)
+                    > self.channel.limits.window_bytes)
         {
-            return Err(UpFrameError::QueueFull);
+            return Err(UpFrameError::UpWindowFull {
+                up_next_seq: st.up_next_seq,
+            });
         }
         let permit = match self.channel.up_tx.try_reserve() {
             Ok(permit) => permit,
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
-                return Err(UpFrameError::QueueFull);
+                return Err(UpFrameError::UpWindowFull {
+                    up_next_seq: st.up_next_seq,
+                });
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
                 return Err(UpFrameError::ChannelClosed);
@@ -254,6 +263,7 @@ impl ChannelUpWriter {
         };
         st.up_next_seq = st.up_next_seq.saturating_add(1);
         st.up_queued_bytes = st.up_queued_bytes.saturating_add(payload_bytes);
+        st.up_queued_frames = st.up_queued_frames.saturating_add(1);
         let (ack_tx, ack_rx) = oneshot::channel();
         permit.send(QueuedUpItem {
             seq,
@@ -378,6 +388,12 @@ impl ChannelAttachment {
     #[must_use]
     pub fn up_next_seq(&self) -> u64 {
         self.initial_up_next_seq
+    }
+
+    /// Current `up_next_seq` on the channel.
+    #[must_use]
+    pub fn current_up_next_seq(&self) -> u64 {
+        self.channel.lock_state().up_next_seq
     }
 
     /// Construct the initial `hello` control frame for this attachment.
