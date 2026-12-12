@@ -255,6 +255,7 @@ impl AxpRuntime {
             parent_idle_timeout,
             parent_protocol_version,
             parent_profiles,
+            parent_has_terminal_profile,
             parent_resources,
             parent_opaque_workspace,
             is_v0_2,
@@ -276,6 +277,7 @@ impl AxpRuntime {
                 guard.idle_timeout,
                 guard.protocol_version.clone(),
                 guard.negotiated_profiles.clone(),
+                guard.has_profile(axp_proto::PROFILE_TERMINAL),
                 guard.resources.clone(),
                 guard.opaque_workspace,
                 guard.is_v0_2(),
@@ -326,8 +328,12 @@ impl AxpRuntime {
             }
         };
 
-        let child_caps =
-            attenuate_delegated_capabilities(capabilities, &parent_caps, child_workspace.as_ref())?;
+        let child_caps = attenuate_delegated_capabilities(
+            capabilities,
+            &parent_caps,
+            child_workspace.as_ref(),
+            parent_has_terminal_profile,
+        )?;
         let child_allow_in_process = match (parent_allow_in_process, allow_in_process_providers) {
             (false, Some(true)) => {
                 return Err(Error::CapabilityDenied {
@@ -344,6 +350,7 @@ impl AxpRuntime {
                 child_workspace.as_ref(),
                 parent_opaque_workspace,
                 enforce_artifact_read_grant,
+                parent_has_terminal_profile,
                 &[],
             )?
         } else {
@@ -972,6 +979,7 @@ fn attenuate_delegated_capabilities(
     requested: &[Capability],
     parent_caps: &CapabilitySet,
     child_workspace: Option<&Workspace>,
+    has_terminal_profile: bool,
 ) -> Result<CapabilitySet> {
     if requested.is_empty() {
         return Ok(CapabilitySet::default());
@@ -980,13 +988,27 @@ fn attenuate_delegated_capabilities(
     for wire_cap in requested {
         let rc = RuntimeCapability::parse(wire_cap)?;
         let resolved = CapabilitySet::new(vec![rc]).resolve_workspace(child_workspace)?;
-        for cap in resolved.grants() {
+        let expanded =
+            crate::capability::expand_channel_capabilities(&resolved, has_terminal_profile);
+        for cap in expanded.grants() {
             if !parent_caps.permits(cap) {
+                if matches!(
+                    cap,
+                    RuntimeCapability::ChannelOpen { .. }
+                        | RuntimeCapability::ChannelControl { .. }
+                        | RuntimeCapability::ChannelObserve { .. }
+                ) {
+                    return Err(Error::DelegationWidens {
+                        reason: format!("channel capability `{cap}` exceeds parent session grants"),
+                    });
+                }
                 return Err(Error::CapabilityDenied {
                     required: wire_cap.0.clone(),
                 });
             }
-            attenuated.push(cap.clone());
+            if !attenuated.contains(cap) {
+                attenuated.push(cap.clone());
+            }
         }
     }
     Ok(CapabilitySet::new(attenuated))

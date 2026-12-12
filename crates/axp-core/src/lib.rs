@@ -46,7 +46,10 @@ pub use artifact::{
 };
 pub use auth::CapToken;
 pub use builtins::builtin_registry;
-pub use capability::{CapabilitySet, RuntimeCapability, evaluate_grants, wire_capability_for};
+pub use capability::{
+    CapabilitySet, RuntimeCapability, evaluate_grants, expand_channel_capabilities,
+    wire_capability_for,
+};
 pub use error::{Error, Result};
 pub use job::{
     AppendLogEvent, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,

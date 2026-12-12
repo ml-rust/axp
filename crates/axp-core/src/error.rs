@@ -308,6 +308,45 @@ pub enum Error {
         /// Names of required profiles that could not be negotiated.
         missing: Vec<String>,
     },
+
+    /// The requested channel kind is not supported by this runtime.
+    #[error("unsupported channel kind: `{kind}`")]
+    ChannelKindUnsupported {
+        /// The unsupported channel kind name.
+        kind: String,
+    },
+
+    /// The requested channel binding is not supported by this runtime.
+    #[error("unsupported channel binding: {reason}")]
+    BindingUnsupported {
+        /// Human-readable reason the binding is unsupported.
+        reason: String,
+    },
+
+    /// Another controller is already attached to this channel.
+    #[error(
+        "channel `{channel_id}` already has an active controller (attached at {attached_at_millis}ms)"
+    )]
+    ChannelControllerBusy {
+        /// The channel that already has an active controller.
+        channel_id: axp_proto::ChannelId,
+        /// Unix timestamp in milliseconds when the active controller attached.
+        attached_at_millis: u64,
+    },
+
+    /// The channel has already closed and no longer accepts operations.
+    #[error("channel `{channel_id}` is closed")]
+    ChannelClosed {
+        /// The closed channel id.
+        channel_id: axp_proto::ChannelId,
+    },
+
+    /// The referenced channel does not exist in this session.
+    #[error("channel `{channel_id}` not found")]
+    ChannelNotFound {
+        /// The unknown channel id.
+        channel_id: axp_proto::ChannelId,
+    },
 }
 
 impl From<crate::SchemaValidationError> for Error {
