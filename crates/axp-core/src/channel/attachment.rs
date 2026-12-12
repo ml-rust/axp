@@ -11,7 +11,7 @@ use axp_proto::{
     SessionId,
 };
 use bytes::Bytes;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 
 use super::{
     Channel, ChannelLimitsPolicy, DownFrame, QueuedUpItem, QueuedUpKind, TerminalControl,
@@ -32,8 +32,56 @@ pub enum ChannelDetachReason {
     },
     /// Controller window stayed full past `controller_stall_ms`.
     ControllerStalled,
+    /// Non-lease-aware controller was displaced by a lease change (WebSocket close `1008`).
+    ControlTaken {
+        /// New control epoch after the hand-over.
+        control_epoch: u64,
+        /// One past the highest upstream sequence number applied in the prior epoch.
+        epoch_end_seq: u64,
+    },
+    /// Unstacked demoted attachment evicted to enforce `max_observers` (WebSocket close `1008`).
+    ObserverLimit,
     /// Attachment was explicitly detached or closed locally.
     Closed,
+}
+
+/// Asynchronous host-to-attachment command delivered to a live attachment's transport task.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttachmentCommand {
+    /// Attachment's role changed in place (`control` <-> `observe`); transport
+    /// should flush `final_up_ack` (if `Some`) before sending `frame`, then
+    /// enforce the `role_ack` timeout.
+    RoleChanged {
+        /// The `role` control frame to deliver on the WebSocket.
+        frame: ChannelControlFrame,
+        /// Final `ack(up, seq)` to emit before the `role` frame when downgrading.
+        final_up_ack: Option<u64>,
+    },
+    /// Notification to the current controller that another session requested control.
+    LeaseRequest(ChannelControlFrame),
+    /// Notification to an observer attachment that its session now holds the lease.
+    LeaseGranted(ChannelControlFrame),
+    /// Non-lease-aware controller was displaced; send `control_taken` error and close `1008`.
+    ControlTaken {
+        /// New control epoch after the hand-over.
+        control_epoch: u64,
+        /// One past the highest upstream sequence number applied in the prior epoch.
+        epoch_end_seq: u64,
+    },
+    /// Unstacked demoted attachment exceeded `max_observers`; send `resource_limit` and close `1008`.
+    EvictObserver,
+}
+
+/// Snapshot produced by [`ChannelAttachment::build_and_mark_hello`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelloSnapshot {
+    /// Initial `hello` control frame constructed from live channel state.
+    pub frame: ChannelControlFrame,
+    /// Whether `frame.role` differs from the attach-requested role, requiring
+    /// `role_ack` for `control_epoch` within `2 * ping_interval_ms`.
+    pub needs_role_ack: bool,
+    /// Current `control_epoch` at the moment `hello` was built (`0` if not lease-managed).
+    pub control_epoch: u64,
 }
 
 /// Next downstream event yielded by [`ChannelAttachment::next_down_frame`].
@@ -62,9 +110,15 @@ pub enum UpApplyOutcome {
     },
     /// The frame was a duplicate (`seq < up_next_seq`) and was discarded idempotently.
     Duplicate {
-        /// Highest sequence number fully applied to the source so far, if any.
+        /// Highest sequence number fully applied to the source within this attachment's
+        /// current epoch/ack scope, if any.
         ack_seq: Option<u64>,
     },
+    /// The frame arrived while the attachment was fenced pending `role_ack` and was
+    /// silently discarded without advancing `up_next_seq` or sending an `ack`.
+    Fenced,
+    /// The queued frame was discarded on a hand-over to another session before reaching the source.
+    Discarded,
     /// Applying the frame failed partway; the channel was closed with `Error` and
     /// `detail.last_applied_seq`.
     SourceFailed {
@@ -82,9 +136,13 @@ pub enum UpEnqueueOutcome {
     /// Frame had `seq < up_next_seq` and was already received; acknowledge
     /// `ack_seq` (if `Some`) without re-applying.
     Duplicate {
-        /// Highest sequence number fully applied to the source so far, if any.
+        /// Highest sequence number fully applied to the source within this attachment's
+        /// current epoch/ack scope, if any.
         ack_seq: Option<u64>,
     },
+    /// Frame arrived while the attachment was fenced pending `role_ack` and was
+    /// silently discarded.
+    Fenced,
 }
 
 /// Protocol/validation error on an incoming upstream frame.
@@ -131,7 +189,6 @@ pub enum UpFrameError {
 pub struct ChannelUpWriter {
     channel: Arc<Channel>,
     id: u64,
-    role: ChannelRole,
     attaching_session_id: SessionId,
     detach_rx: watch::Receiver<Option<ChannelDetachReason>>,
     detached: Arc<AtomicBool>,
@@ -142,7 +199,7 @@ impl std::fmt::Debug for ChannelUpWriter {
         f.debug_struct("ChannelUpWriter")
             .field("channel_id", &self.channel.channel_id)
             .field("id", &self.id)
-            .field("role", &self.role)
+            .field("role", &self.current_role())
             .field("attaching_session_id", &self.attaching_session_id)
             .finish()
     }
@@ -151,6 +208,14 @@ impl std::fmt::Debug for ChannelUpWriter {
 impl ChannelUpWriter {
     fn is_detached(&self) -> bool {
         self.detached.load(Ordering::Acquire) || self.detach_rx.borrow().is_some()
+    }
+
+    /// Current live role of this attachment (`Control` or `Observe`).
+    #[must_use]
+    pub fn current_role(&self) -> ChannelRole {
+        self.channel
+            .attachment_role(self.id)
+            .unwrap_or(ChannelRole::Observe)
     }
 
     fn touch_activity(&self) {
@@ -165,16 +230,14 @@ impl ChannelUpWriter {
     ///
     /// Advances `up_next_seq` atomically on enqueue so that once accepted, the
     /// frame is guaranteed to apply even if this controller disconnects before
-    /// the source write completes. Returns [`UpFrameError::UpWindowFull`] without
-    /// advancing `up_next_seq` if the input window or queue is full.
+    /// the source write completes (unless discarded on a hand-over to another
+    /// session). Returns [`UpFrameError::UpWindowFull`] without advancing
+    /// `up_next_seq` if the input window or queue is full.
     pub fn try_enqueue_up_data(
         &self,
         seq: u64,
         payload: Bytes,
     ) -> std::result::Result<UpEnqueueOutcome, UpFrameError> {
-        if self.role != ChannelRole::Control {
-            return Err(UpFrameError::ReadOnly);
-        }
         if self.is_detached() {
             return Err(UpFrameError::Detached);
         }
@@ -185,7 +248,6 @@ impl ChannelUpWriter {
                 max: self.channel.limits.max_frame_bytes,
             });
         }
-        self.touch_activity();
         self.try_enqueue_up_item(seq, QueuedUpKind::Data(payload), payload_bytes)
     }
 
@@ -197,9 +259,6 @@ impl ChannelUpWriter {
         seq: u64,
         ctrl: TerminalControl,
     ) -> std::result::Result<UpEnqueueOutcome, UpFrameError> {
-        if self.role != ChannelRole::Control {
-            return Err(UpFrameError::ReadOnly);
-        }
         if self.is_detached() {
             return Err(UpFrameError::Detached);
         }
@@ -211,7 +270,6 @@ impl ChannelUpWriter {
                 reason: "resize cols and rows must be greater than 0".to_owned(),
             });
         }
-        self.touch_activity();
         self.try_enqueue_up_item(seq, QueuedUpKind::Control(ctrl), 0)
     }
 
@@ -221,57 +279,67 @@ impl ChannelUpWriter {
         kind: QueuedUpKind,
         payload_bytes: u64,
     ) -> std::result::Result<UpEnqueueOutcome, UpFrameError> {
-        let mut st = self.channel.lock_state();
-        if st.state == ChannelState::Closed {
-            return Err(UpFrameError::ChannelClosed);
-        }
-        if !st.controller.as_ref().is_some_and(|c| c.id == self.id) {
-            return Err(UpFrameError::Detached);
-        }
-        if seq > st.up_next_seq {
-            return Err(UpFrameError::Malformed {
-                reason: format!(
-                    "upstream seq {seq} skips ahead of expected {}",
-                    st.up_next_seq
-                ),
-            });
-        }
-        if seq < st.up_next_seq {
-            return Ok(UpEnqueueOutcome::Duplicate {
-                ack_seq: st.last_applied_seq,
-            });
-        }
-        if st.up_queued_frames >= self.channel.limits.max_up_frames
-            || (st.up_queued_bytes > 0
-                && st.up_queued_bytes.saturating_add(payload_bytes)
-                    > self.channel.limits.window_bytes)
-        {
-            return Err(UpFrameError::UpWindowFull {
-                up_next_seq: st.up_next_seq,
-            });
-        }
-        let permit = match self.channel.up_tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
-                return Err(UpFrameError::UpWindowFull {
-                    up_next_seq: st.up_next_seq,
-                });
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+        let outcome = {
+            let mut st = self.channel.lock_state();
+            if st.state == ChannelState::Closed {
                 return Err(UpFrameError::ChannelClosed);
             }
+
+            if let Some(ctrl) = st.controller.as_ref().filter(|c| c.id == self.id) {
+                if ctrl.fenced_until_epoch.is_some() {
+                    return Ok(UpEnqueueOutcome::Fenced);
+                }
+                let up_ack_min_seq = ctrl.up_ack_min_seq;
+                if seq > st.up_next_seq {
+                    return Err(UpFrameError::Malformed {
+                        reason: format!(
+                            "upstream seq {seq} skips ahead of expected {}",
+                            st.up_next_seq
+                        ),
+                    });
+                }
+                if seq < st.up_next_seq {
+                    let ack_seq = st.last_applied_seq.filter(|&s| s >= up_ack_min_seq);
+                    return Ok(UpEnqueueOutcome::Duplicate { ack_seq });
+                }
+                if st.up_queued_frames >= self.channel.limits.max_up_frames
+                    || (st.up_queued_bytes > 0
+                        && st.up_queued_bytes.saturating_add(payload_bytes)
+                            > self.channel.limits.window_bytes)
+                {
+                    return Err(UpFrameError::UpWindowFull {
+                        up_next_seq: st.up_next_seq,
+                    });
+                }
+                let epoch = st.lease.control_epoch;
+                st.up_next_seq = st.up_next_seq.saturating_add(1);
+                st.up_queued_bytes = st.up_queued_bytes.saturating_add(payload_bytes);
+                st.up_queued_frames = st.up_queued_frames.saturating_add(1);
+                let (ack_tx, ack_rx) = oneshot::channel();
+                st.up_queue.push_back(QueuedUpItem {
+                    seq,
+                    epoch,
+                    attachment_id: self.id,
+                    kind,
+                    payload_bytes,
+                    ack_tx,
+                });
+                Ok(UpEnqueueOutcome::Queued(ack_rx))
+            } else if let Some(obs) = st.observers.get(&self.id) {
+                if obs.fenced_until_epoch.is_some() {
+                    return Ok(UpEnqueueOutcome::Fenced);
+                }
+                return Err(UpFrameError::ReadOnly);
+            } else {
+                return Err(UpFrameError::Detached);
+            }
         };
-        st.up_next_seq = st.up_next_seq.saturating_add(1);
-        st.up_queued_bytes = st.up_queued_bytes.saturating_add(payload_bytes);
-        st.up_queued_frames = st.up_queued_frames.saturating_add(1);
-        let (ack_tx, ack_rx) = oneshot::channel();
-        permit.send(QueuedUpItem {
-            seq,
-            kind,
-            payload_bytes,
-            ack_tx,
-        });
-        Ok(UpEnqueueOutcome::Queued(ack_rx))
+
+        self.channel.up_wake.notify_one();
+        if matches!(outcome, Ok(UpEnqueueOutcome::Queued(_))) {
+            self.touch_activity();
+        }
+        outcome
     }
 
     /// Apply a sequenced upstream data frame (`up` direction) in strict `seq` order.
@@ -282,6 +350,7 @@ impl ChannelUpWriter {
     ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
         match self.try_enqueue_up_data(seq, payload)? {
             UpEnqueueOutcome::Duplicate { ack_seq } => Ok(UpApplyOutcome::Duplicate { ack_seq }),
+            UpEnqueueOutcome::Fenced => Ok(UpApplyOutcome::Fenced),
             UpEnqueueOutcome::Queued(ack_rx) => {
                 ack_rx.await.map_err(|_| UpFrameError::ChannelClosed)
             }
@@ -297,6 +366,7 @@ impl ChannelUpWriter {
     ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
         match self.try_enqueue_up_control(seq, ctrl)? {
             UpEnqueueOutcome::Duplicate { ack_seq } => Ok(UpApplyOutcome::Duplicate { ack_seq }),
+            UpEnqueueOutcome::Fenced => Ok(UpApplyOutcome::Fenced),
             UpEnqueueOutcome::Queued(ack_rx) => {
                 ack_rx.await.map_err(|_| UpFrameError::ChannelClosed)
             }
@@ -307,18 +377,21 @@ impl ChannelUpWriter {
 /// Live data-plane attachment handle returned by [`AxpRuntime::attach_channel`](crate::AxpRuntime::attach_channel).
 ///
 /// Dropping this handle automatically detaches it from the channel, immediately
-/// freeing the controller slot (if `Control`), waking the source reader pump,
-/// and recording [`AuditEventKind::ChannelDetached`].
+/// freeing the controller slot (if `Control` on an unmanaged or implicit lease),
+/// waking the source reader pump, and recording [`AuditEventKind::ChannelDetached`].
 pub struct ChannelAttachment {
     pub(crate) channel: Arc<Channel>,
     pub(crate) id: u64,
-    pub(crate) role: ChannelRole,
+    pub(crate) attach_requested_role: ChannelRole,
+    pub(crate) lease_aware: bool,
+    pub(crate) prior_control_epoch: Option<u64>,
     pub(crate) attaching_session_id: SessionId,
     pub(crate) attached_at_millis: u64,
     pub(crate) initial_down_next_seq: u64,
     pub(crate) initial_up_next_seq: u64,
     pub(crate) detach_rx: watch::Receiver<Option<ChannelDetachReason>>,
     pub(crate) window_notify: Arc<Notify>,
+    pub(crate) cmd_rx: AsyncMutex<mpsc::UnboundedReceiver<AttachmentCommand>>,
     pub(crate) detached: Arc<AtomicBool>,
     pub(crate) ended: bool,
 }
@@ -328,7 +401,8 @@ impl std::fmt::Debug for ChannelAttachment {
         f.debug_struct("ChannelAttachment")
             .field("channel_id", &self.channel.channel_id)
             .field("id", &self.id)
-            .field("role", &self.role)
+            .field("role", &self.current_role())
+            .field("lease_aware", &self.lease_aware)
             .field("attaching_session_id", &self.attaching_session_id)
             .field("attached_at_millis", &self.attached_at_millis)
             .finish()
@@ -342,10 +416,30 @@ impl ChannelAttachment {
         &self.channel.channel_id
     }
 
-    /// Role fixed for the lifetime of this attachment (`Control` or `Observe`).
+    /// Current live role of this attachment (`Control` or `Observe`).
     #[must_use]
     pub fn role(&self) -> ChannelRole {
-        self.role
+        self.current_role()
+    }
+
+    /// Current live role of this attachment (`Control` or `Observe`).
+    #[must_use]
+    pub fn current_role(&self) -> ChannelRole {
+        self.channel
+            .attachment_role(self.id)
+            .unwrap_or(self.attach_requested_role)
+    }
+
+    /// Whether the attaching session negotiated `axp.lease`.
+    #[must_use]
+    pub fn is_lease_aware(&self) -> bool {
+        self.lease_aware
+    }
+
+    /// Whether the underlying channel is lease-managed.
+    #[must_use]
+    pub fn is_lease_managed(&self) -> bool {
+        self.channel.is_lease_managed()
     }
 
     /// Session that opened this attachment.
@@ -375,7 +469,9 @@ impl ChannelAttachment {
     /// Wire [`ChannelLimits`] reported in `hello`.
     #[must_use]
     pub fn proto_limits(&self) -> ChannelLimits {
-        self.channel.limits.to_proto_limits()
+        self.channel
+            .limits
+            .to_proto_limits_for(self.channel.is_lease_managed())
     }
 
     /// Initial `down_next_seq` reported in the `hello` handshake frame.
@@ -396,21 +492,124 @@ impl ChannelAttachment {
         self.channel.lock_state().up_next_seq
     }
 
-    /// Construct the initial `hello` control frame for this attachment.
+    /// Build the initial `hello` control frame from live channel state, mark
+    /// `hello_written = true` so subsequent transitions deliver [`AttachmentCommand`]s,
+    /// and report whether `role_ack` is required (when pre-`hello` takeovers changed
+    /// the attachment's role relative to attach).
+    #[must_use]
+    pub fn build_and_mark_hello(&self, prior_control_epoch: Option<u64>) -> HelloSnapshot {
+        let mut st = self.channel.lock_state();
+        let lease_managed = st.lease.enabled;
+        let control_epoch = st.lease.control_epoch;
+        let up_next_seq = st.up_next_seq;
+        let (prior_epoch_end_seq, prior_epoch_unknown) = if lease_managed {
+            match prior_control_epoch {
+                Some(pe) if pe < control_epoch => match st.lease.find_epoch_end(pe) {
+                    Some(end_seq) => (Some(end_seq), None),
+                    None => (None, Some(true)),
+                },
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let (actual_role, down_next_seq, needs_role_ack) =
+            if let Some(ctrl) = st.controller.as_mut().filter(|c| c.id == self.id) {
+                ctrl.hello_written = true;
+                let mismatch = lease_managed && ChannelRole::Control != ctrl.attach_requested_role;
+                if mismatch {
+                    ctrl.fenced_until_epoch = Some(control_epoch);
+                } else {
+                    ctrl.fenced_until_epoch = None;
+                    ctrl.up_ack_min_seq = up_next_seq;
+                }
+                (ChannelRole::Control, ctrl.cursor, mismatch)
+            } else if let Some(obs) = st.observers.get_mut(&self.id) {
+                obs.hello_written = true;
+                let mismatch = lease_managed && ChannelRole::Observe != obs.attach_requested_role;
+                if mismatch {
+                    obs.fenced_until_epoch = Some(control_epoch);
+                } else {
+                    obs.fenced_until_epoch = None;
+                    obs.up_ack_min_seq = up_next_seq;
+                }
+                (ChannelRole::Observe, obs.cursor, mismatch)
+            } else {
+                (
+                    self.attach_requested_role,
+                    self.initial_down_next_seq,
+                    false,
+                )
+            };
+
+        let (lease_id, pending) = if lease_managed && actual_role == ChannelRole::Control {
+            (
+                st.lease.held.as_ref().map(|h| h.lease_id.clone()),
+                Some(st.lease.project_pending(&self.attaching_session_id)),
+            )
+        } else {
+            (None, None)
+        };
+
+        let frame = ChannelControlFrame::Hello {
+            channel_id: self.channel.channel_id.clone(),
+            role: actual_role,
+            down_next_seq,
+            up_next_seq,
+            limits: self.channel.limits.to_proto_limits_for(lease_managed),
+            control_epoch: lease_managed.then_some(control_epoch),
+            prior_epoch_end_seq,
+            prior_epoch_unknown,
+            lease_id,
+            pending,
+        };
+
+        HelloSnapshot {
+            frame,
+            needs_role_ack,
+            control_epoch: if lease_managed { control_epoch } else { 0 },
+        }
+    }
+
+    /// Construct the initial `hello` control frame for this attachment using the
+    /// `control_epoch` supplied at attach time.
     #[must_use]
     pub fn hello_frame(&self) -> ChannelControlFrame {
-        ChannelControlFrame::Hello {
-            channel_id: self.channel.channel_id.clone(),
-            role: self.role,
-            down_next_seq: self.initial_down_next_seq,
-            up_next_seq: self.initial_up_next_seq,
-            limits: self.proto_limits(),
-            control_epoch: None,
-            prior_epoch_end_seq: None,
-            prior_epoch_unknown: None,
-            lease_id: None,
-            pending: None,
+        self.build_and_mark_hello(self.prior_control_epoch).frame
+    }
+
+    /// Acknowledge a role transition (or changed `hello`) for `control_epoch`.
+    ///
+    /// Clears `fenced_until_epoch` when `control_epoch` matches the pending fence
+    /// and resets `up_ack_min_seq` to `up_next_seq` when currently `Control`.
+    /// Returns `true` if a matching pending fence was cleared; stale or unmatched
+    /// epochs are ignored and return `false`.
+    pub fn ack_role(&self, control_epoch: u64) -> bool {
+        let mut st = self.channel.lock_state();
+        let up_next_seq = st.up_next_seq;
+        if let Some(ctrl) = st.controller.as_mut().filter(|c| c.id == self.id) {
+            if ctrl.fenced_until_epoch != Some(control_epoch) {
+                return false;
+            }
+            ctrl.fenced_until_epoch = None;
+            ctrl.up_ack_min_seq = up_next_seq;
+            return true;
         }
+        if let Some(obs) = st.observers.get_mut(&self.id) {
+            if obs.fenced_until_epoch != Some(control_epoch) {
+                return false;
+            }
+            obs.fenced_until_epoch = None;
+            return true;
+        }
+        false
+    }
+
+    /// Receive the next host-to-attachment command (`RoleChanged`, `LeaseRequest`,
+    /// `LeaseGranted`, `ControlTaken`, or `EvictObserver`).
+    pub async fn recv_command(&mut self) -> Option<AttachmentCommand> {
+        self.cmd_rx.lock().await.recv().await
     }
 
     /// Derive a cloneable upstream writer handle for applying `up` frames
@@ -420,7 +619,6 @@ impl ChannelAttachment {
         ChannelUpWriter {
             channel: Arc::clone(&self.channel),
             id: self.id,
-            role: self.role,
             attaching_session_id: self.attaching_session_id.clone(),
             detach_rx: self.detach_rx.clone(),
             detached: Arc::clone(&self.detached),
@@ -479,13 +677,15 @@ impl ChannelAttachment {
         }
 
         enum Step {
-            Yield(DownEvent),
+            Yield {
+                event: DownEvent,
+                wake_source: bool,
+            },
             WaitOpen,
             WaitWindow(Option<tokio::time::Instant>),
             DetachNow {
                 reason: ChannelDetachReason,
-                wake_source: bool,
-                record_audit: bool,
+                actions: super::LeasePostActions,
             },
         }
 
@@ -513,23 +713,20 @@ impl ChannelAttachment {
                 let close_reason = st.close_reason;
                 let detail = st.detail.clone();
 
-                let att_exists = match self.role {
-                    ChannelRole::Control => st.controller.as_ref().is_some_and(|c| c.id == self.id),
-                    ChannelRole::Observe => st.observers.contains_key(&self.id),
+                let is_ctrl = if st.controller.as_ref().is_some_and(|c| c.id == self.id) {
+                    Some(true)
+                } else if st.observers.contains_key(&self.id) {
+                    Some(false)
+                } else {
+                    None
                 };
 
-                if !att_exists {
-                    let reason = self
-                        .detach_rx
-                        .borrow()
-                        .clone()
-                        .unwrap_or(ChannelDetachReason::Closed);
-                    Step::Yield(DownEvent::Detached(reason))
-                } else {
+                if let Some(is_ctrl) = is_ctrl {
                     let (cursor, unacked_bytes) = {
-                        let att = match self.role {
-                            ChannelRole::Control => st.controller.as_ref(),
-                            ChannelRole::Observe => st.observers.get(&self.id),
+                        let att = if is_ctrl {
+                            st.controller.as_ref()
+                        } else {
+                            st.observers.get(&self.id)
                         };
                         match att {
                             Some(a) => (a.cursor, a.unacked_bytes),
@@ -538,36 +735,41 @@ impl ChannelAttachment {
                     };
 
                     if cursor < earliest_seq {
-                        // Consumer fell behind retained ring window -> detach SlowConsumer.
-                        let removed = match self.role {
-                            ChannelRole::Control => st.controller.take(),
-                            ChannelRole::Observe => st.observers.remove(&self.id),
+                        let removed = if is_ctrl {
+                            st.controller.take()
+                        } else {
+                            st.observers.remove(&self.id)
                         };
                         if let Some(att) = removed {
                             let reason = ChannelDetachReason::SlowConsumer {
                                 earliest_seq,
                                 latest_seq,
                             };
-                            let _ = att.detach_tx.send(Some(reason.clone()));
-                            Step::DetachNow {
-                                reason,
-                                wake_source: self.role == ChannelRole::Control,
-                                record_audit: true,
-                            }
+                            let actions = self.channel.on_attachment_removed_locked(
+                                &mut st,
+                                att,
+                                is_ctrl,
+                                reason.clone(),
+                            );
+                            Step::DetachNow { reason, actions }
                         } else {
-                            Step::Yield(DownEvent::Detached(ChannelDetachReason::SlowConsumer {
-                                earliest_seq,
-                                latest_seq,
-                            }))
+                            Step::Yield {
+                                event: DownEvent::Detached(ChannelDetachReason::SlowConsumer {
+                                    earliest_seq,
+                                    latest_seq,
+                                }),
+                                wake_source: false,
+                            }
                         }
                     } else if cursor < next_seq {
                         if unacked_bytes < self.channel.limits.window_bytes {
                             match st.ring.read_one_from(cursor) {
                                 Ok(Some(frame)) => {
                                     let frame_len = frame.payload.len() as u64;
-                                    let att_opt = match self.role {
-                                        ChannelRole::Control => st.controller.as_mut(),
-                                        ChannelRole::Observe => st.observers.get_mut(&self.id),
+                                    let att_opt = if is_ctrl {
+                                        st.controller.as_mut()
+                                    } else {
+                                        st.observers.get_mut(&self.id)
                                     };
                                     if let Some(att) = att_opt {
                                         att.cursor = frame.seq.saturating_add(1);
@@ -580,78 +782,84 @@ impl ChannelAttachment {
                                                 .get_or_insert_with(tokio::time::Instant::now);
                                         }
                                     }
-                                    Step::Yield(DownEvent::Data(frame))
+                                    Step::Yield {
+                                        event: DownEvent::Data(frame),
+                                        wake_source: is_ctrl,
+                                    }
                                 }
                                 Ok(None) => Step::WaitOpen,
                                 Err((e_seq, l_seq)) => {
-                                    let removed = match self.role {
-                                        ChannelRole::Control => st.controller.take(),
-                                        ChannelRole::Observe => st.observers.remove(&self.id),
+                                    let removed = if is_ctrl {
+                                        st.controller.take()
+                                    } else {
+                                        st.observers.remove(&self.id)
                                     };
                                     let reason = ChannelDetachReason::SlowConsumer {
                                         earliest_seq: e_seq,
                                         latest_seq: l_seq,
                                     };
                                     if let Some(att) = removed {
-                                        let _ = att.detach_tx.send(Some(reason.clone()));
-                                        Step::DetachNow {
-                                            reason,
-                                            wake_source: self.role == ChannelRole::Control,
-                                            record_audit: true,
-                                        }
+                                        let actions = self.channel.on_attachment_removed_locked(
+                                            &mut st,
+                                            att,
+                                            is_ctrl,
+                                            reason.clone(),
+                                        );
+                                        Step::DetachNow { reason, actions }
                                     } else {
-                                        Step::Yield(DownEvent::Detached(reason))
+                                        Step::Yield {
+                                            event: DownEvent::Detached(reason),
+                                            wake_source: false,
+                                        }
                                     }
                                 }
+                            }
+                        } else if is_ctrl {
+                            let now = tokio::time::Instant::now();
+                            let deadline = st.controller.as_mut().map(|c| {
+                                let since = *c.window_full_since.get_or_insert(now);
+                                since
+                                    + Duration::from_millis(self.channel.limits.controller_stall_ms)
+                            });
+                            if let Some(dl) = deadline {
+                                if now >= dl {
+                                    let reason = ChannelDetachReason::SlowConsumer {
+                                        earliest_seq,
+                                        latest_seq,
+                                    };
+                                    if let Some(att) = st.controller.take() {
+                                        let actions = self.channel.on_attachment_removed_locked(
+                                            &mut st,
+                                            att,
+                                            true,
+                                            reason.clone(),
+                                        );
+                                        Step::DetachNow { reason, actions }
+                                    } else {
+                                        Step::Yield {
+                                            event: DownEvent::Detached(reason),
+                                            wake_source: false,
+                                        }
+                                    }
+                                } else {
+                                    Step::WaitWindow(Some(dl))
+                                }
+                            } else {
+                                Step::WaitWindow(None)
                             }
                         } else {
-                            // Window is full with frames still waiting in ring buffer.
-                            match self.role {
-                                ChannelRole::Control => {
-                                    let now = tokio::time::Instant::now();
-                                    let deadline = st.controller.as_mut().map(|c| {
-                                        let since = *c.window_full_since.get_or_insert(now);
-                                        since
-                                            + Duration::from_millis(
-                                                self.channel.limits.controller_stall_ms,
-                                            )
-                                    });
-                                    if let Some(dl) = deadline {
-                                        if now >= dl {
-                                            let reason = ChannelDetachReason::SlowConsumer {
-                                                earliest_seq,
-                                                latest_seq,
-                                            };
-                                            if let Some(att) = st.controller.take() {
-                                                let _ = att.detach_tx.send(Some(reason.clone()));
-                                                Step::DetachNow {
-                                                    reason,
-                                                    wake_source: true,
-                                                    record_audit: true,
-                                                }
-                                            } else {
-                                                Step::Yield(DownEvent::Detached(reason))
-                                            }
-                                        } else {
-                                            Step::WaitWindow(Some(dl))
-                                        }
-                                    } else {
-                                        Step::WaitWindow(None)
-                                    }
-                                }
-                                ChannelRole::Observe => Step::WaitWindow(None),
-                            }
+                            Step::WaitWindow(None)
                         }
                     } else if chan_state == ChannelState::Closed {
-                        // All retained frames have been delivered and channel is closed.
-                        Step::Yield(DownEvent::End {
-                            close_reason: close_reason.unwrap_or(ChannelCloseReason::SourceEnded),
-                            detail,
-                        })
-                    } else if self.role == ChannelRole::Control
-                        && unacked_bytes >= self.channel.limits.window_bytes
-                    {
-                        // Live edge reached, but controller window is still full; enforce stall timer.
+                        Step::Yield {
+                            event: DownEvent::End {
+                                close_reason: close_reason
+                                    .unwrap_or(ChannelCloseReason::SourceEnded),
+                                detail,
+                            },
+                            wake_source: false,
+                        }
+                    } else if is_ctrl && unacked_bytes >= self.channel.limits.window_bytes {
                         let now = tokio::time::Instant::now();
                         let deadline = st.controller.as_mut().map(|c| {
                             let since = *c.window_full_since.get_or_insert(now);
@@ -664,14 +872,18 @@ impl ChannelAttachment {
                                     latest_seq,
                                 };
                                 if let Some(att) = st.controller.take() {
-                                    let _ = att.detach_tx.send(Some(reason.clone()));
-                                    Step::DetachNow {
-                                        reason,
-                                        wake_source: true,
-                                        record_audit: true,
-                                    }
+                                    let actions = self.channel.on_attachment_removed_locked(
+                                        &mut st,
+                                        att,
+                                        true,
+                                        reason.clone(),
+                                    );
+                                    Step::DetachNow { reason, actions }
                                 } else {
-                                    Step::Yield(DownEvent::Detached(reason))
+                                    Step::Yield {
+                                        event: DownEvent::Detached(reason),
+                                        wake_source: false,
+                                    }
                                 }
                             } else {
                                 Step::WaitWindow(Some(dl))
@@ -682,33 +894,33 @@ impl ChannelAttachment {
                     } else {
                         Step::WaitOpen
                     }
+                } else {
+                    let reason = self
+                        .detach_rx
+                        .borrow()
+                        .clone()
+                        .unwrap_or(ChannelDetachReason::Closed);
+                    Step::Yield {
+                        event: DownEvent::Detached(reason),
+                        wake_source: false,
+                    }
                 }
             };
 
             match step {
-                Step::Yield(ev) => {
-                    if self.role == ChannelRole::Control && matches!(ev, DownEvent::Data(_)) {
+                Step::Yield { event, wake_source } => {
+                    if wake_source && matches!(event, DownEvent::Data(_)) {
                         self.channel.source_resume_notify.notify_waiters();
                     }
-                    if matches!(ev, DownEvent::End { .. } | DownEvent::Detached(_)) {
+                    if matches!(event, DownEvent::End { .. } | DownEvent::Detached(_)) {
                         self.ended = true;
                     }
-                    return ev;
+                    return event;
                 }
-                Step::DetachNow {
-                    reason,
-                    wake_source,
-                    record_audit,
-                } => {
+                Step::DetachNow { reason, actions } => {
                     self.detached.store(true, Ordering::Release);
                     self.ended = true;
-                    if wake_source {
-                        self.channel.source_resume_notify.notify_waiters();
-                    }
-                    if record_audit {
-                        self.channel
-                            .record_detached_audit(&self.attaching_session_id, self.role);
-                    }
+                    self.channel.emit_post_actions(actions);
                     return DownEvent::Detached(reason);
                 }
                 Step::WaitOpen => {
@@ -747,12 +959,13 @@ impl ChannelAttachment {
 
         let (wake_window, wake_source) = {
             let mut st = self.channel.lock_state();
-            let att_opt = match self.role {
-                ChannelRole::Control => st.controller.as_mut().filter(|c| c.id == self.id),
-                ChannelRole::Observe => st.observers.get_mut(&self.id),
-            };
+            let (att_opt, is_ctrl) =
+                if let Some(ctrl) = st.controller.as_mut().filter(|c| c.id == self.id) {
+                    (Some(ctrl), true)
+                } else {
+                    (st.observers.get_mut(&self.id), false)
+                };
             let Some(att) = att_opt else {
-                // Attachment already detached; let `next_down_frame` surface the detach reason.
                 return Ok(());
             };
 
@@ -780,7 +993,7 @@ impl ChannelAttachment {
             if has_room {
                 att.window_full_since = None;
             }
-            (has_room, has_room && self.role == ChannelRole::Control)
+            (has_room, has_room && is_ctrl)
         };
 
         if wake_window {
@@ -793,15 +1006,6 @@ impl ChannelAttachment {
     }
 
     /// Apply a sequenced upstream data frame (`up` direction) in strict `seq` order.
-    ///
-    /// - Returns [`UpFrameError::ReadOnly`] if called on an `Observe` attachment.
-    /// - Returns [`UpFrameError::TooLarge`] if `payload.len() > max_frame_bytes`.
-    /// - Returns [`UpFrameError::Malformed`] if `seq > up_next_seq`.
-    /// - Returns [`UpApplyOutcome::Duplicate`] if `seq < up_next_seq` (idempotent dedup).
-    /// - On `seq == up_next_seq`, writes all bytes to the source before returning
-    ///   [`UpApplyOutcome::Applied`]. If writing fails partway, closes the channel
-    ///   with `Error` and `detail.last_applied_seq` and returns
-    ///   [`UpApplyOutcome::SourceFailed`].
     pub async fn apply_up_data(
         &self,
         seq: u64,
@@ -820,27 +1024,35 @@ impl ChannelAttachment {
         self.up_writer().apply_up_control(seq, ctrl).await
     }
 
-    /// Explicitly detach this attachment, freeing the controller slot immediately,
-    /// waking the source reader pump, and recording [`AuditEventKind::ChannelDetached`].
+    /// Explicitly detach this attachment, freeing the controller slot (unless
+    /// backed by an explicit lease, which keeps control until TTL expiry), waking
+    /// the source reader pump, and recording [`AuditEventKind::ChannelDetached`].
     pub fn detach(&self) {
         if self.detached.swap(true, Ordering::AcqRel) {
             return;
         }
-        let removed = {
+        let actions = {
             let mut st = self.channel.lock_state();
-            match self.role {
-                ChannelRole::Control => st.controller.take_if(|c| c.id == self.id),
-                ChannelRole::Observe => st.observers.remove(&self.id),
+            if let Some(ctrl) = st.controller.take_if(|c| c.id == self.id) {
+                Some(self.channel.on_attachment_removed_locked(
+                    &mut st,
+                    ctrl,
+                    true,
+                    ChannelDetachReason::Closed,
+                ))
+            } else {
+                st.observers.remove(&self.id).map(|obs| {
+                    self.channel.on_attachment_removed_locked(
+                        &mut st,
+                        obs,
+                        false,
+                        ChannelDetachReason::Closed,
+                    )
+                })
             }
         };
-        if let Some(att) = removed {
-            let _ = att.detach_tx.send(Some(ChannelDetachReason::Closed));
-            att.window_notify.notify_waiters();
-            if self.role == ChannelRole::Control {
-                self.channel.source_resume_notify.notify_waiters();
-            }
-            self.channel
-                .record_detached_audit(&self.attaching_session_id, self.role);
+        if let Some(actions) = actions {
+            self.channel.emit_post_actions(actions);
         }
     }
 }

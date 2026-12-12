@@ -374,6 +374,7 @@ async fn handle_up_enqueue(
                 true
             }
         }
+        Ok(UpEnqueueOutcome::Fenced) => true,
         Err(UpFrameError::UpWindowFull { up_next_seq }) => {
             send_up_window_full_and_close(socket, up_next_seq).await;
             false
@@ -463,7 +464,9 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                     | Ok(UpApplyOutcome::Duplicate { ack_seq: Some(seq) }) => {
                         UpWorkResult::Ack(seq)
                     }
-                    Ok(UpApplyOutcome::Duplicate { ack_seq: None }) => continue,
+                    Ok(UpApplyOutcome::Duplicate { ack_seq: None })
+                    | Ok(UpApplyOutcome::Fenced)
+                    | Ok(UpApplyOutcome::Discarded) => continue,
                     Ok(UpApplyOutcome::SourceFailed { last_applied_seq }) => {
                         UpWorkResult::SourceFailed { last_applied_seq }
                     }
@@ -540,6 +543,38 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                                 });
                                 let _ = send_control_frame(&mut socket, &err_frame).await;
                                 send_close(&mut socket, 1013, "controller stalled").await;
+                            }
+                            ChannelDetachReason::ControlTaken {
+                                control_epoch,
+                                epoch_end_seq,
+                            } => {
+                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
+                                    kind: ErrorKind::Conflict,
+                                    retryable: false,
+                                    retry_after_ms: None,
+                                    field_path: None,
+                                    details: Some(serde_json::json!({
+                                        "reason": "control_taken",
+                                        "control_epoch": control_epoch,
+                                        "epoch_end_seq": epoch_end_seq,
+                                    })),
+                                });
+                                let _ = send_control_frame(&mut socket, &err_frame).await;
+                                send_close(&mut socket, 1008, "control taken").await;
+                            }
+                            ChannelDetachReason::ObserverLimit => {
+                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
+                                    kind: ErrorKind::InvalidParams,
+                                    retryable: false,
+                                    retry_after_ms: None,
+                                    field_path: None,
+                                    details: Some(serde_json::json!({
+                                        "reason": "resource_limit",
+                                        "limit": "max_observers",
+                                    })),
+                                });
+                                let _ = send_control_frame(&mut socket, &err_frame).await;
+                                send_close(&mut socket, 1008, "max_observers exceeded").await;
                             }
                             ChannelDetachReason::Closed => {
                                 send_close(&mut socket, 1000, "channel closed").await;
