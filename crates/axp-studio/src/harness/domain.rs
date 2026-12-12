@@ -77,7 +77,7 @@ impl Default for HarnessLabels {
 /// intent vocabulary, memory layout, and persistence format.
 #[derive(Debug, Clone, Copy)]
 pub struct AssistantProfile {
-    /// Capability namespace used for discovery (for example `"calibr"`).
+    /// Capability namespace used for discovery (for example `"acme"`).
     pub namespace: &'static str,
     /// Every registered capability name, dotted.
     pub capability_names: &'static [&'static str],

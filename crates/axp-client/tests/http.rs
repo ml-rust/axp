@@ -1750,7 +1750,7 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
         .expect("base_path")
         .with_bootstrap_token(bootstrap)
         .expect("bootstrap")
-        .with_title("Calibr Local")
+        .with_title("Acme CAD")
         .expect("title");
     let state = axp_transport::AppState::new().with_policy(policy);
     let runtime = state.runtime.clone();
@@ -1758,15 +1758,15 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
 
     let guard = axp_transport::LocalEndpointGuard::publish_in(
         run_dir.path(),
-        "calibr",
+        "acme",
         format!("{base}/axp"),
         Some(bootstrap.to_owned()),
-        Some("Calibr Local".to_owned()),
+        Some("Acme CAD".to_owned()),
     )
     .expect("publish local manifest");
 
-    let conn = Client::connect_local_in(run_dir.path(), "calibr").expect("connect_local_in");
-    assert_eq!(conn.manifest.app, "calibr");
+    let conn = Client::connect_local_in(run_dir.path(), "acme").expect("connect_local_in");
+    assert_eq!(conn.manifest.app, "acme");
     assert_eq!(conn.manifest.bootstrap_token.as_deref(), Some(bootstrap));
 
     let session = conn
@@ -1840,7 +1840,7 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
     );
 
     drop(guard);
-    assert!(Client::connect_local_in(run_dir.path(), "calibr").is_err());
+    assert!(Client::connect_local_in(run_dir.path(), "acme").is_err());
 }
 
 #[tokio::test]

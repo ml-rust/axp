@@ -431,12 +431,12 @@ mod tests {
         let m = LocalEndpointManifest {
             protocol: "axp".into(),
             protocol_version: crate::PROTOCOL_VERSION.into(),
-            app: "calibr".into(),
+            app: "acme".into(),
             pid: 4242,
             started_at_millis: 1_733_520_000_000,
             url: "http://127.0.0.1:54321/".into(),
             bootstrap_token: Some("boot-secret-xyz".into()),
-            title: Some("Calibr Studio".into()),
+            title: Some("Acme CAD".into()),
         };
         let dbg = format!("{m:?}");
         assert!(dbg.contains("[REDACTED]"));
@@ -445,9 +445,9 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
         assert_eq!(m, back);
 
-        assert!(validate_local_app_name("calibr").is_ok());
+        assert!(validate_local_app_name("acme").is_ok());
         assert!(validate_local_app_name("my.app_v1-beta").is_ok());
-        for bad in ["", ".", "..", "../calibr", "a/b", "-lead", "bad space"] {
+        for bad in ["", ".", "..", "../acme", "a/b", "-lead", "bad space"] {
             assert!(validate_local_app_name(bad).is_err(), "bad={bad:?}");
         }
     }

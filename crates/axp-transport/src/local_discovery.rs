@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn publish_writes_private_manifests_prunes_dead_pids_and_drops_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let app_dir = dir.path().join("calibr");
+        let app_dir = dir.path().join("acme");
         fs::create_dir_all(&app_dir).expect("mkdir");
 
         // Verify overflow PIDs never wrap to kill(-1, 0) on macOS/BSD.
@@ -482,7 +482,7 @@ mod tests {
         let stale_manifest = LocalEndpointManifest {
             protocol: "axp".into(),
             protocol_version: PROTOCOL_VERSION.into(),
-            app: "calibr".into(),
+            app: "acme".into(),
             pid: stale_pid,
             started_at_millis: 1,
             url: "http://127.0.0.1:1/".into(),
@@ -498,10 +498,10 @@ mod tests {
 
         let guard = LocalEndpointGuard::publish_in(
             dir.path(),
-            "calibr",
+            "acme",
             "http://127.0.0.1:45678/axp",
             Some("boot-tok".into()),
-            Some("Calibr".into()),
+            Some("Acme CAD".into()),
         )
         .expect("publish");
 
@@ -545,7 +545,7 @@ mod tests {
         assert!(
             LocalEndpointGuard::publish_in(
                 dir.path(),
-                "calibr",
+                "acme",
                 "http://evil.example:7300/",
                 None,
                 None
@@ -559,7 +559,7 @@ mod tests {
             "http://127.0.0.1:99999/",
         ] {
             assert!(
-                LocalEndpointGuard::publish_in(dir.path(), "calibr", bad_url, None, None).is_err(),
+                LocalEndpointGuard::publish_in(dir.path(), "acme", bad_url, None, None).is_err(),
                 "expected malformed URL {bad_url:?} to be rejected"
             );
         }

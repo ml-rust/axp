@@ -320,9 +320,9 @@ impl LlmConfig {
 
     /// Builds a configuration from process environment variables.
     ///
-    /// With `prefix = "CALIBR"` this reads `CALIBR_LLM_BASE_URL`,
-    /// `CALIBR_LLM_MODEL`, `CALIBR_LLM_ALLOW_CAMERA_CONTROL`, and
-    /// `CALIBR_LLM_API_KEY`. `OLLAMA_API_KEY` applies only to
+    /// With `prefix = "ACME"` this reads `ACME_LLM_BASE_URL`,
+    /// `ACME_LLM_MODEL`, `ACME_LLM_ALLOW_CAMERA_CONTROL`, and
+    /// `ACME_LLM_API_KEY`. `OLLAMA_API_KEY` applies only to
     /// [`LlmProviderPreset::OllamaCloud`] and `OPENAI_API_KEY` only to
     /// [`LlmProviderPreset::OpenAi`].
     #[must_use]

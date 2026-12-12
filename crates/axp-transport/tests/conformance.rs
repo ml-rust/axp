@@ -5777,7 +5777,7 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
         .expect("bootstrap token")
         .with_allow_dev_none(true)
         .with_default_workspace_empty()
-        .with_enabled_profiles(vec!["axp.core".to_owned(), "x-calibr.cad".to_owned()]);
+        .with_enabled_profiles(vec!["axp.core".to_owned(), "x-acme.cad".to_owned()]);
     let base = spawn_server_with(AppState::new().with_policy(enabled_policy)).await;
     let client = reqwest::Client::new();
 
@@ -5801,7 +5801,7 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
         .await
         .expect("json");
     assert_eq!(
-        omitted["result"]["profiles"]["x-calibr.cad"]["version"],
+        omitted["result"]["profiles"]["x-acme.cad"]["version"],
         "0.2"
     );
 
@@ -5818,9 +5818,9 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
                 "sandbox_tier": "dev-none",
                 "profiles": {
                     "axp.core": ["0.2"],
-                    "x-calibr.cad": ["0.2"]
+                    "x-acme.cad": ["0.2"]
                 },
-                "required_profiles": ["x-calibr.cad"]
+                "required_profiles": ["x-acme.cad"]
             }
         }))
         .send()
@@ -5830,7 +5830,7 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
         .await
         .expect("json");
     assert_eq!(
-        explicit["result"]["profiles"]["x-calibr.cad"]["version"],
+        explicit["result"]["profiles"]["x-acme.cad"]["version"],
         "0.2"
     );
 
@@ -5847,9 +5847,9 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
                 "sandbox_tier": "dev-none",
                 "profiles": {
                     "axp.core": ["0.2"],
-                    "x-calibr.cad": ["9.9"]
+                    "x-acme.cad": ["9.9"]
                 },
-                "required_profiles": ["x-calibr.cad"]
+                "required_profiles": ["x-acme.cad"]
             }
         }))
         .send()
@@ -5865,7 +5865,7 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
     );
     assert_eq!(
         bad_version["error"]["data"]["details"]["missing"],
-        json!(["x-calibr.cad"])
+        json!(["x-acme.cad"])
     );
 
     // 4. Unenabled vendor profile fails closed with ProfileUnavailable.
@@ -5888,9 +5888,9 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
                 "sandbox_tier": "dev-none",
                 "profiles": {
                     "axp.core": ["0.2"],
-                    "x-calibr.cad": ["0.2"]
+                    "x-acme.cad": ["0.2"]
                 },
-                "required_profiles": ["x-calibr.cad"]
+                "required_profiles": ["x-acme.cad"]
             }
         }))
         .send()
@@ -5906,7 +5906,7 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
     );
     assert_eq!(
         unenabled["error"]["data"]["details"]["missing"],
-        json!(["x-calibr.cad"])
+        json!(["x-acme.cad"])
     );
 }
 

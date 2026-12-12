@@ -164,7 +164,7 @@ A profile is a named, versioned contract: a fixed set of methods, frames and fie
 - **`axp.core`:** always present at the session's negotiated minor version. A client cannot opt out of it.
 - **Optional mismatch:** a non-required profile that the server does not support, or whose versions do not overlap, is left out of the response. The client checks the response before relying on it.
 - **Session-bound version:** each session binds one negotiated version per profile at `session.open`. Later calls carry no per-call profile version and always execute under the negotiated version.
-- **Vendor profiles:** `x-<vendor>.<name>`, for example `x-calibr.cad`. Names starting `axp.` are reserved for RFCs.
+- **Vendor profiles:** `x-<vendor>.<name>`, for example `x-acme.cad`. Names starting `axp.` are reserved for RFCs.
 
 **Discovery placement:** profiles appear only in the authenticated `session.open` response. RFC 0000 L0 discovery stays unchanged and never lists profiles.
 
