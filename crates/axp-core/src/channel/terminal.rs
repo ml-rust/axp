@@ -317,16 +317,30 @@ pub(crate) fn spawn_terminal_pty(
             }
         },
     )
-    .map_err(|e| {
-        if use_egress {
-            Error::grant_unenforced_with_cause("net.connect", "egress_setup_failed")
-        } else {
-            match e {
-                SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
-                _ => Error::SandboxApply { source: e },
-            }
+    .map_err(|e| match e {
+        SandboxError::EgressSetup { .. } => {
+            let first_net_grant = capabilities
+                .grants()
+                .iter()
+                .find_map(|g| match g {
+                    RuntimeCapability::NetConnect(t) => Some(format!("net.connect({t})")),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "net.connect".to_owned());
+            Error::grant_unenforced_with_cause(&first_net_grant, "egress_setup_failed")
         }
+        SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
+        _ => Error::SandboxApply { source: e },
     })?;
+
+    let first_net_grant = capabilities
+        .grants()
+        .iter()
+        .find_map(|g| match g {
+            RuntimeCapability::NetConnect(t) => Some(format!("net.connect({t})")),
+            _ => None,
+        })
+        .unwrap_or_else(|| "net.connect".to_owned());
 
     let std_listeners = match handoff.finish() {
         Ok(listeners) => listeners,
@@ -334,7 +348,7 @@ pub(crate) fn spawn_terminal_pty(
             let _ = axp_sandbox::kill_process_group(handle.io().pgid());
             if use_egress {
                 return Err(Error::grant_unenforced_with_cause(
-                    "net.connect",
+                    &first_net_grant,
                     "egress_setup_failed",
                 ));
             }
@@ -346,7 +360,7 @@ pub(crate) fn spawn_terminal_pty(
         if std_listeners.is_empty() {
             let _ = axp_sandbox::kill_process_group(handle.io().pgid());
             return Err(Error::grant_unenforced_with_cause(
-                "net.connect",
+                &first_net_grant,
                 "egress_setup_failed",
             ));
         }
@@ -355,7 +369,7 @@ pub(crate) fn spawn_terminal_pty(
             if std_listener.set_nonblocking(true).is_err() {
                 let _ = axp_sandbox::kill_process_group(handle.io().pgid());
                 return Err(Error::grant_unenforced_with_cause(
-                    "net.connect",
+                    &first_net_grant,
                     "egress_setup_failed",
                 ));
             }
@@ -364,7 +378,7 @@ pub(crate) fn spawn_terminal_pty(
                 Err(_) => {
                     let _ = axp_sandbox::kill_process_group(handle.io().pgid());
                     return Err(Error::grant_unenforced_with_cause(
-                        "net.connect",
+                        &first_net_grant,
                         "egress_setup_failed",
                     ));
                 }

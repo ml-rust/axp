@@ -21,6 +21,12 @@ pub enum SandboxError {
         /// Human-readable reason.
         reason: String,
     },
+    /// Setting up the egress proxy socketpair or listener failed.
+    #[error("failed to set up egress proxy: {reason}")]
+    EgressSetup {
+        /// Human-readable reason.
+        reason: String,
+    },
 }
 
 /// Convenience alias.

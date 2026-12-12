@@ -32,6 +32,8 @@ jobs:
           cargo clippy -p axp-transport --no-default-features --features sonic --all-targets -- -D warnings
           cargo clippy -p axp-transport --features sonic --all-targets -- -D warnings
           cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - name: Allow unprivileged userns for Linux egress tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Run tests
         run: cargo nextest run --workspace
       - name: Run tests (feature matrix)
@@ -81,7 +83,7 @@ jobs:
           tool: cargo-fuzz
       - name: Run egress fuzz targets
         run: |
-          cargo fuzz run egress_http_head -- -max_total_time=10
-          cargo fuzz run egress_socks5 -- -max_total_time=10
-          cargo fuzz run egress_tls_client_hello -- -max_total_time=10
-          cargo fuzz run egress_grant_parse -- -max_total_time=10
+          cargo fuzz run egress_http_head --target x86_64-unknown-linux-gnu -- -max_total_time=10
+          cargo fuzz run egress_socks5 --target x86_64-unknown-linux-gnu -- -max_total_time=10
+          cargo fuzz run egress_tls_client_hello --target x86_64-unknown-linux-gnu -- -max_total_time=10
+          cargo fuzz run egress_grant_parse --target x86_64-unknown-linux-gnu -- -max_total_time=10

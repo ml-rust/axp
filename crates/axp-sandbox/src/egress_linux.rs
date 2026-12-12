@@ -45,7 +45,7 @@ pub(crate) const SANDBOX_SECUREBITS: libc::c_ulong = SECBIT_NOROOT
     | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-const DEFAULT_CAP_LAST_CAP: u32 = 40;
+const DEFAULT_CAP_LAST_CAP: u32 = 63;
 
 // SAFETY: `CMSG_SPACE` computes a compile-time size from `c_int`.
 const FD_CMSG_SPACE: usize =
@@ -355,7 +355,7 @@ pub(crate) fn install_namespace_hook(
     } != 0
     {
         let err = std::io::Error::last_os_error();
-        return Err(SandboxError::Apply {
+        return Err(SandboxError::EgressSetup {
             reason: format!("socketpair for egress handoff failed: {err}"),
         });
     }
@@ -373,37 +373,49 @@ pub(crate) fn install_namespace_hook(
     let (cap_last_cap, cap_fallback) = read_cap_last_cap();
 
     let hook = move || -> std::io::Result<()> {
-        // 1. Enter new user and network namespaces.
-        // SAFETY: `unshare` takes plain flags and is async-signal-safe.
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        let res = (|| -> std::io::Result<()> {
+            // 1. Enter new user and network namespaces.
+            // SAFETY: `unshare` takes plain flags and is async-signal-safe.
+            if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            // 2. Deny setgroups and install 1:1 gid/uid mappings.
+            write_proc_file(c"/proc/self/setgroups".as_ptr(), b"deny")?;
+            write_proc_file(c"/proc/self/gid_map".as_ptr(), gid_map.as_slice())?;
+            write_proc_file(c"/proc/self/uid_map".as_ptr(), uid_map.as_slice())?;
+
+            // 3. Bring up loopback in the new netns.
+            bring_lo_up()?;
+
+            // 4. Create, bind, and listen on 127.0.0.1:3128.
+            let listener_fd = bind_loopback_listener()?;
+
+            // 5. Send the listener to the parent via SCM_RIGHTS and close both fds.
+            let send_res = send_fd(child_raw, listener_fd);
+            // SAFETY: `listener_fd` is open in the child.
+            let close_listener_rc = unsafe { libc::close(listener_fd) };
+            // SAFETY: `child_raw` is the child's copy of the socketpair end.
+            let close_sock_rc = unsafe { libc::close(child_raw) };
+            send_res?;
+            if close_listener_rc != 0 || close_sock_rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            // 6. Drop all capabilities while CAP_SETPCAP is still held.
+            drop_all_capabilities(cap_last_cap, cap_fallback)?;
+
+            Ok(())
+        })();
+        if let Err(err) = res {
+            // SAFETY: `send` with `MSG_DONTWAIT` is async-signal-safe; best-effort
+            // 1-byte marker so the parent can distinguish namespace hook failure
+            // from unrelated `cmd.spawn()` errors (e.g. ENOENT).
+            unsafe {
+                libc::send(child_raw, b"E".as_ptr().cast(), 1, libc::MSG_DONTWAIT);
+            }
+            return Err(err);
         }
-
-        // 2. Deny setgroups and install 1:1 gid/uid mappings.
-        write_proc_file(c"/proc/self/setgroups".as_ptr(), b"deny")?;
-        write_proc_file(c"/proc/self/gid_map".as_ptr(), gid_map.as_slice())?;
-        write_proc_file(c"/proc/self/uid_map".as_ptr(), uid_map.as_slice())?;
-
-        // 3. Bring up loopback in the new netns.
-        bring_lo_up()?;
-
-        // 4. Create, bind, and listen on 127.0.0.1:3128.
-        let listener_fd = bind_loopback_listener()?;
-
-        // 5. Send the listener to the parent via SCM_RIGHTS and close both fds.
-        let send_res = send_fd(child_raw, listener_fd);
-        // SAFETY: `listener_fd` is open in the child.
-        let close_listener_rc = unsafe { libc::close(listener_fd) };
-        // SAFETY: `child_raw` is the child's copy of the socketpair end.
-        let close_sock_rc = unsafe { libc::close(child_raw) };
-        send_res?;
-        if close_listener_rc != 0 || close_sock_rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-
-        // 6. Drop all capabilities while CAP_SETPCAP is still held.
-        drop_all_capabilities(cap_last_cap, cap_fallback)?;
-
         Ok(())
     };
 
