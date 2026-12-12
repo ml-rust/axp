@@ -434,7 +434,7 @@ New reasons use existing kinds and codes (RFC 0002 §6). Limits reuse `resource_
 | `slow_consumer` | WebSocket `error` frame, then close `1013` | `conflict` |
 | `rate_limited` | WebSocket `error` frame, then close `1008` | `rate_limited` |
 
-`channel_kind_unsupported` covers a kind whose profile the session did not negotiate.
+`channel_kind_unsupported` covers a kind whose profile the session did not negotiate. A `channel_id` outside the session's reach returns `not_found`, so a session cannot learn which channels exist elsewhere.
 
 ### 12. Rust crate impact
 
@@ -444,7 +444,7 @@ New reasons use existing kinds and codes (RFC 0002 §6). Limits reuse `resource_
 | `axp-core` | Channel registry and replay buffers, `channel.*` variants in `RuntimeCapability` with two-argument parsing, delegation narrowing for instance grants, `pty.open` expansion, grant-gated `state://channel/` entries. |
 | `axp-sandbox` | PTY spawn with `setsid` and a controlling terminal, `/dev/tty` in the Linux and macOS terminal baseline. |
 | `axp-transport` | Per-profile version negotiation (today every profile negotiates `0.2`), the `<base>/channel/attach` WebSocket route, `channel_allowed_origins` for that route only. |
-| `axp-client` | `channel.*` methods and a WebSocket attach client. | A `channel_id` outside the session's reach returns `not_found`, so a session cannot learn which channels exist elsewhere.
+| `axp-client` | `channel.*` methods and a WebSocket attach client. |
 
 ## Conformance
 
