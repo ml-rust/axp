@@ -591,13 +591,15 @@ impl AppState {
     }
 
     /// Reap expired AXP sessions (TTL or idle timeout) and clean up any ephemeral
-    /// workspaces associated with them.
+    /// workspaces and attach tickets associated with them (including cascaded children).
     pub fn reap_expired_sessions(&self) -> usize {
         let reaped = self.runtime.reap_expired_session_ids();
         let count = reaped.len();
         for sid in reaped {
             self.cleanup_ephemeral_workspace(&sid);
-            self.purge_attach_tickets(&sid);
+        }
+        if count > 0 {
+            self.purge_inactive_attach_tickets();
         }
         count
     }
@@ -609,6 +611,9 @@ impl AppState {
         target: AttachTicketTarget,
     ) -> axp_core::Result<JobAttachTicketResponse> {
         const TICKET_TTL: Duration = Duration::from_secs(30);
+        const MAX_ATTACH_TICKETS_PER_SESSION: usize = 64;
+        const MAX_ATTACH_TICKETS_GLOBAL: usize = 4096;
+
         let token = CapToken::generate()?;
         let raw_ticket = token.expose().to_owned();
         let digest = axp_core::sha256_hex(raw_ticket.as_bytes());
@@ -624,13 +629,25 @@ impl AppState {
             .attach_tickets
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        map.retain(|_, entry| {
-            entry.expires_at > now
-                && self.sessions.get(&entry.session_id).is_some_and(|handle| {
-                    let guard = handle.read().unwrap_or_else(|p| p.into_inner());
-                    !guard.is_closing() && !guard.is_expired()
-                })
-        });
+        map.retain(|_, entry| entry.expires_at > now);
+        if map.len() >= MAX_ATTACH_TICKETS_GLOBAL {
+            return Err(axp_core::Error::ResourceLimit {
+                reason: format!(
+                    "global attach ticket limit ({MAX_ATTACH_TICKETS_GLOBAL}) exceeded"
+                ),
+            });
+        }
+        let session_count = map
+            .values()
+            .filter(|entry| entry.session_id == session_id)
+            .count();
+        if session_count >= MAX_ATTACH_TICKETS_PER_SESSION {
+            return Err(axp_core::Error::ResourceLimit {
+                reason: format!(
+                    "per-session attach ticket limit ({MAX_ATTACH_TICKETS_PER_SESSION}) exceeded"
+                ),
+            });
+        }
         map.insert(
             digest,
             AttachTicketEntry {
@@ -670,10 +687,10 @@ impl AppState {
         if entry.expires_at <= now {
             return None;
         }
-        if let Some(expected) = expected_session {
-            if &entry.session_id != expected {
-                return None;
-            }
+        if let Some(expected) = expected_session
+            && &entry.session_id != expected
+        {
+            return None;
         }
         if &entry.target != expected_target {
             return None;
@@ -694,6 +711,36 @@ impl AppState {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         map.retain(|_, entry| &entry.session_id != session_id);
+    }
+
+    /// Remove all pending attach tickets whose owning session is no longer live
+    /// (e.g. closed directly, cascaded from a parent close, or reaped).
+    pub fn purge_inactive_attach_tickets(&self) {
+        let ticket_sessions: Vec<SessionId> = {
+            let map = self
+                .attach_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.is_empty() {
+                return;
+            }
+            map.values().map(|entry| entry.session_id.clone()).collect()
+        };
+
+        let inactive: std::collections::HashSet<SessionId> = ticket_sessions
+            .into_iter()
+            .filter(|sid| self.sessions.get(sid).is_none())
+            .collect();
+
+        if inactive.is_empty() {
+            return;
+        }
+
+        let mut map = self
+            .attach_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, entry| !inactive.contains(&entry.session_id));
     }
 
     /// Close all active MCP auto-sessions (called on server shutdown).
@@ -1011,5 +1058,122 @@ mod tests {
         assert_eq!(custom.min_protocol_version, "0.2.0");
         assert_eq!(custom.enabled_profiles, vec!["axp.core", "axp.execution"]);
         assert_eq!(custom.default_workspace, Some(DefaultWorkspace::Empty));
+    }
+
+    #[test]
+    fn mint_attach_ticket_enforces_per_session_cap() {
+        let state = AppState::new();
+        let (sid, _token) = state
+            .runtime
+            .open_session(
+                None,
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::default(),
+                axp_core::SessionOptions::default(),
+            )
+            .expect("open session");
+
+        let mut first_ticket = None;
+        for i in 0..64 {
+            let resp = state
+                .mint_attach_ticket(
+                    sid.clone(),
+                    AttachTicketTarget::StateSubscribe { prefix: None },
+                )
+                .unwrap_or_else(|e| panic!("ticket {i} should succeed: {e}"));
+            if i == 0 {
+                first_ticket = Some(resp.ticket);
+            }
+        }
+
+        let err = state
+            .mint_attach_ticket(
+                sid.clone(),
+                AttachTicketTarget::StateSubscribe { prefix: None },
+            )
+            .expect_err("65th unredeemed ticket must be rejected");
+        assert!(
+            matches!(err, axp_core::Error::ResourceLimit { .. }),
+            "expected ResourceLimit, got {err:?}"
+        );
+
+        let redeemed = state.redeem_attach_ticket(
+            first_ticket.as_deref().unwrap(),
+            Some(&sid),
+            &AttachTicketTarget::StateSubscribe { prefix: None },
+        );
+        assert_eq!(redeemed.as_ref(), Some(&sid));
+
+        state
+            .mint_attach_ticket(
+                sid.clone(),
+                AttachTicketTarget::StateSubscribe { prefix: None },
+            )
+            .expect("minting should succeed after redeeming one ticket");
+
+        state.purge_attach_tickets(&sid);
+        state
+            .mint_attach_ticket(sid, AttachTicketTarget::StateSubscribe { prefix: None })
+            .expect("minting should succeed after purging session tickets");
+    }
+
+    #[test]
+    fn closing_parent_session_purges_cascaded_child_attach_tickets() {
+        let state = AppState::new();
+        let (parent_id, _parent_token) = state
+            .runtime
+            .open_session(
+                None,
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::default(),
+                axp_core::SessionOptions::default(),
+            )
+            .expect("open parent session");
+
+        let child_id = state.next_session_id();
+        let child_token = CapToken::generate().expect("child token");
+        state
+            .sessions
+            .open_delegated(
+                child_id.clone(),
+                parent_id.clone(),
+                None,
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::default(),
+                child_token,
+                axp_core::SessionOptions::default(),
+                None,
+            )
+            .expect("open delegated child session");
+
+        state
+            .mint_attach_ticket(
+                child_id.clone(),
+                AttachTicketTarget::StateSubscribe { prefix: None },
+            )
+            .expect("mint child attach ticket");
+        assert_eq!(
+            state
+                .attach_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1
+        );
+
+        state
+            .runtime
+            .close_session(&parent_id)
+            .expect("close parent session");
+        state.purge_inactive_attach_tickets();
+
+        assert!(
+            state
+                .attach_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "closing parent session must immediately purge cascaded child attach tickets"
+        );
     }
 }

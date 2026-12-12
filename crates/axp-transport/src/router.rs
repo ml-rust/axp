@@ -32,7 +32,7 @@ use crate::{
 /// implementation detail of `axp-transport`.  Callers (e.g. `axp-cli`) bind
 /// the [`tokio::net::TcpListener`] and delegate to this function.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
-    axum::serve(listener, build_router(state)).await
+    serve_listener_with_shutdown(listener, state, std::future::pending::<()>()).await
 }
 
 /// Bind `listener` and serve the AXP router until `shutdown` resolves.
@@ -112,6 +112,65 @@ impl Drop for UnixSocketGuard {
 }
 
 #[cfg(unix)]
+fn ensure_unix_socket_parent_dir(parent: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to use symlinked unix socket parent directory {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "unix socket parent path is not a directory: {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            if meta.mode() & 0o077 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "unix socket parent directory {} must not be accessible to group or others (mode {:o})",
+                        parent.display(),
+                        meta.mode() & 0o7777
+                    ),
+                ));
+            }
+            if let Ok(self_meta) = std::fs::metadata("/proc/self")
+                && meta.uid() != self_meta.uid()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "unix socket parent directory {} is not owned by current user",
+                        parent.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
 fn bind_unix_socket(
     path: &std::path::Path,
 ) -> std::io::Result<(tokio::net::UnixListener, UnixSocketGuard)> {
@@ -136,7 +195,7 @@ fn bind_unix_socket(
         ));
     }
 
-    crate::local_discovery::ensure_private_dir(parent)?;
+    ensure_unix_socket_parent_dir(parent)?;
 
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -193,8 +252,7 @@ fn bind_unix_socket(
 /// Bind a Unix domain socket at `path` and serve the AXP router until the process is terminated.
 #[cfg(unix)]
 pub async fn serve_unix(path: &std::path::Path, state: AppState) -> std::io::Result<()> {
-    let (listener, _guard) = bind_unix_socket(path)?;
-    axum::serve(listener, build_router(state)).await
+    serve_unix_with_shutdown(path, state, std::future::pending::<()>()).await
 }
 
 /// Bind a Unix domain socket at `path` and serve the AXP router until `shutdown` resolves.
@@ -281,11 +339,28 @@ pub fn build_router(state: AppState) -> axum::Router {
         .with_state(state)
 }
 
+/// Request extension carrying the request URI with any `ticket=` query
+/// parameter redacted, suitable for safe diagnostics and logging.
+#[derive(Clone, Debug)]
+pub struct RedactedUri(pub String);
+
+impl RedactedUri {
+    /// Return the redacted request URI as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 async fn security_middleware(
     State(state): State<AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    if req.uri().query().is_some() {
+        let redacted = redact_query_ticket(&req.uri().to_string()).into_owned();
+        req.extensions_mut().insert(RedactedUri(redacted));
+    }
+
     if req.headers().contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -547,7 +622,7 @@ pub(crate) async fn dispatch_with_headers(
                 JsonRpcError {
                     code: INVALID_REQUEST,
                     message: format!(
-                        "job.attach is a streaming endpoint; connect with GET {} (text/event-stream)",
+                        "job.attach is a streaming endpoint; connect with POST or GET {} (text/event-stream)",
                         state.policy.base_path.attach_path()
                     ),
                     data: None,
@@ -560,7 +635,7 @@ pub(crate) async fn dispatch_with_headers(
                 JsonRpcError {
                     code: INVALID_REQUEST,
                     message: format!(
-                        "state.subscribe is a streaming endpoint; connect with GET {} (text/event-stream)",
+                        "state.subscribe is a streaming endpoint; connect with POST or GET {} (text/event-stream)",
                         state.policy.base_path.state_subscribe_path()
                     ),
                     data: None,
@@ -588,7 +663,6 @@ pub(crate) async fn dispatch_with_headers(
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 /// Redact any `ticket=...` query parameter from a URI string before logging.
-#[allow(dead_code)]
 pub(crate) fn redact_query_ticket(uri: &str) -> std::borrow::Cow<'_, str> {
     let Some(query_start) = uri.find('?') else {
         return std::borrow::Cow::Borrowed(uri);
@@ -1459,7 +1533,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bind_unix_socket_rejects_symlink_and_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
 
         let regular = dir.path().join("regular.sock");
         std::fs::write(&regular, b"not a socket").expect("write regular file");
@@ -1475,7 +1553,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bind_unix_socket_cleans_stale_socket_and_rejects_live_listener() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
         let sock_path = dir.path().join("axp.sock");
 
         // Create a stale socket by binding and dropping a std UnixListener.
@@ -1490,5 +1572,31 @@ mod tests {
         // Binding a second listener while the first is live must fail with AddrInUse.
         let err = bind_unix_socket(&sock_path).expect_err("live listener must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_unix_socket_rejects_world_readable_parent_dir_without_mutating_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open_dir = dir.path().join("open_parent");
+        std::fs::create_dir(&open_dir).expect("create open_parent");
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let sock_path = open_dir.join("axp.sock");
+        let err = bind_unix_socket(&sock_path).expect_err("0755 parent dir must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let mode = std::fs::metadata(&open_dir)
+            .expect("stat open_parent")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "pre-existing parent directory permissions must not be mutated"
+        );
     }
 }

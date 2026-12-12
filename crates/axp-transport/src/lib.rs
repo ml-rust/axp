@@ -28,7 +28,7 @@ pub use jsonrpc::{
     UNAUTHORIZED,
 };
 pub use local_discovery::{LocalEndpointGuard, default_local_run_dir, prune_stale_manifests};
-pub use router::{build_router, dispatch, serve, serve_with_shutdown};
+pub use router::{RedactedUri, build_router, dispatch, serve, serve_with_shutdown};
 #[cfg(unix)]
 pub use router::{serve_unix, serve_unix_with_shutdown};
 pub use state::{AppState, DEFAULT_MAX_REQUEST_BODY_BYTES, DefaultWorkspace, ServerPolicy};
