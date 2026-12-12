@@ -307,6 +307,16 @@ impl RawChannelWs {
         .await;
     }
 
+    async fn try_send_ack_down(&mut self, seq: u64) -> bool {
+        let text = serde_json::to_string(&json!({
+            "type": "ack",
+            "dir": "down",
+            "seq": seq,
+        }))
+        .expect("serialize JSON control frame");
+        self.ws.send(Message::Text(text.into())).await.is_ok()
+    }
+
     async fn send_resize(&mut self, seq: u64, cols: u16, rows: u16) {
         self.send_json(&json!({
             "type": "resize",
@@ -376,7 +386,7 @@ impl RawChannelWs {
                     let (seq, payload) = decode_bin_frame(&raw).expect("valid binary frame");
                     self.rx_buf.push_str(&String::from_utf8_lossy(payload));
                     if auto_ack {
-                        self.send_ack_down(seq).await;
+                        let _ = self.try_send_ack_down(seq).await;
                     }
                 }
                 Message::Text(_) | Message::Pong(_) => {}
@@ -418,7 +428,7 @@ impl RawChannelWs {
                     if let Some((seq, payload)) = decode_bin_frame(&raw) {
                         self.rx_buf.push_str(&String::from_utf8_lossy(payload));
                         if auto_ack_down {
-                            self.send_ack_down(seq).await;
+                            let _ = self.try_send_ack_down(seq).await;
                         }
                     }
                 }
