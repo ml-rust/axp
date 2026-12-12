@@ -517,10 +517,7 @@ fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), Box<Re
         }
     }
 
-    let open_req = SessionOpenRequest {
-        protocol_version: Some(PROTOCOL_VERSION.to_owned()),
-        ..SessionOpenRequest::default()
-    };
+    let open_req = SessionOpenRequest::v0_2();
     let opened = open_session_with_policy(state, &open_req).map_err(|err| {
         let rpc = err.to_jsonrpc_error();
         let status = match rpc.code {

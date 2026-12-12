@@ -61,22 +61,16 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let total_started_at = Instant::now();
     let (session, session_open_ms) = timed_async(async {
         client
-            .open_session(&axp_proto::SessionOpenRequest {
-                workspace: None,
-                sandbox_tier: Some(axp_proto::EnforcementTier::DevNone),
-                capabilities: Some(vec![
-                    axp_proto::Capability("proc.spawn".to_owned()),
-                    axp_proto::Capability("tool:git_diff".to_owned()),
-                    axp_proto::Capability("fs.read($workspace)".to_owned()),
-                ]),
-                protocol_version: Some(axp_proto::PROTOCOL_VERSION.to_owned()),
-                resources: Some(vec![axp_proto::ResourceRef {
-                    host: None,
-                    kind: "workspace".to_owned(),
-                    id: workspace_path,
-                }]),
-                ..axp_proto::SessionOpenRequest::default()
-            })
+            .open_session(
+                &axp_proto::SessionOpenRequest::v0_2()
+                    .with_sandbox_tier(axp_proto::EnforcementTier::DevNone)
+                    .with_capabilities(vec![
+                        axp_proto::Capability("proc.spawn".to_owned()),
+                        axp_proto::Capability("tool:git_diff".to_owned()),
+                        axp_proto::Capability("fs.read($workspace)".to_owned()),
+                    ])
+                    .with_workspace_resource(workspace_path),
+            )
             .await
     })
     .await?;
