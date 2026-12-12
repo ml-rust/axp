@@ -574,10 +574,11 @@ pub(crate) fn open_session_with_policy(
                 .unwrap_or_default(),
         };
 
-        if caps
-            .grants()
-            .iter()
-            .any(|g| matches!(g, axp_core::RuntimeCapability::PtyOpen))
+        if !(negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL) && cfg!(unix))
+            && caps
+                .grants()
+                .iter()
+                .any(|g| matches!(g, axp_core::RuntimeCapability::PtyOpen))
         {
             return Err(axp_core::Error::GrantUnimplemented {
                 grant: "pty.open".to_owned(),
