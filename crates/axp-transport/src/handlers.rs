@@ -675,7 +675,10 @@ pub(crate) fn open_session_with_policy(
             grants: Some(grants),
             lifecycle: Some(SessionLifecycle {
                 durable: false,
-                idle_timeout_ms: None,
+                idle_timeout_ms: state
+                    .policy
+                    .session_idle_timeout
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                 reattach_running: Some(false),
             }),
         };
@@ -691,6 +694,7 @@ pub(crate) fn open_session_with_policy(
                 negotiated_profiles,
                 resources,
                 opaque_workspace,
+                idle_timeout: state.policy.session_idle_timeout,
             },
         )?;
         if let Some(dir) = ephemeral_guard.0.take() {
@@ -766,6 +770,7 @@ pub(crate) fn open_session_with_policy(
             negotiated_profiles: BTreeMap::new(),
             resources: Vec::new(),
             opaque_workspace: false,
+            idle_timeout: state.policy.session_idle_timeout,
         },
     )?;
     if let Some(dir) = ephemeral_guard.0.take() {
