@@ -51,6 +51,12 @@ pub enum Error {
     /// Local run-directory endpoint discovery failed.
     #[error("local discovery error: {0}")]
     LocalDiscovery(String),
+    /// WebSocket handshake or frame transport failed.
+    #[error("websocket error: {0}")]
+    WebSocket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
+    /// Underlying network or stream I/O failed.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 impl From<reqwest::Error> for Error {
@@ -66,5 +72,11 @@ impl From<RpcError> for Error {
             message: error.message,
             data: error.data,
         }
+    }
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for Error {
+    fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
+        Self::WebSocket(Box::new(err))
     }
 }

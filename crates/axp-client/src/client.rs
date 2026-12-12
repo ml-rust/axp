@@ -1,9 +1,13 @@
 //! Async HTTP client and SSE stream wrapper for the AXP JSON-RPC API.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use axp_proto::{
-    ArtifactMeta, ArtifactRef, DescribeBatchRequest, DescribeBatchResponse, DescribeRequest,
+    ArtifactMeta, ArtifactRef, ChannelAttachTicketRequest, ChannelAttachTicketResponse,
+    ChannelCloseRequest, ChannelCloseResponse, ChannelId, ChannelListRequest, ChannelListResponse,
+    ChannelOpenRequest, ChannelOpenResponse, ChannelRole, ChannelStatusRequest,
+    ChannelStatusResponse, DescribeBatchRequest, DescribeBatchResponse, DescribeRequest,
     DescribeResponse, DiscoveryDocument, IndexRequest, IndexResponse, JobAttachRequest,
     JobAttachTicketRequest, JobAttachTicketResponse, JobCancelRequest, JobCancelResponse,
     JobEventFrame, JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest,
@@ -15,13 +19,14 @@ use axp_proto::{
     StateSubscribeRequest,
 };
 
-use crate::{Error, Result, rpc};
+use crate::{ChannelConnection, Error, Result, channel, rpc};
 
 /// Async HTTP client for an AXP runtime server.
 #[derive(Debug, Clone)]
 pub struct Client {
     base_url: reqwest::Url,
     http: reqwest::Client,
+    unix_socket: Option<PathBuf>,
 }
 
 /// Options for opening a resumable `job.attach` SSE stream.
@@ -209,7 +214,11 @@ impl Client {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()?;
-        Ok(Self { base_url, http })
+        Ok(Self {
+            base_url,
+            http,
+            unix_socket: None,
+        })
     }
 
     /// Create a client connected to an AXP server listening on a Unix domain socket.
@@ -226,7 +235,11 @@ impl Client {
             .unix_socket(socket_path)
             .build()?;
         let base_url = reqwest::Url::parse("http://localhost/").expect("static URL");
-        Ok(Self { base_url, http })
+        Ok(Self {
+            base_url,
+            http,
+            unix_socket: Some(socket_path.to_path_buf()),
+        })
     }
 
     /// Create a client with a caller-supplied [`reqwest::Client`].
@@ -236,7 +249,11 @@ impl Client {
     /// builds with plain HTTP (`reqwest` `default-features = false`).
     pub fn with_http_client(base_url: impl AsRef<str>, http: reqwest::Client) -> Result<Self> {
         let base_url = parse_base_url(base_url.as_ref())?;
-        Ok(Self { base_url, http })
+        Ok(Self {
+            base_url,
+            http,
+            unix_socket: None,
+        })
     }
 
     /// Discover and connect to a running local AXP instance for `app` under
@@ -451,6 +468,82 @@ impl Client {
         request: &JobAttachTicketRequest,
     ) -> Result<JobAttachTicketResponse> {
         self.rpc("job.attach_ticket", request).await
+    }
+
+    /// Open a session-scoped bidirectional channel (`channel.open`).
+    pub async fn channel_open(&self, request: &ChannelOpenRequest) -> Result<ChannelOpenResponse> {
+        self.rpc("channel.open", request).await
+    }
+
+    /// Return current status for a channel (`channel.status`).
+    pub async fn channel_status(
+        &self,
+        request: &ChannelStatusRequest,
+    ) -> Result<ChannelStatusResponse> {
+        self.rpc("channel.status", request).await
+    }
+
+    /// List channels visible to a session (`channel.list`).
+    pub async fn channel_list(&self, request: &ChannelListRequest) -> Result<ChannelListResponse> {
+        self.rpc("channel.list", request).await
+    }
+
+    /// Close a channel (`channel.close`).
+    pub async fn channel_close(
+        &self,
+        request: &ChannelCloseRequest,
+    ) -> Result<ChannelCloseResponse> {
+        self.rpc("channel.close", request).await
+    }
+
+    /// Mint a short-lived, single-use WebSocket attach ticket (`channel.attach_ticket`).
+    pub async fn channel_attach_ticket(
+        &self,
+        request: &ChannelAttachTicketRequest,
+    ) -> Result<ChannelAttachTicketResponse> {
+        self.rpc("channel.attach_ticket", request).await
+    }
+
+    /// Attach to a channel's WebSocket data plane using bearer authentication (`session_id` + `cap_token`).
+    pub async fn channel_attach(
+        &self,
+        session_id: &SessionId,
+        cap_token: &str,
+        channel_id: &ChannelId,
+        role: ChannelRole,
+        from_seq: Option<u64>,
+    ) -> Result<ChannelConnection> {
+        channel::connect(
+            &self.base_url,
+            self.unix_socket.as_deref(),
+            channel_id,
+            role,
+            channel::ChannelAttachAuth::Bearer {
+                session_id,
+                cap_token,
+            },
+            from_seq,
+        )
+        .await
+    }
+
+    /// Attach to a channel's WebSocket data plane using a single-use attach ticket.
+    pub async fn channel_attach_with_ticket(
+        &self,
+        channel_id: &ChannelId,
+        role: ChannelRole,
+        ticket: &str,
+        from_seq: Option<u64>,
+    ) -> Result<ChannelConnection> {
+        channel::connect(
+            &self.base_url,
+            self.unix_socket.as_deref(),
+            channel_id,
+            role,
+            channel::ChannelAttachAuth::Ticket { ticket },
+            from_seq,
+        )
+        .await
     }
 
     /// Start a job and wait for it to reach a terminal state or pause on `AwaitingApproval`.
@@ -952,9 +1045,17 @@ mod tests {
     fn new_unix_and_unix_url_scheme_work_and_reject_invalid_paths() {
         let direct = Client::new_unix("/tmp/axp.sock").expect("new_unix");
         assert_eq!(direct.base_url.as_str(), "http://localhost/");
+        assert_eq!(
+            direct.unix_socket.as_deref(),
+            Some(std::path::Path::new("/tmp/axp.sock"))
+        );
 
         let via_url = Client::new("unix:///tmp/axp.sock").expect("unix:// URL");
         assert_eq!(via_url.base_url.as_str(), "http://localhost/");
+        assert_eq!(
+            via_url.unix_socket.as_deref(),
+            Some(std::path::Path::new("/tmp/axp.sock"))
+        );
 
         assert!(matches!(
             Client::new_unix(""),

@@ -30,8 +30,10 @@ seccompiler = "0.5"
 libc = "0.2"
 axum = "0.8"
 async-stream = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tower = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
 rkyv = { version = "0.8", features = ["bytecheck"] }
 sonic-rs = "0.5"
 vt100 = "0.15"

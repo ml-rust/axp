@@ -2302,3 +2302,449 @@ async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
         "socket file should be removed on shutdown"
     );
 }
+
+#[cfg(unix)]
+async fn recv_channel_frame_with_timeout(
+    conn: &mut axp_client::ChannelConnection,
+) -> Option<axp_client::ChannelFrame> {
+    tokio::time::timeout(Duration::from_secs(5), conn.recv())
+        .await
+        .expect("channel recv timed out")
+        .expect("channel recv error")
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn client_drives_terminal_channel_over_tcp() {
+    use axp_client::ChannelFrame;
+    use axp_proto::{
+        ChannelAttachTicketRequest, ChannelBindingSpec, ChannelCloseReason, ChannelCloseRequest,
+        ChannelControlFrame, ChannelDirection, ChannelListRequest, ChannelOpenRequest, ChannelRole,
+        ChannelState, ChannelStatusRequest, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_TERMINAL,
+        TerminalOpenParams, TerminalSignal,
+    };
+
+    let base = spawn_server().await;
+    let client = Client::new(base).expect("client");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let canonical = workspace.path().canonicalize().expect("canonicalize");
+    let ws_str = canonical.to_string_lossy().into_owned();
+
+    let mut profiles = std::collections::BTreeMap::new();
+    profiles.insert(PROFILE_CORE.to_owned(), vec!["0.2".to_owned()]);
+    profiles.insert(PROFILE_CHANNEL.to_owned(), vec!["0.1".to_owned()]);
+    profiles.insert(PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()]);
+
+    let session = client
+        .open_session(
+            &SessionOpenRequest::v0_2()
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
+                    Capability("proc.spawn".to_owned()),
+                    Capability("pty.open".to_owned()),
+                ])
+                .with_workspace_resource(&ws_str)
+                .with_profiles(profiles)
+                .with_required_profiles(vec![
+                    PROFILE_CORE.to_owned(),
+                    PROFILE_CHANNEL.to_owned(),
+                    PROFILE_TERMINAL.to_owned(),
+                ]),
+        )
+        .await
+        .expect("open_session");
+
+    let open_params = serde_json::to_value(TerminalOpenParams {
+        argv: Some(vec!["/bin/sh".to_owned(), "-i".to_owned()]),
+        cols: Some(80),
+        rows: Some(24),
+        ..TerminalOpenParams::default()
+    })
+    .expect("serialize TerminalOpenParams");
+
+    let opened = client
+        .channel_open(&ChannelOpenRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            kind: "terminal".to_owned(),
+            resource: None,
+            params: Some(open_params),
+            bindings: vec![ChannelBindingSpec::ws()],
+            idempotency_key: None,
+        })
+        .await
+        .expect("channel_open");
+    assert_eq!(opened.kind, "terminal");
+    assert_eq!(opened.state, ChannelState::Open);
+    assert_eq!(opened.binding.binding, "ws");
+
+    let status = client
+        .channel_status(&ChannelStatusRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            channel_id: opened.channel_id.clone(),
+        })
+        .await
+        .expect("channel_status");
+    assert_eq!(status.channel_id, opened.channel_id);
+    assert_eq!(status.state, ChannelState::Open);
+    assert_eq!(status.kind, "terminal");
+
+    let listed = client
+        .channel_list(&ChannelListRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            kind: Some("terminal".to_owned()),
+        })
+        .await
+        .expect("channel_list");
+    assert!(
+        listed
+            .entries
+            .iter()
+            .any(|entry| entry.channel_id == opened.channel_id),
+        "expected opened channel in list: {:?}",
+        listed.entries
+    );
+
+    // Attach as controller with bearer authentication.
+    let mut ctl = client
+        .channel_attach(
+            &session.session_id,
+            &session.cap_token,
+            &opened.channel_id,
+            ChannelRole::Control,
+            None,
+        )
+        .await
+        .expect("channel_attach control");
+    assert_eq!(ctl.hello().channel_id, opened.channel_id);
+    assert_eq!(ctl.hello().role, ChannelRole::Control);
+
+    let mut up_seq = ctl.hello().up_next_seq;
+    let cmd_seq = up_seq;
+    ctl.send_data(cmd_seq, b"echo axp_tcp_\"\"ok\n")
+        .await
+        .expect("send_data");
+    up_seq += 1;
+
+    // Collect output + upstream ack, acknowledging downstream frames.
+    let mut output = Vec::new();
+    let mut saw_cmd_ack = false;
+    while !(saw_cmd_ack && String::from_utf8_lossy(&output).contains("axp_tcp_ok")) {
+        match recv_channel_frame_with_timeout(&mut ctl).await {
+            Some(ChannelFrame::Data { seq, payload }) => {
+                output.extend_from_slice(&payload);
+                ctl.send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("send_ack");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Ack {
+                dir: ChannelDirection::Up,
+                seq,
+            })) if seq == cmd_seq => {
+                saw_cmd_ack = true;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!(
+                "channel closed before expected output (output so far: {:?})",
+                String::from_utf8_lossy(&output)
+            ),
+        }
+    }
+
+    // Resize terminal and await upstream ack.
+    let resize_seq = up_seq;
+    ctl.send_resize(resize_seq, 120, 40)
+        .await
+        .expect("send_resize");
+    up_seq += 1;
+    loop {
+        match recv_channel_frame_with_timeout(&mut ctl).await {
+            Some(ChannelFrame::Data { seq, .. }) => {
+                ctl.send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("send_ack");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Ack {
+                dir: ChannelDirection::Up,
+                seq,
+            })) if seq == resize_seq => break,
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("channel closed before resize ack"),
+        }
+    }
+
+    // Mint an observer attach ticket and attach with replay from seq 0.
+    let obs_ticket = client
+        .channel_attach_ticket(&ChannelAttachTicketRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            channel_id: opened.channel_id.clone(),
+            role: ChannelRole::Observe,
+        })
+        .await
+        .expect("channel_attach_ticket observe");
+    assert!(!obs_ticket.ticket.is_empty());
+
+    let mut obs = client
+        .channel_attach_with_ticket(
+            &opened.channel_id,
+            ChannelRole::Observe,
+            &obs_ticket.ticket,
+            Some(0),
+        )
+        .await
+        .expect("channel_attach_with_ticket observe");
+    assert_eq!(obs.hello().channel_id, opened.channel_id);
+    assert_eq!(obs.hello().role, ChannelRole::Observe);
+
+    let mut obs_output = Vec::new();
+    while !String::from_utf8_lossy(&obs_output).contains("axp_tcp_ok") {
+        match recv_channel_frame_with_timeout(&mut obs).await {
+            Some(ChannelFrame::Data { seq, payload }) => {
+                obs_output.extend_from_slice(&payload);
+                obs.send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("observer send_ack");
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!(
+                "observer closed before replayed output (output so far: {:?})",
+                String::from_utf8_lossy(&obs_output)
+            ),
+        }
+    }
+
+    // Send POSIX signal and await upstream ack.
+    let signal_seq = up_seq;
+    ctl.send_signal(signal_seq, TerminalSignal::Int)
+        .await
+        .expect("send_signal");
+    loop {
+        match recv_channel_frame_with_timeout(&mut ctl).await {
+            Some(ChannelFrame::Data { seq, .. }) => {
+                ctl.send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("send_ack");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Ack {
+                dir: ChannelDirection::Up,
+                seq,
+            })) if seq == signal_seq => break,
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!("channel closed before signal ack"),
+        }
+    }
+
+    // Close the channel and verify the server delivers an End frame.
+    let closed = client
+        .channel_close(&ChannelCloseRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            channel_id: opened.channel_id.clone(),
+        })
+        .await
+        .expect("channel_close");
+    assert!(closed.ok);
+
+    let mut saw_end = false;
+    while let Some(frame) = recv_channel_frame_with_timeout(&mut ctl).await {
+        if let ChannelFrame::Control(ChannelControlFrame::End { close_reason, .. }) = frame {
+            assert_eq!(close_reason, ChannelCloseReason::Client);
+            saw_end = true;
+            break;
+        }
+    }
+    assert!(
+        saw_end,
+        "expected ChannelControlFrame::End after channel_close"
+    );
+
+    ctl.close().await.expect("close controller ws");
+    obs.close().await.expect("close observer ws");
+
+    client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close_session");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn client_drives_terminal_channel_over_unix_socket() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use axp_client::ChannelFrame;
+    use axp_proto::{
+        ChannelBindingSpec, ChannelCloseReason, ChannelCloseRequest, ChannelControlFrame,
+        ChannelDirection, ChannelOpenRequest, ChannelRole, PROFILE_CHANNEL, PROFILE_CORE,
+        PROFILE_TERMINAL, TerminalOpenParams,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_dir = tmp.path().join("run");
+    std::fs::create_dir(&sock_dir).expect("create sock dir");
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700");
+    let sock_path = sock_dir.join("axp.sock");
+
+    let state = axp_transport::AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_path = sock_path.clone();
+    let server = tokio::spawn(async move {
+        axp_transport::serve_unix_with_shutdown(&serve_path, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut ready = false;
+    for _ in 0..100 {
+        if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "Unix socket server did not start listening");
+
+    let client = Client::new_unix(&sock_path).expect("Client::new_unix");
+    let ws_str = tmp
+        .path()
+        .canonicalize()
+        .expect("canonicalize")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut profiles = std::collections::BTreeMap::new();
+    profiles.insert(PROFILE_CORE.to_owned(), vec!["0.2".to_owned()]);
+    profiles.insert(PROFILE_CHANNEL.to_owned(), vec!["0.1".to_owned()]);
+    profiles.insert(PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()]);
+
+    let session = client
+        .open_session(
+            &SessionOpenRequest::v0_2()
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
+                    Capability("proc.spawn".to_owned()),
+                    Capability("pty.open".to_owned()),
+                ])
+                .with_workspace_resource(&ws_str)
+                .with_profiles(profiles)
+                .with_required_profiles(vec![
+                    PROFILE_CORE.to_owned(),
+                    PROFILE_CHANNEL.to_owned(),
+                    PROFILE_TERMINAL.to_owned(),
+                ]),
+        )
+        .await
+        .expect("open_session over UDS");
+
+    let open_params = serde_json::to_value(TerminalOpenParams {
+        argv: Some(vec!["/bin/sh".to_owned(), "-i".to_owned()]),
+        cols: Some(80),
+        rows: Some(24),
+        ..TerminalOpenParams::default()
+    })
+    .expect("serialize TerminalOpenParams");
+
+    let opened = client
+        .channel_open(&ChannelOpenRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            kind: "terminal".to_owned(),
+            resource: None,
+            params: Some(open_params),
+            bindings: vec![ChannelBindingSpec::ws()],
+            idempotency_key: None,
+        })
+        .await
+        .expect("channel_open over UDS");
+
+    let mut conn = client
+        .channel_attach(
+            &session.session_id,
+            &session.cap_token,
+            &opened.channel_id,
+            ChannelRole::Control,
+            None,
+        )
+        .await
+        .expect("channel_attach over UDS");
+    assert_eq!(conn.hello().channel_id, opened.channel_id);
+    assert_eq!(conn.hello().role, ChannelRole::Control);
+
+    let cmd_seq = conn.hello().up_next_seq;
+    conn.send_data(cmd_seq, b"echo axp_uds_\"\"ok\n")
+        .await
+        .expect("send_data over UDS");
+
+    let mut output = Vec::new();
+    let mut saw_ack = false;
+    while !(saw_ack && String::from_utf8_lossy(&output).contains("axp_uds_ok")) {
+        match recv_channel_frame_with_timeout(&mut conn).await {
+            Some(ChannelFrame::Data { seq, payload }) => {
+                output.extend_from_slice(&payload);
+                conn.send_ack(ChannelDirection::Down, seq)
+                    .await
+                    .expect("send_ack over UDS");
+            }
+            Some(ChannelFrame::Control(ChannelControlFrame::Ack {
+                dir: ChannelDirection::Up,
+                seq,
+            })) if seq == cmd_seq => {
+                saw_ack = true;
+            }
+            Some(ChannelFrame::Control(_)) => {}
+            None => panic!(
+                "UDS channel closed before expected output (output so far: {:?})",
+                String::from_utf8_lossy(&output)
+            ),
+        }
+    }
+
+    let closed = client
+        .channel_close(&ChannelCloseRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            channel_id: opened.channel_id.clone(),
+        })
+        .await
+        .expect("channel_close over UDS");
+    assert!(closed.ok);
+
+    let mut saw_end = false;
+    while let Some(frame) = recv_channel_frame_with_timeout(&mut conn).await {
+        if let ChannelFrame::Control(ChannelControlFrame::End { close_reason, .. }) = frame {
+            assert_eq!(close_reason, ChannelCloseReason::Client);
+            saw_end = true;
+            break;
+        }
+    }
+    assert!(saw_end, "expected ChannelControlFrame::End over UDS");
+
+    conn.close().await.expect("close UDS ws");
+
+    client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close_session over UDS");
+
+    let _ = shutdown_tx.send(());
+    server
+        .await
+        .expect("server task join")
+        .expect("serve_unix_with_shutdown returned Ok");
+    assert!(
+        !sock_path.exists(),
+        "socket file should be removed on shutdown"
+    );
+}
