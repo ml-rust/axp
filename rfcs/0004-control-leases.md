@@ -159,7 +159,7 @@ Every rule below applies to lease-managed channels only. Any other channel keeps
 - **TTL:** `lease.acquire` takes `ttl_ms`. The host raises it to at least `3 × ping_interval_ms` and caps it at `max_lease_ttl_ms`. A host refuses to start with a `max_lease_ttl_ms` below `3 × ping_interval_ms`. The default is `max_lease_ttl_ms`. A `ttl_ms` of `0` fails with `invalid_params`.
 - **Attached holder:** a lease never expires while its holder has a live control attachment to the channel. RFC 0003 liveness detaches a dead connection after two missed pongs. A frozen client that still answers pongs keeps control, as in RFC 0003. Takeover is the remedy.
 - **Unattached holder:** `expires_at_millis` is the later of the last detach and the last `lease.renew`, plus the TTL.
-- **Renewal:** `lease.renew` applies to `held` leases only. A request keeps the timeout it got at `lease.acquire`.
+- **Renewal:** `lease.renew` applies to held `explicit` leases only. Calling it on an `implicit` lease fails with `invalid_params` (call `lease.acquire` to upgrade it to `explicit`). A request keeps the timeout it got at `lease.acquire`.
 - **Promotion:** an `explicit` lease that becomes `held` through restore or a granted request gets `expires_at_millis` set to now plus its TTL. A restored `implicit` lease has no expiry. It stays tied to its recorded attachment.
 - **Expiry:** an expired lease ends with `end_reason: "expired"`. Control then passes as on release with `restore: false` (§4).
 
@@ -354,6 +354,7 @@ New reasons use existing kinds and codes (RFC 0002 §6).
 | Control attach or `if_free` while another session holds the lease | `channel_controller_busy` (existing), with `details.lease` | `-32005` / `409` | `conflict` |
 | `lease.acquire` on a closed channel | `channel_closed` (existing) | `-32005` / `409` | `conflict` |
 | `lease.renew` on the caller's own pending lease | `lease_not_held` | `-32005` / `409` | `conflict` |
+| `lease.renew` on an `implicit` lease | `invalid_params` (existing) | `-32602` / `400` | `invalid_params` |
 | Unknown, ended or foreign `lease_id`, or a channel outside reach | `not_found` (existing) | `-32001` / `404` | `invalid_params` |
 | Request queue full or takeover rate exceeded | `resource_limit` (existing), with `details.limit` | `-32602` / `400` | `invalid_params` |
 | Bad `mode`, `actor`, `note` or `ttl_ms` | `invalid_params` (existing) | `-32602` / `400` | `invalid_params` |
@@ -410,6 +411,7 @@ The conformance suite tests each rule below against a running host:
 - **Requests:** a release passes the lease to the oldest live pending request, and its observer attachments receive `lease_granted`. A request past `lease_request_timeout_ms` ends with `expired`. A cancelled request leaves the queue. A full queue fails `request` and never blocks `takeover`.
 - **Request notice:** the holder receives `lease_request`. A new holder's `hello` lists the queue.
 - **Pending renewal:** `lease.renew` on a pending lease fails with `lease_not_held`, and the request still expires on time.
+- **Implicit renewal:** `lease.renew` on an `implicit` lease fails with `invalid_params`.
 - **Foreign leases:** `lease.renew` and `lease.release` on another session's `lease_id` fail with `not_found`.
 - **Implicit to explicit:** `lease.acquire` while holding an implicit lease keeps the `lease_id` and makes the lease outlive its attachment.
 - **Reconnect:** an `explicit` holder that drops and reattaches within its TTL keeps control. No other session can attach as controller in the gap.
