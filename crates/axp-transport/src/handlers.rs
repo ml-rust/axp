@@ -690,10 +690,10 @@ pub(crate) fn open_session_with_policy(
                         .into());
                     }
                     if bound_ws.is_some() {
-                        return Err(axp_core::Error::ResourceLimit {
-                            reason: "at most one workspace resource may be bound per session"
-                                .to_owned(),
-                        }
+                        return Err(axp_core::Error::resource_limit(
+                            "max_workspaces_per_session",
+                            "at most one workspace resource may be bound per session",
+                        )
                         .into());
                     }
                     if !std::path::Path::new(&r.id).is_absolute() {
