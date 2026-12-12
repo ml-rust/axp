@@ -142,6 +142,23 @@ impl ChannelRingBuffer {
         self.retention_freed = true;
     }
 
+    /// Total payload bytes across retained frames with `seq >= cursor`.
+    #[must_use]
+    pub fn unread_bytes_from(&self, cursor: u64) -> u64 {
+        if cursor >= self.next_seq {
+            return 0;
+        }
+        let start_idx = if cursor <= self.earliest_seq {
+            0
+        } else {
+            usize::try_from(cursor - self.earliest_seq).unwrap_or(self.frames.len())
+        };
+        self.frames
+            .iter()
+            .skip(start_idx)
+            .fold(0u64, |acc, f| acc.saturating_add(f.payload.len() as u64))
+    }
+
     /// Validate that `from_seq` falls within the retained replay window
     /// `[earliest_seq, next_seq]`.
     ///
