@@ -21,7 +21,7 @@ AXP is an early draft. The protocol and the runtime will change.
 | Capabilities | Named tools from any provider: built-in, in-process, MCP or WebAssembly | `tool:<name>` grants |
 | Execution | Async jobs that run commands, WebAssembly code or capabilities, with approvals and cancellation | `job.start`, `job.status`, `job.cancel`, `job.respond` |
 | State and events | Read-only host state and resumable event streams | `state.list`, `state.read`, `state.read_batch`, `<base>/state/subscribe`, `<base>/job/attach` |
-| Channels | Interactive two-way channels (`axp.channel` `0.1`, `axp.terminal` `0.1`) | `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, `GET <base>/channel/attach` |
+| Channels | Interactive two-way channels (`axp.channel` `0.1`, `axp.terminal` `0.1`, `axp.lease` `0.1` control leases and takeover) | `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, `lease.acquire`, `lease.renew`, `lease.release`, `GET <base>/channel/attach` |
 | Artifacts | Content-addressed files with byte-range reads | `PUT <base>/artifacts`, `GET <base>/artifacts/{id}` |
 | Authorization | One permission per grant, and the enforcer of each grant reported back | `fs.read`, `fs.write`, `proc.spawn`, `tool:<name>`, `artifact.read`, `net.connect`, `pty.open` |
 | Delegation | Child sessions with fewer grants. Closing a parent ends its children. | `session.delegate` |

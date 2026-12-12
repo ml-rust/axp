@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `proto`: add `axp.lease` `0.1` profile (`LeaseAcquireRequest`/`Response`, `LeaseRenewRequest`/`Response`, `LeaseReleaseRequest`/`Response`, `LeaseStateView`), `role`/`role_ack`/`lease_request`/`lease_granted` WS control frames, and `control_epoch` on `hello`.
+- `core`: add control-lease state machine, takeover, return stack, `channel.takeover(<kind>[,<channel_id>])` (`channel.takeover_gate`), `lease_managed_kinds`, and `state://channel/<id>/lease`.
+- `transport`: add `lease.acquire`, `lease.renew`, and `lease.release` JSON-RPC methods, `control_epoch` query param on `GET <base>/channel/attach`, and `lease_not_held`/`lease_unsupported`/`control_taken` error reasons.
+- `client`: add `lease_acquire`, `lease_renew`, `lease_release`, `role_ack`, and `control_epoch` support on `Client` and `ChannelConnection`.
+- `tests`: add RFC 0004 lease conformance suite (`lease_conformance`).
+
 ## [0.4.0] - 2026-12-12
 
 ### Added
