@@ -266,6 +266,7 @@ dependencies = [
  "axp-proto",
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",
@@ -273,6 +274,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "wat",
 ]
