@@ -9,15 +9,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `protocol`: implement RFC 0002 (`0.2.0`) with `ResourceRef` bindings, `$workspace` paths, profile/guarantee negotiation, `GrantReport`, `SessionLifecycle`, `interrupted` job status, and structured `ErrorDetail` responses.
+- `transport` / `client`: add `job.attach_ticket` (30s single-use, session-bound, log-redacted tickets for `GET <base>/job/attach` and `GET <base>/state/subscribe`), `POST <base>/job/attach`, `POST <base>/state/subscribe`, and `Client::attach_ticket`.
 - `proto` / `studio`: add `SessionOpenRequest::v0_2` and `ResourceRef::workspace` builders on `axp-proto`, and `StudioHost::open_session_without_workspace` on `axp-studio`.
 - `runtime`: add `session_idle_timeout` reaping and `replay_gap` (`409 Conflict` / `-32005`) reporting with `earliest_seq` and `latest_seq` bounds.
 
 ### Changed
 
 - `protocol`: require explicit `fs.read($workspace)` in `0.2.0` while preserving `0.1.0` compatibility (rejecting mixed `0.1.0`/`0.2.0` fields with `version_field_mismatch`).
+- `cli`: default `axp serve` to a `0600` Unix domain socket (`--socket <PATH>`, inside a `0700` directory) on Unix; opt into TCP with `--addr <socket-addr>`.
 
 ### Security
 
+- `transport`: remove query-string `cap_token` on `GET <base>/job/attach` and `GET <base>/state/subscribe` (rejected with `401 Unauthorized`) and require both a bootstrap token (`--bootstrap-token-file` / `AXP_BOOTSTRAP_TOKEN`) and `--workspace-root` on TCP listeners.
 - `policy`: default `ServerPolicy` to `allow_dev_none = false` and `enforce_artifact_read_grant = true`, and fail closed on `pty.open` (`grant_unimplemented`) and non-`dev-none` `net.connect` (`grant_unenforced`).
 
 ## [0.2.0] - 2026-12-11

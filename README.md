@@ -92,11 +92,15 @@ Cargo feature flags:
 | `axp-transport` | `codemode` | `sonic` |
 | `axp-client` | None | `tls` (`reqwest/rustls`, enabled in `axp-cli`). |
 
-Build and start the server:
+Build and start the server. On Unix, `axp serve` defaults to a `0600` Unix domain socket (`<runtime_dir>/axp.sock`, override with `--socket <PATH>`). To listen on TCP instead, pass `--addr` together with a bootstrap token and `--workspace-root`:
 
 ```bash
 cargo build --release -p axp-cli
-./target/release/axp serve --allow-dev-none
+AXP_BOOTSTRAP_TOKEN=dev-secret \
+  ./target/release/axp serve \
+  --addr 127.0.0.1:7300 \
+  --workspace-root /absolute/path/to/project \
+  --allow-dev-none
 ```
 
 The server prints `AXP runtime listening on http://127.0.0.1:7300` and runs until you stop it.
@@ -106,6 +110,7 @@ Open a second terminal. Open a session that allows command jobs:
 ```bash
 curl -s http://127.0.0.1:7300/ \
   -H 'content-type: application/json' \
+  -H 'authorization: Bearer dev-secret' \
   -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"protocol_version":"0.2.0","resources":[{"kind":"workspace","id":"/absolute/path/to/project"}],"sandbox_tier":"dev-none","capabilities":["fs.read($workspace)","proc.spawn"]}}'
 ```
 
@@ -121,10 +126,13 @@ curl -s http://127.0.0.1:7300/ \
   -d '{"jsonrpc":"2.0","id":2,"method":"job.start","params":{"session_id":"<session_id>","cap_token":"<cap_token>","kind":"command","command":"echo hello"}}'
 ```
 
-The `result` object holds `job_id`. Stream the job log:
+The `result` object holds `job_id`. Stream the job log via `POST /job/attach` with a bearer token:
 
 ```bash
-curl -N 'http://127.0.0.1:7300/job/attach?session_id=<session_id>&cap_token=<cap_token>&job_id=<job_id>&from_offset=0'
+curl -N http://127.0.0.1:7300/job/attach \
+  -H 'content-type: application/json' \
+  -H 'authorization: Bearer <cap_token>' \
+  -d '{"session_id":"<session_id>","job_id":"<job_id>","from_offset":0}'
 ```
 
 Each `data:` line holds the frame. The `data` field is a byte array. For `echo hello`, it is `[104,101,108,108,111,10]`.
@@ -145,7 +153,8 @@ axp disconnect
 
 | Flag | Default | Purpose |
 | ---- | ------- | ------- |
-| `--addr <socket-addr>` | `127.0.0.1:7300` | Address to bind. |
+| `--socket <PATH>` | `<runtime_dir>/axp.sock` (Unix) | Unix domain socket path (`0600` inside `0700` dir); default local transport on Unix. |
+| `--addr <socket-addr>` | None (required on non-Unix) | Opt into a TCP listener. Requires `--bootstrap-token-file` (or `AXP_BOOTSTRAP_TOKEN`) and `--workspace-root`. |
 | `--base-path <PATH>` | `/` | HTTP mount prefix for all routes (e.g. `/axp`). |
 | `--title <TEXT>` | `AXP Runtime` | Public display title emitted by L0 discovery. |
 | `--summary <TEXT>` | Generic AXP summary | Public single-line summary emitted by L0 discovery. |
@@ -228,7 +237,7 @@ To mount one or more tools from one provider, pass a JSON file with `--mcp-confi
 - Endpoint discovery: `discover`, `connect_local`, `connect_local_in`, `discover_local`, and `discover_local_in`.
 - Session and approvals: `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit`, and `respond_job`.
 - Discovery and host state: `index`, `describe`, `describe_batch`, `list_state`, `read_state`, `read_state_batch`, `subscribe_state`, and `subscribe_state_with_options`.
-- Jobs and streams: `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `attach_job`, `attach_job_stream`, and `attach_job_events_stream`.
+- Jobs and streams: `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `attach_ticket`, `attach_job`, `attach_job_stream`, and `attach_job_events_stream`.
 - Artifacts: `put_artifact`, `put_artifact_with_filename`, `get_artifact`, `get_artifact_range`, and streaming SHA-256-verified `download_artifact_to_writer`.
 
 `axp-client` builds with plain HTTP by default (`reqwest` with `default-features = false`). Enable the `tls` feature (`axp-client = { ..., features = ["tls"] }`) or pass a TLS-enabled `reqwest::Client` via `with_http_client` for `https://` URLs.
