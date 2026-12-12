@@ -18,6 +18,9 @@
 //!   Rust allocations.
 //! - `linux` and `macos` parent setup: calls `libc::fstat` on an open
 //!   `O_PATH` descriptor (Linux) and `libc::getrlimit` to clamp child limits.
+//! - `fds` `pre_exec` hook: marks descriptors above 2 close-on-exec with
+//!   `close_range(2)` (Linux) or `fcntl(2)`, and reads `RLIMIT_NOFILE` in the
+//!   parent with `libc::getrlimit`.
 //! - `process::kill_process_group`: calls `libc::kill` on a validated negative
 //!   `pid_t` (`<= -2`).
 //! - `pty` (Unix): allocates a PTY pair (`libc::openpty`), configures
@@ -28,6 +31,8 @@
 pub use axp_proto::EnforcementTier;
 
 mod error;
+#[cfg(unix)]
+mod fds;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod macos;

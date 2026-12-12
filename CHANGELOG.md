@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- `sandbox`: spawned processes no longer inherit descriptors that the AXP process holds without close-on-exec. They start with stdio only. No action needed.
+- `sandbox`: `kernel-lsm` processes can no longer create namespaces through `clone` with `CLONE_NEW*` flags, and `clone3` returns `ENOSYS` on every policy. No action needed.
+- `proto`: `session.audit` responses with event kinds a client does not know now parse, as `SessionAuditEventKind::Unknown`. Add an `Unknown` arm to exhaustive matches on `SessionAuditEventKind`.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

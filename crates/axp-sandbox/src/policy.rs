@@ -107,7 +107,10 @@ impl SandboxPolicy {
 
     /// Apply this policy to a child command before it is spawned.
     ///
-    /// - `DevNone` -> no-op, `Ok(())`.
+    /// On Unix, every tier first installs a `pre_exec` hook that marks every
+    /// descriptor above 2 close-on-exec, so the child starts with stdio only.
+    ///
+    /// - `DevNone` -> no further enforcement, `Ok(())`.
     /// - `KernelLsm` -> on Linux, installs Landlock filesystem enforcement
     ///   (see `crate::linux::enforce`) followed by a seccomp-bpf syscall filter
     ///   (see `crate::seccomp::apply`) on `cmd`, each via a `pre_exec` hook. If
@@ -118,6 +121,8 @@ impl SandboxPolicy {
     ///   platforms it returns `Err(Unavailable)` (fail-closed).
     /// - `Container` -> `Err(Unavailable)` (not yet implemented on this backend).
     pub fn apply(&self, cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
+        #[cfg(unix)]
+        crate::fds::install_cloexec_hook(cmd)?;
         match self.tier {
             EnforcementTier::DevNone => Ok(()),
             EnforcementTier::KernelLsm => {
