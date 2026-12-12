@@ -23,12 +23,21 @@ impl ServerProcess {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_mcp_mount_is_visible_in_runtime_discovery() {
-    let (mut server, base) = spawn_axp_serve_with_mcp_mount().await;
-    let client = Client::new(&base).expect("client");
     let workspace = tempfile::tempdir().expect("tempdir");
+    let token_dir = tempfile::tempdir().expect("token tempdir");
+    let token_file = token_dir.path().join("boot.token");
+    std::fs::write(&token_file, "mcp-mount-secret\n").expect("write token");
+    let (mut server, base) = spawn_axp_serve_with_mcp_mount(workspace.path(), &token_file).await;
+    let client = Client::new(&base).expect("client");
 
-    let session =
-        open_session_when_ready(&client, &mut server.child, &workspace, &["tool:search"]).await;
+    let session = open_session_when_ready(
+        &client,
+        &mut server.child,
+        &workspace,
+        &["tool:search"],
+        "mcp-mount-secret",
+    )
+    .await;
 
     let index = client
         .index(&IndexRequest {
@@ -114,15 +123,19 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
     )
     .expect("write MCP config");
 
-    let (mut server, base) = spawn_axp_serve_with_mcp_config(&config_path).await;
-    let client = Client::new(&base).expect("client");
     let workspace = tempfile::tempdir().expect("tempdir");
+    let token_file = config_dir.path().join("boot.token");
+    std::fs::write(&token_file, "mcp-config-secret\n").expect("write token");
+    let (mut server, base) =
+        spawn_axp_serve_with_mcp_config(&config_path, workspace.path(), &token_file).await;
+    let client = Client::new(&base).expect("client");
 
     let session = open_session_when_ready(
         &client,
         &mut server.child,
         &workspace,
         &["tool:search", "tool:lookup"],
+        "mcp-config-secret",
     )
     .await;
 
@@ -203,7 +216,10 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
     server.shutdown().await;
 }
 
-async fn spawn_axp_serve_with_mcp_mount() -> (ServerProcess, String) {
+async fn spawn_axp_serve_with_mcp_mount(
+    workspace_root: &std::path::Path,
+    token_file: &std::path::Path,
+) -> (ServerProcess, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("reserve port");
     let addr = listener.local_addr().expect("reserved addr");
     drop(listener);
@@ -213,6 +229,10 @@ async fn spawn_axp_serve_with_mcp_mount() -> (ServerProcess, String) {
         .arg("--allow-dev-none")
         .arg("--addr")
         .arg(addr.to_string())
+        .arg("--workspace-root")
+        .arg(workspace_root)
+        .arg("--bootstrap-token-file")
+        .arg(token_file)
         .arg("--mcp-provider")
         .arg("docs")
         .arg("--mcp-tool")
@@ -228,7 +248,11 @@ async fn spawn_axp_serve_with_mcp_mount() -> (ServerProcess, String) {
     (ServerProcess { child }, format!("http://{addr}"))
 }
 
-async fn spawn_axp_serve_with_mcp_config(config_path: &std::path::Path) -> (ServerProcess, String) {
+async fn spawn_axp_serve_with_mcp_config(
+    config_path: &std::path::Path,
+    workspace_root: &std::path::Path,
+    token_file: &std::path::Path,
+) -> (ServerProcess, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("reserve port");
     let addr = listener.local_addr().expect("reserved addr");
     drop(listener);
@@ -238,6 +262,10 @@ async fn spawn_axp_serve_with_mcp_config(config_path: &std::path::Path) -> (Serv
         .arg("--allow-dev-none")
         .arg("--addr")
         .arg(addr.to_string())
+        .arg("--workspace-root")
+        .arg(workspace_root)
+        .arg("--bootstrap-token-file")
+        .arg(token_file)
         .arg("--mcp-config")
         .arg(config_path)
         .kill_on_drop(true)
@@ -253,16 +281,24 @@ async fn serve_rejects_dev_none_when_allow_dev_none_is_omitted() {
     let addr = listener.local_addr().expect("reserved addr");
     drop(listener);
 
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let token_dir = tempfile::tempdir().expect("token tempdir");
+    let token_file = token_dir.path().join("boot.token");
+    std::fs::write(&token_file, "dev-none-secret\n").expect("write token");
+
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_axp"))
         .arg("serve")
         .arg("--addr")
         .arg(addr.to_string())
+        .arg("--workspace-root")
+        .arg(workspace.path())
+        .arg("--bootstrap-token-file")
+        .arg(&token_file)
         .kill_on_drop(true)
         .spawn()
         .expect("spawn axp serve");
 
     let client = Client::new(format!("http://{addr}")).expect("client");
-    let workspace = tempfile::tempdir().expect("tempdir");
     let request = SessionOpenRequest::new(
         workspace.path().to_string_lossy().into_owned(),
         EnforcementTier::DevNone,
@@ -271,7 +307,10 @@ async fn serve_rejects_dev_none_when_allow_dev_none_is_omitted() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        match client.open_session(&request).await {
+        match client
+            .open_session_with_token(&request, "dev-none-secret")
+            .await
+        {
             Ok(session) => panic!("dev-none session unexpectedly opened: {session:?}"),
             Err(axp_client::Error::Rpc { code, message, .. }) => {
                 assert_eq!(code, axp_transport::DENIED);
@@ -302,6 +341,7 @@ async fn open_session_when_ready(
     child: &mut Child,
     workspace: &tempfile::TempDir,
     capabilities: &[&str],
+    bootstrap_token: &str,
 ) -> SessionOpenResponse {
     let request = SessionOpenRequest::new(
         workspace.path().to_string_lossy().into_owned(),
@@ -313,7 +353,10 @@ async fn open_session_when_ready(
     );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut last_error = match client.open_session(&request).await {
+    let mut last_error = match client
+        .open_session_with_token(&request, bootstrap_token)
+        .await
+    {
         Ok(session) => return session,
         Err(err) => Some(err),
     };
@@ -332,7 +375,10 @@ async fn open_session_when_ready(
 
         tokio::time::sleep(Duration::from_millis(25)).await;
 
-        match client.open_session(&request).await {
+        match client
+            .open_session_with_token(&request, bootstrap_token)
+            .await
+        {
             Ok(session) => return session,
             Err(err) => last_error = Some(err),
         }
@@ -360,6 +406,8 @@ async fn cli_connect_index_describe_run_and_disconnect_end_to_end() {
             "--allow-dev-none",
             "--bootstrap-token-file",
             token_file.to_str().unwrap(),
+            "--workspace-root",
+            ws_root.path().to_str().unwrap(),
             "--default-workspace",
             ws_root.path().to_str().unwrap(),
             "--default-sandbox-tier",
@@ -495,4 +543,83 @@ async fn cli_connect_index_describe_run_and_disconnect_end_to_end() {
     assert!(disc_out.status.success());
     assert!(!profile_path.exists());
     ServerProcess { child }.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_unix_socket_creates_0600_socket_serves_http_and_cleans_up_on_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_dir = dir.path().join("sub");
+    let sock_path = sock_dir.join("axp.sock");
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_axp"))
+        .arg("serve")
+        .arg("--socket")
+        .arg(&sock_path)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn axp serve --socket");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match tokio::net::UnixStream::connect(&sock_path).await {
+            Ok(s) => break s,
+            Err(_) => {
+                if let Some(status) = child.try_wait().expect("poll server process") {
+                    panic!("axp serve --socket exited early: {status}");
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for UDS at {}",
+                    sock_path.display()
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    };
+
+    let dir_mode = std::fs::metadata(&sock_dir)
+        .expect("dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    let sock_mode = std::fs::metadata(&sock_path)
+        .expect("sock meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600);
+
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write HTTP request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read response");
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 over UDS, got: {resp}"
+    );
+
+    let pid = child.id().expect("child pid");
+    let kill_status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success(), "kill -TERM failed: {kill_status}");
+
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("server should exit on SIGTERM")
+        .expect("wait");
+    assert!(status.success(), "server exited non-zero: {status}");
+    assert!(
+        !sock_path.exists(),
+        "socket file should be removed on shutdown"
+    );
 }

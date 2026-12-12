@@ -42,9 +42,15 @@ pub enum Command {
 /// Arguments for the `serve` subcommand.
 #[derive(Debug, clap::Args)]
 pub struct ServeArgs {
-    /// Address to bind the server to.
-    #[arg(long, default_value = "127.0.0.1:7300")]
-    pub addr: std::net::SocketAddr,
+    /// TCP address to bind the server to (requires bootstrap token and `--workspace-root`).
+    #[arg(long)]
+    #[cfg_attr(unix, arg(conflicts_with = "socket"))]
+    pub addr: Option<std::net::SocketAddr>,
+
+    /// Unix domain socket path to bind the server to (default on Unix: `<run_dir>/axp.sock`).
+    #[cfg(unix)]
+    #[arg(long, value_name = "PATH", conflicts_with = "addr")]
+    pub socket: Option<std::path::PathBuf>,
 
     /// Allow binding to a non-loopback IP address.
     #[arg(long = "allow-non-loopback")]
@@ -205,15 +211,56 @@ where
     }
 }
 
-/// Boot the AXP HTTP server on `args.addr` and serve until terminated.
-///
-/// Binds the TCP listener, then delegates to [`axp_transport::serve_with_shutdown`]
-/// which owns the `axum::serve` call so that `axum` is not a direct dep of this
-/// crate.
+/// Boot the AXP HTTP server on `args.addr` (TCP) or a Unix domain socket and serve until terminated.
 async fn serve(args: ServeArgs) -> std::io::Result<()> {
-    validate_serve_addr(args.addr, args.allow_non_loopback)?;
-    let policy = build_server_policy(&args)?;
-    let addr = args.addr;
+    if let Some(addr) = args.addr {
+        validate_serve_addr(addr, args.allow_non_loopback)?;
+        let policy = build_server_policy(&args)?;
+        policy.validate_tcp_listener().map_err(invalid_input)?;
+        let state = build_serve_state(args, policy)?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        if state.policy.base_path.is_root() {
+            println!("AXP runtime listening on http://{local_addr}");
+        } else {
+            println!(
+                "AXP runtime listening on http://{local_addr}{}",
+                state.policy.base_path
+            );
+        }
+        return axp_transport::serve_with_shutdown(listener, state, shutdown_signal()).await;
+    }
+
+    #[cfg(unix)]
+    {
+        if args.allow_non_loopback {
+            return Err(invalid_input(
+                "--allow-non-loopback is only valid with --addr",
+            ));
+        }
+        let socket_path = match args.socket.clone() {
+            Some(path) => path,
+            None => axp_transport::default_local_run_dir()?.join("axp.sock"),
+        };
+        let policy = build_server_policy(&args)?;
+        let state = build_serve_state(args, policy)?;
+        println!("AXP runtime listening on unix://{}", socket_path.display());
+        axp_transport::serve_unix_with_shutdown(&socket_path, state, shutdown_signal()).await
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        Err(invalid_input(
+            "--addr is required on this platform (with --bootstrap-token-file or AXP_BOOTSTRAP_TOKEN and --workspace-root)",
+        ))
+    }
+}
+
+fn build_serve_state(
+    args: ServeArgs,
+    policy: axp_transport::ServerPolicy,
+) -> std::io::Result<axp_transport::AppState> {
     let state = match mcp_mount(args)? {
         Some(ServeMcpMount::Tool(mount)) => axp_transport::AppState::with_mcp_tool(
             mount.provider_id,
@@ -230,19 +277,8 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
         )
         .map_err(std::io::Error::other)?,
         None => axp_transport::AppState::new(),
-    }
-    .with_policy(policy);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let local_addr = listener.local_addr()?;
-    if state.policy.base_path.is_root() {
-        println!("AXP runtime listening on http://{local_addr}");
-    } else {
-        println!(
-            "AXP runtime listening on http://{local_addr}{}",
-            state.policy.base_path
-        );
-    }
-    axp_transport::serve_with_shutdown(listener, state, shutdown_signal()).await
+    };
+    Ok(state.with_policy(policy))
 }
 
 const BOOTSTRAP_TOKEN_ENV: &str = "AXP_BOOTSTRAP_TOKEN";
@@ -457,21 +493,101 @@ mod tests {
         let cli = Cli::try_parse_from(["axp", "serve", "--addr", "127.0.0.1:9000"]).expect("parse");
         match cli.command {
             Some(Command::Serve(args)) => {
-                assert_eq!(args.addr.to_string(), "127.0.0.1:9000")
+                assert_eq!(
+                    args.addr.map(|a| a.to_string()).as_deref(),
+                    Some("127.0.0.1:9000")
+                );
             }
             other => panic!("expected Serve, got {other:?}"),
         }
     }
 
     #[test]
-    fn serve_addr_has_default() {
+    fn serve_addr_defaults_to_none() {
         let cli = Cli::try_parse_from(["axp", "serve"]).expect("parse");
         match cli.command {
             Some(Command::Serve(args)) => {
-                assert_eq!(args.addr.to_string(), "127.0.0.1:7300")
+                assert_eq!(args.addr, None);
+                #[cfg(unix)]
+                assert_eq!(args.socket, None);
             }
             other => panic!("expected Serve, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_rejects_conflicting_addr_and_socket() {
+        let err = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--addr",
+            "127.0.0.1:9000",
+            "--socket",
+            "/tmp/axp.sock",
+        ])
+        .expect_err("--addr and --socket must conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[tokio::test]
+    async fn serve_tcp_rejects_missing_bootstrap_token() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--addr",
+            "127.0.0.1:0",
+            "--workspace-root",
+            ws.path().to_str().expect("utf8"),
+        ])
+        .expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+        let err = serve(*args)
+            .await
+            .expect_err("TCP without bootstrap token must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--bootstrap-token-file"));
+    }
+
+    #[tokio::test]
+    async fn serve_tcp_rejects_missing_workspace_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = dir.path().join("boot.token");
+        std::fs::write(&token_path, "secret-token\n").expect("write token");
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--addr",
+            "127.0.0.1:0",
+            "--bootstrap-token-file",
+            token_path.to_str().expect("utf8"),
+        ])
+        .expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+        let err = serve(*args)
+            .await
+            .expect_err("TCP without --workspace-root must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--workspace-root"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_uds_rejects_allow_non_loopback() {
+        let cli = Cli::try_parse_from(["axp", "serve", "--allow-non-loopback"]).expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+        let err = serve(*args)
+            .await
+            .expect_err("UDS with --allow-non-loopback must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--allow-non-loopback"));
     }
 
     #[test]

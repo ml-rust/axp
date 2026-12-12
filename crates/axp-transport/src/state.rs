@@ -210,6 +210,30 @@ impl ServerPolicy {
         Ok(self)
     }
 
+    /// Validate that this policy satisfies the fail-closed requirements for a TCP listener.
+    ///
+    /// TCP listeners must configure both a bootstrap token (`--bootstrap-token-file` or
+    /// `AXP_BOOTSTRAP_TOKEN`) and at least one allowed workspace root (`--workspace-root`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InvalidParams`] if either requirement is missing.
+    pub fn validate_tcp_listener(&self) -> Result<(), TransportError> {
+        if self.bootstrap_token.is_none() {
+            return Err(TransportError::InvalidParams(
+                "TCP listener requires a bootstrap token (--bootstrap-token-file or AXP_BOOTSTRAP_TOKEN)"
+                    .to_owned(),
+            ));
+        }
+        if self.allowed_workspace_roots.is_empty() {
+            return Err(TransportError::InvalidParams(
+                "TCP listener requires at least one allowed workspace root (--workspace-root)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Normalize and configure additional allowed HTTP `Host` values.
     pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
     where
