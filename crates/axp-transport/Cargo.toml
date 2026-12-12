@@ -15,8 +15,9 @@ categories.workspace = true
 axp-core = { workspace = true, default-features = false }
 axp-proto = { workspace = true }
 async-stream = { workspace = true }
-axum = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
 base64 = { workspace = true }
+
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

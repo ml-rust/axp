@@ -294,6 +294,7 @@ where
 /// - `POST` + `GET`/`HEAD` on `<base>` (and `<base>/` for non-root mounts) for
 ///   JSON-RPC 2.0 and L0 discovery,
 /// - `GET <base>/job/attach` for resumable SSE job streams,
+/// - `GET <base>/channel/attach` for WebSocket channel data planes,
 /// - `PUT <base>/artifacts` and `GET <base>/artifacts/{id}` for content-addressed artifacts,
 /// - `POST` + `GET`/`HEAD` on `<base>/mcp` when `state.policy.mcp_enabled` is `true`.
 pub fn build_router(state: AppState) -> axum::Router {
@@ -321,6 +322,10 @@ pub fn build_router(state: AppState) -> axum::Router {
             &base.state_subscribe_path(),
             routing::get(crate::state_subscribe::state_subscribe_sse)
                 .post(crate::state_subscribe::state_subscribe_sse_post),
+        )
+        .route(
+            &base.channel_attach_path(),
+            routing::get(crate::channel_attach::channel_attach_ws),
         )
         .route(&base.artifacts_path(), routing::put(handlers::put_artifact))
         .route(
@@ -381,7 +386,13 @@ async fn security_middleware(
     }
 
     if req.headers().contains_key(header::ORIGIN) {
-        return StatusCode::FORBIDDEN.into_response();
+        let is_channel_attach = req.method() == Method::GET
+            && req.uri().path() == state.policy.base_path.channel_attach_path();
+        if !is_channel_attach
+            || !is_allowed_channel_origin(req.headers(), &state.policy.channel_allowed_origins)
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
 
     let mut hosts = req.headers().get_all(header::HOST).iter();
@@ -482,6 +493,26 @@ fn is_allowed_host(host: &str, allowed_hosts: &[String]) -> bool {
         || allowed_hosts
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(host))
+}
+
+fn is_allowed_channel_origin(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
+    if allowed_origins.is_empty() {
+        return false;
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(first_origin) = origins.next() else {
+        return false;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Ok(raw_origin) = first_origin.to_str() else {
+        return false;
+    };
+    !raw_origin.is_empty()
+        && allowed_origins
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(raw_origin))
 }
 
 pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -635,6 +666,24 @@ pub(crate) async fn dispatch_with_headers(
         "job.attach_ticket" => handlers::job_attach_ticket(state, req.params).await,
         "job.cancel" => handlers::job_cancel(state, req.params).await,
         "job.respond" => handlers::job_respond(state, req.params).await,
+        "channel.open" => handlers::channel_open(state, req.params).await,
+        "channel.status" => handlers::channel_status(state, req.params).await,
+        "channel.list" => handlers::channel_list(state, req.params).await,
+        "channel.close" => handlers::channel_close(state, req.params).await,
+        "channel.attach_ticket" => handlers::channel_attach_ticket(state, req.params).await,
+        "channel.attach" => {
+            return JsonRpcResponse::error(
+                id,
+                JsonRpcError {
+                    code: INVALID_REQUEST,
+                    message: format!(
+                        "channel.attach is a streaming endpoint; connect with GET {} (WebSocket)",
+                        state.policy.base_path.channel_attach_path()
+                    ),
+                    data: None,
+                },
+            );
+        }
         "job.attach" => {
             return JsonRpcResponse::error(
                 id,
@@ -1632,5 +1681,135 @@ mod tests {
             mode, 0o755,
             "pre-existing parent directory permissions must not be mutated"
         );
+    }
+
+    #[tokio::test]
+    async fn security_middleware_enforces_channel_allowed_origins_strictly() {
+        use axum::http::HeaderValue;
+        use tower::ServiceExt;
+
+        // 1. Default policy (empty channel_allowed_origins) rejects Origin even on GET /channel/attach.
+        let default_router = build_router(AppState::new());
+        let resp = default_router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/channel/attach?channel_id=c_1&role=observe")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "https://studio.example.com")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Policy with channel_allowed_origins + custom base_path.
+        let policy = crate::ServerPolicy::default()
+            .with_base_path("/axp")
+            .expect("base_path")
+            .with_channel_allowed_origins(["https://studio.example.com"]);
+        let router = build_router(AppState::new().with_policy(policy));
+
+        // Allowed Origin (case-insensitive ASCII) passes security_middleware on GET /axp/channel/attach
+        // and reaches the handler (returning 401 for missing auth, NOT 403 from middleware).
+        let allowed = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/axp/channel/attach?channel_id=c_1&role=observe")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "HTTPS://STUDIO.EXAMPLE.COM")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(allowed.status(), StatusCode::UNAUTHORIZED);
+
+        // Disallowed Origin on GET /axp/channel/attach -> 403.
+        let disallowed = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/axp/channel/attach?channel_id=c_1&role=observe")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(disallowed.status(), StatusCode::FORBIDDEN);
+
+        // Allowed Origin on ANY other route (e.g. POST /axp, GET /axp/job/attach) -> 403.
+        let other_route = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/axp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://studio.example.com")
+                    .body(Body::from("{}"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(other_route.status(), StatusCode::FORBIDDEN);
+
+        // Non-GET method on /axp/channel/attach with Origin -> 403.
+        let wrong_method = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/axp/channel/attach?channel_id=c_1&role=observe")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "https://studio.example.com")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(wrong_method.status(), StatusCode::FORBIDDEN);
+
+        // Multiple Origin headers -> 403 even if both match.
+        let multiple = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/axp/channel/attach?channel_id=c_1&role=observe")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "https://studio.example.com")
+                    .header(header::ORIGIN, "https://studio.example.com")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(multiple.status(), StatusCode::FORBIDDEN);
+
+        // Non-UTF-8 Origin header -> 403.
+        let non_utf8 = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/axp/channel/attach?channel_id=c_1&role=observe")
+                    .header(header::HOST, "localhost")
+                    .header(
+                        header::ORIGIN,
+                        HeaderValue::from_bytes(b"https://studio.\xff.example.com").expect("hv"),
+                    )
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(non_utf8.status(), StatusCode::FORBIDDEN);
     }
 }

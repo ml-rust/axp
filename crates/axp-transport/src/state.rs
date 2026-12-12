@@ -59,6 +59,12 @@ pub struct ServerPolicy {
     /// (`localhost`, `127.0.0.1`, `[::1]`).
     pub allowed_hosts: Vec<String>,
 
+    /// Allowed HTTP `Origin` header values for WebSocket connections to
+    /// `GET <base>/channel/attach` (case-insensitive ASCII match).
+    ///
+    /// Empty by default (fail closed: reject all `Origin` headers).
+    pub channel_allowed_origins: Vec<String>,
+
     /// Validated HTTP mount prefix (defaults to `"/"`).
     pub base_path: BasePath,
 
@@ -139,6 +145,7 @@ impl Default for ServerPolicy {
             allowed_workspace_roots: Vec::new(),
             bootstrap_token: None,
             allowed_hosts: Vec::new(),
+            channel_allowed_origins: Vec::new(),
             base_path: BasePath::root(),
             title: DEFAULT_DISCOVERY_TITLE.to_owned(),
             summary: DEFAULT_DISCOVERY_SUMMARY.to_owned(),
@@ -243,6 +250,21 @@ impl ServerPolicy {
         self.allowed_hosts = hosts
             .into_iter()
             .filter_map(|host| normalize_allowed_host(host.as_ref()))
+            .collect();
+        self
+    }
+
+    /// Configure allowed HTTP `Origin` values for WebSocket connections to
+    /// `GET <base>/channel/attach`.
+    pub fn with_channel_allowed_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.channel_allowed_origins = origins
+            .into_iter()
+            .map(|origin| origin.as_ref().trim().to_owned())
+            .filter(|origin| !origin.is_empty())
             .collect();
         self
     }
@@ -1050,17 +1072,30 @@ mod tests {
         assert_eq!(default_policy.min_protocol_version, "0.1.0");
         assert_eq!(
             default_policy.enabled_profiles,
-            vec!["axp.core", "axp.execution", "axp.state", "axp.artifact"]
+            vec![
+                "axp.core",
+                "axp.execution",
+                "axp.state",
+                "axp.artifact",
+                "axp.channel",
+                "axp.terminal",
+            ]
         );
+        assert!(default_policy.channel_allowed_origins.is_empty());
 
         let custom = ServerPolicy::default()
             .with_host_id("cad-workstation-01")
             .with_min_protocol_version("0.2.0")
             .with_enabled_profiles(["axp.core", "axp.execution"])
+            .with_channel_allowed_origins(["https://studio.example.com", "  "])
             .with_default_workspace_empty();
         assert_eq!(custom.host_id, "cad-workstation-01");
         assert_eq!(custom.min_protocol_version, "0.2.0");
         assert_eq!(custom.enabled_profiles, vec!["axp.core", "axp.execution"]);
+        assert_eq!(
+            custom.channel_allowed_origins,
+            vec!["https://studio.example.com"]
+        );
         assert_eq!(custom.default_workspace, Some(DefaultWorkspace::Empty));
     }
 

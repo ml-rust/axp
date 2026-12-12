@@ -167,6 +167,12 @@ impl BasePath {
         format!("{}/state/subscribe", self.prefix)
     }
 
+    /// WebSocket channel attach path (`"/channel/attach"` or `"/axp/channel/attach"`).
+    #[must_use]
+    pub fn channel_attach_path(&self) -> String {
+        format!("{}/channel/attach", self.prefix)
+    }
+
     /// Inbound MCP edge path (`"/mcp"` or `"/axp/mcp"`).
     #[must_use]
     pub fn mcp_path(&self) -> String {
@@ -200,12 +206,23 @@ impl BasePath {
     /// Build [`DiscoveryEndpoints`] from this base path and MCP edge toggle.
     #[must_use]
     pub fn endpoints(&self, mcp_enabled: bool) -> DiscoveryEndpoints {
+        self.endpoints_with_channel(mcp_enabled, true)
+    }
+
+    /// Build [`DiscoveryEndpoints`] from this base path, MCP edge toggle, and channel profile toggle.
+    #[must_use]
+    pub fn endpoints_with_channel(
+        &self,
+        mcp_enabled: bool,
+        channel_enabled: bool,
+    ) -> DiscoveryEndpoints {
         DiscoveryEndpoints {
             rpc: self.rpc_path().to_owned(),
             attach: self.attach_path(),
             artifacts: self.artifacts_path(),
             artifact: self.artifact_item_path(),
             state_subscribe: Some(self.state_subscribe_path()),
+            channel_attach: channel_enabled.then(|| self.channel_attach_path()),
             mcp: mcp_enabled.then(|| self.mcp_path()),
         }
     }
@@ -274,9 +291,35 @@ pub(crate) struct PreparedDiscovery {
 
 impl PreparedDiscovery {
     pub(crate) fn from_policy(policy: &ServerPolicy) -> Self {
-        let endpoints = policy.base_path.endpoints(policy.mcp_enabled);
+        let channel_enabled = policy
+            .enabled_profiles
+            .iter()
+            .any(|p| p == axp_proto::PROFILE_CHANNEL);
+        let endpoints = policy
+            .base_path
+            .endpoints_with_channel(policy.mcp_enabled, channel_enabled);
         let rpc = endpoints.rpc.clone();
         let attach = endpoints.attach.clone();
+        let channel_attach = endpoints.channel_attach.clone();
+        let mut quickstart = vec![
+            format!(
+                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"0.2.0\",\"resources\":[{{\"kind\":\"workspace\",\"id\":\"<path>\"}}],\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
+            ),
+            format!(
+                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
+            ),
+            format!(
+                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{{\"name\":\"<capability>\"}}}}"
+            ),
+            format!(
+                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{{}},\"wait_ms\":10000}}}} (stream SSE via GET {attach})"
+            ),
+        ];
+        if let Some(ch) = channel_attach {
+            quickstart.push(format!(
+                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
+            ));
+        }
         let doc = DiscoveryDocument {
             protocol: "axp".to_owned(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
@@ -285,20 +328,7 @@ impl PreparedDiscovery {
             spec_url: AXP_SPEC_URL.to_owned(),
             docs_url: AXP_DOCS_URL.to_owned(),
             endpoints,
-            quickstart: vec![
-                format!(
-                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"0.2.0\",\"resources\":[{{\"kind\":\"workspace\",\"id\":\"<path>\"}}],\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
-                ),
-                format!(
-                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
-                ),
-                format!(
-                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{{\"name\":\"<capability>\"}}}}"
-                ),
-                format!(
-                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{{}},\"wait_ms\":10000}}}} (stream SSE via GET {attach})"
-                ),
-            ],
+            quickstart,
         };
 
         let json_bytes = Bytes::from(
@@ -744,6 +774,12 @@ fn render_markdown(doc: &DiscoveryDocument) -> String {
             "- `GET {sub}` — resumable SSE host-state change stream"
         );
     }
+    if let Some(ch) = &doc.endpoints.channel_attach {
+        let _ = writeln!(
+            out,
+            "- `GET {ch}` — WebSocket channel data plane (`axp.channel`, `axp.terminal`)"
+        );
+    }
     if let Some(mcp) = &doc.endpoints.mcp {
         let _ = writeln!(out, "- `POST {mcp}` — inbound MCP Streamable HTTP edge");
     }
@@ -792,6 +828,17 @@ fn render_axp_html(doc: &DiscoveryDocument) -> String {
             )
         });
 
+    let channel_attach_row = doc
+        .endpoints
+        .channel_attach
+        .as_deref()
+        .map_or_else(String::new, |ch| {
+            let ch = escape_html(ch);
+            format!(
+                "<tr><td><code>GET</code></td><td><code>{ch}</code></td><td>WebSocket channel data plane (<code>axp.channel</code>, <code>axp.terminal</code>)</td></tr>"
+            )
+        });
+
     let mcp_row = doc.endpoints.mcp.as_deref().map_or_else(String::new, |mcp| {
         let mcp = escape_html(mcp);
         format!(
@@ -834,6 +881,7 @@ a{{color:#1d4ed8}}\
 <tr><td><code>GET</code></td><td><code>{attach}</code></td><td>Resumable SSE job event stream</td></tr>\
 <tr><td><code>PUT / GET</code></td><td><code>{artifacts}</code> / <code>{artifact}</code></td><td>Content-addressed artifacts</td></tr>\
 {state_sub_row}\
+{channel_attach_row}\
 {mcp_row}\
 </tbody>\
 </table>\
@@ -894,6 +942,7 @@ mod tests {
         assert_eq!(root.rpc_path(), "/");
         assert_eq!(root.rpc_slash_path(), None);
         assert_eq!(root.attach_path(), "/job/attach");
+        assert_eq!(root.channel_attach_path(), "/channel/attach");
         assert_eq!(root.artifacts_path(), "/artifacts");
         assert_eq!(root.artifact_item_path(), "/artifacts/{id}");
         assert_eq!(root.mcp_path(), "/mcp");
@@ -906,6 +955,7 @@ mod tests {
         assert_eq!(nested.rpc_path(), "/axp");
         assert_eq!(nested.rpc_slash_path().as_deref(), Some("/axp/"));
         assert_eq!(nested.attach_path(), "/axp/job/attach");
+        assert_eq!(nested.channel_attach_path(), "/axp/channel/attach");
         assert_eq!(nested.artifacts_path(), "/axp/artifacts");
         assert_eq!(nested.artifact_item_path(), "/axp/artifacts/{id}");
         assert_eq!(nested.mcp_path(), "/axp/mcp");
@@ -1042,5 +1092,22 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("Safe &amp; &quot;quoted&quot; summary"));
+        assert!(html.contains("/axp/channel/attach"));
+
+        let json_doc: DiscoveryDocument =
+            serde_json::from_slice(&prepared.json.body).expect("json discovery");
+        assert_eq!(
+            json_doc.endpoints.channel_attach.as_deref(),
+            Some("/axp/channel/attach")
+        );
+
+        let no_channel_policy = ServerPolicy::default()
+            .with_base_path("/axp")
+            .expect("base_path")
+            .with_enabled_profiles(["axp.core", "axp.execution"]);
+        let no_channel_prepared = PreparedDiscovery::from_policy(&no_channel_policy);
+        let no_channel_doc: DiscoveryDocument =
+            serde_json::from_slice(&no_channel_prepared.json.body).expect("json discovery");
+        assert_eq!(no_channel_doc.endpoints.channel_attach, None);
     }
 }
