@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Black-box conformance test matrix for [`AxpRuntime`] and `axp-transport`.
 //!
 //! Exercises the embedded runtime and HTTP/SSE/MCP/artifacts wire surface across:

@@ -391,14 +391,14 @@ pub(crate) fn install_namespace_hook(
             // 4. Create, bind, and listen on 127.0.0.1:3128.
             let listener_fd = bind_loopback_listener()?;
 
-            // 5. Send the listener to the parent via SCM_RIGHTS and close both fds.
+            // 5. Send the listener to the parent via SCM_RIGHTS and close the child's
+            // copy of `listener_fd`. Keep `child_raw` open until capability drop
+            // finishes so any failure in step 6 can still report the `b"E"` marker.
             let send_res = send_fd(child_raw, listener_fd);
             // SAFETY: `listener_fd` is open in the child.
             let close_listener_rc = unsafe { libc::close(listener_fd) };
-            // SAFETY: `child_raw` is the child's copy of the socketpair end.
-            let close_sock_rc = unsafe { libc::close(child_raw) };
             send_res?;
-            if close_listener_rc != 0 || close_sock_rc != 0 {
+            if close_listener_rc != 0 {
                 return Err(std::io::Error::last_os_error());
             }
 
@@ -408,13 +408,18 @@ pub(crate) fn install_namespace_hook(
             Ok(())
         })();
         if let Err(err) = res {
-            // SAFETY: `send` with `MSG_DONTWAIT` is async-signal-safe; best-effort
-            // 1-byte marker so the parent can distinguish namespace hook failure
-            // from unrelated `cmd.spawn()` errors (e.g. ENOENT).
+            // SAFETY: `send` with `MSG_DONTWAIT` and `close` are async-signal-safe;
+            // best-effort 1-byte marker so the parent can distinguish namespace hook
+            // failure (including capability drop) from unrelated `cmd.spawn()` errors.
             unsafe {
                 libc::send(child_raw, b"E".as_ptr().cast(), 1, libc::MSG_DONTWAIT);
+                libc::close(child_raw);
             }
             return Err(err);
+        }
+        // SAFETY: `child_raw` is open on the success path; close it before exec.
+        if unsafe { libc::close(child_raw) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     };

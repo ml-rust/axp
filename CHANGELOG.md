@@ -14,9 +14,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- Sandboxed `0.1.0` sessions with `net.connect` are now proxied (or fail closed when no backend is available) instead of receiving unfiltered network access. Update `0.1.0` callers that need unfiltered access to use `dev-none` or upgrade to `0.2.0` grants.
-- Sandboxed tiers now reject `localhost`, wildcards, single-label names, non-ASCII names, and public suffixes in `net.connect` grants. Set `ServerPolicy::with_egress_private_hosts(...)` if your deployment requires connecting to private or loopback hosts, or switch local development sessions to `dev-none`.
-- macOS `process-token` profiles now restrict `mach-lookup` to a minimal non-networking allowlist. No action needed unless custom tools require additional Mach services, in which case run them under `dev-none`.
+- Sandboxed `0.1.0` sessions with `net.connect` are now proxied (or fail closed when no backend is available) instead of receiving unfiltered network access. Switch `0.1.0` callers that still need unfiltered network access to `dev-none`.
+- Sandboxed tiers now reject `localhost`, wildcards, single-label names, non-ASCII names, and public suffixes in `net.connect` grants. Replace `localhost` with an IP-literal grant such as `net.connect(127.0.0.1:8080)` (or use `dev-none` for local development), and use `egress_private_hosts` only to allow granted DNS names that resolve to private addresses.
+- macOS `process-token` profiles now restrict `mach-lookup` to a minimal non-networking allowlist. No action is needed unless custom tools require additional Mach services, in which case run them under `dev-none`.
 - `SandboxCapabilities` is now `#[non_exhaustive]`. Update exhaustive `SandboxCapabilities` struct literals and matches to include `..`.
 
 ### Security
@@ -26,9 +26,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- `sandbox`: spawned processes no longer inherit descriptors that the AXP process holds without close-on-exec. They start with stdio only. No action needed.
-- `sandbox`: `kernel-lsm` processes can no longer create namespaces through `clone` with `CLONE_NEW*` flags, and `clone3` returns `ENOSYS` on every policy. No action needed.
-- `proto`: `session.audit` responses with event kinds a client does not know now parse, as `SessionAuditEventKind::Unknown`. Add an `Unknown` arm to exhaustive matches on `SessionAuditEventKind`.
+- Spawned processes no longer inherit descriptors that the AXP process holds without close-on-exec; they start with stdio only.
+- Linux `kernel-lsm` processes can no longer create namespaces through `clone` with `CLONE_NEW*` flags, and `clone3` returns `ENOSYS` on every policy.
+- `session.audit` responses with event kinds a client does not recognize now parse as `SessionAuditEventKind::Unknown`. Add an `Unknown` arm to exhaustive matches on `SessionAuditEventKind`.
 
 ## [0.5.0] - 2026-12-12
 

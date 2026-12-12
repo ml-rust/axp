@@ -746,11 +746,7 @@ impl AppState {
         }
     }
 
-    /// Attach a [`ServerPolicy`] to this application state.
-    pub fn with_policy(mut self, policy: ServerPolicy) -> Self {
-        if let Err(err) = policy.validate_startup() {
-            panic!("invalid ServerPolicy: {err}");
-        }
+    fn apply_policy_unchecked(mut self, policy: ServerPolicy) -> Self {
         let mut channel_policy = self.runtime.channels().policy();
         channel_policy.lease_managed_kinds = policy.lease_managed_kinds.clone();
         self.runtime.set_channel_policy(channel_policy);
@@ -759,10 +755,19 @@ impl AppState {
         self
     }
 
+    /// Attach a [`ServerPolicy`] to this application state without startup validation.
+    #[deprecated(
+        since = "0.6.0",
+        note = "use `try_with_policy` so invalid startup policies are rejected with an error"
+    )]
+    pub fn with_policy(self, policy: ServerPolicy) -> Self {
+        self.apply_policy_unchecked(policy)
+    }
+
     /// Validate `policy` via [`ServerPolicy::validate_startup`] and attach it to this state.
     pub fn try_with_policy(self, policy: ServerPolicy) -> Result<Self, String> {
         policy.validate_startup()?;
-        Ok(self.with_policy(policy))
+        Ok(self.apply_policy_unchecked(policy))
     }
 
     pub(crate) fn register_ephemeral_workspace(&self, sid: SessionId, path: PathBuf) {

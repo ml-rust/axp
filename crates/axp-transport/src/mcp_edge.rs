@@ -818,6 +818,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, TransportError> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::sync::Arc;
 
