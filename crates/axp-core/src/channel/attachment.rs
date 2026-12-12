@@ -11,7 +11,7 @@ use axp_proto::{
     SessionId,
 };
 use bytes::Bytes;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::{
     Channel, ChannelLimitsPolicy, DownFrame, QueuedUpItem, QueuedUpKind, TerminalControl,
@@ -391,7 +391,7 @@ pub struct ChannelAttachment {
     pub(crate) initial_up_next_seq: u64,
     pub(crate) detach_rx: watch::Receiver<Option<ChannelDetachReason>>,
     pub(crate) window_notify: Arc<Notify>,
-    pub(crate) cmd_rx: AsyncMutex<mpsc::UnboundedReceiver<AttachmentCommand>>,
+    pub(crate) cmd_rx: Option<mpsc::UnboundedReceiver<AttachmentCommand>>,
     pub(crate) detached: Arc<AtomicBool>,
     pub(crate) ended: bool,
 }
@@ -514,6 +514,7 @@ impl ChannelAttachment {
             (None, None)
         };
 
+        let epoch_start_seq = st.lease.current_epoch_start_seq;
         let (actual_role, down_next_seq, needs_role_ack) =
             if let Some(ctrl) = st.controller.as_mut().filter(|c| c.id == self.id) {
                 ctrl.hello_written = true;
@@ -522,7 +523,7 @@ impl ChannelAttachment {
                     ctrl.fenced_until_epoch = Some(control_epoch);
                 } else {
                     ctrl.fenced_until_epoch = None;
-                    ctrl.up_ack_min_seq = up_next_seq;
+                    ctrl.up_ack_min_seq = if ctrl.lease_aware { epoch_start_seq } else { 0 };
                 }
                 (ChannelRole::Control, ctrl.cursor, mismatch)
             } else if let Some(obs) = st.observers.get_mut(&self.id) {
@@ -532,7 +533,7 @@ impl ChannelAttachment {
                     obs.fenced_until_epoch = Some(control_epoch);
                 } else {
                     obs.fenced_until_epoch = None;
-                    obs.up_ack_min_seq = up_next_seq;
+                    obs.up_ack_min_seq = if obs.lease_aware { epoch_start_seq } else { 0 };
                 }
                 (ChannelRole::Observe, obs.cursor, mismatch)
             } else {
@@ -606,10 +607,16 @@ impl ChannelAttachment {
         false
     }
 
+    /// Take ownership of the host-to-attachment command receiver so callers can
+    /// poll it independently of `&mut self` (e.g. alongside `next_down_frame`).
+    pub fn take_command_rx(&mut self) -> Option<mpsc::UnboundedReceiver<AttachmentCommand>> {
+        self.cmd_rx.take()
+    }
+
     /// Receive the next host-to-attachment command (`RoleChanged`, `LeaseRequest`,
     /// `LeaseGranted`, `ControlTaken`, or `EvictObserver`).
     pub async fn recv_command(&mut self) -> Option<AttachmentCommand> {
-        self.cmd_rx.lock().await.recv().await
+        self.cmd_rx.as_mut()?.recv().await
     }
 
     /// Derive a cloneable upstream writer handle for applying `up` frames

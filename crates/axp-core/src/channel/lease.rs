@@ -93,6 +93,8 @@ pub(crate) struct LeaseTable {
     pub(crate) pending: VecDeque<PendingRequest>,
     pub(crate) state_revision: u64,
     pub(crate) draining_free_epoch: Option<u64>,
+    pub(crate) draining_free_session: Option<SessionId>,
+    pub(crate) current_epoch_start_seq: u64,
 }
 
 impl LeaseTable {
@@ -106,6 +108,8 @@ impl LeaseTable {
             pending: VecDeque::new(),
             state_revision: 1,
             draining_free_epoch: None,
+            draining_free_session: None,
+            current_epoch_start_seq: 0,
         }
     }
 

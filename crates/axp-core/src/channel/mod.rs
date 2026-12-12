@@ -40,7 +40,7 @@ use axp_proto::{
     LeaseState, ResourceRef, SessionId, StateEntry, TerminalSignal,
 };
 use bytes::Bytes;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::state_store::WeakHostStateStore;
 use crate::{AuditEventKind, CapabilitySet, Error, Result, RuntimeCapability, SessionStore};
@@ -781,10 +781,12 @@ impl Channel {
                     if st.up_queue.is_empty() {
                         wake_drain = true;
                         if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
+                            st.lease.draining_free_session = None;
                             let epoch_end_seq =
                                 st.last_applied_seq.map_or(0, |s| s.saturating_add(1));
                             st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
                             st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                            st.lease.current_epoch_start_seq = st.up_next_seq;
                             st.lease.state_revision = st.lease.state_revision.saturating_add(1);
                             if st.lease.enabled {
                                 state_notify = Some(st.lease.state_revision);
@@ -1076,6 +1078,7 @@ impl Channel {
 
                 if st.lease.enabled {
                     st.lease.draining_free_epoch = None;
+                    st.lease.draining_free_session = None;
                     st.lease.return_stack.clear();
                     if let Some(held) = st.lease.held.take() {
                         let end_reason = if reason == ChannelCloseReason::SessionEnded
@@ -1208,6 +1211,7 @@ impl Channel {
         let epoch_end_seq = Self::compute_epoch_end_seq(st);
         st.lease.record_epoch_end(old_epoch, epoch_end_seq);
         st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+        st.lease.current_epoch_start_seq = st.up_next_seq;
         (old_epoch, st.lease.control_epoch, epoch_end_seq)
     }
 
@@ -1555,8 +1559,10 @@ impl Channel {
                                 let epoch_end_seq = Self::compute_epoch_end_seq(st);
                                 st.lease.record_epoch_end(old_epoch, epoch_end_seq);
                                 st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                                st.lease.current_epoch_start_seq = st.up_next_seq;
                             } else {
                                 st.lease.draining_free_epoch = Some(st.lease.control_epoch);
+                                st.lease.draining_free_session = Some(ended.session_id.clone());
                             }
                             state_changed = true;
                         }
@@ -1676,8 +1682,10 @@ impl Channel {
                     let epoch_end_seq = Self::compute_epoch_end_seq(&st);
                     st.lease.record_epoch_end(old_epoch, epoch_end_seq);
                     st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                    st.lease.current_epoch_start_seq = st.up_next_seq;
                 } else {
                     st.lease.draining_free_epoch = Some(st.lease.control_epoch);
+                    st.lease.draining_free_session = Some(held.session_id.clone());
                 }
             }
 
@@ -1781,8 +1789,10 @@ impl Channel {
                         let epoch_end_seq = Self::compute_epoch_end_seq(&st);
                         st.lease.record_epoch_end(old_epoch, epoch_end_seq);
                         st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                        st.lease.current_epoch_start_seq = st.up_next_seq;
                     } else {
                         st.lease.draining_free_epoch = Some(st.lease.control_epoch);
+                        st.lease.draining_free_session = Some(held.session_id.clone());
                     }
                 }
 
@@ -1901,10 +1911,15 @@ impl Channel {
             } else if st.lease.held.is_none() {
                 // 2. Lease is currently free (any mode acquires it immediately).
                 if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
-                    Self::discard_up_queue_locked(&mut st);
-                    let epoch_end_seq = Self::compute_epoch_end_seq(&st);
-                    st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
-                    st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                    let same_session =
+                        st.lease.draining_free_session.take().as_ref() == Some(caller);
+                    if !same_session {
+                        Self::discard_up_queue_locked(&mut st);
+                        let epoch_end_seq = Self::compute_epoch_end_seq(&st);
+                        st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
+                        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                        st.lease.current_epoch_start_seq = st.up_next_seq;
+                    }
                     actions.wake_up_drain = true;
                 } else {
                     Self::end_epoch_handover_locked(&mut st);
@@ -2507,6 +2522,7 @@ impl Channel {
                     // immediately, then drain `up_queue` before ending the epoch.
                     let drain_epoch = st.lease.control_epoch;
                     st.lease.draining_free_epoch = Some(drain_epoch);
+                    st.lease.draining_free_session = Some(caller.clone());
                     let mut demoted_id = None;
                     let mut demoted_lease_aware = false;
                     let mut demoted_up_ack_min_seq = 0;
@@ -2773,10 +2789,15 @@ impl Channel {
             if st.lease.enabled && role == ChannelRole::Control {
                 if st.lease.held.is_none() {
                     if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
-                        Self::discard_up_queue_locked(&mut st);
-                        let epoch_end_seq = Self::compute_epoch_end_seq(&st);
-                        st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
-                        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                        let same_session = st.lease.draining_free_session.take().as_ref()
+                            == Some(&attaching_session_id);
+                        if !same_session {
+                            Self::discard_up_queue_locked(&mut st);
+                            let epoch_end_seq = Self::compute_epoch_end_seq(&st);
+                            st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
+                            st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                            st.lease.current_epoch_start_seq = st.up_next_seq;
+                        }
                         actions.wake_up_drain = true;
                     } else {
                         Self::end_epoch_handover_locked(&mut st);
@@ -2834,7 +2855,11 @@ impl Channel {
                 hello_written: false,
                 attach_requested_role: role,
                 fenced_until_epoch: None,
-                up_ack_min_seq: st.up_next_seq,
+                up_ack_min_seq: if lease_aware {
+                    st.lease.current_epoch_start_seq
+                } else {
+                    0
+                },
                 demoted_unstacked_since: None,
                 cmd_tx,
             };
@@ -2877,7 +2902,7 @@ impl Channel {
             initial_up_next_seq,
             detach_rx,
             window_notify,
-            cmd_rx: AsyncMutex::new(cmd_rx),
+            cmd_rx: Some(cmd_rx),
             detached: Arc::new(AtomicBool::new(false)),
             ended: false,
         })
