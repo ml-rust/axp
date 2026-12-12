@@ -25,7 +25,7 @@ This RFC changes the specification only. Transports, SDKs and storage backends a
 - **Flat feature list:** `SUPPORTED_FEATURES` cannot carry a version per feature group. A host also cannot add its own feature group without colliding with future core names.
 - **Unenforced grants that look enforced:** `net.connect(<domain>)` and `pty.open` parse and succeed, but nothing filters the network and nothing opens a PTY. A client cannot tell this from the protocol.
 - **No ranking of enforcement:** "kernel", "provider" and "runtime" enforcement are not ordered by strength. A provider VM can be stronger than an OS process policy, or weaker. A minimum-level field cannot express what a client needs.
-- **Unstated lifecycle:** no spec says what happens to a session on disconnect, or to a running job on host restart. Durable storage hooks are planned for release `0.3.0`, and they need these rules first. Without them, a restarted host can run an idempotent `job.start` twice.
+- **Unstated lifecycle:** no spec says what happens to a session on disconnect, or to a running job on host restart. Durable storage hooks need these rules first. Without them, a restarted host can run an idempotent `job.start` twice.
 
 ## Guide-level explanation
 
