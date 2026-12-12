@@ -1732,7 +1732,10 @@ fn build_sandbox_policy(
             RuntimeCapability::ProcSpawn => allow_proc_spawn = true,
             RuntimeCapability::PtyOpen
             | RuntimeCapability::Tool(_)
-            | RuntimeCapability::ArtifactRead(_) => {}
+            | RuntimeCapability::ArtifactRead(_)
+            | RuntimeCapability::ChannelOpen { .. }
+            | RuntimeCapability::ChannelControl { .. }
+            | RuntimeCapability::ChannelObserve { .. } => {}
         }
     }
     SandboxPolicy::from_parts(tier, fs_read, fs_write, allow_proc_spawn, allow_network)

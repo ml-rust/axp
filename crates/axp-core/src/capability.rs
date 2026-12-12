@@ -27,6 +27,9 @@ const PREFIX_FS_READ: &str = "fs.read(";
 const PREFIX_FS_WRITE: &str = "fs.write(";
 const PREFIX_NET_CONNECT: &str = "net.connect(";
 const PREFIX_ARTIFACT_READ: &str = "artifact.read(";
+const PREFIX_CHANNEL_OPEN: &str = "channel.open(";
+const PREFIX_CHANNEL_CONTROL: &str = "channel.control(";
+const PREFIX_CHANNEL_OBSERVE: &str = "channel.observe(";
 
 /// A structured, runtime representation of a single capability grant.
 ///
@@ -59,6 +62,25 @@ pub enum RuntimeCapability {
     Tool(String),
     /// Permission to read content-addressed artifacts (`None` = wildcard `*`, `Some(hex)` = single digest).
     ArtifactRead(Option<String>),
+    /// Permission to open a channel of a specific kind (e.g. `channel.open(terminal)`).
+    ChannelOpen {
+        /// Channel kind name.
+        kind: String,
+    },
+    /// Permission to control (and implicitly observe) channels of a kind, optionally scoped to one channel.
+    ChannelControl {
+        /// Channel kind name.
+        kind: String,
+        /// Optional channel id narrowing this grant to a single channel.
+        channel_id: Option<axp_proto::ChannelId>,
+    },
+    /// Permission to observe channels of a kind, optionally scoped to one channel.
+    ChannelObserve {
+        /// Channel kind name.
+        kind: String,
+        /// Optional channel id narrowing this grant to a single channel.
+        channel_id: Option<axp_proto::ChannelId>,
+    },
 }
 
 impl RuntimeCapability {
@@ -134,6 +156,36 @@ impl RuntimeCapability {
             return Ok(RuntimeCapability::PtyOpen);
         }
 
+        if s.starts_with(PREFIX_CHANNEL_OPEN) {
+            let inner = extract_paren_inner(s, PREFIX_CHANNEL_OPEN).ok_or_else(|| {
+                Error::InvalidParams {
+                    reason: format!("expected closing `)` for channel.open(...) in `{s}`"),
+                }
+            })?;
+            let kind = parse_channel_open_arg(inner, s)?;
+            return Ok(RuntimeCapability::ChannelOpen { kind });
+        }
+
+        if s.starts_with(PREFIX_CHANNEL_CONTROL) {
+            let inner = extract_paren_inner(s, PREFIX_CHANNEL_CONTROL).ok_or_else(|| {
+                Error::InvalidParams {
+                    reason: format!("expected closing `)` for channel.control(...) in `{s}`"),
+                }
+            })?;
+            let (kind, channel_id) = parse_channel_scope_args(inner, s, "channel.control")?;
+            return Ok(RuntimeCapability::ChannelControl { kind, channel_id });
+        }
+
+        if s.starts_with(PREFIX_CHANNEL_OBSERVE) {
+            let inner = extract_paren_inner(s, PREFIX_CHANNEL_OBSERVE).ok_or_else(|| {
+                Error::InvalidParams {
+                    reason: format!("expected closing `)` for channel.observe(...) in `{s}`"),
+                }
+            })?;
+            let (kind, channel_id) = parse_channel_scope_args(inner, s, "channel.observe")?;
+            return Ok(RuntimeCapability::ChannelObserve { kind, channel_id });
+        }
+
         if let Some(name) = s.strip_prefix("tool:") {
             if name.is_empty() {
                 return Err(err("tool name must not be empty after `tool:`"));
@@ -204,6 +256,34 @@ impl RuntimeCapability {
                 RuntimeCapability::ArtifactRead(Some(pa)),
                 RuntimeCapability::ArtifactRead(Some(ca)),
             ) => pa == ca,
+            (
+                RuntimeCapability::ChannelOpen { kind: pk },
+                RuntimeCapability::ChannelOpen { kind: ck },
+            ) => pk == ck,
+            (
+                RuntimeCapability::ChannelControl {
+                    kind: pk,
+                    channel_id: pid,
+                },
+                RuntimeCapability::ChannelControl {
+                    kind: ck,
+                    channel_id: cid,
+                }
+                | RuntimeCapability::ChannelObserve {
+                    kind: ck,
+                    channel_id: cid,
+                },
+            ) => pk == ck && (pid.is_none() || pid == cid),
+            (
+                RuntimeCapability::ChannelObserve {
+                    kind: pk,
+                    channel_id: pid,
+                },
+                RuntimeCapability::ChannelObserve {
+                    kind: ck,
+                    channel_id: cid,
+                },
+            ) => pk == ck && (pid.is_none() || pid == cid),
             _ => false,
         }
     }
@@ -234,6 +314,23 @@ impl std::fmt::Display for RuntimeCapability {
             RuntimeCapability::Tool(n) => write!(f, "tool:{n}"),
             RuntimeCapability::ArtifactRead(None) => write!(f, "artifact.read(*)"),
             RuntimeCapability::ArtifactRead(Some(id)) => write!(f, "artifact.read({id})"),
+            RuntimeCapability::ChannelOpen { kind } => write!(f, "channel.open({kind})"),
+            RuntimeCapability::ChannelControl {
+                kind,
+                channel_id: None,
+            } => write!(f, "channel.control({kind})"),
+            RuntimeCapability::ChannelControl {
+                kind,
+                channel_id: Some(id),
+            } => write!(f, "channel.control({kind},{id})"),
+            RuntimeCapability::ChannelObserve {
+                kind,
+                channel_id: None,
+            } => write!(f, "channel.observe({kind})"),
+            RuntimeCapability::ChannelObserve {
+                kind,
+                channel_id: Some(id),
+            } => write!(f, "channel.observe({kind},{id})"),
         }
     }
 }
@@ -336,14 +433,58 @@ pub fn wire_capability_for(
     grant.to_wire()
 }
 
+/// Expand legacy `pty.open` grants into terminal channel grants when
+/// `has_terminal_profile && cfg!(unix)` (RFC 0003 §4.2).
+///
+/// Deduplicates grants when any of the expanded terminal channel capabilities
+/// are already present in `caps`. Otherwise leaves `pty.open` intact so
+/// [`evaluate_grants`] rejects it with [`Error::GrantUnimplemented`].
+pub fn expand_channel_capabilities(
+    caps: &CapabilitySet,
+    has_terminal_profile: bool,
+) -> CapabilitySet {
+    if !(has_terminal_profile && cfg!(unix)) || !caps.grants().contains(&RuntimeCapability::PtyOpen)
+    {
+        return caps.clone();
+    }
+
+    let mut expanded = Vec::with_capacity(caps.grants().len() + 2);
+    for grant in caps.grants() {
+        if matches!(grant, RuntimeCapability::PtyOpen) {
+            let terminal_grants = [
+                RuntimeCapability::ChannelOpen {
+                    kind: "terminal".to_owned(),
+                },
+                RuntimeCapability::ChannelControl {
+                    kind: "terminal".to_owned(),
+                    channel_id: None,
+                },
+                RuntimeCapability::ChannelObserve {
+                    kind: "terminal".to_owned(),
+                    channel_id: None,
+                },
+            ];
+            for tg in terminal_grants {
+                if !expanded.contains(&tg) {
+                    expanded.push(tg);
+                }
+            }
+        } else if !expanded.contains(grant) {
+            expanded.push(grant.clone());
+        }
+    }
+    CapabilitySet::new(expanded)
+}
+
 /// Evaluate granted capabilities against the session's enforcement tier and
-/// client-required security guarantees (RFC 0002 §4).
+/// client-required security guarantees (RFC 0002 §4, RFC 0003 §4).
 pub fn evaluate_grants(
     caps: &CapabilitySet,
     tier: axp_proto::EnforcementTier,
     workspace: Option<&Workspace>,
     opaque_workspace: bool,
     enforce_artifact_read_grant: bool,
+    has_terminal_profile: bool,
     required_guarantees: &[String],
 ) -> Result<Vec<axp_proto::GrantReport>> {
     let mut os_enforced: Option<bool> = None;
@@ -354,6 +495,34 @@ pub fn evaluate_grants(
         let (enforced_by, guarantees) = match grant {
             RuntimeCapability::PtyOpen => {
                 return Err(Error::GrantUnimplemented { grant: wire.0 });
+            }
+            RuntimeCapability::ChannelOpen { kind } => {
+                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix)) {
+                    return Err(Error::GrantUnimplemented { grant: wire.0 });
+                }
+                let mut g = vec!["channel.open_gate".to_owned()];
+                if kind == "terminal" {
+                    g.push("terminal.group_teardown".to_owned());
+                }
+                (axp_proto::EnforcedBy::Runtime, g)
+            }
+            RuntimeCapability::ChannelControl { kind, .. } => {
+                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix)) {
+                    return Err(Error::GrantUnimplemented { grant: wire.0 });
+                }
+                (
+                    axp_proto::EnforcedBy::Runtime,
+                    vec!["channel.control_gate".to_owned()],
+                )
+            }
+            RuntimeCapability::ChannelObserve { kind, .. } => {
+                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix)) {
+                    return Err(Error::GrantUnimplemented { grant: wire.0 });
+                }
+                (
+                    axp_proto::EnforcedBy::Runtime,
+                    vec!["channel.observe_gate".to_owned()],
+                )
             }
             RuntimeCapability::NetConnect(_) => {
                 if tier == axp_proto::EnforcementTier::DevNone {
@@ -451,11 +620,63 @@ fn grant_matches_guarantee(grant: &RuntimeCapability, guarantee: &str) -> bool {
         "tool.gate" => matches!(grant, RuntimeCapability::Tool(_)),
         "artifact.read_gate" => matches!(grant, RuntimeCapability::ArtifactRead(_)),
         "net.egress_scope" => matches!(grant, RuntimeCapability::NetConnect(_)),
+        "channel.open_gate" => matches!(grant, RuntimeCapability::ChannelOpen { .. }),
+        "terminal.group_teardown" | "proc.tree_teardown" => matches!(
+            grant,
+            RuntimeCapability::ChannelOpen { kind } if kind == "terminal"
+        ),
+        "channel.control_gate" => matches!(grant, RuntimeCapability::ChannelControl { .. }),
+        "channel.observe_gate" => matches!(grant, RuntimeCapability::ChannelObserve { .. }),
         _ => false,
     }
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
+
+fn parse_channel_open_arg(inner: &str, raw: &str) -> Result<String> {
+    if inner.chars().any(char::is_whitespace) {
+        return Err(Error::InvalidParams {
+            reason: format!("channel.open(...) must not contain whitespace in `{raw}`"),
+        });
+    }
+    if inner.is_empty() || inner.contains(',') {
+        return Err(Error::InvalidParams {
+            reason: format!("channel.open(...) requires exactly one non-empty kind in `{raw}`"),
+        });
+    }
+    Ok(inner.to_owned())
+}
+
+fn parse_channel_scope_args(
+    inner: &str,
+    raw: &str,
+    verb: &str,
+) -> Result<(String, Option<axp_proto::ChannelId>)> {
+    if inner.chars().any(char::is_whitespace) {
+        return Err(Error::InvalidParams {
+            reason: format!("{verb}(...) must not contain whitespace in `{raw}`"),
+        });
+    }
+    let mut parts = inner.split(',');
+    let kind = parts.next().unwrap_or("");
+    if kind.is_empty() {
+        return Err(Error::InvalidParams {
+            reason: format!("{verb}(...) requires a non-empty kind in `{raw}`"),
+        });
+    }
+    let channel_id = match parts.next() {
+        None => None,
+        Some(id) => {
+            if id.is_empty() || parts.next().is_some() {
+                return Err(Error::InvalidParams {
+                    reason: format!("{verb}(...) accepts 1 or 2 non-empty arguments in `{raw}`"),
+                });
+            }
+            Some(axp_proto::ChannelId(id.to_owned()))
+        }
+    };
+    Ok((kind.to_owned(), channel_id))
+}
 
 /// Given that `s` starts with `prefix` and should end with `)`, extract the
 /// inner content.  Returns `None` if the string does not end with `)`.
@@ -1124,11 +1345,27 @@ mod tests {
     fn evaluate_grants_rejects_pty_open_even_under_dev_none() {
         let set = CapabilitySet::new(vec![RuntimeCapability::PtyOpen]);
         assert!(matches!(
-            evaluate_grants(&set, axp_proto::EnforcementTier::DevNone, None, false, false, &[]),
+            evaluate_grants(
+                &set,
+                axp_proto::EnforcementTier::DevNone,
+                None,
+                false,
+                false,
+                false,
+                &[]
+            ),
             Err(Error::GrantUnimplemented { ref grant }) if grant == "pty.open"
         ));
         assert!(matches!(
-            evaluate_grants(&set, axp_proto::EnforcementTier::KernelLsm, None, false, false, &[]),
+            evaluate_grants(
+                &set,
+                axp_proto::EnforcementTier::KernelLsm,
+                None,
+                false,
+                false,
+                false,
+                &[]
+            ),
             Err(Error::GrantUnimplemented { ref grant }) if grant == "pty.open"
         ));
     }
@@ -1141,27 +1378,6 @@ mod tests {
             axp_proto::EnforcementTier::DevNone,
             None,
             false,
-            false,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].enforced_by, axp_proto::EnforcedBy::None);
-        assert!(reports[0].guarantees.is_empty());
-
-        assert!(matches!(
-            evaluate_grants(&set, axp_proto::EnforcementTier::KernelLsm, None, false, false, &[]),
-            Err(Error::GrantUnenforced { ref grant }) if grant == "net.connect(example.com)"
-        ));
-    }
-
-    #[test]
-    fn evaluate_grants_artifact_read_unenforced_rejected_outside_dev_none() {
-        let set = CapabilitySet::new(vec![RuntimeCapability::ArtifactRead(None)]);
-        let reports = evaluate_grants(
-            &set,
-            axp_proto::EnforcementTier::DevNone,
-            None,
             false,
             false,
             &[],
@@ -1176,6 +1392,38 @@ mod tests {
                 &set,
                 axp_proto::EnforcementTier::KernelLsm,
                 None,
+                false,
+                false,
+                false,
+                &[]
+            ),
+            Err(Error::GrantUnenforced { ref grant }) if grant == "net.connect(example.com)"
+        ));
+    }
+
+    #[test]
+    fn evaluate_grants_artifact_read_unenforced_rejected_outside_dev_none() {
+        let set = CapabilitySet::new(vec![RuntimeCapability::ArtifactRead(None)]);
+        let reports = evaluate_grants(
+            &set,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].enforced_by, axp_proto::EnforcedBy::None);
+        assert!(reports[0].guarantees.is_empty());
+
+        assert!(matches!(
+            evaluate_grants(
+                &set,
+                axp_proto::EnforcementTier::KernelLsm,
+                None,
+                false,
                 false,
                 false,
                 &[]
@@ -1200,6 +1448,7 @@ mod tests {
             None,
             false,
             false,
+            false,
             &["fs.read_scope".to_owned(), "proc.spawn_gate".to_owned()],
         )
         .unwrap_err();
@@ -1213,6 +1462,7 @@ mod tests {
             &set,
             axp_proto::EnforcementTier::DevNone,
             None,
+            false,
             false,
             false,
             &["artifact.read_gate".to_owned()],
@@ -1229,6 +1479,7 @@ mod tests {
             None,
             false,
             true,
+            false,
             &[
                 "proc.spawn_gate".to_owned(),
                 "tool.gate".to_owned(),
@@ -1251,6 +1502,7 @@ mod tests {
             None,
             false,
             true,
+            false,
             &["fs.write_scope".to_owned()],
         )
         .unwrap_err();
@@ -1262,8 +1514,252 @@ mod tests {
         // Unsupported tier (Container is unsupported across platforms) fails closed on fs.read.
         let fs_only = CapabilitySet::new(vec![RuntimeCapability::FsRead(PathBuf::from("/proj"))]);
         assert!(matches!(
-            evaluate_grants(&fs_only, axp_proto::EnforcementTier::Container, None, false, false, &[]),
+            evaluate_grants(
+                &fs_only,
+                axp_proto::EnforcementTier::Container,
+                None,
+                false,
+                false,
+                false,
+                &[]
+            ),
             Err(Error::GrantUnenforced { ref grant }) if grant == "fs.read(/proj)"
         ));
+    }
+
+    // ── channel capabilities (RFC 0003) ──────────────────────────────────────
+
+    #[test]
+    fn channel_capability_parse_and_display_round_trip() {
+        let cases = [
+            (
+                "channel.open(terminal)",
+                RuntimeCapability::ChannelOpen {
+                    kind: "terminal".into(),
+                },
+            ),
+            (
+                "channel.control(terminal)",
+                RuntimeCapability::ChannelControl {
+                    kind: "terminal".into(),
+                    channel_id: None,
+                },
+            ),
+            (
+                "channel.control(terminal,c_1)",
+                RuntimeCapability::ChannelControl {
+                    kind: "terminal".into(),
+                    channel_id: Some(axp_proto::ChannelId("c_1".into())),
+                },
+            ),
+            (
+                "channel.observe(terminal)",
+                RuntimeCapability::ChannelObserve {
+                    kind: "terminal".into(),
+                    channel_id: None,
+                },
+            ),
+            (
+                "channel.observe(terminal,c_2)",
+                RuntimeCapability::ChannelObserve {
+                    kind: "terminal".into(),
+                    channel_id: Some(axp_proto::ChannelId("c_2".into())),
+                },
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let parsed = RuntimeCapability::parse_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+        }
+    }
+
+    #[test]
+    fn channel_capability_parse_rejects_malformed_and_whitespace() {
+        let invalid = [
+            "channel.open()",
+            "channel.open(terminal,c_1)",
+            "channel.open( terminal)",
+            "channel.open(terminal )",
+            "channel.open(terminal",
+            "channel.control()",
+            "channel.control(,c_1)",
+            "channel.control(terminal,)",
+            "channel.control(terminal,c_1,extra)",
+            "channel.control(terminal, c_1)",
+            "channel.control( terminal)",
+            "channel.observe()",
+            "channel.observe(terminal,)",
+            "channel.observe(terminal, c_1)",
+            "channel.observe(terminal,c_1,extra)",
+            "channel.observe(terminal",
+        ];
+
+        for raw in invalid {
+            assert!(
+                matches!(
+                    RuntimeCapability::parse_str(raw),
+                    Err(Error::InvalidParams { .. })
+                ),
+                "expected InvalidParams for `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_capability_permits_narrowing_and_rejects_widening() {
+        let open_term = RuntimeCapability::parse_str("channel.open(terminal)").unwrap();
+        let open_other = RuntimeCapability::parse_str("channel.open(serial)").unwrap();
+        let ctrl_any = RuntimeCapability::parse_str("channel.control(terminal)").unwrap();
+        let ctrl_c1 = RuntimeCapability::parse_str("channel.control(terminal,c_1)").unwrap();
+        let ctrl_c2 = RuntimeCapability::parse_str("channel.control(terminal,c_2)").unwrap();
+        let obs_any = RuntimeCapability::parse_str("channel.observe(terminal)").unwrap();
+        let obs_c1 = RuntimeCapability::parse_str("channel.observe(terminal,c_1)").unwrap();
+        let obs_c2 = RuntimeCapability::parse_str("channel.observe(terminal,c_2)").unwrap();
+        let obs_other = RuntimeCapability::parse_str("channel.observe(serial)").unwrap();
+
+        // Open
+        assert!(open_term.permits(&open_term));
+        assert!(!open_term.permits(&open_other));
+        assert!(!open_term.permits(&ctrl_any));
+        assert!(!open_term.permits(&obs_any));
+
+        // Control -> Control & Observe (same kind, wildcard or matching channel_id)
+        assert!(ctrl_any.permits(&ctrl_any));
+        assert!(ctrl_any.permits(&ctrl_c1));
+        assert!(ctrl_any.permits(&obs_any));
+        assert!(ctrl_any.permits(&obs_c1));
+        assert!(!ctrl_any.permits(&open_term));
+        assert!(!ctrl_any.permits(&obs_other));
+
+        assert!(ctrl_c1.permits(&ctrl_c1));
+        assert!(ctrl_c1.permits(&obs_c1));
+        assert!(!ctrl_c1.permits(&ctrl_any));
+        assert!(!ctrl_c1.permits(&ctrl_c2));
+        assert!(!ctrl_c1.permits(&obs_any));
+        assert!(!ctrl_c1.permits(&obs_c2));
+
+        // Observe -> Observe only
+        assert!(obs_any.permits(&obs_any));
+        assert!(obs_any.permits(&obs_c1));
+        assert!(!obs_any.permits(&ctrl_any));
+        assert!(!obs_any.permits(&ctrl_c1));
+        assert!(!obs_any.permits(&open_term));
+
+        assert!(obs_c1.permits(&obs_c1));
+        assert!(!obs_c1.permits(&obs_any));
+        assert!(!obs_c1.permits(&obs_c2));
+        assert!(!obs_c1.permits(&ctrl_c1));
+    }
+
+    #[test]
+    fn expand_channel_capabilities_handles_pty_open_with_and_without_terminal_profile() {
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::ChannelOpen {
+                kind: "terminal".into(),
+            },
+            RuntimeCapability::PtyOpen,
+        ]);
+
+        // Without terminal profile, pty.open stays unexpanded.
+        let unexpanded = expand_channel_capabilities(&caps, false);
+        assert_eq!(unexpanded.grants(), caps.grants());
+
+        // With terminal profile on unix, pty.open expands and deduplicates.
+        let expanded = expand_channel_capabilities(&caps, true);
+        if cfg!(unix) {
+            assert_eq!(
+                expanded.grants(),
+                &[
+                    RuntimeCapability::ChannelOpen {
+                        kind: "terminal".into(),
+                    },
+                    RuntimeCapability::ChannelControl {
+                        kind: "terminal".into(),
+                        channel_id: None,
+                    },
+                    RuntimeCapability::ChannelObserve {
+                        kind: "terminal".into(),
+                        channel_id: None,
+                    },
+                ]
+            );
+        } else {
+            assert_eq!(expanded.grants(), caps.grants());
+        }
+    }
+
+    #[test]
+    fn evaluate_grants_channel_guarantees_and_proc_tree_teardown_rejection() {
+        let set = CapabilitySet::new(vec![
+            RuntimeCapability::ChannelOpen {
+                kind: "terminal".into(),
+            },
+            RuntimeCapability::ChannelControl {
+                kind: "terminal".into(),
+                channel_id: None,
+            },
+            RuntimeCapability::ChannelObserve {
+                kind: "terminal".into(),
+                channel_id: Some(axp_proto::ChannelId("c_1".into())),
+            },
+        ]);
+
+        // Without terminal profile, terminal channel grants fail with GrantUnimplemented.
+        assert!(matches!(
+            evaluate_grants(
+                &set,
+                axp_proto::EnforcementTier::DevNone,
+                None,
+                false,
+                false,
+                false,
+                &[]
+            ),
+            Err(Error::GrantUnimplemented { ref grant }) if grant == "channel.open(terminal)"
+        ));
+
+        if cfg!(unix) {
+            let reports = evaluate_grants(
+                &set,
+                axp_proto::EnforcementTier::DevNone,
+                None,
+                false,
+                false,
+                true,
+                &[
+                    "channel.open_gate".to_owned(),
+                    "terminal.group_teardown".to_owned(),
+                    "channel.control_gate".to_owned(),
+                    "channel.observe_gate".to_owned(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(reports.len(), 3);
+            assert_eq!(reports[0].enforced_by, axp_proto::EnforcedBy::Runtime);
+            assert_eq!(
+                reports[0].guarantees,
+                vec!["channel.open_gate", "terminal.group_teardown"]
+            );
+            assert_eq!(reports[1].guarantees, vec!["channel.control_gate"]);
+            assert_eq!(reports[2].guarantees, vec!["channel.observe_gate"]);
+
+            // Requiring proc.tree_teardown must fail with GuaranteeUnavailable.
+            let err = evaluate_grants(
+                &set,
+                axp_proto::EnforcementTier::DevNone,
+                None,
+                false,
+                false,
+                true,
+                &["proc.tree_teardown".to_owned()],
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::GuaranteeUnavailable { ref missing } if missing == &vec!["proc.tree_teardown".to_owned()]
+            ));
+        }
     }
 }

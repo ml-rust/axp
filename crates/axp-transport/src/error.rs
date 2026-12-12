@@ -82,7 +82,8 @@ impl TransportError {
                 | CoreError::JobNotFound(_)
                 | CoreError::CapabilityNotFound { .. }
                 | CoreError::ApprovalNotFound { .. }
-                | CoreError::StateNotFound { .. } => ErrorDetail {
+                | CoreError::StateNotFound { .. }
+                | CoreError::ChannelNotFound { .. } => ErrorDetail {
                     kind: ErrorKind::InvalidParams,
                     retryable: false,
                     retry_after_ms: None,
@@ -225,6 +226,42 @@ impl TransportError {
                         "latest_seq": latest_seq,
                     })),
                 },
+                CoreError::ChannelKindUnsupported { kind } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "channel_kind_unsupported",
+                        "kind": kind,
+                    })),
+                },
+                CoreError::BindingUnsupported { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "binding_unsupported" })),
+                },
+                CoreError::ChannelControllerBusy {
+                    attached_at_millis, ..
+                } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "channel_controller_busy",
+                        "attached_at_millis": attached_at_millis,
+                    })),
+                },
+                CoreError::ChannelClosed { .. } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "channel_closed" })),
+                },
                 CoreError::InvalidWorkspace { .. }
                 | CoreError::CapabilityParse { .. }
                 | CoreError::InvalidCodePayload { .. }
@@ -272,7 +309,8 @@ impl TransportError {
                 | CoreError::JobNotFound(_)
                 | CoreError::CapabilityNotFound { .. }
                 | CoreError::ApprovalNotFound { .. }
-                | CoreError::StateNotFound { .. } => NOT_FOUND,
+                | CoreError::StateNotFound { .. }
+                | CoreError::ChannelNotFound { .. } => NOT_FOUND,
 
                 CoreError::RevisionConflict { .. } => CONFLICT,
 
@@ -292,11 +330,15 @@ impl TransportError {
                 | CoreError::ProfileUnavailable { .. }
                 | CoreError::ResourceKindUnsupported { .. }
                 | CoreError::ResourceLimit { .. }
-                | CoreError::WorkspaceRequired => INVALID_PARAMS,
+                | CoreError::WorkspaceRequired
+                | CoreError::ChannelKindUnsupported { .. }
+                | CoreError::BindingUnsupported { .. } => INVALID_PARAMS,
 
                 CoreError::ResourceUnavailable { .. }
                 | CoreError::IdempotencyConflict
-                | CoreError::ReplayGap { .. } => CONFLICT,
+                | CoreError::ReplayGap { .. }
+                | CoreError::ChannelControllerBusy { .. }
+                | CoreError::ChannelClosed { .. } => CONFLICT,
 
                 CoreError::DelegationWidens { .. }
                 | CoreError::GrantUnenforced { .. }
@@ -653,6 +695,53 @@ mod tests {
                     "earliest_seq": 10,
                     "latest_seq": 42,
                 }),
+            ),
+            (
+                axp_core::Error::ChannelKindUnsupported {
+                    kind: "serial".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({
+                    "reason": "channel_kind_unsupported",
+                    "kind": "serial",
+                }),
+            ),
+            (
+                axp_core::Error::BindingUnsupported {
+                    reason: "unsupported".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "binding_unsupported" }),
+            ),
+            (
+                axp_core::Error::ChannelControllerBusy {
+                    channel_id: axp_proto::ChannelId("c_1".into()),
+                    attached_at_millis: 1_700_000_000_000,
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({
+                    "reason": "channel_controller_busy",
+                    "attached_at_millis": 1_700_000_000_000_u64,
+                }),
+            ),
+            (
+                axp_core::Error::ChannelClosed {
+                    channel_id: axp_proto::ChannelId("c_1".into()),
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({ "reason": "channel_closed" }),
+            ),
+            (
+                axp_core::Error::ChannelNotFound {
+                    channel_id: axp_proto::ChannelId("c_1".into()),
+                },
+                NOT_FOUND,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "not_found" }),
             ),
         ];
 

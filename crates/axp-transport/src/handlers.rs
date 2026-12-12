@@ -365,6 +365,37 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
             approval_id: approval_id.clone(),
             decision: *decision,
         },
+        AuditEventKind::ChannelOpened { channel_id, kind } => {
+            SessionAuditEventKind::ChannelOpened {
+                channel_id: channel_id.clone(),
+                kind: kind.clone(),
+            }
+        }
+        AuditEventKind::ChannelAttached {
+            channel_id,
+            role,
+            attaching_session_id,
+        } => SessionAuditEventKind::ChannelAttached {
+            channel_id: channel_id.clone(),
+            role: *role,
+            attaching_session_id: attaching_session_id.clone(),
+        },
+        AuditEventKind::ChannelDetached {
+            channel_id,
+            role,
+            attaching_session_id,
+        } => SessionAuditEventKind::ChannelDetached {
+            channel_id: channel_id.clone(),
+            role: *role,
+            attaching_session_id: attaching_session_id.clone(),
+        },
+        AuditEventKind::ChannelClosed {
+            channel_id,
+            close_reason,
+        } => SessionAuditEventKind::ChannelClosed {
+            channel_id: channel_id.clone(),
+            close_reason: *close_reason,
+        },
         other => {
             return Err(TransportError::Internal(format!(
                 "unsupported session audit event kind: {other:?}"
@@ -646,7 +677,11 @@ pub(crate) fn open_session_with_policy(
             }
         };
 
-        let resolved_caps = caps.resolve_workspace(workspace.as_ref())?;
+        let has_terminal_profile = negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL);
+        let resolved_caps = axp_core::expand_channel_capabilities(
+            &caps.resolve_workspace(workspace.as_ref())?,
+            has_terminal_profile,
+        );
         if let Some(max_caps) = &state.policy.max_capabilities {
             let resolved_max = max_caps.resolve_workspace(workspace.as_ref()).ok();
             let ceiling = resolved_max.as_ref().unwrap_or(max_caps);
@@ -669,6 +704,7 @@ pub(crate) fn open_session_with_policy(
             workspace.as_ref(),
             opaque_workspace,
             state.policy.enforce_artifact_read_grant,
+            has_terminal_profile,
             required_guarantees,
         )?;
 

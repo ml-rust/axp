@@ -25,8 +25,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use axp_proto::{
-    ApprovalDecision, EnforcementTier, JobId, JobStatusProto, NegotiatedProfile, ResourceRef,
-    SessionId,
+    ApprovalDecision, ChannelCloseReason, ChannelId, ChannelRole, EnforcementTier, JobId,
+    JobStatusProto, NegotiatedProfile, ResourceRef, SessionId,
 };
 
 use crate::{Error, Result, auth::CapToken, capability::CapabilitySet, workspace::Workspace};
@@ -82,6 +82,38 @@ pub enum AuditEventKind {
         approval_id: String,
         /// Decision recorded (`approve` or `reject`).
         decision: ApprovalDecision,
+    },
+    /// A channel was opened in this session.
+    ChannelOpened {
+        /// The id of the channel that opened.
+        channel_id: ChannelId,
+        /// The channel kind (e.g. `"terminal"`).
+        kind: String,
+    },
+    /// A session attached to a channel.
+    ChannelAttached {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The attachment role (`observe` or `control`).
+        role: ChannelRole,
+        /// The session that attached to the channel.
+        attaching_session_id: SessionId,
+    },
+    /// A session detached from a channel.
+    ChannelDetached {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The attachment role (`observe` or `control`).
+        role: ChannelRole,
+        /// The session that detached from the channel.
+        attaching_session_id: SessionId,
+    },
+    /// A channel was closed.
+    ChannelClosed {
+        /// The id of the channel that closed.
+        channel_id: ChannelId,
+        /// The reason the channel closed.
+        close_reason: ChannelCloseReason,
     },
 }
 
