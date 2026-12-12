@@ -434,6 +434,61 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
             channel_id: channel_id.clone(),
             close_reason: *close_reason,
         },
+        AuditEventKind::LeaseAcquired {
+            channel_id,
+            lease_id,
+            mode,
+            origin,
+            actor,
+        } => SessionAuditEventKind::LeaseAcquired {
+            channel_id: channel_id.clone(),
+            lease_id: lease_id.clone(),
+            mode: *mode,
+            origin: *origin,
+            actor: *actor,
+        },
+        AuditEventKind::LeaseRequested {
+            channel_id,
+            lease_id,
+            actor,
+        } => SessionAuditEventKind::LeaseRequested {
+            channel_id: channel_id.clone(),
+            lease_id: lease_id.clone(),
+            actor: *actor,
+        },
+        AuditEventKind::LeaseTaken {
+            channel_id,
+            lease_id,
+            taker_session_id,
+            previous_holder_session_id,
+            actor,
+        } => SessionAuditEventKind::LeaseTaken {
+            channel_id: channel_id.clone(),
+            lease_id: lease_id.clone(),
+            taker_session_id: taker_session_id.clone(),
+            previous_holder_session_id: previous_holder_session_id.clone(),
+            actor: *actor,
+        },
+        AuditEventKind::LeasePassed {
+            channel_id,
+            from_session_id,
+            to_session_id,
+            reason,
+        } => SessionAuditEventKind::LeasePassed {
+            channel_id: channel_id.clone(),
+            from_session_id: from_session_id.clone(),
+            to_session_id: to_session_id.clone(),
+            reason: *reason,
+        },
+        AuditEventKind::LeaseEnded {
+            channel_id,
+            lease_id,
+            end_reason,
+        } => SessionAuditEventKind::LeaseEnded {
+            channel_id: channel_id.clone(),
+            lease_id: lease_id.clone(),
+            end_reason: *end_reason,
+        },
         other => {
             return Err(TransportError::Internal(format!(
                 "unsupported session audit event kind: {other:?}"

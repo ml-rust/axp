@@ -28,6 +28,7 @@ const PREFIX_FS_WRITE: &str = "fs.write(";
 const PREFIX_NET_CONNECT: &str = "net.connect(";
 const PREFIX_ARTIFACT_READ: &str = "artifact.read(";
 const PREFIX_CHANNEL_OPEN: &str = "channel.open(";
+const PREFIX_CHANNEL_TAKEOVER: &str = "channel.takeover(";
 const PREFIX_CHANNEL_CONTROL: &str = "channel.control(";
 const PREFIX_CHANNEL_OBSERVE: &str = "channel.observe(";
 
@@ -76,6 +77,13 @@ pub enum RuntimeCapability {
     },
     /// Permission to observe channels of a kind, optionally scoped to one channel.
     ChannelObserve {
+        /// Channel kind name.
+        kind: String,
+        /// Optional channel id narrowing this grant to a single channel.
+        channel_id: Option<axp_proto::ChannelId>,
+    },
+    /// Permission to take over control of channels of a kind, optionally scoped to one channel.
+    ChannelTakeover {
         /// Channel kind name.
         kind: String,
         /// Optional channel id narrowing this grant to a single channel.
@@ -186,6 +194,16 @@ impl RuntimeCapability {
             return Ok(RuntimeCapability::ChannelObserve { kind, channel_id });
         }
 
+        if s.starts_with(PREFIX_CHANNEL_TAKEOVER) {
+            let inner = extract_paren_inner(s, PREFIX_CHANNEL_TAKEOVER).ok_or_else(|| {
+                Error::InvalidParams {
+                    reason: format!("expected closing `)` for channel.takeover(...) in `{s}`"),
+                }
+            })?;
+            let (kind, channel_id) = parse_channel_scope_args(inner, s, "channel.takeover")?;
+            return Ok(RuntimeCapability::ChannelTakeover { kind, channel_id });
+        }
+
         if let Some(name) = s.strip_prefix("tool:") {
             if name.is_empty() {
                 return Err(err("tool name must not be empty after `tool:`"));
@@ -284,6 +302,16 @@ impl RuntimeCapability {
                     channel_id: cid,
                 },
             ) => pk == ck && (pid.is_none() || pid == cid),
+            (
+                RuntimeCapability::ChannelTakeover {
+                    kind: pk,
+                    channel_id: pid,
+                },
+                RuntimeCapability::ChannelTakeover {
+                    kind: ck,
+                    channel_id: cid,
+                },
+            ) => pk == ck && (pid.is_none() || pid == cid),
             _ => false,
         }
     }
@@ -331,6 +359,14 @@ impl std::fmt::Display for RuntimeCapability {
                 kind,
                 channel_id: Some(id),
             } => write!(f, "channel.observe({kind},{id})"),
+            RuntimeCapability::ChannelTakeover {
+                kind,
+                channel_id: None,
+            } => write!(f, "channel.takeover({kind})"),
+            RuntimeCapability::ChannelTakeover {
+                kind,
+                channel_id: Some(id),
+            } => write!(f, "channel.takeover({kind},{id})"),
         }
     }
 }
@@ -536,6 +572,19 @@ pub fn evaluate_grants(
                     vec!["channel.observe_gate".to_owned()],
                 )
             }
+            RuntimeCapability::ChannelTakeover { kind, .. } => {
+                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
+                    && !*os_enforced
+                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
+                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                {
+                    return Err(Error::GrantUnimplemented { grant: wire.0 });
+                }
+                (
+                    axp_proto::EnforcedBy::Runtime,
+                    vec!["channel.takeover_gate".to_owned()],
+                )
+            }
             RuntimeCapability::NetConnect(_) => {
                 if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
@@ -639,6 +688,7 @@ fn grant_matches_guarantee(grant: &RuntimeCapability, guarantee: &str) -> bool {
         ),
         "channel.control_gate" => matches!(grant, RuntimeCapability::ChannelControl { .. }),
         "channel.observe_gate" => matches!(grant, RuntimeCapability::ChannelObserve { .. }),
+        "channel.takeover_gate" => matches!(grant, RuntimeCapability::ChannelTakeover { .. }),
         _ => false,
     }
 }
@@ -1812,6 +1862,115 @@ mod tests {
         assert!(
             matches!(err_pty, Error::GrantUnimplemented { .. }),
             "expected GrantUnimplemented for expanded pty.open on Container tier, got {err_pty:?}"
+        );
+    }
+
+    #[test]
+    fn channel_takeover_parse_and_display() {
+        let wildcard = RuntimeCapability::parse_str("channel.takeover(terminal)").unwrap();
+        assert_eq!(
+            wildcard,
+            RuntimeCapability::ChannelTakeover {
+                kind: "terminal".to_owned(),
+                channel_id: None,
+            }
+        );
+        assert_eq!(wildcard.to_string(), "channel.takeover(terminal)");
+
+        let scoped = RuntimeCapability::parse_str("channel.takeover(terminal,ch_123)").unwrap();
+        assert_eq!(
+            scoped,
+            RuntimeCapability::ChannelTakeover {
+                kind: "terminal".to_owned(),
+                channel_id: Some(axp_proto::ChannelId("ch_123".to_owned())),
+            }
+        );
+        assert_eq!(scoped.to_string(), "channel.takeover(terminal,ch_123)");
+
+        for bad in [
+            "channel.takeover(",
+            "channel.takeover()",
+            "channel.takeover(terminal,)",
+            "channel.takeover(,ch_1)",
+            "channel.takeover(terminal,ch_1,extra)",
+            "channel.takeover(terminal, ch_1)",
+        ] {
+            assert!(
+                RuntimeCapability::parse_str(bad).is_err(),
+                "expected parse error for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_takeover_permits_and_non_implication() {
+        let takeover_all = RuntimeCapability::parse_str("channel.takeover(terminal)").unwrap();
+        let takeover_ch1 = RuntimeCapability::parse_str("channel.takeover(terminal,ch_1)").unwrap();
+        let takeover_ch2 = RuntimeCapability::parse_str("channel.takeover(terminal,ch_2)").unwrap();
+        let control_all = RuntimeCapability::parse_str("channel.control(terminal)").unwrap();
+        let observe_all = RuntimeCapability::parse_str("channel.observe(terminal)").unwrap();
+
+        assert!(takeover_all.permits(&takeover_all));
+        assert!(takeover_all.permits(&takeover_ch1));
+        assert!(takeover_ch1.permits(&takeover_ch1));
+        assert!(!takeover_ch1.permits(&takeover_all));
+        assert!(!takeover_ch1.permits(&takeover_ch2));
+
+        // Orthogonal to channel.control and channel.observe.
+        assert!(!takeover_all.permits(&control_all));
+        assert!(!takeover_all.permits(&observe_all));
+        assert!(!control_all.permits(&takeover_all));
+        assert!(!observe_all.permits(&takeover_all));
+    }
+
+    #[test]
+    fn pty_open_does_not_expand_to_channel_takeover() {
+        let expanded = expand_channel_capabilities(
+            &CapabilitySet::from_wire(&[axp_proto::Capability("pty.open".to_owned())]).unwrap(),
+            true,
+        );
+        assert!(
+            !expanded
+                .grants()
+                .iter()
+                .any(|c| matches!(c, RuntimeCapability::ChannelTakeover { .. })),
+            "pty.open must never expand to ChannelTakeover"
+        );
+    }
+
+    #[test]
+    fn channel_takeover_evaluate_grants() {
+        let caps = CapabilitySet::from_wire(&[axp_proto::Capability(
+            "channel.takeover(terminal)".to_owned(),
+        )])
+        .unwrap();
+        let eval = evaluate_grants(
+            &caps,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            true,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(eval.len(), 1);
+        assert_eq!(eval[0].enforced_by, axp_proto::EnforcedBy::Runtime);
+        assert_eq!(eval[0].guarantees, vec!["channel.takeover_gate".to_owned()]);
+
+        let err = evaluate_grants(
+            &caps,
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::GrantUnimplemented { ref grant } if grant == "channel.takeover(terminal)"),
+            "expected GrantUnimplemented when has_terminal_profile=false, got {err:?}"
         );
     }
 }

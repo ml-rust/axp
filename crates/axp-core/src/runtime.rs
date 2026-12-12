@@ -463,6 +463,10 @@ impl AxpRuntime {
                 | RuntimeCapability::ChannelObserve {
                     kind,
                     channel_id: Some(cid),
+                }
+                | RuntimeCapability::ChannelTakeover {
+                    kind,
+                    channel_id: Some(cid),
                 } if !self.channels.is_channel_reachable_of_kind(
                     &self.sessions,
                     parent_session_id,
@@ -1539,6 +1543,7 @@ fn attenuate_delegated_capabilities(
                     RuntimeCapability::ChannelOpen { .. }
                         | RuntimeCapability::ChannelControl { .. }
                         | RuntimeCapability::ChannelObserve { .. }
+                        | RuntimeCapability::ChannelTakeover { .. }
                 ) {
                     return Err(Error::DelegationWidens {
                         reason: format!("channel capability `{cap}` exceeds parent session grants"),

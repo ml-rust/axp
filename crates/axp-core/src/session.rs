@@ -115,6 +115,61 @@ pub enum AuditEventKind {
         /// The reason the channel closed.
         close_reason: ChannelCloseReason,
     },
+    /// A control lease was acquired on a channel.
+    LeaseAcquired {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the acquired lease.
+        lease_id: axp_proto::LeaseId,
+        /// Acquisition mode, if acquired explicitly.
+        mode: Option<axp_proto::LeaseMode>,
+        /// How the lease was established.
+        origin: axp_proto::LeaseOrigin,
+        /// Optional actor kind of the lease holder.
+        actor: Option<axp_proto::LeaseActor>,
+    },
+    /// A control lease was requested on a channel.
+    LeaseRequested {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the pending lease.
+        lease_id: axp_proto::LeaseId,
+        /// Optional actor kind of the requester.
+        actor: Option<axp_proto::LeaseActor>,
+    },
+    /// A control lease was taken over by another session.
+    LeaseTaken {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the new lease.
+        lease_id: axp_proto::LeaseId,
+        /// The session that took control.
+        taker_session_id: SessionId,
+        /// The session that previously held control.
+        previous_holder_session_id: SessionId,
+        /// Optional actor kind of the taker.
+        actor: Option<axp_proto::LeaseActor>,
+    },
+    /// A control lease was passed between sessions.
+    LeasePassed {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The session passing control.
+        from_session_id: SessionId,
+        /// The session receiving control.
+        to_session_id: SessionId,
+        /// Why control was passed.
+        reason: axp_proto::LeasePassReason,
+    },
+    /// A control lease ended.
+    LeaseEnded {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the ended lease.
+        lease_id: axp_proto::LeaseId,
+        /// Why the lease ended.
+        end_reason: axp_proto::LeaseEndReason,
+    },
 }
 
 // ── Session ───────────────────────────────────────────────────────────────────
