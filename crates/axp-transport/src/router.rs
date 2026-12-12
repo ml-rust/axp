@@ -48,6 +48,19 @@ pub async fn serve_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_listener_with_shutdown(listener, state, shutdown).await
+}
+
+async fn serve_listener_with_shutdown<L, F>(
+    listener: L,
+    state: AppState,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+    F: Future<Output = ()> + Send + 'static,
+{
     let router = build_router(state.clone());
     let reaper_handle = state.policy.session_idle_timeout.map(|idle| {
         let interval = (idle / 2).clamp(
@@ -77,6 +90,125 @@ where
         handle.abort();
     }
     result
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixSocketGuard {
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_socket()
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bind_unix_socket(
+    path: &std::path::Path,
+) -> std::io::Result<(tokio::net::UnixListener, UnixSocketGuard)> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "unix socket path has no parent directory: {}",
+                    path.display()
+                ),
+            )
+        })?;
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unix socket path has no file name: {}", path.display()),
+        ));
+    }
+
+    crate::local_discovery::ensure_private_dir(parent)?;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to bind unix socket over symlink {}",
+                        path.display()
+                    ),
+                ));
+            }
+            if !ft.is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to bind unix socket over existing non-socket {}",
+                        path.display()
+                    ),
+                ));
+            }
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("unix socket is already in use: {}", path.display()),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let listener = tokio::net::UnixListener::bind(path)?;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+
+    Ok((
+        listener,
+        UnixSocketGuard {
+            path: path.to_path_buf(),
+        },
+    ))
+}
+
+/// Bind a Unix domain socket at `path` and serve the AXP router until the process is terminated.
+#[cfg(unix)]
+pub async fn serve_unix(path: &std::path::Path, state: AppState) -> std::io::Result<()> {
+    let (listener, _guard) = bind_unix_socket(path)?;
+    axum::serve(listener, build_router(state)).await
+}
+
+/// Bind a Unix domain socket at `path` and serve the AXP router until `shutdown` resolves.
+#[cfg(unix)]
+pub async fn serve_unix_with_shutdown<F>(
+    path: &std::path::Path,
+    state: AppState,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (listener, _guard) = bind_unix_socket(path)?;
+    serve_listener_with_shutdown(listener, state, shutdown).await
 }
 
 /// Build the axum [`Router`](axum::Router) for the AXP endpoints.
@@ -1256,5 +1388,107 @@ mod tests {
             redact_query_ticket("/state/subscribe?ticket=ct_secret123"),
             "/state/subscribe?ticket=[REDACTED]"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_unix_sets_permissions_serves_http_and_removes_socket_on_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_dir = dir.path().join("run");
+        let sock_path = sock_dir.join("axp.sock");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_path = sock_path.clone();
+        let server = tokio::spawn(async move {
+            serve_unix_with_shutdown(&server_path, AppState::new(), async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut stream = loop {
+            match tokio::net::UnixStream::connect(&sock_path).await {
+                Ok(s) => break s,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("failed to connect to UDS: {err}"),
+            }
+        };
+
+        let dir_mode = std::fs::metadata(&sock_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let sock_mode = std::fs::metadata(&sock_path)
+            .expect("sock meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600);
+
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read response");
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 over UDS, got: {resp}"
+        );
+
+        let _ = tx.send(());
+        server
+            .await
+            .expect("server join")
+            .expect("serve_unix_with_shutdown ok");
+        assert!(
+            !sock_path.exists(),
+            "socket file should be removed on shutdown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_unix_socket_rejects_symlink_and_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let regular = dir.path().join("regular.sock");
+        std::fs::write(&regular, b"not a socket").expect("write regular file");
+        let err = bind_unix_socket(&regular).expect_err("regular file must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+        let err = bind_unix_socket(&link).expect_err("symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_unix_socket_cleans_stale_socket_and_rejects_live_listener() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("axp.sock");
+
+        // Create a stale socket by binding and dropping a std UnixListener.
+        {
+            let _stale = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale");
+        }
+        assert!(sock_path.exists());
+
+        // Binding over the stale socket should succeed.
+        let (_listener, _guard) = bind_unix_socket(&sock_path).expect("clean stale socket");
+
+        // Binding a second listener while the first is live must fail with AddrInUse.
+        let err = bind_unix_socket(&sock_path).expect_err("live listener must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 }

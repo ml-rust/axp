@@ -334,7 +334,7 @@ fn validate_loopback_url(url: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
