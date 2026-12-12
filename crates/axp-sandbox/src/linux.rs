@@ -48,14 +48,24 @@ const BASELINE_READ_PATHS: &[&str] = &[
     "/proc/sys/kernel/random",
 ];
 
-/// Network config and CA paths granted read-only when `allow_network` is true.
+/// CA certificate paths granted read-only when `egress_proxy` is true.
+/// `/etc/resolv.conf` and `/etc/hosts` are intentionally excluded because
+/// the egress proxy resolves names in the host namespace.
 /// Best-effort: absent paths are skipped.
-const BASELINE_NET_READ_PATHS: &[&str] = &[
-    "/etc/resolv.conf",
-    "/etc/hosts",
-    "/etc/ssl",
-    "/etc/ca-certificates",
-];
+const BASELINE_CA_READ_PATHS: &[&str] = &["/etc/ssl", "/etc/ca-certificates"];
+
+/// Returns `true` if the running kernel supports Landlock ABI V9
+/// (`AccessFs::ResolveUnix` for pathname Unix socket restriction).
+pub fn landlock_abi_v9_available() -> bool {
+    static ABI_V9_AVAILABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::ResolveUnix)
+            .and_then(|r| r.create())
+            .is_ok()
+    });
+    *ABI_V9_AVAILABLE
+}
 
 /// Add a single `PathBeneath` rule to the ruleset.
 ///
@@ -107,7 +117,7 @@ fn add_path_rule(
     // narrow access.
     let is_dir = (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR;
     let effective = if is_dir {
-        rights
+        rights & !AccessFs::ResolveUnix
     } else {
         rights
             & (AccessFs::Execute
@@ -185,18 +195,22 @@ pub(crate) fn enforce(
         });
     }
 
-    // Request V6 rights and scopes under BestEffort over the V1 floor. Newer
-    // kernels enforce Truncate, IoctlDev, and Scope without breaking old ones.
-    let read_rights = AccessFs::from_read(ABI::V6);
-    let write_rights = AccessFs::from_write(ABI::V6);
+    // Request V9 rights and scopes under BestEffort over the V1 floor.
+    // `handle_access` includes `ResolveUnix` so kernels supporting ABI V9 deny
+    // pathname Unix socket connections outside the sandbox domain by default;
+    // `ResolveUnix` is stripped from all `PathBeneath` rule rights below.
+    let handled_read = AccessFs::from_read(ABI::V9);
+    let handled_write = AccessFs::from_write(ABI::V9);
+    let read_rights = handled_read & !AccessFs::ResolveUnix;
+    let write_rights = handled_write & !AccessFs::ResolveUnix;
 
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(read_rights | write_rights)
+        .handle_access(handled_read | handled_write)
         .map_err(|e| SandboxError::Apply {
             reason: format!("landlock handle_access failed: {e}"),
         })?
-        .scope(Scope::from_all(ABI::V6))
+        .scope(Scope::from_all(ABI::V9))
         .map_err(|e| SandboxError::Apply {
             reason: format!("landlock scope failed: {e}"),
         })?
@@ -208,8 +222,8 @@ pub(crate) fn enforce(
     for raw in BASELINE_READ_PATHS {
         ruleset = add_path_rule(ruleset, Path::new(raw), read_rights, false)?;
     }
-    if policy.allow_network {
-        for raw in BASELINE_NET_READ_PATHS {
+    if policy.egress_proxy {
+        for raw in BASELINE_CA_READ_PATHS {
             ruleset = add_path_rule(ruleset, Path::new(raw), read_rights, false)?;
         }
     }
@@ -274,8 +288,21 @@ mod tests {
     use crate::EnforcementTier;
 
     #[test]
+    fn ca_paths_exclude_resolver_files_and_rights_strip_resolve_unix() {
+        assert!(!BASELINE_CA_READ_PATHS.contains(&"/etc/resolv.conf"));
+        assert!(!BASELINE_CA_READ_PATHS.contains(&"/etc/hosts"));
+        assert!(BASELINE_CA_READ_PATHS.contains(&"/etc/ssl"));
+        assert!(BASELINE_CA_READ_PATHS.contains(&"/etc/ca-certificates"));
+
+        let write_rights = AccessFs::from_write(ABI::V9) & !AccessFs::ResolveUnix;
+        assert!(!write_rights.contains(AccessFs::ResolveUnix));
+        let read_rights = AccessFs::from_read(ABI::V9) & !AccessFs::ResolveUnix;
+        assert!(!read_rights.contains(AccessFs::ResolveUnix));
+    }
+
+    #[test]
     fn add_path_rule_rejects_relative_required_path() {
-        let read_rights = AccessFs::from_read(ABI::V6);
+        let read_rights = AccessFs::from_read(ABI::V9) & !AccessFs::ResolveUnix;
         let ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::BestEffort)
             .handle_access(read_rights)

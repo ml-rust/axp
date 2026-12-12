@@ -50,14 +50,126 @@ pub struct SandboxPolicy {
     pub fs_write: Vec<PathBuf>,
     /// Whether the child may spawn further processes.
     pub allow_proc_spawn: bool,
-    /// Whether the child may create network sockets (coarse; domain allowlisting
-    /// via the egress proxy is a later unit).
-    pub allow_network: bool,
+    /// Whether the sandboxed child receives an egress proxy (isolated network
+    /// namespace + listener handoff on Linux, loopback proxy port rule on
+    /// macOS). When `false` on sandboxed tiers, IP networking is blocked.
+    pub egress_proxy: bool,
     /// Whether the child may open and issue `ioctl`s on `/dev/tty` (for
     /// interactive PTY sessions).
     pub allow_tty: bool,
     /// Resource limits enforced on the child process.
     pub limits: ResourceLimits,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct LinuxHandoff {
+    parent_fd: std::os::fd::OwnedFd,
+    child_fd: std::os::fd::OwnedFd,
+    port: u16,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct MacosHandoff {
+    listeners: [std::net::TcpListener; 2],
+    port: u16,
+}
+
+/// Parent-side egress listener handoff returned by [`SandboxPolicy::apply`]
+/// and [`crate::PtyHandle::spawn`].
+///
+/// Callers MUST keep this value alive across `Command::spawn()` and then call
+/// [`EgressHandoff::finish`] to obtain the proxy's bound listener(s).
+#[derive(Debug)]
+pub struct EgressHandoff {
+    #[cfg(target_os = "linux")]
+    linux: Option<LinuxHandoff>,
+    #[cfg(target_os = "macos")]
+    macos: Option<MacosHandoff>,
+}
+
+impl EgressHandoff {
+    /// An empty handoff for unproxied or `DevNone` process trees.
+    pub fn none() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            linux: None,
+            #[cfg(target_os = "macos")]
+            macos: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_linux(
+        parent_fd: std::os::fd::OwnedFd,
+        child_fd: std::os::fd::OwnedFd,
+        port: u16,
+    ) -> Self {
+        Self {
+            linux: Some(LinuxHandoff {
+                parent_fd,
+                child_fd,
+                port,
+            }),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_macos(listeners: [std::net::TcpListener; 2], port: u16) -> Self {
+        Self {
+            macos: Some(MacosHandoff { listeners, port }),
+        }
+    }
+
+    /// Loopback proxy port assigned to the child process tree, if proxied.
+    pub fn proxy_port(&self) -> Option<u16> {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux.as_ref().map(|h| h.port)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.macos.as_ref().map(|h| h.port)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
+    /// Complete the post-spawn handoff and return non-blocking TCP listener(s)
+    /// ready to accept connections from the sandboxed child tree.
+    pub fn finish(self) -> Result<Vec<std::net::TcpListener>, SandboxError> {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(h) = self.linux else {
+                return Ok(Vec::new());
+            };
+            // Drop the parent's copy of the child socket end before reading.
+            drop(h.child_fd);
+            let listener = crate::egress_linux::recv_listener(h.parent_fd)?;
+            Ok(vec![listener])
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(h) = self.macos else {
+                return Ok(Vec::new());
+            };
+            for listener in &h.listeners {
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|e| SandboxError::Apply {
+                        reason: format!("failed to set macOS egress listener nonblocking: {e}"),
+                    })?;
+            }
+            Ok(h.listeners.into())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Ok(Vec::new())
+        }
+    }
 }
 
 impl SandboxPolicy {
@@ -67,14 +179,14 @@ impl SandboxPolicy {
         fs_read: Vec<PathBuf>,
         fs_write: Vec<PathBuf>,
         allow_proc_spawn: bool,
-        allow_network: bool,
+        egress_proxy: bool,
     ) -> Self {
         Self {
             tier,
             fs_read,
             fs_write,
             allow_proc_spawn,
-            allow_network,
+            egress_proxy,
             allow_tty: false,
             limits: ResourceLimits::default(),
         }
@@ -87,7 +199,7 @@ impl SandboxPolicy {
             fs_read: Vec::new(),
             fs_write: Vec::new(),
             allow_proc_spawn: true,
-            allow_network: true,
+            egress_proxy: false,
             allow_tty: false,
             limits: ResourceLimits::default(),
         }
@@ -96,6 +208,12 @@ impl SandboxPolicy {
     /// Return this policy with `/dev/tty` access enabled or disabled.
     pub fn with_tty(mut self, allow_tty: bool) -> Self {
         self.allow_tty = allow_tty;
+        self
+    }
+
+    /// Return this policy with egress proxy confinement enabled or disabled.
+    pub fn with_egress_proxy(mut self, egress_proxy: bool) -> Self {
+        self.egress_proxy = egress_proxy;
         self
     }
 
@@ -110,29 +228,39 @@ impl SandboxPolicy {
     /// On Unix, every tier first installs a `pre_exec` hook that marks every
     /// descriptor above 2 close-on-exec, so the child starts with stdio only.
     ///
-    /// - `DevNone` -> no further enforcement, `Ok(())`.
+    /// - `DevNone` -> no further enforcement, `Ok(EgressHandoff::none())`.
     /// - `KernelLsm` -> on Linux, installs Landlock filesystem enforcement
-    ///   (see `crate::linux::enforce`) followed by a seccomp-bpf syscall filter
-    ///   (see `crate::seccomp::apply`) on `cmd`, each via a `pre_exec` hook. If
-    ///   Landlock is unavailable it returns `Err(Unavailable)` rather than
-    ///   silently downgrading. On non-Linux it returns `Err(Unavailable)`.
-    /// - `ProcessToken` -> on macOS, installs Seatbelt confinement and resource
-    ///   limits via `pre_exec` (`crate::macos::enforce`). On Windows and other
-    ///   platforms it returns `Err(Unavailable)` (fail-closed).
+    ///   (preceded by the namespace egress hook when `self.egress_proxy` is
+    ///   true) followed by a seccomp-bpf syscall filter on `cmd`, each via a
+    ///   `pre_exec` hook. If Landlock is unavailable it returns
+    ///   `Err(Unavailable)` rather than silently downgrading.
+    /// - `ProcessToken` -> on macOS, binds dual-stack loopback listeners when
+    ///   `self.egress_proxy` is true and installs Seatbelt confinement +
+    ///   resource limits via `pre_exec` (`crate::macos::enforce`). On Windows
+    ///   and other platforms it returns `Err(Unavailable)` (fail-closed).
     /// - `Container` -> `Err(Unavailable)` (not yet implemented on this backend).
-    pub fn apply(&self, cmd: &mut tokio::process::Command) -> Result<(), SandboxError> {
+    pub fn apply(&self, cmd: &mut tokio::process::Command) -> Result<EgressHandoff, SandboxError> {
         #[cfg(unix)]
         crate::fds::install_cloexec_hook(cmd)?;
         match self.tier {
-            EnforcementTier::DevNone => Ok(()),
+            EnforcementTier::DevNone => Ok(EgressHandoff::none()),
             EnforcementTier::KernelLsm => {
                 #[cfg(target_os = "linux")]
                 {
-                    // Landlock hook first, seccomp hook second. Both are
-                    // permissive toward the other's syscalls, so order is safe.
+                    if !crate::landlock_available() {
+                        return Err(SandboxError::Unavailable {
+                            tier: self.tier,
+                            reason: "Landlock not supported by this kernel".into(),
+                        });
+                    }
+                    let handoff = if self.egress_proxy {
+                        crate::egress_linux::install_namespace_hook(cmd)?
+                    } else {
+                        EgressHandoff::none()
+                    };
                     crate::linux::enforce(self, cmd)?;
                     crate::seccomp::apply(self, cmd)?;
-                    Ok(())
+                    Ok(handoff)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -146,11 +274,19 @@ impl SandboxPolicy {
             EnforcementTier::ProcessToken => {
                 #[cfg(target_os = "macos")]
                 {
-                    crate::macos::enforce(self, cmd)
+                    if self.egress_proxy {
+                        let (v4, v6, port) = crate::macos::bind_dual_stack_loopback()?;
+                        crate::macos::enforce(self, cmd, Some(port))?;
+                        Ok(EgressHandoff::from_macos([v4, v6], port))
+                    } else {
+                        crate::macos::enforce(self, cmd, None)?;
+                        Ok(EgressHandoff::none())
+                    }
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    crate::windows::enforce(self, cmd)
+                    crate::windows::enforce(self, cmd)?;
+                    Ok(EgressHandoff::none())
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
@@ -173,6 +309,51 @@ impl SandboxPolicy {
     }
 }
 
+/// On Unix, raise the process's soft `RLIMIT_NOFILE` toward its hard limit and
+/// return the resulting soft limit. Returns `None` on non-Unix or if `getrlimit`
+/// fails.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+pub fn raise_nofile_soft_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` points to writable stack storage for `getrlimit(2)`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    if lim.rlim_cur < lim.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: lim.rlim_max,
+            rlim_max: lim.rlim_max,
+        };
+        // SAFETY: `raised` points to an initialized `libc::rlimit`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            lim.rlim_cur = lim.rlim_max;
+        } else {
+            #[cfg(target_os = "macos")]
+            if lim.rlim_max == libc::RLIM_INFINITY && (lim.rlim_cur as u64) < 10_240 {
+                let fallback = libc::rlimit {
+                    rlim_cur: 10_240 as libc::rlim_t,
+                    rlim_max: lim.rlim_max,
+                };
+                // SAFETY: `fallback` points to an initialized `libc::rlimit`.
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &fallback) } == 0 {
+                    lim.rlim_cur = fallback.rlim_cur;
+                }
+            }
+        }
+    }
+    Some(lim.rlim_cur as u64)
+}
+
+/// Non-Unix stub returning `None`.
+#[cfg(not(unix))]
+pub fn raise_nofile_soft_limit() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,20 +373,56 @@ mod tests {
         assert_eq!(policy.fs_read, read);
         assert_eq!(policy.fs_write, write);
         assert!(policy.allow_proc_spawn);
-        assert!(!policy.allow_network);
+        assert!(!policy.egress_proxy);
     }
 
     #[test]
     fn dev_none_has_dev_none_tier() {
         let policy = SandboxPolicy::dev_none();
         assert_eq!(policy.tier, EnforcementTier::DevNone);
+        assert!(!policy.egress_proxy);
+    }
+
+    #[test]
+    fn with_egress_proxy_toggles_flag() {
+        let policy = SandboxPolicy::from_parts(
+            EnforcementTier::KernelLsm,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+        )
+        .with_egress_proxy(true);
+        assert!(policy.egress_proxy);
+        assert!(!policy.with_egress_proxy(false).egress_proxy);
+    }
+
+    #[test]
+    fn egress_handoff_none_has_no_port_and_finishes_empty() {
+        let handoff = EgressHandoff::none();
+        assert_eq!(handoff.proxy_port(), None);
+        assert!(handoff.finish().expect("finish none").is_empty());
+    }
+
+    #[test]
+    fn raise_nofile_soft_limit_returns_positive_on_unix() {
+        let res = raise_nofile_soft_limit();
+        #[cfg(unix)]
+        {
+            let soft = res.expect("RLIMIT_NOFILE should succeed on Unix");
+            assert!(soft > 0);
+        }
+        #[cfg(not(unix))]
+        assert!(res.is_none());
     }
 
     #[test]
     fn apply_dev_none_is_ok() {
         let mut cmd = tokio::process::Command::new("true");
         let policy = SandboxPolicy::dev_none();
-        assert!(policy.apply(&mut cmd).is_ok());
+        let handoff = policy.apply(&mut cmd).expect("apply dev_none");
+        assert_eq!(handoff.proxy_port(), None);
+        assert!(handoff.finish().expect("finish").is_empty());
     }
 
     #[test]

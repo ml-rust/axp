@@ -26,6 +26,25 @@ const BASELINE_READ_PATHS: &[&str] = &[
     "/private/var/db/dyld",
 ];
 
+/// CA certificate paths granted `file-read*` when an egress proxy is active.
+/// `/etc/resolv.conf` and `/etc/hosts` are intentionally excluded because the
+/// egress proxy resolves names in the host stack.
+const BASELINE_CA_READ_PATHS: &[&str] = &["/etc/ssl", "/System/Library/OpenSSL"];
+
+/// Strict allowlist of local Mach global service names permitted under every
+/// `ProcessToken` Seatbelt profile.
+///
+/// Contains only local logging, notification, and filesystem-event services
+/// that never open network connections or resolve DNS names on behalf of the
+/// sandboxed process.
+pub const MACOS_MACH_LOOKUP_ALLOWLIST: &[&str] = &[
+    "com.apple.system.logger",
+    "com.apple.logd",
+    "com.apple.system.notification_center",
+    "com.apple.distributed_notifications@Uv3",
+    "com.apple.FSEvents",
+];
+
 fn escape_sbpl_string(raw: &str) -> String {
     let mut escaped = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -59,9 +78,19 @@ fn validate_and_escape_path(path: &Path) -> Result<String, SandboxError> {
 ///
 /// Validates that every `fs_read` and `fs_write` entry is an absolute UTF-8
 /// path without NUL bytes, then emits a `(deny default)` profile granting only
-/// minimal system read paths, execution/mach/sysctl primitives, and the
-/// capabilities explicitly permitted by `policy`.
-pub fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxError> {
+/// minimal system read paths, execution/sysctl primitives, the strict Mach
+/// lookup allowlist ([`MACOS_MACH_LOOKUP_ALLOWLIST`]), and — when `proxy_port`
+/// is `Some(port)` — outbound TCP to `localhost:<port>` plus CA read paths.
+pub fn build_sbpl_profile(
+    policy: &SandboxPolicy,
+    proxy_port: Option<u16>,
+) -> Result<String, SandboxError> {
+    if proxy_port == Some(0) {
+        return Err(SandboxError::Apply {
+            reason: "egress proxy port must be non-zero".into(),
+        });
+    }
+
     let mut read_paths = Vec::with_capacity(policy.fs_read.len());
     for path in &policy.fs_read {
         read_paths.push(validate_and_escape_path(path)?);
@@ -76,9 +105,14 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxError
         "(version 1)\n\
          (deny default)\n\
          (allow process-exec)\n\
-         (allow sysctl-read)\n\
-         (allow mach-lookup)\n",
+         (allow sysctl-read)\n",
     );
+
+    for service in MACOS_MACH_LOOKUP_ALLOWLIST {
+        profile.push_str("(allow mach-lookup (global-name \"");
+        profile.push_str(service);
+        profile.push_str("\"))\n");
+    }
 
     for base in BASELINE_READ_PATHS {
         profile.push_str("(allow file-read* (subpath \"");
@@ -89,8 +123,17 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxError
     if policy.allow_proc_spawn {
         profile.push_str("(allow process-fork)\n");
     }
-    if policy.allow_network {
-        profile.push_str("(allow network*)\n");
+    if let Some(port) = proxy_port {
+        use std::fmt::Write;
+        let _ = writeln!(
+            profile,
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))"
+        );
+        for ca_path in BASELINE_CA_READ_PATHS {
+            profile.push_str("(allow file-read* (subpath \"");
+            profile.push_str(ca_path);
+            profile.push_str("\"))\n");
+        }
     }
     if policy.allow_tty {
         profile.push_str("(allow file-read* file-write* file-ioctl (literal \"/dev/tty\"))\n");
@@ -113,11 +156,55 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxError
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::CString;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6, TcpListener};
 
     use crate::policy::ResourceLimits;
     use crate::{SandboxError, SandboxPolicy};
 
     use super::build_sbpl_profile;
+
+    const DUAL_STACK_BIND_RETRIES: usize = 16;
+
+    /// Bind an ephemeral port on both `127.0.0.1:<port>` and `[::1]:<port>` so
+    /// Seatbelt's `localhost:<port>` rule maps exclusively to the AXP proxy.
+    pub(crate) fn bind_dual_stack_loopback() -> Result<(TcpListener, TcpListener, u16), SandboxError>
+    {
+        for _ in 0..DUAL_STACK_BIND_RETRIES {
+            let v4 = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).map_err(|e| {
+                SandboxError::Apply {
+                    reason: format!("failed to bind 127.0.0.1:0 for macOS egress proxy: {e}"),
+                }
+            })?;
+            let port = v4
+                .local_addr()
+                .map_err(|e| SandboxError::Apply {
+                    reason: format!("failed to query macOS v4 proxy port: {e}"),
+                })?
+                .port();
+            match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
+                Ok(v6) => {
+                    v4.set_nonblocking(true).map_err(|e| SandboxError::Apply {
+                        reason: format!("failed to set macOS v4 listener nonblocking: {e}"),
+                    })?;
+                    v6.set_nonblocking(true).map_err(|e| SandboxError::Apply {
+                        reason: format!("failed to set macOS v6 listener nonblocking: {e}"),
+                    })?;
+                    return Ok((v4, v6, port));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => {
+                    return Err(SandboxError::Apply {
+                        reason: format!("failed to bind [::1]:{port} for macOS egress proxy: {e}"),
+                    });
+                }
+            }
+        }
+        Err(SandboxError::Apply {
+            reason: format!(
+                "failed to bind dual-stack loopback after {DUAL_STACK_BIND_RETRIES} attempts"
+            ),
+        })
+    }
 
     unsafe extern "C" {
         fn sandbox_init(
@@ -176,8 +263,14 @@ mod imp {
     pub(crate) fn enforce(
         policy: &SandboxPolicy,
         cmd: &mut tokio::process::Command,
+        proxy_port: Option<u16>,
     ) -> Result<(), SandboxError> {
-        let profile = build_sbpl_profile(policy)?;
+        if policy.egress_proxy && proxy_port.is_none() {
+            return Err(SandboxError::Apply {
+                reason: "macOS egress_proxy requires a bound proxy port".into(),
+            });
+        }
+        let profile = build_sbpl_profile(policy, proxy_port)?;
         let c_profile = CString::new(profile).map_err(|e| SandboxError::Apply {
             reason: format!("SBPL profile contains interior NUL: {e}"),
         })?;
@@ -219,7 +312,7 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use imp::enforce;
+pub(crate) use imp::{bind_dual_stack_loopback, enforce};
 
 #[cfg(test)]
 mod tests {
@@ -229,7 +322,7 @@ mod tests {
     use crate::EnforcementTier;
 
     #[test]
-    fn default_deny_and_minimal_system_reads() {
+    fn default_deny_and_minimal_system_reads_with_mach_allowlist() {
         let policy = SandboxPolicy::from_parts(
             EnforcementTier::ProcessToken,
             Vec::new(),
@@ -237,11 +330,21 @@ mod tests {
             false,
             false,
         );
-        let profile = build_sbpl_profile(&policy).expect("build_sbpl_profile");
+        let profile = build_sbpl_profile(&policy, None).expect("build_sbpl_profile");
         assert!(profile.starts_with("(version 1)\n(deny default)\n"));
         assert!(profile.contains("(allow process-exec)\n"));
         assert!(profile.contains("(allow sysctl-read)\n"));
-        assert!(profile.contains("(allow mach-lookup)\n"));
+        assert!(
+            !profile.contains("(allow mach-lookup)\n"),
+            "wildcard mach-lookup must never be emitted:\n{profile}"
+        );
+        for service in MACOS_MACH_LOOKUP_ALLOWLIST {
+            let expected = format!("(allow mach-lookup (global-name \"{service}\"))\n");
+            assert!(
+                profile.contains(&expected),
+                "missing allowlist service {expected} in:\n{profile}"
+            );
+        }
         for path in [
             "/usr/lib",
             "/usr/bin",
@@ -259,8 +362,10 @@ mod tests {
             );
         }
         assert!(!profile.contains("(allow process-fork)"));
-        assert!(!profile.contains("(allow network*)"));
+        assert!(!profile.contains("(allow network"));
         assert!(!profile.contains("file-write*"));
+        assert!(!profile.contains("/etc/resolv.conf"));
+        assert!(!profile.contains("/etc/hosts"));
     }
 
     #[test]
@@ -272,7 +377,7 @@ mod tests {
             false,
             false,
         );
-        let profile = build_sbpl_profile(&policy).expect("build_sbpl_profile");
+        let profile = build_sbpl_profile(&policy, None).expect("build_sbpl_profile");
         assert!(profile.contains("(allow file-read* (subpath \"/ws/src\"))\n"));
         assert!(profile.contains("(allow file-read* (subpath \"/ws/shared\"))\n"));
         assert!(profile.contains("(allow file-write* (subpath \"/ws/out\"))\n"));
@@ -287,7 +392,7 @@ mod tests {
             false,
             false,
         );
-        let profile = build_sbpl_profile(&policy).expect("build_sbpl_profile");
+        let profile = build_sbpl_profile(&policy, None).expect("build_sbpl_profile");
         assert!(
             profile.contains(r#"(allow file-read* (subpath "/ws/read\"dir\\sub"))"#),
             "unexpected escaped read rule:\n{profile}"
@@ -313,7 +418,7 @@ mod tests {
                 false,
                 false,
             );
-            let err = build_sbpl_profile(&policy).expect_err("relative path must fail");
+            let err = build_sbpl_profile(&policy, None).expect_err("relative path must fail");
             assert!(
                 matches!(err, SandboxError::Apply { .. }),
                 "expected Apply error, got {err:?}"
@@ -334,7 +439,7 @@ mod tests {
                 false,
                 false,
             );
-            let err = build_sbpl_profile(&policy).expect_err("NUL byte must fail");
+            let err = build_sbpl_profile(&policy, None).expect_err("NUL byte must fail");
             assert!(
                 matches!(err, SandboxError::Apply { .. }),
                 "expected Apply error, got {err:?}"
@@ -343,29 +448,63 @@ mod tests {
     }
 
     #[test]
-    fn toggles_allow_proc_spawn_and_allow_network() {
+    fn proxy_port_emits_localhost_rule_and_ca_paths_never_wildcard_network() {
         for allow_proc_spawn in [false, true] {
-            for allow_network in [false, true] {
+            for proxy_port in [None, Some(12345)] {
                 let policy = SandboxPolicy::from_parts(
                     EnforcementTier::ProcessToken,
                     Vec::new(),
                     Vec::new(),
                     allow_proc_spawn,
-                    allow_network,
+                    proxy_port.is_some(),
                 );
-                let profile = build_sbpl_profile(&policy).expect("build_sbpl_profile");
+                let profile = build_sbpl_profile(&policy, proxy_port).expect("build_sbpl_profile");
                 assert_eq!(
                     profile.contains("(allow process-fork)\n"),
                     allow_proc_spawn,
                     "allow_proc_spawn={allow_proc_spawn} mismatch in:\n{profile}"
                 );
-                assert_eq!(
-                    profile.contains("(allow network*)\n"),
-                    allow_network,
-                    "allow_network={allow_network} mismatch in:\n{profile}"
+                assert!(
+                    !profile.contains("(allow network*)"),
+                    "wildcard network* must never be emitted:\n{profile}"
                 );
+                assert!(
+                    !profile.contains("(allow mach-lookup)\n"),
+                    "wildcard mach-lookup must never be emitted:\n{profile}"
+                );
+                if let Some(port) = proxy_port {
+                    let expected =
+                        format!("(allow network-outbound (remote tcp \"localhost:{port}\"))\n");
+                    assert!(
+                        profile.contains(&expected),
+                        "missing {expected} in:\n{profile}"
+                    );
+                    assert!(profile.contains("(allow file-read* (subpath \"/etc/ssl\"))\n"));
+                    assert!(
+                        profile
+                            .contains("(allow file-read* (subpath \"/System/Library/OpenSSL\"))\n")
+                    );
+                } else {
+                    assert!(!profile.contains("network-outbound"));
+                    assert!(!profile.contains("/etc/ssl"));
+                }
+                assert!(!profile.contains("/etc/resolv.conf"));
+                assert!(!profile.contains("/etc/hosts"));
             }
         }
+    }
+
+    #[test]
+    fn rejects_zero_proxy_port() {
+        let policy = SandboxPolicy::from_parts(
+            EnforcementTier::ProcessToken,
+            Vec::new(),
+            Vec::new(),
+            false,
+            true,
+        );
+        let err = build_sbpl_profile(&policy, Some(0)).expect_err("port 0 must fail");
+        assert!(matches!(err, SandboxError::Apply { .. }));
     }
 
     #[test]
@@ -380,7 +519,7 @@ mod tests {
                 false,
             )
             .with_tty(allow_tty);
-            let profile = build_sbpl_profile(&policy).expect("build_sbpl_profile");
+            let profile = build_sbpl_profile(&policy, None).expect("build_sbpl_profile");
             assert_eq!(
                 profile.contains(tty_rule),
                 allow_tty,

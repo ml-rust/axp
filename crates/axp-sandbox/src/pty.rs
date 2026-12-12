@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
 
-use crate::{SandboxError, SandboxPolicy};
+use crate::{EgressHandoff, SandboxError, SandboxPolicy};
 
 /// Exit status of a PTY-hosted child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,7 +264,7 @@ impl PtyHandle {
         policy: &SandboxPolicy,
         cols: u16,
         rows: u16,
-    ) -> Result<Self, SandboxError> {
+    ) -> Result<(Self, EgressHandoff), SandboxError> {
         let mut master_raw: libc::c_int = -1;
         let mut slave_raw: libc::c_int = -1;
         let ws = libc::winsize {
@@ -339,7 +339,7 @@ impl PtyHandle {
             });
         }
 
-        policy.apply(&mut cmd)?;
+        let handoff = policy.apply(&mut cmd)?;
 
         let child = cmd.spawn().map_err(|e| SandboxError::Apply {
             reason: format!("failed to spawn PTY child: {e}"),
@@ -364,10 +364,13 @@ impl PtyHandle {
             reason: format!("failed to register PTY master with tokio reactor: {e}"),
         })?;
 
-        Ok(Self {
-            io: Arc::new(PtyIo { master, pgid }),
-            child,
-        })
+        Ok((
+            Self {
+                io: Arc::new(PtyIo { master, pgid }),
+                child,
+            },
+            handoff,
+        ))
     }
 
     /// Return a shared handle for concurrent I/O, resize, and signaling.
@@ -448,7 +451,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", "printf 'hello-pty\\n'; exit 0"]);
         let policy = SandboxPolicy::dev_none().with_tty(true);
-        let mut handle = PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn PTY");
+        let (mut handle, _handoff) = PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn PTY");
         let io = handle.io();
 
         let output = read_all_output(&io).await;
@@ -466,7 +469,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", "read _line; stty size"]);
         let policy = SandboxPolicy::dev_none().with_tty(true);
-        let mut handle = PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn PTY");
+        let (mut handle, _handoff) = PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn PTY");
 
         handle.resize(132, 42).expect("resize PTY");
         handle.write_all(b"go\n").await.expect("write_all");
@@ -487,7 +490,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", "sleep 60"]);
         let policy = SandboxPolicy::dev_none().with_tty(true);
-        let mut handle = PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn PTY");
+        let (mut handle, _handoff) = PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn PTY");
 
         handle.signal(libc::SIGTERM).expect("send SIGTERM");
         let status = tokio::time::timeout(Duration::from_secs(5), handle.wait())
@@ -499,7 +502,8 @@ mod tests {
         // Also exercise close_with_grace against a process ignoring SIGHUP.
         let mut cmd2 = tokio::process::Command::new("/bin/sh");
         cmd2.args(["-c", "trap '' HUP; sleep 60"]);
-        let mut handle2 = PtyHandle::spawn(cmd2, &policy, 80, 24).expect("spawn PTY 2");
+        let (mut handle2, _handoff2) =
+            PtyHandle::spawn(cmd2, &policy, 80, 24).expect("spawn PTY 2");
         // Give the shell a moment to install the HUP trap.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -538,7 +542,8 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", &script]);
 
-        let mut handle = PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn sandboxed PTY");
+        let (mut handle, _handoff) =
+            PtyHandle::spawn(cmd, &policy, 80, 24).expect("spawn sandboxed PTY");
         let io = handle.io();
         let output = read_all_output(&io).await;
         let status = handle.wait().await.expect("wait sandboxed PTY");

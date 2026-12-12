@@ -97,7 +97,7 @@ impl WindowsSandboxPlan {
 
         Ok(Self {
             job_limits,
-            allow_network: policy.allow_network,
+            allow_network: policy.egress_proxy,
             fs_read,
             fs_write,
             requires_app_container: true,

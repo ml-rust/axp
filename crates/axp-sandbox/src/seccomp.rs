@@ -30,9 +30,13 @@
 //!   prepended BPF guard denying `nr >= 0x4000_0000` (x32 ABI) with `-EPERM`.
 //!
 //! Policy-gated rules:
-//! - `!policy.allow_network`: denies `socket` and `socketpair` when arg 0
+//! - `!policy.egress_proxy`: denies `socket` and `socketpair` when arg 0
 //!   (`Dword`) matches `AF_INET`, `AF_INET6`, `AF_PACKET`, `AF_NETLINK`, or
 //!   `AF_VSOCK`; `AF_UNIX` remains allowed.
+//! - `policy.egress_proxy`: allows `socket` only for `AF_INET`, `AF_INET6`,
+//!   `AF_NETLINK` with `NETLINK_ROUTE` (`arg 2 == 0`), and (when Landlock ABI V9
+//!   is available) `AF_UNIX`; allows `socketpair` only for `AF_UNIX`. All other
+//!   families and netlink protocols fail with `-EPERM`.
 //! - Every policy: denies `clone` when `arg 0` sets any `CLONE_NEW*`
 //!   namespace flag, and installs a secondary filter on `clone3` returning
 //!   `-ENOSYS` so glibc falls back to `clone`, whose flags seccomp can read.
@@ -229,6 +233,9 @@ fn build_namespace_clone_rules() -> Result<Vec<SeccompRule>, SandboxError> {
     Ok(rules)
 }
 
+/// `NETLINK_ROUTE` protocol number from `<linux/netlink.h>`.
+const NETLINK_ROUTE: libc::c_int = 0;
+
 /// Build OR-bound rules matching blocked network address families in `arg 0`
 /// (`Dword` to defeat upper-32-bit padding bypasses).
 fn build_blocked_socket_rules() -> Result<Vec<SeccompRule>, SandboxError> {
@@ -254,6 +261,103 @@ fn build_blocked_socket_rules() -> Result<Vec<SeccompRule>, SandboxError> {
     Ok(rules)
 }
 
+/// Build `socket(2)` allowlist deny rules for proxied trees (`egress_proxy = true`).
+///
+/// Matches (returning `-EPERM`) when:
+/// - `arg 0` is none of `AF_INET`, `AF_INET6`, `AF_NETLINK`, or (when
+///   `allow_unix` is true) `AF_UNIX`; OR
+/// - `arg 0 == AF_NETLINK` and `arg 2 != NETLINK_ROUTE`.
+fn build_proxied_socket_rules(allow_unix: bool) -> Result<Vec<SeccompRule>, SandboxError> {
+    let mut non_allowed_family = vec![
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Ne,
+            libc::AF_INET as u64,
+        )
+        .map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp AF_INET condition failed: {e}"),
+        })?,
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Ne,
+            libc::AF_INET6 as u64,
+        )
+        .map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp AF_INET6 condition failed: {e}"),
+        })?,
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Ne,
+            libc::AF_NETLINK as u64,
+        )
+        .map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp AF_NETLINK condition failed: {e}"),
+        })?,
+    ];
+    if allow_unix {
+        non_allowed_family.push(
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Ne,
+                libc::AF_UNIX as u64,
+            )
+            .map_err(|e| SandboxError::Apply {
+                reason: format!("seccomp AF_UNIX condition failed: {e}"),
+            })?,
+        );
+    }
+    let family_rule = SeccompRule::new(non_allowed_family).map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp proxied socket family rule failed: {e}"),
+    })?;
+
+    let non_route_netlink = SeccompRule::new(vec![
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            libc::AF_NETLINK as u64,
+        )
+        .map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp netlink family condition failed: {e}"),
+        })?,
+        SeccompCondition::new(
+            2,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Ne,
+            NETLINK_ROUTE as u64,
+        )
+        .map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp netlink protocol condition failed: {e}"),
+        })?,
+    ])
+    .map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp proxied netlink rule failed: {e}"),
+    })?;
+
+    Ok(vec![family_rule, non_route_netlink])
+}
+
+/// Build `socketpair(2)` allowlist deny rule for proxied trees: allow ONLY `AF_UNIX`.
+fn build_proxied_socketpair_rules() -> Result<Vec<SeccompRule>, SandboxError> {
+    let cond = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        libc::AF_UNIX as u64,
+    )
+    .map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp socketpair AF_UNIX condition failed: {e}"),
+    })?;
+    let rule = SeccompRule::new(vec![cond]).map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp proxied socketpair rule failed: {e}"),
+    })?;
+    Ok(vec![rule])
+}
+
 /// Build the primary `-EPERM` filter and the secondary `-ENOSYS` `clone3`
 /// fallback filter for `policy` in the parent process.
 #[allow(clippy::unnecessary_cast)]
@@ -277,7 +381,17 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, BpfProgram), San
         rules.insert(syscall, vec![]);
     }
 
-    if !policy.allow_network {
+    if policy.egress_proxy {
+        let allow_unix = crate::linux::landlock_abi_v9_available();
+        rules.insert(
+            libc::SYS_socket as i64,
+            build_proxied_socket_rules(allow_unix)?,
+        );
+        rules.insert(
+            libc::SYS_socketpair as i64,
+            build_proxied_socketpair_rules()?,
+        );
+    } else {
         for syscall in [libc::SYS_socket as i64, libc::SYS_socketpair as i64] {
             rules.insert(syscall, build_blocked_socket_rules()?);
         }
@@ -391,17 +505,17 @@ mod tests {
     use crate::EnforcementTier;
 
     /// On this Linux host the filters must build and the `pre_exec` hook must
-    /// install without error across every `(allow_proc_spawn, allow_network)` pair.
+    /// install without error across every `(allow_proc_spawn, egress_proxy)` pair.
     #[test]
     fn apply_installs_filter_all_policy_combinations() {
         for allow_proc_spawn in [false, true] {
-            for allow_network in [false, true] {
+            for egress_proxy in [false, true] {
                 let policy = SandboxPolicy::from_parts(
                     EnforcementTier::KernelLsm,
                     Vec::new(),
                     Vec::new(),
                     allow_proc_spawn,
-                    allow_network,
+                    egress_proxy,
                 );
                 let (main_prog, clone3_prog) =
                     build_filters(&policy).expect("filter build should succeed");
@@ -415,10 +529,20 @@ mod tests {
                 assert!(
                     apply(&policy, &mut cmd).is_ok(),
                     "seccomp filter build + hook install should succeed for \
-                     allow_proc_spawn={allow_proc_spawn}, allow_network={allow_network}"
+                     allow_proc_spawn={allow_proc_spawn}, egress_proxy={egress_proxy}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn proxied_socket_rules_build_for_both_unix_modes() {
+        let with_unix = build_proxied_socket_rules(true).expect("with AF_UNIX");
+        assert_eq!(with_unix.len(), 2);
+        let without_unix = build_proxied_socket_rules(false).expect("without AF_UNIX");
+        assert_eq!(without_unix.len(), 2);
+        let pair_rules = build_proxied_socketpair_rules().expect("socketpair");
+        assert_eq!(pair_rules.len(), 1);
     }
 
     /// The baseline deny set has no duplicate syscalls and matches the expected count.
