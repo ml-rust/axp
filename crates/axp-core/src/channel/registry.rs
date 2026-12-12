@@ -1,24 +1,28 @@
 //! Thread-safe channel registry, session reachability, and slot reservation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    Arc, Mutex, RwLock, Weak,
-    atomic::{AtomicU64, Ordering},
-};
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicU64};
 
-#[cfg(any(unix, test))]
-use axp_proto::{ChannelBindingSpec, ChannelDirectionSpec, ChannelDirections, DeliveryClass};
 use axp_proto::{
-    ChannelCloseReason, ChannelCloseResponse, ChannelId, ChannelListResponse, ChannelOpenResponse,
-    ChannelRole, ChannelStatusResponse, EnforcementTier, ResourceRef, SessionId,
+    ChannelBindingSpec, ChannelCloseReason, ChannelCloseResponse, ChannelId, ChannelListResponse,
+    ChannelOpenResponse, ChannelRole, ChannelStatusResponse, EnforcementTier, ResourceRef,
+    SessionId,
 };
+#[cfg(unix)]
+use axp_proto::{ChannelDirectionSpec, ChannelDirections, DeliveryClass};
 
+#[cfg(unix)]
+use super::record_session_audit;
 use super::{
     Channel, ChannelAttachment, ChannelCloseHook, ChannelDetachReason, ChannelLimitsPolicy,
-    ChannelOpenHook, DownChunkHook, TerminalResizeHook, has_covering_grant, record_session_audit,
-    required_grant_string, terminal,
+    ChannelOpenHook, DownChunkHook, TerminalResizeHook, has_covering_grant, required_grant_string,
+    terminal,
 };
-use crate::{AuditEventKind, CapabilitySet, Error, Result, SessionStore, Workspace};
+#[cfg(unix)]
+use crate::AuditEventKind;
+use crate::{CapabilitySet, Error, Result, SessionStore, Workspace};
 
 /// Returns `true` if `potential_ancestor` is a strict ancestor of `node` in the
 /// session delegation tree.
