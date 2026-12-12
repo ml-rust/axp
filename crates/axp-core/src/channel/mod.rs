@@ -165,6 +165,11 @@ impl ChannelLimitsPolicy {
             max_observers: self.max_observers,
             controller_stall_ms: self.controller_stall_ms,
             ping_interval_ms: self.ping_interval_ms,
+            max_lease_ttl_ms: None,
+            max_lease_depth: None,
+            max_lease_requests: None,
+            lease_request_timeout_ms: None,
+            max_takeovers_per_minute: None,
         }
     }
 }
@@ -603,6 +608,7 @@ impl Channel {
             up_seq: st.up_next_seq,
             close_reason: st.close_reason,
             detail: st.detail.clone(),
+            lease: None,
         }
     }
 
