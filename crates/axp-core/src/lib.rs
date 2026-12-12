@@ -28,6 +28,7 @@ mod artifact;
 mod auth;
 mod builtins;
 mod capability;
+pub mod channel;
 mod error;
 mod job;
 mod mcp;
@@ -49,6 +50,16 @@ pub use builtins::builtin_registry;
 pub use capability::{
     CapabilitySet, RuntimeCapability, evaluate_grants, expand_channel_capabilities,
     wire_capability_for,
+};
+pub use channel::{
+    Channel, ChannelAttachment, ChannelCloseHook, ChannelDetachReason, ChannelLimitsPolicy,
+    ChannelOpenHook, ChannelRegistry, ChannelRingBuffer, DEFAULT_CLOSE_GRACE_MS,
+    DEFAULT_CONTROLLER_STALL_MS, DEFAULT_MAX_BUFFERED_BYTES_PER_SESSION, DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_MAX_FRAMES_PER_SEC, DEFAULT_MAX_OBSERVERS, DEFAULT_MAX_OPEN_CHANNELS_PER_SESSION,
+    DEFAULT_PING_INTERVAL_MS, DEFAULT_REPLAY_BYTES, DEFAULT_TERM, DEFAULT_TERMINAL_COLS,
+    DEFAULT_TERMINAL_ROWS, DEFAULT_WINDOW_BYTES, DEFAULT_WS_BINDING_PATH, DownChunkHook, DownEvent,
+    DownFrame, TerminalControl, TerminalResizeHook, UpApplyOutcome, UpFrameError,
+    is_session_reachable,
 };
 pub use error::{Error, Result};
 pub use job::{

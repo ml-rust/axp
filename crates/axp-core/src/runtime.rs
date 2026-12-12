@@ -12,18 +12,20 @@ use std::sync::{
 use std::time::{Duration, SystemTime};
 
 use axp_proto::{
-    ApprovalDecision, Capability, CapabilityDetail, DescribeBatchResponse, EnforcementTier,
-    IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobPayload,
-    JobRespondRequest, JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest,
-    JobStatusResponse, ResourceRef, SessionId, StateListResponse, StateReadBatchResponse,
-    StateReadResponse,
+    ApprovalDecision, Capability, CapabilityDetail, ChannelBindingSpec, ChannelCloseReason,
+    ChannelCloseResponse, ChannelId, ChannelListResponse, ChannelOpenResponse, ChannelRole,
+    ChannelState, ChannelStatusResponse, DescribeBatchResponse, EnforcementTier, IndexResponse,
+    JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobPayload, JobRespondRequest,
+    JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest, JobStatusResponse,
+    ResourceRef, SessionId, StateListResponse, StateReadBatchResponse, StateReadResponse,
 };
 use tokio::sync::Notify;
 
 use crate::{
-    ArtifactStore, AuditEvent, CapToken, CapabilitySet, Error, HostStateStore, JobEngine,
-    JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result, RuntimeCapability,
-    SessionOptions, SessionStore, Workspace, builtin_registry,
+    ArtifactStore, AuditEvent, CapToken, CapabilitySet, ChannelAttachment, ChannelLimitsPolicy,
+    ChannelRegistry, Error, HostStateStore, JobEngine, JobEventStream, JobLogStream, JobStore,
+    Provider, ProviderRegistry, Result, RuntimeCapability, SessionOptions, SessionStore, Workspace,
+    builtin_registry,
 };
 
 const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
@@ -71,6 +73,49 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+enum ChannelIdempotencyEntry {
+    Pending(Arc<Notify>, String),
+    Ready(Box<ChannelOpenResponse>, String),
+}
+
+type ChannelIdempotencyMap = HashMap<(SessionId, String), ChannelIdempotencyEntry>;
+
+fn lock_channel_idempotency(
+    mutex: &Mutex<ChannelIdempotencyMap>,
+) -> MutexGuard<'_, ChannelIdempotencyMap> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+struct ChannelPendingGuard<'a> {
+    idempotency: &'a Mutex<ChannelIdempotencyMap>,
+    key: (SessionId, String),
+    notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl Drop for ChannelPendingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let should_remove = {
+            let mut map = lock_channel_idempotency(self.idempotency);
+            let should_remove = matches!(
+                map.get(&self.key),
+                Some(ChannelIdempotencyEntry::Pending(current, _))
+                    if Arc::ptr_eq(current, &self.notify)
+            );
+            if should_remove {
+                map.remove(&self.key);
+            }
+            should_remove
+        };
+        if should_remove {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
 /// Result of delegating an attenuated child session.
 #[derive(Debug)]
 pub struct DelegatedSession {
@@ -93,8 +138,10 @@ pub struct AxpRuntime {
     registry: Arc<RwLock<ProviderRegistry>>,
     artifacts: ArtifactStore,
     state: HostStateStore,
+    channels: ChannelRegistry,
     session_counter: Arc<AtomicU64>,
     idempotency: Arc<Mutex<IdempotencyMap>>,
+    channel_idempotency: Arc<Mutex<ChannelIdempotencyMap>>,
 }
 
 impl AxpRuntime {
@@ -110,6 +157,7 @@ impl AxpRuntime {
         let registry = Arc::new(RwLock::new(registry));
         let artifacts = ArtifactStore::new();
         let state = HostStateStore::new();
+        let channels = ChannelRegistry::new(sessions.clone(), ChannelLimitsPolicy::default());
         let engine = JobEngine::new(sessions.clone(), jobs.clone(), Arc::clone(&registry))
             .with_artifacts(artifacts.clone());
         Self {
@@ -119,8 +167,10 @@ impl AxpRuntime {
             registry,
             artifacts,
             state,
+            channels,
             session_counter: Arc::new(AtomicU64::new(1)),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
+            channel_idempotency: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -136,6 +186,23 @@ impl AxpRuntime {
         .with_artifacts(artifacts.clone());
         self.artifacts = artifacts;
         self
+    }
+
+    /// Configure the runtime's [`ChannelLimitsPolicy`] (builder form).
+    #[must_use]
+    pub fn with_channel_policy(self, policy: ChannelLimitsPolicy) -> Self {
+        self.channels.set_policy(policy);
+        self
+    }
+
+    /// Replace the runtime's active [`ChannelLimitsPolicy`] for newly opened channels.
+    pub fn set_channel_policy(&self, policy: ChannelLimitsPolicy) {
+        self.channels.set_policy(policy);
+    }
+
+    /// Borrow the runtime's [`ChannelRegistry`].
+    pub fn channels(&self) -> &ChannelRegistry {
+        &self.channels
     }
 
     /// Borrow the runtime's [`SessionStore`].
@@ -334,6 +401,31 @@ impl AxpRuntime {
             child_workspace.as_ref(),
             parent_has_terminal_profile,
         )?;
+        // RFC 0003 §4: instance-scoped channel grants require the named channel
+        // to be reachable from the parent when the grant is issued.
+        for cap in child_caps.grants() {
+            match cap {
+                RuntimeCapability::ChannelControl {
+                    kind,
+                    channel_id: Some(cid),
+                }
+                | RuntimeCapability::ChannelObserve {
+                    kind,
+                    channel_id: Some(cid),
+                } if !self.channels.is_channel_reachable_of_kind(
+                    &self.sessions,
+                    parent_session_id,
+                    cid,
+                    kind,
+                ) =>
+                {
+                    return Err(Error::ChannelNotFound {
+                        channel_id: cid.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
         let child_allow_in_process = match (parent_allow_in_process, allow_in_process_providers) {
             (false, Some(true)) => {
                 return Err(Error::CapabilityDenied {
@@ -433,6 +525,7 @@ impl AxpRuntime {
             }
 
             total_cancelled += self.engine.cancel_for_session(&current_id);
+            self.channels.on_session_closed(&current_id);
             let close_res = self.sessions.close(&current_id);
             if is_root {
                 close_res?;
@@ -485,6 +578,24 @@ impl AxpRuntime {
             waiters
         };
         for notify in waiters {
+            notify.notify_waiters();
+        }
+        let channel_waiters = {
+            let mut map = lock_channel_idempotency(&self.channel_idempotency);
+            let mut waiters = Vec::new();
+            map.retain(|(sid, _), entry| {
+                if sid == session_id {
+                    if let ChannelIdempotencyEntry::Pending(notify, _) = entry {
+                        waiters.push(Arc::clone(notify));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            waiters
+        };
+        for notify in channel_waiters {
             notify.notify_waiters();
         }
     }
@@ -878,6 +989,307 @@ impl AxpRuntime {
         })
     }
 
+    fn active_channel_session_caps(&self, session_id: &SessionId) -> Result<CapabilitySet> {
+        let session = self.active_session(session_id)?;
+        let guard = session.read().unwrap_or_else(|p| p.into_inner());
+        if !guard.has_profile(axp_proto::PROFILE_CHANNEL) {
+            return Err(Error::ProfileUnavailable {
+                missing: vec![axp_proto::PROFILE_CHANNEL.to_owned()],
+            });
+        }
+        Ok(guard.capabilities.clone())
+    }
+
+    /// Open a session-scoped channel (RFC 0003 §3, §7) with optional single-flight
+    /// per-session idempotency deduplication.
+    pub async fn open_channel(
+        &self,
+        session_id: &SessionId,
+        kind: &str,
+        resource: Option<ResourceRef>,
+        params: Option<serde_json::Value>,
+        bindings: Vec<ChannelBindingSpec>,
+        idempotency_key: Option<&str>,
+    ) -> Result<ChannelOpenResponse> {
+        // Ensure session is active and has negotiated `axp.channel` before consulting idempotency.
+        {
+            let session = self.active_session(session_id)?;
+            let guard = session.read().unwrap_or_else(|p| p.into_inner());
+            if !guard.has_profile(axp_proto::PROFILE_CHANNEL) {
+                return Err(Error::ProfileUnavailable {
+                    missing: vec![axp_proto::PROFILE_CHANNEL.to_owned()],
+                });
+            }
+        }
+
+        let Some(key) = idempotency_key else {
+            return self.open_channel_inner(session_id, kind, resource, params, bindings);
+        };
+
+        let fingerprint =
+            channel_open_fingerprint(kind, resource.as_ref(), params.as_ref(), &bindings);
+        let map_key = (session_id.clone(), key.to_owned());
+
+        loop {
+            enum Action {
+                Return(Box<ChannelOpenResponse>),
+                Conflict,
+                Wait(Arc<Notify>),
+                Lead(Arc<Notify>),
+            }
+
+            let action = {
+                let mut map = lock_channel_idempotency(&self.channel_idempotency);
+                match map.get(&map_key) {
+                    Some(ChannelIdempotencyEntry::Ready(recorded, fp)) => {
+                        if fp == &fingerprint {
+                            Action::Return(recorded.clone())
+                        } else {
+                            Action::Conflict
+                        }
+                    }
+                    Some(ChannelIdempotencyEntry::Pending(notify, fp)) => {
+                        if fp == &fingerprint {
+                            Action::Wait(Arc::clone(notify))
+                        } else {
+                            Action::Conflict
+                        }
+                    }
+                    None => {
+                        let notify = Arc::new(Notify::new());
+                        map.insert(
+                            map_key.clone(),
+                            ChannelIdempotencyEntry::Pending(
+                                Arc::clone(&notify),
+                                fingerprint.clone(),
+                            ),
+                        );
+                        Action::Lead(notify)
+                    }
+                }
+            };
+
+            match action {
+                Action::Return(mut recorded) => {
+                    if let Some(ch) = self.channels.get(&recorded.channel_id) {
+                        return Ok(ch.open_response());
+                    }
+                    recorded.state = ChannelState::Closed;
+                    return Ok(*recorded);
+                }
+                Action::Conflict => return Err(Error::IdempotencyConflict),
+                Action::Wait(notify) => {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    {
+                        let map = lock_channel_idempotency(&self.channel_idempotency);
+                        match map.get(&map_key) {
+                            Some(ChannelIdempotencyEntry::Pending(current, _))
+                                if Arc::ptr_eq(current, &notify) => {}
+                            _ => continue,
+                        }
+                    }
+
+                    notified.await;
+                }
+                Action::Lead(notify) => {
+                    let mut guard = ChannelPendingGuard {
+                        idempotency: &self.channel_idempotency,
+                        key: map_key.clone(),
+                        notify: Arc::clone(&notify),
+                        armed: true,
+                    };
+
+                    match self.open_channel_inner(session_id, kind, resource, params, bindings) {
+                        Ok(resp) => {
+                            {
+                                let mut map = lock_channel_idempotency(&self.channel_idempotency);
+                                if let Some(entry) = map.get_mut(&map_key).filter(|entry| {
+                                    matches!(
+                                        entry,
+                                        ChannelIdempotencyEntry::Pending(current, _)
+                                            if Arc::ptr_eq(current, &notify)
+                                    )
+                                }) {
+                                    *entry = ChannelIdempotencyEntry::Ready(
+                                        Box::new(resp.clone()),
+                                        fingerprint.clone(),
+                                    );
+                                }
+                            }
+                            guard.armed = false;
+                            notify.notify_waiters();
+                            return Ok(resp);
+                        }
+                        Err(err) => {
+                            drop(guard);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_channel_inner(
+        &self,
+        session_id: &SessionId,
+        kind: &str,
+        resource: Option<ResourceRef>,
+        params: Option<serde_json::Value>,
+        bindings: Vec<ChannelBindingSpec>,
+    ) -> Result<ChannelOpenResponse> {
+        let (
+            is_v0_2,
+            has_channel_profile,
+            has_terminal_profile,
+            workspace,
+            tier,
+            capabilities,
+            session_resources,
+            opaque_workspace,
+        ) = {
+            let session = self.active_session(session_id)?;
+            let guard = session.read().unwrap_or_else(|p| p.into_inner());
+            (
+                guard.is_v0_2(),
+                guard.has_profile(axp_proto::PROFILE_CHANNEL),
+                guard.has_profile(axp_proto::PROFILE_TERMINAL),
+                guard.workspace.clone(),
+                guard.tier,
+                guard.capabilities.clone(),
+                guard.resources.clone(),
+                guard.opaque_workspace,
+            )
+        };
+
+        if !has_channel_profile {
+            return Err(Error::ProfileUnavailable {
+                missing: vec![axp_proto::PROFILE_CHANNEL.to_owned()],
+            });
+        }
+        if kind != "terminal" || !has_terminal_profile {
+            return Err(Error::ChannelKindUnsupported {
+                kind: kind.to_owned(),
+            });
+        }
+
+        let offered = if bindings.is_empty() {
+            vec![ChannelBindingSpec::ws()]
+        } else {
+            bindings
+        };
+        let selected_binding = offered
+            .iter()
+            .find(|b| b.binding == "ws")
+            .map(|_| ChannelBindingSpec {
+                binding: "ws".to_owned(),
+                path: Some(crate::channel::DEFAULT_WS_BINDING_PATH.to_owned()),
+                params: None,
+            })
+            .ok_or_else(|| Error::BindingUnsupported {
+                reason: "no supported channel binding offered (supported: ws)".to_owned(),
+            })?;
+
+        if let Some(req_res) = &resource {
+            let default_host = session_resources.first().and_then(|r| r.host.as_deref());
+            let resolved_host = req_res.host.as_deref().or(default_host);
+            let bound = session_resources.iter().any(|p| {
+                p.kind == req_res.kind
+                    && p.id == req_res.id
+                    && match (resolved_host, p.host.as_deref()) {
+                        (Some(rh), Some(ph)) => rh == ph,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if !bound {
+                return Err(Error::ResourceUnavailable {
+                    reason: format!(
+                        "resource `{}:{}` is not bound to session",
+                        req_res.kind, req_res.id
+                    ),
+                });
+            }
+        }
+
+        if !capabilities.permits(&RuntimeCapability::ChannelOpen {
+            kind: "terminal".to_owned(),
+        }) {
+            return Err(Error::CapabilityDenied {
+                required: "channel.open(terminal)".to_owned(),
+            });
+        }
+        if !capabilities.permits(&RuntimeCapability::ProcSpawn) {
+            return Err(Error::CapabilityDenied {
+                required: "proc.spawn".to_owned(),
+            });
+        }
+        let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
+        ws.verify_identity()?;
+
+        self.channels.open_terminal_channel(
+            session_id,
+            ws,
+            tier,
+            &capabilities,
+            is_v0_2,
+            opaque_workspace,
+            resource,
+            params,
+            selected_binding,
+        )
+    }
+
+    /// Return current status for a reachable channel covered by a `channel.observe`
+    /// or `channel.control` grant.
+    pub fn channel_status(
+        &self,
+        session_id: &SessionId,
+        channel_id: &ChannelId,
+    ) -> Result<ChannelStatusResponse> {
+        let caps = self.active_channel_session_caps(session_id)?;
+        self.channels.channel_status(session_id, &caps, channel_id)
+    }
+
+    /// List all reachable channels covered by `session_id`'s grants, optionally
+    /// filtered by `kind_filter`.
+    pub fn list_channels(
+        &self,
+        session_id: &SessionId,
+        kind_filter: Option<&str>,
+    ) -> Result<ChannelListResponse> {
+        let caps = self.active_channel_session_caps(session_id)?;
+        Ok(self.channels.list_channels(session_id, &caps, kind_filter))
+    }
+
+    /// Close a reachable channel covered by a `channel.control` grant (`SIGHUP` -> grace -> `SIGKILL`).
+    pub async fn close_channel(
+        &self,
+        session_id: &SessionId,
+        channel_id: &ChannelId,
+    ) -> Result<ChannelCloseResponse> {
+        let caps = self.active_channel_session_caps(session_id)?;
+        self.channels
+            .close_channel(session_id, &caps, channel_id)
+            .await
+    }
+
+    /// Attach to a reachable channel as `Control` or `Observe`, optionally replaying from `from_seq`.
+    pub fn attach_channel(
+        &self,
+        session_id: &SessionId,
+        channel_id: &ChannelId,
+        role: ChannelRole,
+        from_seq: Option<u64>,
+    ) -> Result<ChannelAttachment> {
+        let caps = self.active_channel_session_caps(session_id)?;
+        self.channels
+            .attach_channel(session_id, &caps, channel_id, role, from_seq)
+    }
+
     /// Return all audit events currently retained for `session_id`.
     pub fn audit_events(&self, session_id: &SessionId) -> Result<Vec<AuditEvent>> {
         let session = self
@@ -888,9 +1300,10 @@ impl AxpRuntime {
         Ok(guard.audit_events().iter().cloned().collect())
     }
 
-    /// Cancel all active jobs across all sessions.
+    /// Cancel all active jobs and close all channels across all sessions.
     pub fn shutdown(&self) -> usize {
         self.state.close_subscribers();
+        self.channels.close_all(ChannelCloseReason::Interrupted);
         self.engine.cancel_all()
     }
 }
@@ -970,6 +1383,44 @@ fn request_fingerprint(req: &JobStartRequest) -> String {
         capabilities: &req.capabilities,
         dry_run: req.dry_run,
         expected_revision: req.expected_revision.as_deref(),
+    };
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    crate::artifact::sha256_hex(&bytes)
+}
+
+#[derive(serde::Serialize)]
+struct CanonicalChannelBinding<'a> {
+    binding: &'a str,
+    path: Option<&'a str>,
+    params: Option<CanonicalValue>,
+}
+
+#[derive(serde::Serialize)]
+struct CanonicalChannelOpenRequest<'a> {
+    kind: &'a str,
+    resource: Option<&'a ResourceRef>,
+    params: Option<CanonicalValue>,
+    bindings: Vec<CanonicalChannelBinding<'a>>,
+}
+
+fn channel_open_fingerprint(
+    kind: &str,
+    resource: Option<&ResourceRef>,
+    params: Option<&serde_json::Value>,
+    bindings: &[ChannelBindingSpec],
+) -> String {
+    let canonical = CanonicalChannelOpenRequest {
+        kind,
+        resource,
+        params: params.map(CanonicalValue::from_json),
+        bindings: bindings
+            .iter()
+            .map(|b| CanonicalChannelBinding {
+                binding: &b.binding,
+                path: b.path.as_deref(),
+                params: b.params.as_ref().map(CanonicalValue::from_json),
+            })
+            .collect(),
     };
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     crate::artifact::sha256_hex(&bytes)
