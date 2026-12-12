@@ -18,6 +18,18 @@ pub struct ResourceRef {
     pub id: String,
 }
 
+impl ResourceRef {
+    /// Convenience constructor for a local workspace resource reference.
+    #[must_use]
+    pub fn workspace(id: impl Into<String>) -> Self {
+        Self {
+            host: None,
+            kind: "workspace".to_owned(),
+            id: id.into(),
+        }
+    }
+}
+
 /// Negotiated protocol profile version and optional capabilities (v0.2+).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -136,6 +148,64 @@ impl SessionOpenRequest {
             required_guarantees: None,
         }
     }
+
+    /// Convenience constructor for a v0.2.0 `session.open` request.
+    #[must_use]
+    pub fn v0_2() -> Self {
+        Self {
+            protocol_version: Some(crate::PROTOCOL_VERSION.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Sets `sandbox_tier`.
+    #[must_use]
+    pub fn with_sandbox_tier(mut self, tier: EnforcementTier) -> Self {
+        self.sandbox_tier = Some(tier);
+        self
+    }
+
+    /// Sets `capabilities`.
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets `resources`.
+    #[must_use]
+    pub fn with_resources(mut self, resources: Vec<ResourceRef>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    /// Sets `resources` to a single workspace [`ResourceRef`].
+    #[must_use]
+    pub fn with_workspace_resource(mut self, workspace: impl Into<String>) -> Self {
+        self.resources = Some(vec![ResourceRef::workspace(workspace)]);
+        self
+    }
+
+    /// Sets `profiles`.
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: BTreeMap<String, Vec<String>>) -> Self {
+        self.profiles = Some(profiles);
+        self
+    }
+
+    /// Sets `required_profiles`.
+    #[must_use]
+    pub fn with_required_profiles(mut self, profiles: Vec<String>) -> Self {
+        self.required_profiles = Some(profiles);
+        self
+    }
+
+    /// Sets `required_guarantees`.
+    #[must_use]
+    pub fn with_required_guarantees(mut self, guarantees: Vec<String>) -> Self {
+        self.required_guarantees = Some(guarantees);
+        self
+    }
 }
 
 /// `session.open` response.
@@ -216,6 +286,15 @@ pub struct SessionDelegateRequest {
     /// Optional v0.2 attenuated resource references for the child session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Vec<ResourceRef>>,
+}
+
+impl SessionDelegateRequest {
+    /// Sets `resources` for attenuated child delegation.
+    #[must_use]
+    pub fn with_resources(mut self, resources: Vec<ResourceRef>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
 }
 
 impl std::fmt::Debug for SessionDelegateRequest {
@@ -804,6 +883,44 @@ mod tests {
                 cap_token: secret.into(),
             },
             secret,
+        );
+    }
+
+    #[test]
+    fn v0_2_builders_and_resource_ref_workspace() {
+        let mut profiles = BTreeMap::new();
+        profiles.insert("axp.core".to_owned(), vec!["0.2".to_owned()]);
+        let req = SessionOpenRequest::v0_2()
+            .with_sandbox_tier(EnforcementTier::DevNone)
+            .with_capabilities(vec![Capability("proc.spawn".to_owned())])
+            .with_workspace_resource("/tmp/ws")
+            .with_profiles(profiles.clone())
+            .with_required_profiles(vec!["axp.core".to_owned()])
+            .with_required_guarantees(vec!["fs.confined".to_owned()]);
+
+        assert_eq!(
+            req.protocol_version.as_deref(),
+            Some(crate::PROTOCOL_VERSION)
+        );
+        assert_eq!(req.sandbox_tier, Some(EnforcementTier::DevNone));
+        assert_eq!(
+            req.capabilities,
+            Some(vec![Capability("proc.spawn".to_owned())])
+        );
+        assert_eq!(req.resources, Some(vec![ResourceRef::workspace("/tmp/ws")]));
+        assert_eq!(req.profiles, Some(profiles));
+        assert_eq!(req.required_profiles, Some(vec!["axp.core".to_owned()]));
+        assert_eq!(
+            req.required_guarantees,
+            Some(vec!["fs.confined".to_owned()])
+        );
+        assert_eq!(
+            ResourceRef::workspace("/tmp/ws"),
+            ResourceRef {
+                host: None,
+                kind: "workspace".to_owned(),
+                id: "/tmp/ws".to_owned(),
+            }
         );
     }
 }

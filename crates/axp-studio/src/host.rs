@@ -10,8 +10,8 @@ use axp_core::{AxpRuntime, CapToken, CapabilitySet, RuntimeCapability, SessionOp
 use axp_proto::{
     ApprovalDecision, Capability, DescribeBatchResponse, EnforcementTier, IndexResponse, JobId,
     JobPayload, JobRespondResponse, JobStartRequest, JobStartResponse, NegotiatedProfile,
-    PROFILE_ARTIFACT, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE, PROTOCOL_VERSION, SessionId,
-    StateListResponse, StateReadBatchResponse,
+    PROFILE_ARTIFACT, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE, PROTOCOL_VERSION,
+    ResourceRef, SessionId, StateListResponse, StateReadBatchResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,32 +117,33 @@ impl StudioHost {
         tier: EnforcementTier,
         capabilities: CapabilitySet,
     ) -> Result<(SessionId, CapToken)> {
-        let mut negotiated_profiles = BTreeMap::new();
-        for profile in [
-            PROFILE_CORE,
-            PROFILE_EXECUTION,
-            PROFILE_STATE,
-            PROFILE_ARTIFACT,
-        ] {
-            negotiated_profiles.insert(
-                profile.to_owned(),
-                NegotiatedProfile {
-                    version: "0.2".to_owned(),
-                    optional: Vec::new(),
-                },
-            );
-        }
+        let ws = Workspace::new(workspace)?;
+        let resources = vec![ResourceRef {
+            host: Some("local".to_owned()),
+            kind: "workspace".to_owned(),
+            id: ws.root().to_string_lossy().into_owned(),
+        }];
         Ok(self.runtime.open_session(
-            Some(Workspace::new(workspace)?),
+            Some(ws),
             tier,
             capabilities,
-            SessionOptions {
-                allow_in_process_providers: true,
-                protocol_version: PROTOCOL_VERSION.to_owned(),
-                negotiated_profiles,
-                ..SessionOptions::default()
-            },
+            default_v0_2_options(resources),
         )?)
+    }
+
+    /// Opens an in-process session without a bound workspace resource.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Axp`] when the tier is rejected.
+    pub fn open_session_without_workspace(
+        &self,
+        tier: EnforcementTier,
+        capabilities: CapabilitySet,
+    ) -> Result<(SessionId, CapToken)> {
+        Ok(self
+            .runtime
+            .open_session(None, tier, capabilities, default_v0_2_options(Vec::new()))?)
     }
 
     /// Records `revision_tag` as the session's current revision for optimistic checks.
@@ -339,5 +340,85 @@ impl StudioHost {
             end_exclusive: range_end,
             bytes: slice.to_vec(),
         })
+    }
+}
+
+fn default_v0_2_options(resources: Vec<ResourceRef>) -> SessionOptions {
+    let mut negotiated_profiles = BTreeMap::new();
+    for profile in [
+        PROFILE_CORE,
+        PROFILE_EXECUTION,
+        PROFILE_STATE,
+        PROFILE_ARTIFACT,
+    ] {
+        negotiated_profiles.insert(
+            profile.to_owned(),
+            NegotiatedProfile {
+                version: "0.2".to_owned(),
+                optional: if profile == PROFILE_EXECUTION {
+                    vec!["capability".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            },
+        );
+    }
+    SessionOptions {
+        allow_in_process_providers: true,
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        negotiated_profiles,
+        resources,
+        ..SessionOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::PoisonError;
+
+    #[test]
+    fn open_session_binds_canonical_workspace_resource_and_execution_optional() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = dir.path().canonicalize().expect("canonicalize");
+        let host = StudioHost::new(Arc::new(AxpRuntime::new()));
+        let (session_id, _) = host
+            .open_session(
+                dir.path(),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+            )
+            .expect("open_session");
+
+        let session = host.runtime().sessions().get(&session_id).expect("session");
+        let guard = session.read().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            guard.resources,
+            vec![ResourceRef {
+                host: Some("local".to_owned()),
+                kind: "workspace".to_owned(),
+                id: canonical.to_string_lossy().into_owned(),
+            }]
+        );
+        assert_eq!(
+            guard
+                .negotiated_profiles
+                .get(PROFILE_EXECUTION)
+                .map(|p| p.optional.clone()),
+            Some(vec!["capability".to_owned()])
+        );
+    }
+
+    #[test]
+    fn open_session_without_workspace_binds_no_workspace_and_empty_resources() {
+        let host = StudioHost::new(Arc::new(AxpRuntime::new()));
+        let (session_id, _) = host
+            .open_session_without_workspace(EnforcementTier::DevNone, CapabilitySet::default())
+            .expect("open_session_without_workspace");
+
+        let session = host.runtime().sessions().get(&session_id).expect("session");
+        let guard = session.read().unwrap_or_else(PoisonError::into_inner);
+        assert!(guard.workspace.is_none());
+        assert!(guard.resources.is_empty());
     }
 }

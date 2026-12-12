@@ -342,11 +342,14 @@ async fn attach_stream_uses_last_event_id_cursor() {
     let fixture = finished_command_job("printf 'cursor-replay\\n'").await;
     let attach = finished_command_attach_request(&fixture);
 
+    let frames = fixture.client.attach_job(&attach).await.expect("attach");
+    let last_seq = frames.last().expect("at least one frame").seq;
+
     let mut stream = fixture
         .client
         .attach_job_stream_with_options(
             &attach,
-            AttachJobOptions::new().with_last_event_id(1_000_000),
+            AttachJobOptions::new().with_last_event_id(last_seq),
         )
         .await
         .expect("attach stream");
@@ -354,7 +357,20 @@ async fn attach_stream_uses_last_event_id_cursor() {
     let frame = stream.next_frame().await.expect("next frame");
     assert!(
         frame.is_none(),
-        "last event id should suppress replayed frames"
+        "last event id at tail should suppress replayed frames"
+    );
+
+    let gap_err = fixture
+        .client
+        .attach_job_stream_with_options(
+            &attach,
+            AttachJobOptions::new().with_last_event_id(1_000_000),
+        )
+        .await
+        .expect_err("cursor past retained tail must return replay_gap");
+    assert!(
+        matches!(gap_err, Error::Rpc { code: -32005, .. }),
+        "expected Error::Rpc(-32005 replay_gap), got {gap_err:?}"
     );
 }
 
@@ -1502,11 +1518,12 @@ async fn client_attach_job_events_stream_and_respond_job_against_axp_transport()
         "expected Terminal Exited(0) frame last: {frames:?}"
     );
 
+    let last_seq = frames.last().expect("at least one event frame").seq();
     let mut resumed = fixture
         .client
         .attach_job_events_stream_with_options(
             &attach,
-            &AttachJobOptions::new().with_last_event_id(1_000_000),
+            &AttachJobOptions::new().with_last_event_id(last_seq),
         )
         .await
         .expect("resumed structured stream");
@@ -1516,7 +1533,20 @@ async fn client_attach_job_events_stream_and_respond_job_against_axp_transport()
             .await
             .expect("resumed next_event")
             .is_none(),
-        "Last-Event-ID past end must suppress earlier structured frames"
+        "Last-Event-ID at tail must suppress earlier structured frames"
+    );
+
+    let gap_err = fixture
+        .client
+        .attach_job_events_stream_with_options(
+            &attach,
+            &AttachJobOptions::new().with_last_event_id(1_000_000),
+        )
+        .await
+        .expect_err("cursor past retained tail must return replay_gap");
+    assert!(
+        matches!(gap_err, Error::Rpc { code: -32005, .. }),
+        "expected Error::Rpc(-32005 replay_gap), got {gap_err:?}"
     );
 
     let respond_err = fixture
@@ -2023,4 +2053,131 @@ async fn client_start_job_wait_errors_on_premature_sse_eof_when_job_still_runnin
         "unexpected error: {err:?}"
     );
     server.await.expect("server join");
+}
+
+#[tokio::test]
+async fn client_opens_v0_2_session_and_delegates_resources_and_grants_over_http() {
+    let base = spawn_server().await;
+    let client = Client::new(base).expect("client");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let canonical = workspace.path().canonicalize().expect("canonicalize");
+    let ws_str = canonical.to_string_lossy().into_owned();
+
+    let mut profiles = std::collections::BTreeMap::new();
+    profiles.insert(axp_proto::PROFILE_CORE.to_owned(), vec!["0.2".to_owned()]);
+    profiles.insert(
+        axp_proto::PROFILE_EXECUTION.to_owned(),
+        vec!["0.2".to_owned()],
+    );
+
+    let open_req = SessionOpenRequest::v0_2()
+        .with_sandbox_tier(EnforcementTier::DevNone)
+        .with_capabilities(vec![
+            Capability("proc.spawn".to_owned()),
+            Capability("fs.read($workspace)".to_owned()),
+        ])
+        .with_workspace_resource(&ws_str)
+        .with_profiles(profiles)
+        .with_required_profiles(vec![axp_proto::PROFILE_CORE.to_owned()]);
+
+    let opened = client.open_session(&open_req).await.expect("open_session");
+    assert_eq!(opened.protocol_version.as_deref(), Some("0.2.0"));
+    assert!(opened.host_id.is_some());
+
+    let bound_resources = opened.resources.as_ref().expect("resources");
+    assert!(
+        bound_resources
+            .iter()
+            .any(|r| r.kind == "workspace" && r.id == ws_str),
+        "expected bound workspace in {bound_resources:?}"
+    );
+
+    let negotiated_profiles = opened.profiles.as_ref().expect("profiles");
+    assert!(negotiated_profiles.contains_key(axp_proto::PROFILE_CORE));
+    let exec_profile = negotiated_profiles
+        .get(axp_proto::PROFILE_EXECUTION)
+        .expect("axp.execution profile");
+    assert!(
+        exec_profile.optional.iter().any(|o| o == "capability"),
+        "expected capability in optional: {:?}",
+        exec_profile.optional
+    );
+
+    let grants = opened.grants.as_ref().expect("grants");
+    assert!(!grants.is_empty());
+    assert!(grants.iter().all(|g| matches!(
+        g.enforced_by,
+        axp_proto::EnforcedBy::None
+            | axp_proto::EnforcedBy::Runtime
+            | axp_proto::EnforcedBy::Os
+            | axp_proto::EnforcedBy::Provider
+    )));
+    assert!(opened.lifecycle.is_some());
+
+    // Attenuate by dropping workspace resource.
+    let dropped = client
+        .delegate_session(
+            &SessionDelegateRequest {
+                session_id: opened.session_id.clone(),
+                cap_token: opened.cap_token.clone(),
+                capabilities: vec![Capability("proc.spawn".to_owned())],
+                ttl_secs: Some(60),
+                allow_in_process_providers: None,
+                resources: None,
+            }
+            .with_resources(vec![]),
+        )
+        .await
+        .expect("delegate dropping workspace");
+    assert_eq!(dropped.resources, Some(vec![]));
+    assert!(
+        dropped
+            .grants
+            .as_ref()
+            .is_some_and(|g| g.len() == 1 && g[0].grant == Capability("proc.spawn".to_owned()))
+    );
+
+    // Attenuate keeping workspace resource.
+    let kept = client
+        .delegate_session(
+            &SessionDelegateRequest {
+                session_id: opened.session_id.clone(),
+                cap_token: opened.cap_token.clone(),
+                capabilities: vec![Capability("fs.read($workspace)".to_owned())],
+                ttl_secs: Some(60),
+                allow_in_process_providers: None,
+                resources: None,
+            }
+            .with_resources(vec![axp_proto::ResourceRef::workspace(&ws_str)]),
+        )
+        .await
+        .expect("delegate keeping workspace");
+    assert!(kept.resources.as_ref().is_some_and(|r| {
+        r.iter()
+            .any(|res| res.kind == "workspace" && res.id == ws_str)
+    }));
+    assert!(kept.grants.as_ref().is_some_and(|g| g.len() == 1));
+
+    // Widening resources must return an RPC error.
+    let other_ws = tempfile::tempdir().expect("other tempdir");
+    let widen_err = client
+        .delegate_session(
+            &SessionDelegateRequest {
+                session_id: opened.session_id,
+                cap_token: opened.cap_token,
+                capabilities: vec![Capability("proc.spawn".to_owned())],
+                ttl_secs: Some(60),
+                allow_in_process_providers: None,
+                resources: None,
+            }
+            .with_resources(vec![axp_proto::ResourceRef::workspace(
+                other_ws.path().to_string_lossy().into_owned(),
+            )]),
+        )
+        .await
+        .expect_err("widening resources must fail");
+    assert!(
+        matches!(widen_err, Error::Rpc { .. }),
+        "expected Error::Rpc, got {widen_err:?}"
+    );
 }

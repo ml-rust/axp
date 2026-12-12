@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axp_client::Client;
 use axp_proto::{
     Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest, JobEventFrame,
-    JobPayload, JobStartRequest, JobStatusProto, PROTOCOL_VERSION, ResourceRef,
-    SessionCloseRequest, SessionId, SessionOpenRequest,
+    JobPayload, JobStartRequest, JobStatusProto, ResourceRef, SessionCloseRequest, SessionId,
+    SessionOpenRequest,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -445,12 +445,10 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         }]
     });
     let open_req = SessionOpenRequest {
-        workspace: None,
         sandbox_tier: tier,
         capabilities: caps.clone(),
-        protocol_version: Some(PROTOCOL_VERSION.to_owned()),
         resources,
-        ..SessionOpenRequest::default()
+        ..SessionOpenRequest::v0_2()
     };
     let session = match bootstrap_token.as_deref() {
         Some(tok) => client.open_session_with_token(&open_req, tok).await?,
@@ -507,12 +505,10 @@ async fn try_reopen_local_profile(
         }]
     });
     let open_req = SessionOpenRequest {
-        workspace: None,
         sandbox_tier: profile.sandbox_tier,
         capabilities: profile.capabilities.clone(),
-        protocol_version: Some(PROTOCOL_VERSION.to_owned()),
         resources,
-        ..SessionOpenRequest::default()
+        ..SessionOpenRequest::v0_2()
     };
     let session = match conn.manifest.bootstrap_token.as_deref() {
         Some(tok) => conn.client.open_session_with_token(&open_req, tok).await?,
