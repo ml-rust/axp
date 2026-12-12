@@ -641,6 +641,10 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                             ChannelControlFrame::Hello { .. }
                             | ChannelControlFrame::End { .. }
                             | ChannelControlFrame::Error(_)
+                            | ChannelControlFrame::Role { .. }
+                            | ChannelControlFrame::RoleAck { .. }
+                            | ChannelControlFrame::LeaseRequest { .. }
+                            | ChannelControlFrame::LeaseGranted { .. }
                             | ChannelControlFrame::Ack {
                                 dir: ChannelDirection::Up,
                                 ..

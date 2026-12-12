@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ApprovalDecision, Capability, ChannelCloseReason, ChannelId, ChannelRole, EnforcementTier,
-    JobId, JobStatusProto, SessionId,
+    JobId, JobStatusProto, LeaseActor, LeaseEndReason, LeaseId, LeaseMode, LeaseOrigin,
+    LeasePassReason, SessionId,
 };
 use std::collections::BTreeMap;
 
@@ -509,6 +510,65 @@ pub enum SessionAuditEventKind {
         channel_id: ChannelId,
         /// The reason the channel closed.
         close_reason: ChannelCloseReason,
+    },
+    /// A control lease was acquired on a channel.
+    LeaseAcquired {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the acquired lease.
+        lease_id: LeaseId,
+        /// Acquisition mode, if acquired explicitly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<LeaseMode>,
+        /// How the lease was established.
+        origin: LeaseOrigin,
+        /// Optional actor kind of the lease holder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+    },
+    /// A control lease was requested on a channel.
+    LeaseRequested {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the pending lease.
+        lease_id: LeaseId,
+        /// Optional actor kind of the requester.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+    },
+    /// A control lease was taken over by another session.
+    LeaseTaken {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the new lease.
+        lease_id: LeaseId,
+        /// The session that took control.
+        taker_session_id: SessionId,
+        /// The session that previously held control.
+        previous_holder_session_id: SessionId,
+        /// Optional actor kind of the taker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+    },
+    /// A control lease was passed between sessions.
+    LeasePassed {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The session passing control.
+        from_session_id: SessionId,
+        /// The session receiving control.
+        to_session_id: SessionId,
+        /// Why control was passed.
+        reason: LeasePassReason,
+    },
+    /// A control lease ended.
+    LeaseEnded {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The id of the ended lease.
+        lease_id: LeaseId,
+        /// Why the lease ended.
+        end_reason: LeaseEndReason,
     },
 }
 

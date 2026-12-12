@@ -405,6 +405,11 @@ impl ChannelAttachment {
             down_next_seq: self.initial_down_next_seq,
             up_next_seq: self.initial_up_next_seq,
             limits: self.proto_limits(),
+            control_epoch: None,
+            prior_epoch_end_seq: None,
+            prior_epoch_unknown: None,
+            lease_id: None,
+            pending: None,
         }
     }
 

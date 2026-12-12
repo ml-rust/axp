@@ -131,6 +131,7 @@ impl ChannelConnection {
                             down_next_seq,
                             up_next_seq,
                             limits,
+                            ..
                         } => {
                             return Ok(Self {
                                 stream,
