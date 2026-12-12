@@ -2,8 +2,8 @@
 //!
 //! These spawn a child self-reexec under `KernelLsm` or `DevNone` and check
 //! `PR_GET_SECCOMP`, the expanded baseline denylist, the `x86_64` x32 ABI
-//! guard, `allow_network`, and `allow_proc_spawn` enforcement without reading
-//! `/proc`. They skip gracefully when Landlock is unavailable.
+//! guard, `egress_proxy` socket rules, and `allow_proc_spawn` enforcement
+//! without reading `/proc`. They skip gracefully when Landlock is unavailable.
 #![allow(unsafe_code)]
 
 #[cfg(target_os = "linux")]
@@ -147,15 +147,65 @@ fn probe_network_denied() {
 
 #[cfg(target_os = "linux")]
 fn probe_network_allowed() {
-    // SAFETY: creates an unbound AF_INET socket when `allow_network = true`.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    let err = std::io::Error::last_os_error();
-    assert!(
-        fd >= 0,
-        "expected AF_INET socket to succeed when allow_network=true, got {err:?}"
-    );
-    // SAFETY: `fd` is a valid open descriptor returned by `socket`.
-    unsafe { libc::close(fd) };
+    const NETLINK_ROUTE: libc::c_int = 0;
+    const NETLINK_AUDIT: libc::c_int = 9;
+
+    // Allowed families when egress_proxy=true: AF_INET, AF_INET6, AF_NETLINK(NETLINK_ROUTE).
+    for (label, domain, ty, proto) in [
+        ("socket(AF_INET)", libc::AF_INET, libc::SOCK_STREAM, 0),
+        ("socket(AF_INET6)", libc::AF_INET6, libc::SOCK_STREAM, 0),
+        (
+            "socket(AF_NETLINK, NETLINK_ROUTE)",
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM,
+            NETLINK_ROUTE,
+        ),
+    ] {
+        // SAFETY: `socket` creates an unbound socket of an allowed family.
+        let fd = unsafe { libc::socket(domain, ty, proto) };
+        let err = std::io::Error::last_os_error();
+        assert!(
+            fd >= 0,
+            "expected {label} to succeed when egress_proxy=true, got {err:?}"
+        );
+        // SAFETY: `fd` is a valid open descriptor returned by `socket`.
+        unsafe { libc::close(fd) };
+    }
+
+    // Disallowed families/protocols when egress_proxy=true: AF_VSOCK, AF_PACKET, NETLINK_AUDIT.
+    for (label, domain, ty, proto) in [
+        ("socket(AF_VSOCK)", libc::AF_VSOCK, libc::SOCK_STREAM, 0),
+        ("socket(AF_PACKET)", libc::AF_PACKET, libc::SOCK_DGRAM, 0),
+        (
+            "socket(AF_NETLINK, NETLINK_AUDIT)",
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM,
+            NETLINK_AUDIT,
+        ),
+    ] {
+        // SAFETY: `socket` is intercepted by seccomp with EPERM.
+        let fd = unsafe { libc::socket(domain, ty, proto) };
+        if fd >= 0 {
+            // SAFETY: unexpected success must close fd before assertion fails.
+            unsafe { libc::close(fd) };
+        }
+        assert_eperm(label, libc::c_long::from(fd));
+    }
+
+    // socketpair(AF_UNIX) allowed; socketpair(AF_INET) denied.
+    let mut unix_sv = [-1i32; 2];
+    // SAFETY: `unix_sv` points to writable 2-element stack storage.
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, unix_sv.as_mut_ptr()) };
+    assert_eq!(rc, 0, "socketpair(AF_UNIX) must succeed");
+    // SAFETY: `socketpair` succeeded and populated both fds.
+    unsafe {
+        libc::close(unix_sv[0]);
+        libc::close(unix_sv[1]);
+    }
+    let mut inet_sv = [-1i32; 2];
+    // SAFETY: `inet_sv` points to writable 2-element stack storage.
+    let rc = unsafe { libc::socketpair(libc::AF_INET, libc::SOCK_STREAM, 0, inet_sv.as_mut_ptr()) };
+    assert_eperm("socketpair(AF_INET)", libc::c_long::from(rc));
 }
 
 #[cfg(target_os = "linux")]
@@ -336,9 +386,10 @@ async fn run_seccomp_probe(policy: &SandboxPolicy, mode: &str, expected_marker: 
         .env(PROBE_ENV, mode)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    policy.apply(&mut cmd).expect("apply policy");
+    let handoff = policy.apply(&mut cmd).expect("apply policy");
 
     let out = cmd.output().await.expect("spawn seccomp probe child");
+    let _listeners = handoff.finish();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -355,7 +406,7 @@ async fn run_seccomp_probe(policy: &SandboxPolicy, mode: &str, expected_marker: 
 #[cfg(target_os = "linux")]
 async fn run_kernel_lsm_probe(
     allow_proc_spawn: bool,
-    allow_network: bool,
+    egress_proxy: bool,
     mode: &str,
     expected_marker: &str,
 ) {
@@ -366,7 +417,7 @@ async fn run_kernel_lsm_probe(
         vec![work.path().to_path_buf(), exe],
         vec![],
         allow_proc_spawn,
-        allow_network,
+        egress_proxy,
     );
     run_seccomp_probe(&policy, mode, expected_marker).await;
 }
@@ -386,7 +437,7 @@ async fn seccomp_filter_active_under_kernel_lsm() {
     }
 }
 
-/// `allow_network == false` denies `AF_INET`, `AF_INET6`, `AF_NETLINK`,
+/// `egress_proxy == false` denies `AF_INET`, `AF_INET6`, `AF_NETLINK`,
 /// `AF_PACKET`, `AF_VSOCK`, `socketpair(AF_INET)`, and upper-32-bit bypasses
 /// with `EPERM`, while keeping `AF_UNIX` `socketpair` allowed.
 #[tokio::test]
@@ -402,11 +453,13 @@ async fn seccomp_denies_network_when_disallowed() {
     }
 }
 
-/// `allow_network == true` permits `socket(AF_INET, SOCK_STREAM, 0)`.
+/// `egress_proxy == true` permits `AF_INET`, `AF_INET6`, `NETLINK_ROUTE`, and
+/// `socketpair(AF_UNIX)` while denying `AF_VSOCK`, `AF_PACKET`,
+/// `NETLINK_AUDIT`, and `socketpair(AF_INET)` with `EPERM`.
 #[tokio::test]
 async fn seccomp_allows_network_when_enabled() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+    if !axp_sandbox::probe_egress(EnforcementTier::KernelLsm).await {
+        eprintln!("skipping: KernelLsm egress probe unavailable (Landlock or userns disabled)");
         return;
     }
 

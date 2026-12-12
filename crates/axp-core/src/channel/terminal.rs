@@ -257,11 +257,14 @@ pub(crate) fn spawn_terminal_pty(
         cmd.env(k, v);
     }
 
-    let handle =
-        PtyHandle::spawn(cmd, &policy, validated.cols, validated.rows).map_err(|e| match e {
+    let (handle, handoff) = PtyHandle::spawn(cmd, &policy, validated.cols, validated.rows)
+        .map_err(|e| match e {
             SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
             _ => Error::SandboxApply { source: e },
         })?;
+    let _listeners = handoff
+        .finish()
+        .map_err(|e| Error::SandboxApply { source: e })?;
 
     let source: Arc<dyn ChannelSource> = Arc::new(TerminalSource::new(handle.io()));
     Ok((source, handle))

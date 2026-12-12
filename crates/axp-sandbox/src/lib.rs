@@ -16,8 +16,18 @@
 //!   Landlock `restrict_self`, seccomp `apply_filter`, or Seatbelt
 //!   `sandbox_init` / `sandbox_free_error` on pre-fork state without locks or
 //!   Rust allocations.
+//! - `egress_linux`: creates an `AF_UNIX` `SOCK_SEQPACKET` socketpair and
+//!   receives the child's listening socket via `SCM_RIGHTS` (`recvmsg`) in the
+//!   parent; its `pre_exec` hook runs `unshare(CLONE_NEWUSER | CLONE_NEWNET)`,
+//!   writes `/proc/self/{setgroups,gid_map,uid_map}`, configures `lo` via
+//!   `SIOCGIFFLAGS`/`SIOCSIFFLAGS`, binds `127.0.0.1:3128`, sends the fd via
+//!   `sendmsg`, and drops all capabilities (`PR_SET_SECUREBITS`,
+//!   `PR_CAP_AMBIENT_CLEAR_ALL`, `PR_CAPBSET_DROP`, `SYS_capset`).
 //! - `linux` and `macos` parent setup: calls `libc::fstat` on an open
 //!   `O_PATH` descriptor (Linux) and `libc::getrlimit` to clamp child limits.
+//! - `probe`: installs a `.init_array` / `mod_init_funcs` constructor entrypoint
+//!   for `probe_egress` that runs raw `libc` syscalls only when
+//!   `AXP_SANDBOX_EGRESS_PROBE` is set.
 //! - `fds` `pre_exec` hook: marks descriptors above 2 close-on-exec with
 //!   `close_range(2)` (Linux) or `fcntl(2)`, and reads `RLIMIT_NOFILE` in the
 //!   parent with `libc::getrlimit`.
@@ -30,6 +40,8 @@
 //!   `pre_exec` hook calling `libc::setsid` and `TIOCSCTTY`.
 pub use axp_proto::EnforcementTier;
 
+#[cfg(target_os = "linux")]
+mod egress_linux;
 mod error;
 #[cfg(unix)]
 mod fds;
@@ -45,10 +57,14 @@ pub mod pty;
 mod seccomp;
 pub mod windows;
 
+#[cfg(target_os = "linux")]
+pub use egress_linux::LINUX_PROXY_PORT;
 pub use error::{Result, SandboxError};
-pub use macos::build_sbpl_profile;
-pub use policy::{ResourceLimits, SandboxPolicy};
-pub use probe::{SandboxCapabilities, landlock_available, probe_capabilities};
+#[cfg(target_os = "linux")]
+pub use linux::landlock_abi_v9_available;
+pub use macos::{MACOS_MACH_LOOKUP_ALLOWLIST, build_sbpl_profile};
+pub use policy::{EgressHandoff, ResourceLimits, SandboxPolicy, raise_nofile_soft_limit};
+pub use probe::{SandboxCapabilities, landlock_available, probe_capabilities, probe_egress};
 pub use process::kill_process_group;
 #[cfg(unix)]
 pub use pty::{PtyExitStatus, PtyHandle, PtyIo};

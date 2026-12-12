@@ -1703,7 +1703,7 @@ pub(crate) fn build_sandbox_policy(
     }
     let mut fs_write = Vec::new();
     let mut allow_proc_spawn = false;
-    let mut allow_network = false;
+    let mut egress_proxy = false;
     for cap in capabilities.grants() {
         match cap {
             RuntimeCapability::FsRead(p) => fs_read.push(p.clone()),
@@ -1728,7 +1728,7 @@ pub(crate) fn build_sandbox_policy(
                     fs_write.push(resolved);
                 }
             }
-            RuntimeCapability::NetConnect(_) => allow_network = true,
+            RuntimeCapability::NetConnect(_) => egress_proxy = true,
             RuntimeCapability::ProcSpawn => allow_proc_spawn = true,
             RuntimeCapability::PtyOpen
             | RuntimeCapability::Tool(_)
@@ -1739,7 +1739,7 @@ pub(crate) fn build_sandbox_policy(
             | RuntimeCapability::ChannelTakeover { .. } => {}
         }
     }
-    SandboxPolicy::from_parts(tier, fs_read, fs_write, allow_proc_spawn, allow_network)
+    SandboxPolicy::from_parts(tier, fs_read, fs_write, allow_proc_spawn, egress_proxy)
 }
 
 /// Convert a runtime [`LogStream`] to its wire form.
@@ -1941,7 +1941,7 @@ fn spawn_sandboxed_command(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    policy.apply(&mut cmd).map_err(|e| match e {
+    let handoff = policy.apply(&mut cmd).map_err(|e| match e {
         SandboxError::Unavailable { .. } => Error::SandboxUnavailable { source: e },
         _ => Error::SandboxApply { source: e },
     })?;
@@ -1950,6 +1950,9 @@ fn spawn_sandboxed_command(
         reason: e.to_string(),
     })?;
     let pg_guard = ProcessGroupGuard::new(child.id());
+    let _listeners = handoff
+        .finish()
+        .map_err(|e| Error::SandboxApply { source: e })?;
     Ok((child, pg_guard))
 }
 
@@ -3492,7 +3495,7 @@ mod tests {
             ]
         );
         assert!(!policy.allow_proc_spawn);
-        assert!(!policy.allow_network);
+        assert!(!policy.egress_proxy);
     }
 
     fn builtin_harness(caps: CapabilitySet) -> Harness {
