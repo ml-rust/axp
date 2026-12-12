@@ -570,6 +570,11 @@ pub enum SessionAuditEventKind {
         /// Why the lease ended.
         end_reason: LeaseEndReason,
     },
+    /// Forward-compatible catch-all for an event this version does not know.
+    /// A newer host can add events without breaking `session.audit` for older
+    /// clients. Its fields are dropped.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]
@@ -875,6 +880,34 @@ mod tests {
         );
         let event2: SessionAuditEvent = serde_json::from_value(value).unwrap();
         assert_eq!(event, event2);
+    }
+
+    #[test]
+    fn session_audit_unknown_event_deserializes_as_unknown() {
+        let value = serde_json::json!({
+            "ts_millis": 42u64,
+            "event": "egress_summary",
+            "job_id": "j_9",
+            "destinations": [{ "host": "crates.io", "port": 443 }],
+            "truncated": false
+        });
+        let event: SessionAuditEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(event.ts_millis, 42);
+        assert_eq!(event.kind, SessionAuditEventKind::Unknown);
+
+        let response: SessionAuditResponse = serde_json::from_value(serde_json::json!({
+            "events": [
+                { "ts_millis": 1u64, "event": "session_opened" },
+                { "ts_millis": 2u64, "event": "some_future_event", "detail": { "n": 1 } }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(response.events.len(), 2);
+        assert_eq!(
+            response.events[0].kind,
+            SessionAuditEventKind::SessionOpened
+        );
+        assert_eq!(response.events[1].kind, SessionAuditEventKind::Unknown);
     }
 
     #[test]
