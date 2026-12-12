@@ -57,7 +57,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 
 | Layer | Responsibility | Approach |
 | ----- | -------------- | -------- |
-| **L0 Transport** | Move framed messages | Streamable-HTTP (`POST`/`GET`/`HEAD <base>` under configurable `--base-path`, resumable SSE `GET <base>/job/attach` and `GET <base>/state/subscribe` with `Last-Event-ID`, `POST`/`DELETE`/`GET <base>/mcp`, `<base>/artifacts`), plus local run-dir discovery (`LocalEndpointGuard`). Optional `rkyv` zero-copy types on `axp-proto`. |
+| **L0 Transport** | Move framed messages | `0600` Unix domain socket default on Unix (opt-in TCP requires bootstrap token + `--workspace-root`), Streamable-HTTP (`POST`/`GET`/`HEAD <base>` under configurable `--base-path`, resumable SSE `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe` with `Last-Event-ID` and `job.attach_ticket`, `POST`/`DELETE`/`GET <base>/mcp`, `<base>/artifacts`), plus local run-dir discovery (`LocalEndpointGuard`). Optional `rkyv` zero-copy types on `axp-proto`. |
 | **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, `0.2.0` profile/guarantee negotiation, strict no-mixed-field `0.1.0` compatibility, and `session.delegate` attenuation. |
 | **L2 Discovery** | Lazy capability discovery | Compact `axp.index` catalog plus on-demand `axp.describe` and `axp.describe_batch`. Registration runs a description-quality check. |
 | **L3 Execution** | Run jobs, stream logs, reattach | Structured async jobs with durable replay buffer, `wait_ms` inline results, and `job.respond` approvals. |
@@ -87,7 +87,7 @@ Execution uses a structured async **job** with a streaming log instead of a live
 
 ```text
 job.start { kind, ..., capabilities[], cwd }  → { job_id }
-   ↳ GET /job/attach?from_offset=...          → ordered, resumable SSE stream
+   ↳ POST /job/attach (or GET ?ticket=...)    → ordered, resumable SSE stream (tickets via job.attach_ticket)
 job.respond { job_id, approval_id, decision } → approve or reject paused step
 job.cancel { job_id }                         → signal running job
 job.status { job_id }                         → pending | running | awaiting_approval | exited | killed | failed (with optional `detail: Option<ErrorDetail>`) | interrupted

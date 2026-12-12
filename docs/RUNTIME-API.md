@@ -11,13 +11,13 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 | `POST <base>/mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). Supports explicit `x-axp-session-id` + `cap_token` mode or auto-opened CSPRNG `Mcp-Session-Id` sessions on `initialize` (when server defaults are configured). Optional; omitted when disabled via `ServerPolicy::with_mcp_edge(false)`. |
 | `DELETE <base>/mcp` | Terminate an auto-opened `Mcp-Session-Id` session and reclaim its ephemeral workspace (`204 No Content`). |
 | `GET` / `HEAD <base>/mcp` | Returns `405 Method Not Allowed` (`Allow: POST, DELETE`) for MCP/SSE/non-HTML clients, or a static HTML notice referencing MCP and AXP for browsers (`Accept: text/html`). |
-| `GET <base>/job/attach` | Server-Sent Events stream of one job's log or structured frames. |
-| `GET <base>/state/subscribe` | Resumable Server-Sent Events stream of host-state change notifications (`StateChangeEvent`). |
+| `POST` / `GET <base>/job/attach` | Server-Sent Events stream of one job's log or structured frames. |
+| `POST` / `GET <base>/state/subscribe` | Resumable Server-Sent Events stream of host-state change notifications (`StateChangeEvent`). |
 | `PUT <base>/artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
 | `GET <base>/artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
 
 For local ephemeral-port desktop hosts, `axp_transport::LocalEndpointGuard` writes `0600` manifests to `<run_dir>/<app>/<pid>.json` and `latest.json` (`$AXP_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/axp`), and `axp_client::Client::connect_local("<app>")` discovers and connects to live loopback instances automatically.
-The default address is `127.0.0.1:7300` at base path `/`. Configure with `axp serve --addr <socket-addr> --base-path /axp --default-workspace <dir> --default-sandbox-tier <tier> --default-capability <cap>`.
+On Unix, `axp serve` defaults to a `0600` Unix domain socket (`--socket <PATH>`, default `<runtime_dir>/axp.sock`) at base path `/`. Pass `--addr <socket-addr>` to opt into TCP (requires `--bootstrap-token-file` / `AXP_BOOTSTRAP_TOKEN` and `--workspace-root`).
 
 For terminal agents and interactive use, `axp` ships first-party CLI client commands: `axp connect <url> [--token-file <path> | --token-stdin]` (or `axp connect --local <app>`), `axp index`, `axp describe <name>`, `axp run <capability> [--params <json>]`, `axp artifact get <id> [-o <path>]`, and `axp disconnect`.
 
@@ -38,7 +38,8 @@ When `AXP_BOOTSTRAP_TOKEN` or `--bootstrap-token-file` is set, `session.open` re
 `session.open` returns `session_id` and `cap_token`. Authenticate subsequent calls by route:
 
 - `POST <base>`: Pass `session_id` and `cap_token` in `params`, or via `x-axp-session-id` and `Authorization: Bearer <cap_token>` headers.
-- `GET <base>/job/attach` and `GET <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` (or `cap_token` query fallback) and `session_id` (query or `x-axp-session-id` header). Resume with `Last-Event-ID` (`id + 1`) or `from_offset`/`from_seq`.
+- `POST <base>/job/attach` and `POST <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` and a JSON request body (no ticket needed).
+- `GET <base>/job/attach` and `GET <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` with `session_id` (query or `x-axp-session-id` header), or a single-use 30s `?ticket=<ticket>` minted via `job.attach_ticket`. Query-string `cap_token` is rejected with `401 Unauthorized`. Resume with `Last-Event-ID` (`id + 1`) or `from_offset`/`from_seq`.
 - `POST <base>/mcp` and `DELETE <base>/mcp`: Either explicit AXP mode (`Authorization: Bearer <cap_token>` + `x-axp-session-id` on `POST`), or MCP auto-session mode (`Authorization: Bearer <bootstrap_token>` required on `initialize` **and** on every follow-up `POST`/`DELETE` alongside `Mcp-Session-Id`, unless loopback-only `allow_unauthenticated_mcp_auto_session` is enabled). Mixing `x-axp-session-id` and `Mcp-Session-Id` returns `400 Bad Request`.
 - `PUT <base>/artifacts` and `GET <base>/artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers (plus `artifact.read(<id>)` or `artifact.read(*)`, enforced by default; opt out via `ServerPolicy::with_enforce_artifact_read_grant(false)`).
 
@@ -62,10 +63,11 @@ An unknown session, expired or closing session, and wrong token return the same 
 | `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status` (`pending`, `running`, `awaiting_approval`, `exited`, `killed`, `failed`, `interrupted`), `seq`, optional `detail` (`ErrorDetail` on `failed`) |
 | `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
 | `job.respond` | `session_id`, `cap_token`, `job_id`, `approval_id`, `decision` (`approve` or `reject`), `input` (optional) | `ok` |
+| `job.attach_ticket` | `session_id`, `cap_token`, `kind` (`"job"` with `job_id`, or `"state_subscribe"` with optional `prefix`) | `ticket`, `expires_at_millis` |
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
-`job.attach` and `state.subscribe` are streaming SSE endpoints, not JSON-RPC methods. Calling them through `POST <base>` returns `INVALID_REQUEST` pointing to `GET <base>/job/attach` and `GET <base>/state/subscribe`.
+`job.attach` and `state.subscribe` are streaming SSE endpoints, not JSON-RPC methods. Calling them through `POST <base>` returns `INVALID_REQUEST` pointing to `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe`.
 
 ### Example: open a session
 
@@ -127,13 +129,15 @@ Registration fails with a description-quality error when a description breaks a 
 
 ## Streaming logs
 
-`GET /job/attach` takes `Authorization: Bearer <cap_token>` or `cap_token`, and `session_id` query or `x-axp-session-id` header. It accepts these query parameters:
+Non-browser clients stream via `POST <base>/job/attach` with `Authorization: Bearer <cap_token>` and a JSON body (`session_id`, `job_id`, optional `from_offset`, optional `format`).
+
+`GET <base>/job/attach` accepts either `Authorization: Bearer <cap_token>` (with `session_id` query or `x-axp-session-id` header) or a single-use 30s `?ticket=<ticket>` minted via `job.attach_ticket` (redacted from URI logs, bound to one session/target, and invalidated when the session closes or expires). Query-string `cap_token` is rejected with `401 Unauthorized`.
 
 | Parameter | Required | Meaning |
 | --------- | -------- | ------- |
-| `session_id` | No | Session that owns the job (or pass `x-axp-session-id` header). |
-| `cap_token` | No | Session token fallback when `Authorization: Bearer <cap_token>` is absent. |
-| `job_id` | Yes | Job to attach to. |
+| `session_id` | No | Session that owns the job (or pass `x-axp-session-id` header; omitted when using `ticket`). |
+| `ticket` | No | Single-use 30s attach ticket from `job.attach_ticket` (for `EventSource` / browser clients). |
+| `job_id` | Yes | Job to attach to (must match the ticket's bound `job_id` when `ticket` is used). |
 | `from_offset` | No | Sequence number to resume from. Default `0`. |
 | `format` | No | `log` (default) for `LogEventFrame`, or `structured` for `JobEventFrame`. |
 
@@ -154,7 +158,7 @@ With `?format=structured`, `data` holds a `JobEventFrame` tagged by `kind`:
 
 Jobs keep running when the client disconnects. Reattach with the job id and the last `id` value received.
 
-`GET <base>/state/subscribe` streams host-state change notifications (`StateChangeEvent`: `seq`, `uri`, optional `content_type`, `revision`, `kind`: `updated` | `removed`, `ts_millis`) with optional `prefix`, `from_seq`, and `Last-Event-ID` (`id + 1`) resumption (returning `409 Conflict` / `-32005` `replay_gap` with `earliest_seq` and `latest_seq` if outside the retained buffer), closing automatically when the session closes/expires or the server shuts down.
+`POST <base>/state/subscribe` (with `Authorization: Bearer <cap_token>` + JSON body) and `GET <base>/state/subscribe` (with `Authorization: Bearer <cap_token>` or `?ticket=<ticket>` from `job.attach_ticket`; query-string `cap_token` is rejected with `401 Unauthorized`) stream host-state change notifications (`StateChangeEvent`: `seq`, `uri`, optional `content_type`, `revision`, `kind`: `updated` | `removed`, `ts_millis`) with optional `prefix`, `from_seq`, and `Last-Event-ID` (`id + 1`) resumption (returning `409 Conflict` / `-32005` `replay_gap` with `earliest_seq` and `latest_seq` if outside the retained buffer), closing automatically when the session closes/expires or the server shuts down.
 
 ## Artifacts and MCP edge
 

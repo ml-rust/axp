@@ -14,33 +14,33 @@ AXP `0.1.0` locks the wire protocol and introduces an embeddable in-process Rust
 
 ## Implementation status
 
-This table reconciles the RFC with the code shipped in release `0.2.0`. It overrides the sections below where they differ.
+This table reconciles the RFC with the code shipped in releases `0.2.0` and `0.3.0`. It overrides the sections below where they differ.
 
-- **Shipped:** the code matches this RFC.
+- **Shipped:** the code matches this RFC (as of `0.2.0`).
+- **Shipped (0.3):** deferred from `0.2.0` and shipped in release `0.3.0`.
 - **Amended:** the code differs, and the code is now the contract.
-- **Moved to 0.3:** the code differs, and release `0.3.0` brings the code in line.
 - **Dropped:** removed from this RFC.
 
 | Item | `0.2.0` code | Status |
 | --- | --- | --- |
-| Default local transport | TCP `127.0.0.1:7300` (`axp serve --addr` default). No Unix socket listener. | Moved to 0.3: `0600` Unix socket becomes the default. |
+| Default local transport | TCP `127.0.0.1:7300` (`axp serve --addr` default). No Unix socket listener. | Shipped (0.3): `0600` Unix socket (inside `0700` dir) is the default on Unix (`--socket <PATH>`); `--addr` opts into TCP. |
 | `--stdio` transport | No such flag. | Dropped. A Unix socket and the local endpoint manifest cover local launch. Stdio cannot carry the SSE and artifact routes. |
-| Bootstrap token on TCP | Optional (`ServerPolicy::bootstrap_token` defaults to `None`). | Moved to 0.3: required on every TCP listener once the Unix socket is the default. |
-| `--workspace-root` allowlist on TCP | Optional. | Moved to 0.3: required on every TCP listener, with the bootstrap token. |
+| Bootstrap token on TCP | Optional (`ServerPolicy::bootstrap_token` defaults to `None`). | Shipped (0.3): required on every TCP listener (`--bootstrap-token-file` or `AXP_BOOTSTRAP_TOKEN`). |
+| `--workspace-root` allowlist on TCP | Optional. | Shipped (0.3): required on every TCP listener alongside the bootstrap token. |
 | `Host` and `Content-Type` checks | Enforced in the router. | Shipped. |
 | `Origin` check | Any `Origin` header returns `403`. No allowlist. | Amended: stricter than this RFC. |
 | Non-loopback bind opt-in | `--allow-non-loopback`. | Shipped. |
-| `dev-none` opt-in | `axp serve` needs `--allow-dev-none`. `ServerPolicy::default()` sets `allow_dev_none: true` for embedders. | Moved to 0.3: the library default becomes `false`. |
-| `cap_token` in URL query | Accepted on `GET <base>/job/attach` and `GET <base>/state/subscribe`. | Moved to 0.3: removed from both routes. |
+| `dev-none` opt-in | `axp serve` needs `--allow-dev-none`. `ServerPolicy::default()` sets `allow_dev_none: true` for embedders. | Shipped (0.3): `ServerPolicy::default()` sets `allow_dev_none: false`. |
+| `cap_token` in URL query | Accepted on `GET <base>/job/attach` and `GET <base>/state/subscribe`. | Shipped (0.3): removed from both routes (rejected with `401 Unauthorized`). |
 | `cap_token` in JSON params | Request types carry `cap_token`. Bearer header is also accepted. | Amended: JSON-param tokens stay. They do not leak into URLs, referrers or access logs. |
-| `job.attach_ticket` | Not implemented. | Moved to 0.3, extended to `state/subscribe`. See "Attach tickets" below. |
-| `POST /job/attach` | Not routed. Only `GET` exists. | Moved to 0.3, with `POST /state/subscribe`. |
+| `job.attach_ticket` | Not implemented. | Shipped (0.3): mints 30s single-use tickets for `job/attach` and `state/subscribe`. See "Attach tickets" below. |
+| `POST /job/attach` | Not routed. Only `GET` exists. | Shipped (0.3): routed alongside `POST /state/subscribe` with `Authorization: Bearer <cap_token>` + JSON body. |
 | `AXP-Protocol-Version` HTTP header | Not sent or checked. | Dropped. `protocol_version` in `session.open` carries the version. |
 | 1-RTT SSE from `job.start` | Not implemented. `wait_ms` ships instead. | Dropped. `wait_ms` covers short jobs, `job.attach` covers streams. |
 | `Last-Event-ID` resumes at `id + 1` | Implemented. | Shipped. |
 | `JobEventFrame` union | Implemented behind `structured-frames`. | Shipped. |
-| `ErrorDetail` in JSON-RPC `error.data` | `data` is never populated. | Moved to 0.3. |
-| `JobStatusProto::Failed.detail` | `Failed { reason }` only. | Moved to 0.3. |
+| `ErrorDetail` in JSON-RPC `error.data` | `data` is never populated. | Shipped (0.3): populated in JSON-RPC `error.data`. |
+| `JobStatusProto::Failed.detail` | `Failed { reason }` only. | Shipped (0.3): `Failed { reason, detail }` carries optional `ErrorDetail`. |
 | `idempotency_key`, `dry_run`, `expected_revision` | Fields on `JobStartRequest`. | Shipped. |
 | `job.respond` decision values | `approve` / `reject`. | Amended: `reject` replaces `deny`. |
 | `job.signal` | Not implemented. `job.cancel` ships. | Dropped. No consumer needs `checkpoint`, `user1` or `user2`. |
@@ -49,7 +49,7 @@ This table reconciles the RFC with the code shipped in release `0.2.0`. It overr
 | `session.delegate` shape | Request: `capabilities`, `ttl_secs`, `allow_in_process_providers`. Response: `session_id`, `granted_tier`, `cap_token`. | Amended: the shipped shape is the contract. `read_only_artifacts`, `expires_at_millis` and `granted_capabilities` are dropped. |
 | `allow_in_process_trusted` on `session.open` | No such field. Delegation can only narrow `allow_in_process_providers`. | Amended: the host sets it, and delegation narrows it. |
 | `state.list`, `state.read`, `state.subscribe` | Implemented, plus `state.read_batch`. | Shipped. |
-| `artifact.read` grant on artifact routes | Enforced only with `ServerPolicy::with_enforce_artifact_read_grant(true)`. Default `false`. | Moved to 0.3: enforced by default. |
+| `artifact.read` grant on artifact routes | Enforced only with `ServerPolicy::with_enforce_artifact_read_grant(true)`. Default `false`. | Shipped (0.3): enforced by default (`enforce_artifact_read_grant: true`). |
 | Linux cgroup memory and PID caps | `rlimit` only. | Dropped from this RFC. A later sandbox RFC owns it. |
 | macOS `Container` via `Virtualization.framework` | `container` tier fails job start. | Dropped from this RFC. A later sandbox RFC owns it. |
 | Windows Job Objects and AppContainer | `process-token` fails closed on Windows. | Dropped from this RFC. A later sandbox RFC owns it. |
