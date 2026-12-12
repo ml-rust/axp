@@ -46,4 +46,4 @@ or internal refactors that don't change observable behavior. Send those as a nor
 | [0001](0001-v0-1-protocol-and-embeddable-runtime.md) | v0.1 Protocol and Embeddable Runtime | Draft |
 | [0002](0002-resources-profiles-guarantees.md) | Resources, Profiles, Security Guarantees, and Session Lifecycle | Accepted |
 | [0003](0003-channels-and-terminal.md) | Channels and the Terminal Profile | Accepted |
-| [0004](0004-control-leases.md) | Control Leases and Takeover | Draft |
+| [0004](0004-control-leases.md) | Control Leases and Takeover | Accepted |
