@@ -2,11 +2,11 @@
 
 ## Technical Architecture (v0 draft)
 
-> **What AXP is:** an open protocol giving AI agents a sandboxed, streaming place to run code and tools. AXP defines a **sandbox-and-capability contract**: an isolated session, explicit least-privilege capabilities, OS-level sandboxing, and structured streaming execution. It complements MCP with static mounts, a live stdio client, and an inbound `POST /mcp` edge.
+> **What AXP is:** an open protocol for agents to discover and run work in applications, computers and services, under explicit permissions. AXP defines sessions, capabilities, execution, state, artifacts, authorization, delegation and transport. Providers connect it to execution environments. Protocol profiles add specialized interaction without changing the core.
 >
-> **Relationship to MCP.** MCP standardizes how agents discover and call tools. AXP gives an agent an isolated environment to execute in. The two compose bidirectionally (see §8).
+> **Relationship to MCP.** MCP standardizes how agents discover and call tools. AXP adds sessions, sandboxed execution, streaming jobs, host state and delegation. The two compose in both directions (see §8).
 
-This document describes the protocol's object model, layers, and security design. It is a working draft and evolves through an open RFC process.
+This document describes the protocol's boundaries, object model, layers and security design. It is a working draft and changes through an open RFC process.
 
 ### Versioning
 
@@ -18,17 +18,132 @@ This document describes the protocol's object model, layers, and security design
 
 ---
 
-## 1. Design principles
+## 1. Charter and design principles
 
-AXP uses five design principles:
+### 1.1 Mission
 
-1. **Session-first:** every agent gets an isolated, stateful, resumable execution session.
-2. **Resource-first:** each session binds to explicit typed resources (such as an optional isolated filesystem `workspace`), never ambient host state.
-3. **Stream-first:** execution runs as a structured async job with streaming logs instead of atomic call/return.
-4. **Capability-first:** the agent holds explicit, least-privilege, attenuable capabilities instead of blanket access.
-5. **Sandbox-first:** a trusted supervisor enforces a kernel boundary before the session starts.
+AXP is an open, implementation-independent protocol for secure, context-efficient, stateful interaction and execution across applications, computers, services and execution environments.
 
-**In one line:** AXP gives agents an isolated, streaming, lean-context environment to operate.
+AXP is infrastructure, not an end-user product. Products build on AXP without changing it.
+
+<p align="center">
+  <img src="assets/axp-overview.svg" alt="Products such as remote desktops, agent harnesses and CAD tools sit on top of AXP. Providers and protocol profiles connect AXP to local processes, virtual machines, native applications, containers, remote hosts and external APIs." width="520">
+</p>
+
+### 1.2 Scope
+
+AXP defines the contracts for:
+
+- **Discovery:** hosts, resources and capabilities.
+- **Negotiation:** protocol versions, profiles and transports.
+- **Authorization:** authentication, grants and delegated access.
+- **Lifecycle:** sessions and the resources they bind.
+- **Execution:** jobs, approvals and cancellation.
+- **Observation:** host state and event subscriptions.
+- **Interaction:** two-way communication channels.
+- **Data:** artifacts and binary data exchange.
+- **Recovery:** reconnect, replay and interoperability.
+
+### 1.3 Boundary
+
+Each responsibility belongs to exactly one layer. A profile is optional and versioned on its own. A host implements only the profiles it needs.
+
+| Core protocol | Profile | Downstream product |
+| ------------- | ------- | ------------------ |
+| Capability discovery | Terminal interaction | VM provisioning |
+| Protocol negotiation | Desktop interaction | Desktop streaming implementation |
+| Sessions and delegation | Browser interaction | Video encoding |
+| Execution lifecycle | Environment management | Agent planning and memory |
+| Authorization contracts | Filesystem operations | Cloud hosting |
+| State observation | | Billing and subscriptions |
+| Event subscriptions | | End-user GUI |
+| Artifact references | | |
+| Transport abstraction | | |
+
+A CAD application can implement core, execution, state and artifacts. A remote desktop product can implement core, desktop, terminal and environment profiles. Neither implements the other's profiles.
+
+<p align="center">
+  <img src="assets/axp-product-boundary.svg" alt="Example: human clients, AI agents and external SDKs reach a remote desktop product through AXP. AXP defines the protocol and its profiles. The product implements screen capture, video encoding, input injection, VM management, OS integration, network relay, storage, user management and the GUI." width="480">
+</p>
+
+In this example, AXP defines how a client discovers a desktop, requests access, negotiates a stream, obtains control and loses it on revocation. The product implements capture, encoding, rendering, networking, OS integration and the user experience. Any AXP client can then drive any compatible desktop product.
+
+Only `axp.core`, `axp.execution`, `axp.state` and `axp.artifact` exist today. The terminal, desktop, browser, environment and filesystem profiles are not specified yet.
+
+### 1.4 Design principles
+
+| Principle | Requirement |
+| --------- | ----------- |
+| Protocol-first | The specification is authoritative, not the Rust implementation. |
+| Implementation-independent | Any language can implement AXP. |
+| Host-independent | A host can be an application, computer, container, VM, device or service. |
+| Agent-independent | AXP depends on no particular LLM, agent framework or harness. |
+| Transport-extensible | Protocol semantics do not depend on HTTP or SSE alone. |
+| Capability-driven | Clients discover what a host supports instead of assuming it. |
+| Composable | Several hosts and providers can cooperate. |
+| Context-efficient | Progressive discovery, selective state reads and compact results stay fundamental. |
+| Secure by design | Explicit permissions, least privilege, delegation and revocation. |
+| Minimal core | Specialized functions never enlarge the base protocol. |
+| Extensible | A new application domain never requires a core redesign. |
+| Interoperable | Adapters connect existing protocols and infrastructure, such as MCP. |
+
+The execution model rests on five more rules:
+
+1. **Session-first:** every agent gets an isolated, stateful, resumable session.
+2. **Resource-first:** each session binds explicit typed resources (such as an optional `workspace`), never ambient host state.
+3. **Stream-first:** execution runs as a structured async job with streaming logs instead of atomic call and return.
+4. **Capability-first:** the agent holds explicit, least-privilege, attenuable grants instead of blanket access.
+5. **Sandbox-first:** a trusted supervisor enforces the isolation boundary before the session runs anything.
+
+### 1.5 Constraints
+
+Keywords follow RFC 2119.
+
+1. AXP MUST stay independent of specific applications, operating systems, programming languages, LLM providers and agent harnesses.
+2. AXP MUST NOT require a particular virtualization technology, desktop environment, browser engine or cloud provider.
+3. Specialized functions SHOULD live in optional, independently versioned profiles and external providers.
+4. Protocol semantics MUST stay independent of the transport wherever practical.
+5. High-throughput and real-time data SHOULD use a negotiated data-plane transport instead of JSON-RPC.
+6. Hosts MUST advertise their capabilities, profiles, limits and security guarantees.
+7. A requested security guarantee that the host cannot enforce MUST fail closed.
+8. Progressive discovery and context efficiency MUST stay foundational design goals.
+9. The specification MUST be implementable without the reference Rust runtime.
+10. A new downstream product MUST NOT require product-specific core changes when existing primitives or profiles cover its needs.
+
+### 1.6 Control plane and data plane
+
+The control plane governs access and interaction. The data plane carries high-volume or real-time payloads. AXP governs both, but it does not implement media transports. For example, AXP can negotiate a WebRTC stream for a desktop session and leave the video transport to WebRTC.
+
+<p align="center">
+  <img src="assets/axp-control-data-plane.svg" alt="An AXP client talks to a host over two planes. The control plane carries authentication, capabilities, session management, channel negotiation, grants and revocation. The data plane carries video and audio, terminal I/O, binary transfers, telemetry and interactive input." width="440">
+</p>
+
+Today, both planes run over HTTP: JSON-RPC for control, and SSE for job logs and state events. Interactive channels and data-plane negotiation are not specified yet.
+
+### 1.7 Non-goals
+
+AXP is not:
+
+- an agent harness.
+- a remote desktop application.
+- a virtualization platform or cloud hosting service.
+- a browser engine or model inference engine.
+- an end-user application.
+
+AXP ships reference implementations, SDKs, adapters and optional runtimes. They never define the protocol's boundaries. A conforming AXP server needs no LLM, no `wasmtime`, no desktop environment and no agent harness. `axp-studio` is a reference runtime for desktop hosts, not a required component.
+
+### 1.8 Decision rule
+
+Before adding a function, classify it:
+
+| Class | Where it goes |
+| ----- | ------------- |
+| Universal protocol primitive | Core protocol |
+| Specialized interaction contract | Profile |
+| Connection to an environment | Provider |
+| Product behaviour | Downstream product |
+
+Only universal primitives enter the core. Keep the core minimal, the contracts explicit, the extensions composable and the implementations replaceable.
 
 ---
 
@@ -91,7 +206,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 
 ## 5. Execution model: structured async jobs
 
-Execution uses a structured async **job** with a streaming log instead of a live interactive terminal. This matches how agents reason over discrete, finite results.
+Execution uses a structured async **job** with a streaming log. This matches how agents reason over discrete, finite results. Live interactive sessions, such as a terminal, belong to channels (§1.6), which are not specified yet.
 
 ```text
 job.start { kind, ..., capabilities[], cwd }  → { job_id }
@@ -154,7 +269,7 @@ The agent requests capabilities **abstractly**. A trusted supervisor compiles th
 
 Operating systems provide no kernel primitive for domain allowlisting. The protocol design reserves `net.connect(<domain>)` for an out-of-process egress proxy. The current runtime fails closed (`grant_unenforced`) on non-`dev-none` tiers.
 
-### 7.4 Control/data-plane separation
+### 7.4 Sandbox policy outside the agent's reach
 
 - Sandbox **policy is control-plane** and lives outside the workspace. The agent process cannot alter or disable its own sandbox.
 - Workspace files are read-only unless covered by an explicit `fs.write` grant.

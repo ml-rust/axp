@@ -1,220 +1,208 @@
-<div align="center">
-
 # axp
 
-<h3>A protocol for sandboxed agent execution with lean context use.</h3>
+AXP (Agent Execution Protocol) is an open protocol for agents to discover and run work in applications, computers and services, under explicit permissions.
 
-<p>
-AXP gives AI agents a sandboxed place to run code and tools. On Linux, `kernel-lsm` runs under Landlock and seccomp-bpf. On macOS, `process-token` runs under Seatbelt.
+<p align="center">
+  <img src="docs/assets/axp-overview.svg" alt="Products such as remote desktops, agent harnesses and CAD tools sit on top of AXP. Providers and protocol profiles connect AXP to local processes, virtual machines, native applications, containers, remote hosts and external APIs." width="560">
 </p>
 
-<p>
-  <a href="#protocol"><strong>Protocol</strong></a>
-  ·
-  <a href="#sandbox-tiers"><strong>Sandbox</strong></a>
-  ·
-  <a href="#mcp-mounts"><strong>MCP</strong></a>
-  ·
-  <a href="#quick-start"><strong>Example</strong></a>
-  ·
-  <a href="CONTRIBUTING.md"><strong>Contributing</strong></a>
-</p>
+AXP is a protocol layer. It is not an agent harness, a remote desktop product or a VM manager. Those products build on AXP. An execution environment joins AXP through a provider. A new kind of interaction joins through an independently versioned protocol profile. The core protocol stays the same.
 
-<p>
-  <a href="https://discord.gg/jBhFk9kHPg">
-    <img src="https://img.shields.io/discord/1453357769720594543?label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Join the Discord">
-  </a>
-</p>
-
-<p>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/ml-rust/axp" alt="License">
-  </a>
-  <a href="https://github.com/ml-rust/axp/stargazers">
-    <img src="https://img.shields.io/github/stars/ml-rust/axp?style=social" alt="GitHub stars">
-  </a>
-</p>
-
-</div>
-
-AXP (Agent Execution Protocol) gives each agent a session. The session binds typed resources (such as an optional workspace), capability grants, and a streamed job log. The agent reads a compact tool index and loads a tool's schema only when it selects that tool. AXP works alongside MCP.
+AXP works alongside MCP. An agent reads a compact tool index and loads a tool's schema only when it selects that tool, so tool lists cost little context.
 
 AXP is an early draft. The protocol and the runtime will change.
 
-- **What is here:** a JSON-RPC over HTTP server (`axp serve`), first-party CLI client commands (`axp connect`, `index`, `describe`, `run`, `artifact get`, `disconnect`), an embeddable runtime (`AxpRuntime`, `InProcessProvider`), shared desktop studio runtime (`axp-studio`), and `axp-client`. Agents run shell commands, WebAssembly components, and named capabilities as jobs.
-- **Language:** the runtime and client are Rust. Python is not needed. The sandbox calls Landlock and seccomp on Linux, or Seatbelt on macOS. Code mode runs WebAssembly through `wasmtime`.
-- **Built on:** `tokio`, `axum`, `landlock`, `seccompiler`, and `wasmtime`.
+## Protocol areas
 
-### Versioning
+| Area | What it gives an agent | Methods and routes |
+| ---- | ---------------------- | ------------------ |
+| Discovery | A self-describing endpoint, a compact tool index, and one schema on demand | `GET <base>`, `axp.index`, `axp.describe`, `axp.describe_batch` |
+| Sessions | One authorized interaction, bound to typed resources, a sandbox tier, profiles, grants and a lifecycle | `session.open`, `session.close` |
+| Capabilities | Named tools from any provider: built-in, in-process, MCP or WebAssembly | `tool:<name>` grants |
+| Execution | Async jobs that run commands, WebAssembly code or capabilities, with approvals and cancellation | `job.start`, `job.status`, `job.cancel`, `job.respond` |
+| State and events | Read-only host state and resumable event streams | `state.list`, `state.read`, `state.read_batch`, `<base>/state/subscribe`, `<base>/job/attach` |
+| Artifacts | Content-addressed files with byte-range reads | `PUT <base>/artifacts`, `GET <base>/artifacts/{id}` |
+| Authorization | One permission per grant, and the enforcer of each grant reported back | `fs.read`, `fs.write`, `proc.spawn`, `tool:<name>`, `artifact.read`, `net.connect`, `pty.open` |
+| Delegation | Child sessions with fewer grants. Closing a parent ends its children. | `session.delegate` |
+| Transport | JSON-RPC over HTTP with SSE streams, on a Unix socket or TCP | `axp serve`, `axp-client` |
 
-| Version | Meaning |
-| ------- | ------- |
-| **AXP release `0.3.0`** | Version of the software distribution (crates and CLI) |
-| **AXP protocol `0.2.0`** | Version of the negotiated wire-level contract (`protocol_version` in `session.open`) |
-| **Profile version `0.2`** | Version of an individual protocol profile (`axp.core`, `axp.execution`, etc.) |
+Every grant in a `session.open` response names who enforces it: the operating system, the AXP runtime, or a transport check. A host never reports an unenforced grant as enforced. It stops `session.open` with an error instead.
 
-### Not supported yet
+The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIME-API.md). The design and its boundaries are in [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md).
 
-- Sandbox tier `container` and Windows `process-token` (fails closed). Job start fails.
-- Network filtering for `net.connect(<domain>)` (fails closed with `grant_unenforced` on non-`dev-none` tiers) and a PTY for `pty.open` (fails closed on all tiers with `grant_unimplemented`).
-- SDKs for TypeScript, Python, and Go.
-- Persistent sessions. A server restart ends all sessions and jobs.
+## Execution environments
 
-## Protocol
+| Environment | How AXP reaches it |
+| ----------- | ------------------ |
+| Local processes | `command` jobs run under the OS sandbox: Landlock and seccomp on Linux, Seatbelt on macOS. |
+| Native applications | The application embeds the runtime (`AxpRuntime`), registers its functions as capabilities (`InProcessProvider`), and publishes live state (`StateProvider`). |
+| External APIs | MCP servers and bridge programs mount as capabilities. See [MCP](#mcp). |
+| WebAssembly code | `code` jobs run WebAssembly components through `wasmtime`. |
+| Remote hosts | `axp serve --addr` listens on TCP with a bootstrap token. The server speaks plain HTTP, so put a TLS proxy in front of it. `axp-client` connects over HTTPS. |
+| Containers and virtual machines | No provider yet. The `container` sandbox tier stops job start with an error. |
 
-An agent opens a session with `session.open`. In protocol `0.2.0`, the session binds `resources` (`ResourceRef` entries such as `workspace`, or `[]`), a `sandbox_tier`, negotiated `profiles`, `grants` (with `enforced_by` and `guarantees`), and `lifecycle` (`durable`, `idle_timeout_ms`, `reattach_running`).
+## Install
 
-```text
-Agent ──► session.open ──► Session
-                             ├─► Resources     (ResourceRef workspace, or [])
-                             ├─► Sandbox tier  (enforced for each job)
-                             ├─► Profiles      (negotiated profiles & guarantees)
-                             ├─► Grants        (enforced_by + guarantees, checked per call, session.delegate)
-                             ├─► Lifecycle     (durable, idle_timeout_ms, reattach_running)
-                             ├─► Discovery     (GET <base> L0, axp.index, axp.describe, axp.describe_batch)
-                             ├─► Host state    (state.list, state.read, state.read_batch, state.subscribe)
-                             ├─► Jobs          (command, code, capability, job.respond, artifacts)
-                             └─► Audit         (session.audit)
+Rust 1.85 or later is required.
+
+```bash
+cargo install axp-cli
 ```
 
-- **Capabilities & `$workspace`.** A grant names one permission: `fs.read(<path>)`, `fs.write(<path>)`, `proc.spawn`, `tool:<name>`, `artifact.read(<sha256>|*)`, `net.connect(<domain>)`, or `pty.open`. Paths may use `$workspace` or `$workspace/<relpath>`. Protocol `0.2.0` requires explicit `fs.read($workspace)` for workspace reads, supports `required_profiles` / `required_guarantees`, and fails closed on `net.connect` (non-`dev-none`) and `pty.open`. A job can request only grants its session holds; `session.delegate` mints attenuated child sessions. The [Sandbox tiers](#sandbox-tiers) section lists what each grant enforces.
-- **Discovery.** Unauthenticated `GET`/`HEAD <base>` returns content-negotiated L0 discovery (`application/json`, `text/markdown`, `text/plain`, `text/html`). Local desktop hosts publish `0600` run-directory manifests via `LocalEndpointGuard` (`Client::connect_local`). Authenticated `axp.index` filters capabilities by `namespace`, `query`, `limit`, and `cursor`; `axp.describe` and `axp.describe_batch` return signatures, schemas, `output_schema`, and `annotations`.
-- **Host state.** `state.list`, `state.read`, `state.read_batch`, and resumable `GET <base>/state/subscribe` SSE expose read-only eager or lazy (`StateProvider`) host state URIs, including cooperative presence at `state://host/presence`.
-- **Jobs.** `job.start` runs shell commands, WebAssembly components, or named capabilities. It supports `wait_ms` synchronous results (returning early on `AwaitingApproval`), `dry_run`, `expected_revision`, and `job.respond` approvals. `GET <base>/job/attach` streams log frames or structured frames (`?format=structured`). `PUT <base>/artifacts` and `GET <base>/artifacts/{id}` store and fetch content-addressed payloads (in-memory or disk-backed `DiskArtifactBackend`).
-- **Audit.** `session.audit` returns session, job, and approval events. The audit log does not cover file or network activity.
+This installs the `axp` binary: the server (`axp serve`) and a command-line client.
 
-The methods, parameters, and error codes are listed in [docs/RUNTIME-API.md](docs/RUNTIME-API.md).
+To embed AXP or call it from Rust, add the crates you need:
 
-The protocol design is in [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md). Changes to the protocol go through an RFC in [rfcs/](rfcs/README.md).
+```bash
+cargo add axp-core axp-transport   # runtime and HTTP server
+cargo add axp-client               # client
+```
 
-## Quick Start
-
-Prerequisites: Rust 1.85 or later. Build the workspace from source or depend on its crates via path or git dependencies.
-
-Cargo feature flags:
-
-| Crate | Default | Optional |
-| ----- | ------- | -------- |
-| `axp-core` | `codemode` | Disable default features to omit `wasmtime`. |
+| Crate | Default features | Optional features |
+| ----- | ---------------- | ----------------- |
+| `axp-core` | `codemode` | Disable default features to leave out `wasmtime`. |
 | `axp-proto` | None | `rkyv` |
 | `axp-transport` | `codemode` | `sonic` |
-| `axp-client` | None | `tls` (`reqwest/rustls`, enabled in `axp-cli`). |
+| `axp-client` | None | `tls` (`reqwest/rustls`) |
 
-Build and start the server. On Unix, `axp serve` defaults to a `0600` Unix domain socket (`<runtime_dir>/axp.sock`, override with `--socket <PATH>`). To listen on TCP instead, pass `--addr` together with a bootstrap token and `--workspace-root`:
+## Quick start
+
+This example runs on Linux with Landlock, and needs `curl` and `jq`. On macOS, use `"sandbox_tier":"process-token"`. On macOS the socket is `$HOME/Library/Application Support/axp/run/axp.sock`.
+
+Start the server:
 
 ```bash
-cargo build --release -p axp-cli
-AXP_BOOTSTRAP_TOKEN=dev-secret \
-  ./target/release/axp serve \
-  --addr 127.0.0.1:7300 \
-  --workspace-root /absolute/path/to/project \
-  --allow-dev-none
+axp serve
 ```
 
-The server prints `AXP runtime listening on http://127.0.0.1:7300` and runs until you stop it.
-
-Open a second terminal. Open a session that allows command jobs:
-
-```bash
-curl -s http://127.0.0.1:7300/ \
-  -H 'content-type: application/json' \
-  -H 'authorization: Bearer dev-secret' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"protocol_version":"0.2.0","resources":[{"kind":"workspace","id":"/absolute/path/to/project"}],"sandbox_tier":"dev-none","capabilities":["fs.read($workspace)","proc.spawn"]}}'
+```text
+AXP runtime listening on unix:///run/user/1000/axp/axp.sock
 ```
 
-Legacy `0.1.0` clients remain supported (omitted `protocol_version` defaults to `0.1.0` unless disabled via `min_protocol_version`).
-
-The `result` object holds `session_id` and `cap_token`. Copy both values into the next requests. The `dev-none` tier enforces no sandbox and requires `--allow-dev-none`. Use `kernel-lsm` on Linux or `process-token` on macOS to enforce one.
-
-Start a command job:
+In a second terminal, open a sandboxed session on a workspace directory:
 
 ```bash
-curl -s http://127.0.0.1:7300/ \
-  -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"job.start","params":{"session_id":"<session_id>","cap_token":"<cap_token>","kind":"command","command":"echo hello"}}'
+SOCK="$XDG_RUNTIME_DIR/axp/axp.sock"
+mkdir -p /tmp/axp-demo && echo hello > /tmp/axp-demo/hello.txt
+
+rpc() { curl -s --unix-socket "$SOCK" http://localhost/ \
+  -H 'content-type: application/json' -H "authorization: Bearer $TOKEN" -d "$1"; }
+
+OPEN=$(rpc '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{
+  "protocol_version":"0.2.0",
+  "resources":[{"kind":"workspace","id":"/tmp/axp-demo"}],
+  "sandbox_tier":"kernel-lsm",
+  "capabilities":["fs.read($workspace)","proc.spawn"]}}')
+SID=$(echo "$OPEN" | jq -r .result.session_id)
+TOKEN=$(echo "$OPEN" | jq -r .result.cap_token)
+echo "$OPEN" | jq -c '.result | {granted_tier, grants}'
 ```
 
-The `result` object holds `job_id`. Stream the job log via `POST /job/attach` with a bearer token:
+The response names each grant's enforcer. The OS enforces the read scope:
 
-```bash
-curl -N http://127.0.0.1:7300/job/attach \
-  -H 'content-type: application/json' \
-  -H 'authorization: Bearer <cap_token>' \
-  -d '{"session_id":"<session_id>","job_id":"<job_id>","from_offset":0}'
+```text
+{"granted_tier":"kernel-lsm","grants":[{"enforced_by":"os","grant":"fs.read(/tmp/axp-demo)","guarantees":["fs.read_scope"]},{"enforced_by":"runtime","grant":"proc.spawn","guarantees":["proc.spawn_gate"]}]}
 ```
 
-Each `data:` line holds the frame. The `data` field is a byte array. For `echo hello`, it is `[104,101,108,108,111,10]`.
-
-Or use the built-in CLI client (persists an atomic `0600` session profile without storing bootstrap tokens):
+Start a command job and stream its output. Each log frame carries its bytes in `data`:
 
 ```bash
-# Connects to the default Unix domain socket on Unix (or pass --socket <PATH> / an http:// URL)
-axp connect --workspace /absolute/path/to/project --sandbox-tier dev-none --capability tool:read_file
+run() {
+  JOB=$(rpc "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"job.start\",\"params\":{
+    \"session_id\":\"$SID\",\"kind\":\"command\",\"command\":\"$1\",\"wait_ms\":5000}}" \
+    | jq -r .result.job_id)
+  curl -sN --unix-socket "$SOCK" http://localhost/job/attach \
+    -H 'content-type: application/json' -H "authorization: Bearer $TOKEN" \
+    -d "{\"session_id\":\"$SID\",\"job_id\":\"$JOB\",\"from_offset\":0}" \
+    | sed -n 's/^data: //p' | jq -j '.data | implode'
+}
+
+run 'cat hello.txt'
+run 'cat /etc/hostname'
+```
+
+The first job reads inside the workspace. The sandbox blocks the second:
+
+```text
+hello
+cat: /etc/hostname: Permission denied
+```
+
+The command-line client runs named capabilities without hand-written JSON:
+
+```bash
+axp connect --workspace /tmp/axp-demo --sandbox-tier kernel-lsm \
+  --capability 'fs.read($workspace)' --capability tool:read_file
 axp index
-axp describe read_file
-axp run read_file --params '{"path":"README.md"}'
+axp run read_file --params '{"path":"hello.txt"}'
 axp disconnect
 ```
 
-`axp demo runtime` runs one session through index, job, and attach against a running server.
+`axp index` lists `read_file: Read and output the contents of a file by path`, and `axp run` prints `hello`.
 
-### Serve flags
+## Server options
+
+On Unix, `axp serve` listens on a `0600` Unix socket inside a `0700` directory. A TCP listener needs a bootstrap token and at least one `--workspace-root`:
+
+```bash
+AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
+  --addr 127.0.0.1:7300 \
+  --workspace-root /absolute/path/to/project
+```
 
 | Flag | Default | Purpose |
 | ---- | ------- | ------- |
-| `--socket <PATH>` | `<runtime_dir>/axp.sock` (Unix) | Unix domain socket path (`0600` inside `0700` dir); default local transport on Unix. |
-| `--addr <socket-addr>` | None (required on non-Unix) | Opt into a TCP listener. Requires `--bootstrap-token-file` (or `AXP_BOOTSTRAP_TOKEN`) and `--workspace-root`. |
-| `--base-path <PATH>` | `/` | HTTP mount prefix for all routes (e.g. `/axp`). |
-| `--title <TEXT>` | `AXP Runtime` | Public display title emitted by L0 discovery. |
-| `--summary <TEXT>` | Generic AXP summary | Public single-line summary emitted by L0 discovery. |
+| `--socket <PATH>` | `<runtime_dir>/axp.sock` (Unix) | Unix socket path. |
+| `--addr <socket-addr>` | None (required on non-Unix) | Listen on TCP. Requires `--bootstrap-token-file` (or `AXP_BOOTSTRAP_TOKEN`) and `--workspace-root`. |
+| `--base-path <PATH>` | `/` | HTTP mount prefix for all routes, for example `/axp`. |
+| `--title <TEXT>` | `AXP Runtime` | Display title in discovery responses. |
+| `--summary <TEXT>` | Generic AXP summary | One-line summary in discovery responses. |
 | `--allow-non-loopback` | `false` | Allow binding to a non-loopback IP address. |
-| `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier. |
-| `--workspace-root <PATH>` | None | Restrict session workspaces to this root directory (repeatable). |
-| `--default-workspace <PATH>` | None | Per-session scratch workspace root for sessions omitting `workspace`. |
-| `--default-sandbox-tier <TIER>` | None | Default sandbox tier for sessions omitting `sandbox_tier`. |
-| `--default-capability <CAP>` | None | Default capability granted when `session.open` omits `capabilities` (repeatable). |
-| `--bootstrap-token-file <PATH>` | None | File containing the bootstrap bearer token for `session.open` and MCP auto-sessions. |
-| `--allow-host <HOST>` | None | Extra HTTP `Host` header value to allow (repeatable). |
+| `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier, which has no sandbox. |
+| `--workspace-root <PATH>` | None | Restrict session workspaces to this directory (repeatable). |
+| `--default-workspace <PATH>` | None | Scratch workspace root for sessions that name no workspace. |
+| `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
+| `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). |
+| `--bootstrap-token-file <PATH>` | None | File with the bootstrap token for `session.open` and MCP sessions. |
+| `--allow-host <HOST>` | None | Extra HTTP `Host` header value to accept (repeatable). |
 | `--mcp-provider <id>` | None | Provider id for one static MCP tool. Use with the other three `--mcp-*` flags. |
 | `--mcp-tool <name>` | None | Tool name for one static MCP tool. |
 | `--mcp-desc <text>` | None | Description for one static MCP tool. |
-| `--mcp-bridge <program>` | None | Bridge program that runs the tool. |
+| `--mcp-bridge <program>` | None | Program that runs the tool. |
 | `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
-
-Set `AXP_BOOTSTRAP_TOKEN` instead of `--bootstrap-token-file` to pass the bootstrap token via environment variable.
 
 ## Sandbox tiers
 
-Each session declares a sandbox tier. A job fails to start when the host cannot enforce its tier. The runtime never falls back to a weaker tier.
+Each session declares a sandbox tier. A job stops with an error when the host cannot enforce its tier. The runtime never falls back to a weaker tier.
 
-| Tier | Enforcement | Support |
-| ---- | ----------- | ------- |
-| `kernel-lsm` | Landlock limits file access, `rlimit` clamps resources, and seccomp-bpf blocks `ptrace`, `process_vm_readv`, `process_vm_writev`, and io_uring calls. | Linux with Landlock. Other systems fail job start. |
-| `process-token` | Seatbelt (`sandbox_init`) and `rlimit` on macOS (best-effort). Windows builds `WindowsSandboxPlan` and fails closed. | macOS. Windows and Linux fail job start. |
-| `dev-none` | None | All systems. Requires `--allow-dev-none` on `axp serve`. |
-| `container` | Not implemented | Job start fails. |
-
-Under `kernel-lsm`, a job reads only the granted `fs.read` paths (in `0.2.0`, `fs.read($workspace)` must be requested explicitly; only legacy `0.1.0` has implicit workspace-root read) and writes only to `fs.write` paths.
+| Tier | Enforcement | Platforms |
+| ---- | ----------- | --------- |
+| `kernel-lsm` | Landlock limits file access, `rlimit` caps resources, and seccomp-bpf blocks `ptrace`, `process_vm_readv`, `process_vm_writev` and io_uring calls. | Linux with Landlock. Other systems stop job start with an error. |
+| `process-token` | Seatbelt (`sandbox_init`) and `rlimit` (best effort). | macOS. Windows and Linux stop job start with an error. |
+| `dev-none` | None. | All systems. Requires `--allow-dev-none`. |
+| `container` | Not implemented. | Job start stops with an error. |
 
 | Grant | Enforced by | Notes |
 | ----- | ----------- | ----- |
-| `fs.read(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | Explicit `fs.read($workspace)` is required in `0.2.0` (only legacy `0.1.0` has implicit workspace-root read). |
-| `fs.write(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | The workspace root is read-only unless a write grant covers it. |
-| `proc.spawn` | Engine check | Required for `command` jobs. The seccomp filter does not block `execve`. |
-| `tool:<name>` | Engine check | Required for `capability` jobs. Authorizes one named capability. |
-| `artifact.read(<sha256>\|*)` | Transport check (default) | Enforced by default on `GET <base>/artifacts/{id}` and MCP `artifact://` reads (opt out via `ServerPolicy::with_enforce_artifact_read_grant(false)`). |
-| `net.connect(<domain>)` | None (`dev-none` only); fail-closed elsewhere | Fails closed (`grant_unenforced`) on non-`dev-none` tiers. |
-| `pty.open` | Fail-closed | Fails closed (`grant_unimplemented`) on all tiers. |
+| `fs.read(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | Protocol `0.2.0` requires an explicit `fs.read($workspace)` to read the workspace. |
+| `fs.write(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | The workspace is read-only unless a write grant covers it. |
+| `proc.spawn` | AXP runtime | Required for `command` jobs. The seccomp filter does not block `execve`. |
+| `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. |
+| `artifact.read(<sha256>\|*)` | Transport check | Checked on `GET <base>/artifacts/{id}` and MCP `artifact://` reads. |
+| `net.connect(<domain>)` | Only on `dev-none` | Stops `session.open` with `grant_unenforced` on every other tier. |
+| `pty.open` | Not implemented | Stops `session.open` with `grant_unimplemented` on every tier. |
 
-Call `axp_sandbox::probe_capabilities()` to check which tiers the host enforces. Sandboxing limits what a job can reach. It does not stop prompt injection. See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md#72-kernel-sandbox-portable-contract-per-os-backends).
+Paths in grants can use `$workspace` and `$workspace/<relpath>`. A job can request only grants its session holds.
 
-## MCP mounts
+Call `axp_sandbox::probe_capabilities()` to see which tiers a host enforces. A sandbox limits what a job can reach. It does not stop prompt injection.
 
-AXP supports three MCP integration paths:
+## MCP
 
-- **Static mounts:** `axp serve` mounts static tool descriptors and runs your bridge program per call.
-- **Live stdio client:** `McpStdioClientProvider` in `axp-core` connects to external MCP stdio servers.
-- **Inbound HTTP edge:** `POST <base>/mcp` and `DELETE <base>/mcp` expose AXP tools, host state resources, and `artifact://<id>` reads to MCP clients (supporting explicit `x-axp-session-id` + `cap_token` or CSPRNG `Mcp-Session-Id` auto-sessions); `GET <base>/mcp` serves a browser-friendly HTML explainer while returning `405` (`Allow: POST, DELETE`) to MCP/SSE clients.
+AXP connects to MCP in three ways:
+
+- **Static mounts:** `axp serve` mounts tool descriptors and runs your bridge program for each call.
+- **Live stdio client:** `McpStdioClientProvider` in `axp-core` connects to an MCP stdio server and exposes its tools as capabilities.
+- **Inbound HTTP edge:** `POST <base>/mcp` and `DELETE <base>/mcp` expose AXP tools, host state and `artifact://<id>` reads to MCP clients.
 
 ```bash
 axp serve \
@@ -224,39 +212,44 @@ axp serve \
   --mcp-bridge axp-mcp-bridge
 ```
 
-To mount one or more tools from one provider, pass a JSON file with `--mcp-config mcp.json`. The file format, validation rules, and call argv are in [docs/MCP-MOUNTS.md](docs/MCP-MOUNTS.md).
+To mount several tools from one provider, pass a JSON file with `--mcp-config mcp.json`. The file format and the bridge call arguments are in [docs/MCP-MOUNTS.md](docs/MCP-MOUNTS.md).
 
-## Status
+## Rust client
 
-| Area | State |
-| ---- | ----- |
-| Protocol | `0.2.0` (RFC 0002, backward-compatible with `0.1.0`). See [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md). |
-| Runtime | `axp serve` HTTP server, embeddable `AxpRuntime` (`InProcessProvider`, lazy `StateProvider`, pluggable `ArtifactBackend`), and shared `axp-studio` crate. |
-| Discovery | Unauthenticated `GET`/`HEAD <base>` L0 discovery, local run-dir `LocalEndpointGuard` + `Client::connect_local`, and authenticated `axp.index`/`axp.describe`. |
-| Sandbox | `kernel-lsm` on Linux. `process-token` on macOS (best-effort). Windows `process-token` fails closed. |
-| Code mode | WebAssembly components via `wasmtime`. |
-| MCP interop | Static mounts, `McpStdioClientProvider`, and `POST`/`DELETE`/`GET <base>/mcp` HTTP edge with auto-sessions. |
-| Rust client & CLI | `axp-client` crate (with optional `tls` feature) and `axp` CLI client subcommands (`connect`, `index`, `describe`, `run`, `artifact get`, `disconnect`). |
-| SDKs (TypeScript, Python, Go) | Planned. |
+`axp-client` exposes `Client` for JSON-RPC calls, SSE streams and artifact transfers:
 
-### Rust client
+| Area | Functions |
+| ---- | --------- |
+| Connection | `Client::new`, `Client::new_unix` (`unix://` URLs), `Client::connect_local`, `discover`, and the free function `discover_local` |
+| Sessions | `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit` |
+| Discovery and state | `index`, `describe`, `describe_batch`, `list_state`, `read_state`, `read_state_batch`, `subscribe_state` |
+| Jobs | `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `respond_job`, `attach_job_stream`, `attach_job_events_stream` |
+| Artifacts | `put_artifact`, `get_artifact`, `get_artifact_range`, `download_artifact_to_writer` (checks SHA-256 while streaming) |
 
-`axp-client` exposes `Client` for HTTP JSON-RPC calls, SSE streams, and artifact transfers:
+`axp-client` speaks plain HTTP by default. For `https://` URLs, enable the `tls` feature or pass a TLS-enabled `reqwest::Client` through `with_http_client`.
 
-- Transport & discovery: HTTP/HTTPS and Unix domain sockets (`Client::new_unix` / `unix://` URLs on Unix), plus `discover`, `connect_local`, `connect_local_in`, `discover_local`, and `discover_local_in`.
-- Session and approvals: `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit`, and `respond_job`.
-- Discovery and host state: `index`, `describe`, `describe_batch`, `list_state`, `read_state`, `read_state_batch`, `subscribe_state`, and `subscribe_state_with_options`.
-- Jobs and streams: `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `attach_ticket`, `attach_job`, `attach_job_stream`, and `attach_job_events_stream`.
-- Artifacts: `put_artifact`, `put_artifact_with_filename`, `get_artifact`, `get_artifact_range`, and streaming SHA-256-verified `download_artifact_to_writer`.
+## Not available yet
 
-`axp-client` builds with plain HTTP by default (`reqwest` with `default-features = false`). Enable the `tls` feature (`axp-client = { ..., features = ["tls"] }`) or pass a TLS-enabled `reqwest::Client` via `with_http_client` for `https://` URLs.
+- Network allowlists for `net.connect(<domain>)` outside `dev-none`.
+- Interactive terminals (`pty.open`) and other two-way interactive channels.
+- Sandboxing on Windows, and the `container` tier.
+- Sessions that survive a server restart. A restart ends all sessions and jobs.
+- Client libraries in languages other than Rust.
+
+## Versions
+
+| Version | Meaning |
+| ------- | ------- |
+| Release `0.3.0` | The crates and the CLI. |
+| Protocol `0.2.0` | The wire contract a client sends as `protocol_version` in `session.open`. A `0.2.0` server also accepts `0.1.0` clients. |
+| Profile `0.2` | One protocol profile, such as `axp.core` or `axp.execution`. Each profile has its own version. |
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for conventions and checks.
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Protocol changes go through an RFC in [rfcs/](rfcs/README.md).
 
 Questions and design discussion happen on [Discord](https://discord.gg/jBhFk9kHPg).
 
 ## License
 
-Licensed under Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).
