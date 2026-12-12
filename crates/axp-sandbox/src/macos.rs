@@ -92,6 +92,9 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxError
     if policy.allow_network {
         profile.push_str("(allow network*)\n");
     }
+    if policy.allow_tty {
+        profile.push_str("(allow file-read* file-write* file-ioctl (literal \"/dev/tty\"))\n");
+    }
 
     for path in &read_paths {
         profile.push_str("(allow file-read* (subpath \"");
@@ -362,6 +365,27 @@ mod tests {
                     "allow_network={allow_network} mismatch in:\n{profile}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn toggles_allow_tty_rule() {
+        let tty_rule = "(allow file-read* file-write* file-ioctl (literal \"/dev/tty\"))\n";
+        for allow_tty in [false, true] {
+            let policy = SandboxPolicy::from_parts(
+                EnforcementTier::ProcessToken,
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+            )
+            .with_tty(allow_tty);
+            let profile = build_sbpl_profile(&policy).expect("build_sbpl_profile");
+            assert_eq!(
+                profile.contains(tty_rule),
+                allow_tty,
+                "allow_tty={allow_tty} mismatch in:\n{profile}"
+            );
         }
     }
 }
