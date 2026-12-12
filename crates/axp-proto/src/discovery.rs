@@ -197,6 +197,9 @@ pub struct DiscoveryEndpoints {
     /// Resumable SSE host-state change stream path (e.g. `"/state/subscribe"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_subscribe: Option<String>,
+    /// WebSocket channel attach path (e.g. `"/channel/attach"`), omitted when `axp.channel` is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_attach: Option<String>,
     /// Optional inbound MCP Streamable HTTP `POST` path; omitted when the MCP edge is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<String>,
@@ -409,19 +412,23 @@ mod tests {
                 artifacts: "/axp/artifacts".into(),
                 artifact: "/axp/artifacts/{id}".into(),
                 state_subscribe: Some("/axp/state/subscribe".into()),
+                channel_attach: Some("/axp/channel/attach".into()),
                 mcp: Some("/axp/mcp".into()),
             },
             quickstart: vec!["POST /axp 'session.open'".into()],
         };
         let value = serde_json::to_value(&doc).unwrap();
+        assert_eq!(value["endpoints"]["channel_attach"], "/axp/channel/attach");
         assert_eq!(value["endpoints"]["mcp"], "/axp/mcp");
         let back: DiscoveryDocument = serde_json::from_value(value).unwrap();
         assert_eq!(doc, back);
 
         let mut no_mcp = doc;
         no_mcp.endpoints.mcp = None;
+        no_mcp.endpoints.channel_attach = None;
         let no_mcp_val = serde_json::to_value(&no_mcp).unwrap();
         assert!(no_mcp_val["endpoints"].get("mcp").is_none());
+        assert!(no_mcp_val["endpoints"].get("channel_attach").is_none());
         let no_mcp_back: DiscoveryDocument = serde_json::from_value(no_mcp_val).unwrap();
         assert_eq!(no_mcp, no_mcp_back);
     }

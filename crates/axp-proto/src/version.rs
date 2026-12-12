@@ -54,6 +54,8 @@ pub const SUPPORTED_PROFILES: &[&str] = &[
     PROFILE_EXECUTION,
     PROFILE_STATE,
     PROFILE_ARTIFACT,
+    PROFILE_CHANNEL,
+    PROFILE_TERMINAL,
 ];
 
 #[cfg(test)]
@@ -71,7 +73,14 @@ mod tests {
     fn supported_profiles_contains_v0_2_set() {
         assert_eq!(
             SUPPORTED_PROFILES,
-            &["axp.core", "axp.execution", "axp.state", "axp.artifact"]
+            &[
+                "axp.core",
+                "axp.execution",
+                "axp.state",
+                "axp.artifact",
+                "axp.channel",
+                "axp.terminal",
+            ]
         );
     }
 

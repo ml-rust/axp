@@ -6,7 +6,9 @@
 //! [`serve`] entry-point that owns the `axum::serve` call.
 
 mod attach;
+mod channel_attach;
 mod codec;
+
 mod discovery;
 mod error;
 mod handlers;

@@ -15,14 +15,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_core::{ArtifactMeta, AuditEvent, AuditEventKind, CapabilitySet, Workspace};
 use axp_proto::{
+    ChannelAttachTicketRequest, ChannelAttachTicketResponse, ChannelCloseRequest,
+    ChannelListRequest, ChannelOpenRequest, ChannelRole, ChannelStatusRequest,
     DescribeBatchRequest, DescribeRequest, EnforcementTier, IndexRequest, JobCancelRequest,
     JobPayload, JobRespondRequest, JobStartRequest, JobStatusRequest, NegotiatedProfile,
-    PROFILE_ARTIFACT, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_0_1, ResourceRef, SUPPORTED_FEATURES, SUPPORTED_PROFILES,
-    SUPPORTED_PROTOCOL_VERSIONS, SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest,
-    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
-    SessionDelegateResponse, SessionId, SessionLifecycle, SessionOpenRequest, SessionOpenResponse,
-    StateListRequest, StateReadBatchRequest, StateReadRequest,
+    PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE,
+    PROFILE_TERMINAL, PROTOCOL_VERSION, PROTOCOL_VERSION_0_1, ResourceRef, SUPPORTED_FEATURES,
+    SUPPORTED_PROFILES, SUPPORTED_PROTOCOL_VERSIONS, SessionAuditEvent, SessionAuditEventKind,
+    SessionAuditRequest, SessionAuditResponse, SessionCloseRequest, SessionCloseResponse,
+    SessionDelegateRequest, SessionDelegateResponse, SessionId, SessionLifecycle,
+    SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadBatchRequest,
+    StateReadRequest, profile_version,
 };
 use axum::{
     body::Body,
@@ -235,11 +238,12 @@ fn negotiate_profiles(
         }
     }
 
+    let core_version = profile_version(PROFILE_CORE).unwrap_or("0.2");
     let mut negotiated = BTreeMap::new();
     negotiated.insert(
         PROFILE_CORE.to_owned(),
         NegotiatedProfile {
-            version: "0.2".to_owned(),
+            version: core_version.to_owned(),
             optional: Vec::new(),
         },
     );
@@ -252,20 +256,35 @@ fn negotiate_profiles(
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
 
+    let supported_version = |name: &str| -> Option<&'static str> {
+        if let Some(version) = profile_version(name) {
+            Some(version)
+        } else if is_vendor_profile(name) {
+            Some("0.2")
+        } else {
+            None
+        }
+    };
+
     let insert_supported = |negotiated: &mut BTreeMap<String, NegotiatedProfile>, name: &str| {
         if name == PROFILE_CORE || (!SUPPORTED_PROFILES.contains(&name) && !is_vendor_profile(name))
         {
             return;
         }
+        let Some(version) = supported_version(name) else {
+            return;
+        };
         let optional = if name == PROFILE_EXECUTION {
             execution_optional_members()
+        } else if name == PROFILE_TERMINAL {
+            vec!["snapshot".to_owned()]
         } else {
             Vec::new()
         };
         negotiated.insert(
             name.to_owned(),
             NegotiatedProfile {
-                version: "0.2".to_owned(),
+                version: version.to_owned(),
                 optional,
             },
         );
@@ -276,10 +295,15 @@ fn negotiate_profiles(
             for name in &policy.enabled_profiles {
                 insert_supported(&mut negotiated, name);
             }
+            if negotiated.contains_key(PROFILE_TERMINAL)
+                && !negotiated.contains_key(PROFILE_CHANNEL)
+            {
+                insert_supported(&mut negotiated, PROFILE_CHANNEL);
+            }
         }
         Some(map) => {
             if let Some(versions) = map.get(PROFILE_CORE)
-                && !versions.iter().any(|v| v == "0.2")
+                && !versions.iter().any(|v| v == core_version)
             {
                 return Err(axp_core::Error::ProfileUnavailable {
                     missing: vec![PROFILE_CORE.to_owned()],
@@ -291,10 +315,24 @@ fn negotiate_profiles(
                     continue;
                 }
                 let enabled = policy.enabled_profiles.iter().any(|p| p == name);
-                let matches_0_2 = versions.iter().any(|v| v == "0.2");
-                if enabled && matches_0_2 {
+                let matches_version = supported_version(name)
+                    .is_some_and(|expected| versions.iter().any(|v| v == expected));
+                if enabled && matches_version {
                     insert_supported(&mut negotiated, name);
                 }
+            }
+            if negotiated.contains_key(PROFILE_TERMINAL)
+                && !negotiated.contains_key(PROFILE_CHANNEL)
+            {
+                let terminal_required = required
+                    .is_some_and(|req_names| req_names.iter().any(|r| r == PROFILE_TERMINAL));
+                if terminal_required {
+                    return Err(axp_core::Error::ProfileUnavailable {
+                        missing: vec![PROFILE_CHANNEL.to_owned()],
+                    }
+                    .into());
+                }
+                negotiated.remove(PROFILE_TERMINAL);
             }
         }
     }
@@ -1154,6 +1192,137 @@ pub(crate) async fn job_respond(
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.respond(&req)?;
+    to_value(&resp)
+}
+
+// ── Channel handlers (RFC 0003) ────────────────────────────────────────────────
+
+/// Handle `channel.open`: open a session-scoped channel and populate the configured binding path.
+pub(crate) async fn channel_open(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<ChannelOpenRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
+    let mut resp = state
+        .runtime
+        .open_channel(
+            &req.session_id,
+            &req.kind,
+            req.resource,
+            req.params,
+            req.bindings,
+            req.idempotency_key.as_deref(),
+        )
+        .await
+        .map_err(map_session_missing_to_unauthorized)?;
+    resp.binding.path = Some(state.policy.base_path.channel_attach_path());
+    to_value(&resp)
+}
+
+/// Handle `channel.status`: return current status of a reachable channel.
+pub(crate) async fn channel_status(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<ChannelStatusRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
+    let resp = state
+        .runtime
+        .channel_status(&req.session_id, &req.channel_id)
+        .map_err(map_session_missing_to_unauthorized)?;
+    to_value(&resp)
+}
+
+/// Handle `channel.list`: list all reachable channels covered by the session's grants.
+pub(crate) async fn channel_list(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<ChannelListRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
+    let resp = state
+        .runtime
+        .list_channels(&req.session_id, req.kind.as_deref())
+        .map_err(map_session_missing_to_unauthorized)?;
+    to_value(&resp)
+}
+
+/// Handle `channel.close`: close a reachable channel covered by a `channel.control` grant.
+pub(crate) async fn channel_close(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<ChannelCloseRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
+    let resp = state
+        .runtime
+        .close_channel(&req.session_id, &req.channel_id)
+        .await
+        .map_err(map_session_missing_to_unauthorized)?;
+    to_value(&resp)
+}
+
+/// Handle `channel.attach_ticket`: mint a short-lived, single-use WebSocket attach ticket.
+pub(crate) async fn channel_attach_ticket(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<ChannelAttachTicketRequest>(params)?;
+    let caps = authenticated_session_capabilities(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
+
+    let channel = state
+        .runtime
+        .channels()
+        .get(&req.channel_id)
+        .ok_or_else(|| axp_core::Error::ChannelNotFound {
+            channel_id: req.channel_id.clone(),
+        })?;
+    if !axp_core::is_session_reachable(&state.sessions, &req.session_id, channel.owner_session_id())
+    {
+        return Err(axp_core::Error::ChannelNotFound {
+            channel_id: req.channel_id.clone(),
+        }
+        .into());
+    }
+
+    let kind = channel.kind();
+    let required_cap = match req.role {
+        ChannelRole::Control => axp_core::RuntimeCapability::ChannelControl {
+            kind: kind.to_owned(),
+            channel_id: Some(req.channel_id.clone()),
+        },
+        ChannelRole::Observe => axp_core::RuntimeCapability::ChannelObserve {
+            kind: kind.to_owned(),
+            channel_id: Some(req.channel_id.clone()),
+        },
+    };
+    if !caps.permits(&required_cap) {
+        let required = match req.role {
+            ChannelRole::Control => format!("channel.control({kind},{})", req.channel_id),
+            ChannelRole::Observe => format!("channel.observe({kind},{})", req.channel_id),
+        };
+        return Err(axp_core::Error::CapabilityDenied { required }.into());
+    }
+
+    let ticket_resp = state
+        .mint_attach_ticket(
+            req.session_id,
+            axp_proto::AttachTicketTarget::Channel {
+                channel_id: req.channel_id,
+                role: req.role,
+            },
+        )
+        .map_err(TransportError::from)?;
+    let resp = ChannelAttachTicketResponse {
+        ticket: ticket_resp.ticket,
+        expires_at_millis: ticket_resp.expires_at_millis,
+    };
     to_value(&resp)
 }
 
@@ -3046,5 +3215,272 @@ mod tests {
             crate::jsonrpc::DENIED,
             "expected outside-workspace grant to be denied: {denied}"
         );
+    }
+
+    #[test]
+    fn negotiate_profiles_uses_per_profile_versions_and_terminal_channel_dependency() {
+        use std::collections::BTreeMap;
+
+        use axp_proto::{PROFILE_CHANNEL, PROFILE_TERMINAL};
+
+        // 1. Omitted `profiles`: channel/terminal negotiate at 0.1 with snapshot optional;
+        //    core/execution/state/artifact negotiate at 0.2.
+        let default_policy = crate::ServerPolicy::default();
+        let omitted = super::negotiate_profiles(&default_policy, None, None).expect("omitted");
+        assert_eq!(omitted["axp.core"].version, "0.2");
+        assert_eq!(omitted["axp.execution"].version, "0.2");
+        assert_eq!(omitted["axp.state"].version, "0.2");
+        assert_eq!(omitted["axp.artifact"].version, "0.2");
+        assert_eq!(omitted["axp.channel"].version, "0.1");
+        assert_eq!(omitted["axp.terminal"].version, "0.1");
+        assert_eq!(omitted["axp.terminal"].optional, vec!["snapshot"]);
+
+        // 2. Omitted `profiles` with only `axp.terminal` enabled still ensures `axp.channel` is added.
+        let term_only_policy =
+            crate::ServerPolicy::default().with_enabled_profiles(["axp.core", "axp.terminal"]);
+        let auto_ch =
+            super::negotiate_profiles(&term_only_policy, None, None).expect("auto channel");
+        assert_eq!(auto_ch["axp.channel"].version, "0.1");
+        assert_eq!(auto_ch["axp.terminal"].version, "0.1");
+
+        // 3. Explicit `profiles` requesting `axp.terminal` (optional) without `axp.channel` drops `axp.terminal`.
+        let req_term_only = BTreeMap::from([(PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()])]);
+        let dropped = super::negotiate_profiles(&default_policy, Some(&req_term_only), None)
+            .expect("optional drop");
+        assert!(!dropped.contains_key(PROFILE_TERMINAL));
+        assert!(!dropped.contains_key(PROFILE_CHANNEL));
+
+        // 4. Explicit `profiles` requesting `axp.terminal` as required without `axp.channel` fails with missing axp.channel.
+        let required_term = vec![PROFILE_TERMINAL.to_owned()];
+        let err =
+            super::negotiate_profiles(&default_policy, Some(&req_term_only), Some(&required_term))
+                .expect_err("required terminal without channel must fail");
+        let rpc_err = err.to_jsonrpc_error();
+        assert_eq!(rpc_err.code, INVALID_PARAMS);
+        assert_eq!(
+            rpc_err.data.as_ref().expect("data")["details"]["reason"],
+            "profile_unavailable"
+        );
+        assert_eq!(
+            rpc_err.data.as_ref().expect("data")["details"]["missing"],
+            json!(["axp.channel"])
+        );
+
+        // 5. Explicit `profiles` requesting `axp.channel` at wrong version ("0.2") does not negotiate it.
+        let wrong_ver = BTreeMap::from([
+            (PROFILE_CHANNEL.to_owned(), vec!["0.2".to_owned()]),
+            (PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()]),
+        ]);
+        let wrong_res = super::negotiate_profiles(&default_policy, Some(&wrong_ver), None)
+            .expect("wrong version");
+        assert!(!wrong_res.contains_key(PROFILE_CHANNEL));
+        assert!(!wrong_res.contains_key(PROFILE_TERMINAL));
+
+        // 6. Both `axp.channel` and `axp.terminal` at "0.1" succeed together.
+        let both = BTreeMap::from([
+            (PROFILE_CHANNEL.to_owned(), vec!["0.1".to_owned()]),
+            (PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()]),
+        ]);
+        let ok = super::negotiate_profiles(&default_policy, Some(&both), Some(&required_term))
+            .expect("both negotiate");
+        assert_eq!(ok["axp.channel"].version, "0.1");
+        assert_eq!(ok["axp.terminal"].version, "0.1");
+        assert_eq!(ok["axp.terminal"].optional, vec!["snapshot"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn channel_attach_ticket_mint_redeem_and_mismatch_behavior() {
+        use axp_proto::ChannelRole;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_base_path("/axp")
+            .expect("base_path");
+        let state = AppState::new().with_policy(policy);
+        let ws_path = dir.path().to_string_lossy().into_owned();
+
+        // Open v0.2 session with channel + terminal profiles and terminal capabilities.
+        let opened = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws_path }],
+                "capabilities": [
+                    "proc.spawn",
+                    "channel.open(terminal)",
+                    "channel.control(terminal)",
+                    "channel.observe(terminal)"
+                ],
+                "profiles": {
+                    "axp.channel": ["0.1"],
+                    "axp.terminal": ["0.1"]
+                }
+            }),
+        )
+        .await;
+        assert!(opened.get("error").is_none(), "session.open: {opened}");
+        let sid = opened["result"]["session_id"]
+            .as_str()
+            .expect("sid")
+            .to_owned();
+        let tok = opened["result"]["cap_token"]
+            .as_str()
+            .expect("tok")
+            .to_owned();
+
+        // Open terminal channel; verify binding.path honors base_path.
+        let ch_open = call(
+            &state,
+            "channel.open",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "terminal",
+                "params": { "argv": ["/bin/sh", "-c", "sleep 5"] }
+            }),
+        )
+        .await;
+        assert!(ch_open.get("error").is_none(), "channel.open: {ch_open}");
+        assert_eq!(ch_open["result"]["binding"]["path"], "/axp/channel/attach");
+        let channel_id = ch_open["result"]["channel_id"]
+            .as_str()
+            .expect("channel_id")
+            .to_owned();
+
+        // Mint control ticket and redeem with matching target -> succeeds once, replay fails.
+        let ctl_ticket_resp = call(
+            &state,
+            "channel.attach_ticket",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "channel_id": channel_id,
+                "role": "control"
+            }),
+        )
+        .await;
+        assert!(
+            ctl_ticket_resp.get("error").is_none(),
+            "attach_ticket: {ctl_ticket_resp}"
+        );
+        let ctl_ticket = ctl_ticket_resp["result"]["ticket"]
+            .as_str()
+            .expect("ticket")
+            .to_owned();
+        let target_ctl = axp_proto::AttachTicketTarget::Channel {
+            channel_id: axp_proto::ChannelId(channel_id.clone()),
+            role: ChannelRole::Control,
+        };
+        let redeemed =
+            state.redeem_attach_ticket(&ctl_ticket, Some(&SessionId(sid.clone())), &target_ctl);
+        assert_eq!(redeemed, Some(SessionId(sid.clone())));
+        assert_eq!(
+            state.redeem_attach_ticket(&ctl_ticket, Some(&SessionId(sid.clone())), &target_ctl),
+            None,
+            "ticket must be single-use"
+        );
+
+        // Mint observe ticket; redeem with wrong role -> fails AND consumes ticket.
+        let obs_ticket_resp = call(
+            &state,
+            "channel.attach_ticket",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "channel_id": channel_id,
+                "role": "observe"
+            }),
+        )
+        .await;
+        let obs_ticket = obs_ticket_resp["result"]["ticket"]
+            .as_str()
+            .expect("obs ticket")
+            .to_owned();
+        let target_obs = axp_proto::AttachTicketTarget::Channel {
+            channel_id: axp_proto::ChannelId(channel_id.clone()),
+            role: ChannelRole::Observe,
+        };
+        assert_eq!(
+            state.redeem_attach_ticket(&obs_ticket, Some(&SessionId(sid.clone())), &target_ctl),
+            None,
+            "role mismatch must fail"
+        );
+        assert_eq!(
+            state.redeem_attach_ticket(&obs_ticket, Some(&SessionId(sid.clone())), &target_obs),
+            None,
+            "mismatch must consume ticket"
+        );
+
+        // Delegate observe-only child session: observe ticket succeeds, control ticket is DENIED.
+        let delegated = call(
+            &state,
+            "session.delegate",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "capabilities": ["channel.observe(terminal)"]
+            }),
+        )
+        .await;
+        assert!(delegated.get("error").is_none(), "delegate: {delegated}");
+        let child_sid = delegated["result"]["session_id"]
+            .as_str()
+            .expect("child sid")
+            .to_owned();
+        let child_tok = delegated["result"]["cap_token"]
+            .as_str()
+            .expect("child tok")
+            .to_owned();
+
+        let child_obs = call(
+            &state,
+            "channel.attach_ticket",
+            json!({
+                "session_id": child_sid,
+                "cap_token": child_tok,
+                "channel_id": channel_id,
+                "role": "observe"
+            }),
+        )
+        .await;
+        assert!(
+            child_obs.get("error").is_none(),
+            "child observe ticket should succeed: {child_obs}"
+        );
+
+        let child_ctl = call(
+            &state,
+            "channel.attach_ticket",
+            json!({
+                "session_id": child_sid,
+                "cap_token": child_tok,
+                "channel_id": channel_id,
+                "role": "control"
+            }),
+        )
+        .await;
+        assert_eq!(
+            child_ctl["error"]["code"],
+            crate::jsonrpc::DENIED,
+            "observe-only child must be denied control ticket: {child_ctl}"
+        );
+
+        // Cleanup channel.
+        let closed = call(
+            &state,
+            "channel.close",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "channel_id": channel_id
+            }),
+        )
+        .await;
+        assert_eq!(closed["result"]["ok"], true);
     }
 }
