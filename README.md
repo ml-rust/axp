@@ -21,6 +21,7 @@ AXP is an early draft. The protocol and the runtime will change.
 | Capabilities | Named tools from any provider: built-in, in-process, MCP or WebAssembly | `tool:<name>` grants |
 | Execution | Async jobs that run commands, WebAssembly code or capabilities, with approvals and cancellation | `job.start`, `job.status`, `job.cancel`, `job.respond` |
 | State and events | Read-only host state and resumable event streams | `state.list`, `state.read`, `state.read_batch`, `<base>/state/subscribe`, `<base>/job/attach` |
+| Channels | Interactive two-way channels (`axp.channel` `0.1`, `axp.terminal` `0.1`) | `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, `GET <base>/channel/attach` |
 | Artifacts | Content-addressed files with byte-range reads | `PUT <base>/artifacts`, `GET <base>/artifacts/{id}` |
 | Authorization | One permission per grant, and the enforcer of each grant reported back | `fs.read`, `fs.write`, `proc.spawn`, `tool:<name>`, `artifact.read`, `net.connect`, `pty.open` |
 | Delegation | Child sessions with fewer grants. Closing a parent ends its children. | `session.delegate` |
@@ -190,7 +191,7 @@ Each session declares a sandbox tier. A job stops with an error when the host ca
 | `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. |
 | `artifact.read(<sha256>\|*)` | Transport check | Checked on `GET <base>/artifacts/{id}` and MCP `artifact://` reads. |
 | `net.connect(<domain>)` | Only on `dev-none` | Stops `session.open` with `grant_unenforced` on every other tier. |
-| `pty.open` | Not implemented | Stops `session.open` with `grant_unimplemented` on every tier. |
+| `pty.open` | AXP runtime + OS sandbox (Linux/macOS) | Expands to terminal channel grants when `axp.terminal` `0.1` is negotiated on Linux/macOS; stops `session.open` with `grant_unimplemented` without `axp.terminal` or on Windows. |
 
 Paths in grants can use `$workspace` and `$workspace/<relpath>`. A job can request only grants its session holds.
 
@@ -224,6 +225,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 | Sessions | `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit` |
 | Discovery and state | `index`, `describe`, `describe_batch`, `list_state`, `read_state`, `read_state_batch`, `subscribe_state` |
 | Jobs | `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `respond_job`, `attach_job_stream`, `attach_job_events_stream` |
+| Channels | `open_channel`, `channel_status`, `list_channels`, `close_channel`, `channel_attach_ticket`, `attach_channel` (`ChannelConnection` over TCP and Unix sockets) |
 | Artifacts | `put_artifact`, `get_artifact`, `get_artifact_range`, `download_artifact_to_writer` (checks SHA-256 while streaming) |
 
 `axp-client` speaks plain HTTP by default. For `https://` URLs, enable the `tls` feature or pass a TLS-enabled `reqwest::Client` through `with_http_client`.
@@ -231,7 +233,8 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 ## Not available yet
 
 - Network allowlists for `net.connect(<domain>)` outside `dev-none`.
-- Interactive terminals (`pty.open`) and other two-way interactive channels.
+- Interactive terminals on Windows (ConPTY); Linux and macOS interactive PTY channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1`. Non-terminal interactive channel profiles are not specified yet.
+
 - Sandboxing on Windows, and the `container` tier.
 - Sessions that survive a server restart. A restart ends all sessions and jobs.
 - Client libraries in languages other than Rust.

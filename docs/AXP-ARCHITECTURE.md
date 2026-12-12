@@ -68,7 +68,7 @@ A CAD application can implement core, execution, state and artifacts. A remote d
 
 In this example, AXP defines how a client discovers a desktop, requests access, negotiates a stream, obtains control and loses it on revocation. The product implements capture, encoding, rendering, networking, OS integration and the user experience. Any AXP client can then drive any compatible desktop product.
 
-Only `axp.core`, `axp.execution`, `axp.state` and `axp.artifact` exist today. The terminal, desktop, browser, environment and filesystem profiles are not specified yet.
+`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`, `axp.channel` (`0.1`), and `axp.terminal` (`0.1`) exist today. The desktop, browser, environment and filesystem profiles are not specified yet.
 
 ### 1.4 Design principles
 
@@ -118,7 +118,7 @@ The control plane governs access and interaction. The data plane carries high-vo
   <img src="assets/axp-control-data-plane.svg" alt="An AXP client talks to a host over two planes. The control plane carries authentication, capabilities, session management, channel negotiation, grants and revocation. The data plane carries video and audio, terminal I/O, binary transfers, telemetry and interactive input." width="440">
 </p>
 
-Today, both planes run over HTTP: JSON-RPC for control, and SSE for job logs and state events. Interactive channels and data-plane negotiation are not specified yet.
+Today, the control plane runs over HTTP JSON-RPC, job logs and state events stream over SSE, and interactive channels (`axp.channel` `0.1` / `axp.terminal` `0.1`) use WebSocket upgrades on `GET <base>/channel/attach` for the data plane.
 
 ### 1.7 Non-goals
 
@@ -168,7 +168,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 | --------- | ---------- |
 | **Session** | Stateful execution context identified by `session_id`. Carries bound resources (including an optional `workspace`), sandbox tier, negotiated profiles, capability set, and audit stream. |
 | **Resources** | Typed `Vec<ResourceRef>` bindings (e.g. `workspace` root). Paths use `$workspace` / `$workspace/<relpath>`; default-deny outside granted paths. |
-| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` fails closed on all tiers (`grant_unimplemented`), and `net.connect` fails closed on non-`dev-none` tiers (`grant_unenforced`). A holder can derive a weaker child grant, never a stronger one. |
+| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` is implemented on Linux and macOS when `axp.terminal` `0.1` is negotiated (expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`, and failing closed with `grant_unimplemented` without `axp.terminal` or on Windows). `net.connect` fails closed on non-`dev-none` tiers (`grant_unenforced`). A holder can derive a weaker child grant, never a stronger one. |
 | **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
 | **Provider** | Backend supplying capabilities: Native, CodeMode, MCP-Bridge, `McpStdioClientProvider`, or `InProcessProvider`. |
 | **Job** | Structured async execution (`command`, `code`, or `capability`) with an ordered, resumable log stream. |
@@ -180,7 +180,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 
 | Layer | Responsibility | Approach |
 | ----- | -------------- | -------- |
-| **L0 Transport** | Move framed messages | `0600` Unix domain socket default on Unix (opt-in TCP requires bootstrap token + `--workspace-root`), Streamable-HTTP (`POST`/`GET`/`HEAD <base>` under configurable `--base-path`, resumable SSE `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe` with `Last-Event-ID` and `job.attach_ticket`, `POST`/`DELETE`/`GET <base>/mcp`, `<base>/artifacts`), plus local run-dir discovery (`LocalEndpointGuard`). Optional `rkyv` zero-copy types on `axp-proto`. |
+| **L0 Transport** | Move framed messages | `0600` Unix domain socket default on Unix (opt-in TCP requires bootstrap token + `--workspace-root`), Streamable-HTTP (`POST`/`GET`/`HEAD <base>` under configurable `--base-path`, resumable SSE `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe` with `Last-Event-ID` and `job.attach_ticket`, WebSocket `GET <base>/channel/attach` for `axp.channel` `0.1` / `axp.terminal` `0.1`, `POST`/`DELETE`/`GET <base>/mcp`, `<base>/artifacts`), plus local run-dir discovery (`LocalEndpointGuard`). Optional `rkyv` zero-copy types on `axp-proto`. |
 | **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, `0.2.0` profile/guarantee negotiation, strict no-mixed-field `0.1.0` compatibility, and `session.delegate` attenuation. |
 | **L2 Discovery** | Lazy capability discovery | Compact `axp.index` catalog plus on-demand `axp.describe` and `axp.describe_batch`. Registration runs a description-quality check. |
 | **L3 Execution** | Run jobs, stream logs, reattach | Structured async jobs with durable replay buffer, `wait_ms` inline results, and `job.respond` approvals. |
@@ -206,7 +206,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 
 ## 5. Execution model: structured async jobs
 
-Execution uses a structured async **job** with a streaming log. This matches how agents reason over discrete, finite results. Live interactive sessions, such as a terminal, belong to channels (§1.6), which are not specified yet.
+Execution uses a structured async **job** with a streaming log. This matches how agents reason over discrete, finite results. Live interactive sessions, such as a terminal, use `axp.channel` `0.1` and `axp.terminal` `0.1` over `GET <base>/channel/attach` (§1.6).
 
 ```text
 job.start { kind, ..., capabilities[], cwd }  → { job_id }
@@ -225,7 +225,8 @@ job.status { job_id }                         → pending | running | awaiting_a
 
 **Code mode** (`kind: "code"`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when the `codemode` feature is enabled. Components call session capabilities without an inference round-trip per step. Disabling `codemode` makes `job.start` return `-32003` (`NOT_IMPLEMENTED`).
 
-**PTY** (`pty.open`): fails closed on all tiers with `grant_unimplemented` because PTY allocation is not implemented.
+**PTY** (`pty.open`): implemented on Linux and macOS when `axp.terminal` `0.1` is negotiated, expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`. Fails closed with `grant_unimplemented` without `axp.terminal` or on Windows.
+
 
 ---
 

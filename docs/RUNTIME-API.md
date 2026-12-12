@@ -21,6 +21,7 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 | `GET` / `HEAD <base>/mcp` | Returns `405 Method Not Allowed` (`Allow: POST, DELETE`) for MCP/SSE/non-HTML clients, or a static HTML notice referencing MCP and AXP for browsers (`Accept: text/html`). |
 | `POST` / `GET <base>/job/attach` | Server-Sent Events stream of one job's log or structured frames. |
 | `POST` / `GET <base>/state/subscribe` | Resumable Server-Sent Events stream of host-state change notifications (`StateChangeEvent`). |
+| `GET <base>/channel/attach` | WebSocket upgrade for interactive channel I/O (`axp.channel` `0.1`). Authenticates with `Authorization: Bearer <cap_token>` or `?ticket=<ticket>` from `channel.attach_ticket`. Browser `Origin` headers require explicit opt-in via `channel_allowed_origins` (default rejects `Origin` with `403 Forbidden`). |
 | `PUT <base>/artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
 | `GET <base>/artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
 
@@ -33,7 +34,7 @@ Optional Cargo features: `axp-proto` provides `rkyv` for zero-copy derives, `axp
 
 Middleware enforces four HTTP rules on every route:
 
-- `Origin`: Requests carrying an `Origin` header fail with `403 Forbidden`.
+- `Origin`: Requests carrying an `Origin` header fail with `403 Forbidden`, except `GET <base>/channel/attach` when the origin is explicitly allowlisted via `channel_allowed_origins`.
 - `Host`: Requests with a missing, duplicate, malformed, or disallowed `Host` (outside loopback and `--allow-host`) fail with `403 Forbidden`.
 - `Content-Type`: `POST <base>` (and `<base>/`) and `POST <base>/mcp` require one `application/json` header or fail with `415 Unsupported Media Type`.
 - Body size: Request bodies are capped at 8 MiB.
@@ -48,6 +49,7 @@ When `AXP_BOOTSTRAP_TOKEN` or `--bootstrap-token-file` is set, `session.open` re
 - `POST <base>`: Pass `session_id` and `cap_token` in `params`, or via `x-axp-session-id` and `Authorization: Bearer <cap_token>` headers.
 - `POST <base>/job/attach` and `POST <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` and a JSON request body (no ticket needed).
 - `GET <base>/job/attach` and `GET <base>/state/subscribe`: Pass `Authorization: Bearer <cap_token>` with `session_id` (query or `x-axp-session-id` header), or a single-use 30s `?ticket=<ticket>` minted via `job.attach_ticket`. Query-string `cap_token` is rejected with `401 Unauthorized`. Resume with `Last-Event-ID` (`id + 1`) or `from_offset`/`from_seq`.
+- `GET <base>/channel/attach`: Pass `Authorization: Bearer <cap_token>` with `session_id` (query or `x-axp-session-id` header), or a single-use 30s `?ticket=<ticket>` minted via `channel.attach_ticket`. Query-string `cap_token` is rejected with `401 Unauthorized`.
 - `POST <base>/mcp` and `DELETE <base>/mcp`: Either explicit AXP mode (`Authorization: Bearer <cap_token>` + `x-axp-session-id` on `POST`), or MCP auto-session mode (`Authorization: Bearer <bootstrap_token>` required on `initialize` **and** on every follow-up `POST`/`DELETE` alongside `Mcp-Session-Id`, unless loopback-only `allow_unauthenticated_mcp_auto_session` is enabled). Mixing `x-axp-session-id` and `Mcp-Session-Id` returns `400 Bad Request`.
 - `PUT <base>/artifacts` and `GET <base>/artifacts/{id}`: Require both `Authorization: Bearer <cap_token>` and `x-axp-session-id` headers (plus `artifact.read(<id>)` or `artifact.read(*)`, enforced by default; opt out via `ServerPolicy::with_enforce_artifact_read_grant(false)`).
 
@@ -72,8 +74,18 @@ An unknown session, expired or closing session, and wrong token return the same 
 | `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
 | `job.respond` | `session_id`, `cap_token`, `job_id`, `approval_id`, `decision` (`approve` or `reject`), `input` (optional) | `ok` |
 | `job.attach_ticket` | `session_id`, `cap_token`, `kind` (`"job"` with `job_id`, or `"state_subscribe"` with optional `prefix`) | `ticket`, `expires_at_millis` |
+| `channel.open` | `session_id`, `cap_token`, `kind` (`"terminal"`), `config` (kind-specific, e.g. `command`, `args`, `cwd`, `cols`, `rows`, `env`, `capabilities`) | `channel_id`, `kind`, `status`, `attach_url` |
+| `channel.status` | `session_id`, `cap_token`, `channel_id` | `channel_id`, `kind`, `status`, `attached_clients`, optional `exit_code` |
+| `channel.list` | `session_id`, `cap_token`, optional `kind` | `channels` (array of channel summaries) |
+| `channel.close` | `session_id`, `cap_token`, `channel_id`, optional `signal` | `ok` |
+| `channel.attach_ticket` | `session_id`, `cap_token`, `channel_id`, optional `mode` (`"control"` or `"observe"`) | `ticket`, `expires_at_millis` |
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
+
+When `axp.terminal` `0.1` is negotiated on Linux or macOS, `pty.open` expands to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)`. Without `axp.terminal` or on Windows, `pty.open` fails closed with `grant_unimplemented`.
+
+When `axp.terminal` (`snapshot` optional member) and `axp.state` are negotiated, `state://channel/<channel_id>/screen` exposes the terminal screen snapshot via `state.read`, gated by `channel.observe(terminal)` or `channel.control(terminal)` grants.
+
 
 `job.attach` and `state.subscribe` are streaming SSE endpoints, not JSON-RPC methods. Calling them through `POST <base>` returns `INVALID_REQUEST` pointing to `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe`.
 
