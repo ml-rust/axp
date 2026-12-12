@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `protocol`: add `axp.channel` `0.1` and `axp.terminal` `0.1` profiles (protocol version remains `0.2.0`).
+- `transport`: add `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, and WebSocket `GET <base>/channel/attach` with opt-in `channel_allowed_origins`.
+- `sandbox`: add Unix PTY sandbox support (`axp-sandbox::pty`, `/dev/tty` Landlock/Seatbelt baseline, and `terminal.group_teardown`).
+- `state`: add `vt100` terminal screen snapshots (`state://channel/<id>/screen`) with grant-gated `state://channel/` access.
+- `client`: add `axp-client` channel RPC methods and WebSocket `ChannelConnection` over TCP and Unix sockets.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added
