@@ -723,7 +723,10 @@ pub(crate) fn open_session_with_policy(
         );
         if let Some(max_caps) = &state.policy.max_capabilities {
             let resolved_max = max_caps.resolve_workspace(workspace.as_ref()).ok();
-            let ceiling = resolved_max.as_ref().unwrap_or(max_caps);
+            let ceiling = axp_core::expand_channel_capabilities(
+                resolved_max.as_ref().unwrap_or(max_caps),
+                has_terminal_profile,
+            );
             for grant in resolved_caps.grants() {
                 if !ceiling.permits(grant) {
                     let wire =
@@ -3483,5 +3486,40 @@ mod tests {
         )
         .await;
         assert_eq!(closed["result"]["ok"], true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn max_capabilities_with_pty_open_permits_terminal_session_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let max_caps = axp_core::CapabilitySet::from_wire(&[
+            axp_proto::Capability("pty.open".to_owned()),
+            axp_proto::Capability("proc.spawn".to_owned()),
+        ])
+        .expect("parse ceiling");
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_max_capabilities(max_caps);
+        let state = AppState::new().with_policy(policy);
+
+        let opened = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "resources": [{"kind": "workspace", "id": dir.path().to_string_lossy()}],
+                "sandbox_tier": "dev-none",
+                "capabilities": ["pty.open"],
+                "profiles": {
+                    "axp.channel": ["0.1"],
+                    "axp.terminal": ["0.1"]
+                }
+            }),
+        )
+        .await;
+        assert!(
+            opened.get("error").is_none(),
+            "max_capabilities with pty.open must permit session.open with pty.open + axp.terminal: {opened}"
+        );
     }
 }
