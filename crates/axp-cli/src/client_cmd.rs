@@ -22,13 +22,24 @@ static PROFILE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Arguments for `axp connect`.
 #[derive(Debug, clap::Args)]
 pub struct ConnectArgs {
-    /// Remote or loopback AXP endpoint URL (e.g. `https://example.com/axp`).
+    /// Remote or loopback AXP endpoint URL (e.g. `https://example.com/axp` or `unix:///path/to/axp.sock`).
     #[arg(value_name = "URL", conflicts_with = "local")]
+    #[cfg_attr(unix, arg(conflicts_with = "socket"))]
     pub url: Option<String>,
 
     /// Discover and connect to a running local AXP app from the run directory.
     #[arg(long = "local", value_name = "APP", conflicts_with = "url")]
+    #[cfg_attr(unix, arg(conflicts_with = "socket"))]
     pub local: Option<String>,
+
+    /// Connect to an AXP server listening on a Unix domain socket.
+    #[cfg(unix)]
+    #[arg(
+        long = "socket",
+        value_name = "PATH",
+        conflicts_with_all = ["url", "local"]
+    )]
+    pub socket: Option<PathBuf>,
 
     /// Path to a file containing the bootstrap bearer token (avoids leaking secrets in argv).
     #[arg(
@@ -338,7 +349,7 @@ fn load_profile() -> Result<SavedProfile, Box<dyn std::error::Error>> {
         if e.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "no active AXP connection; run `axp connect <url>` or `axp connect --local <app>` first",
+                "no active AXP connection; run `axp connect`, `axp connect --socket <path>`, `axp connect <url>`, or `axp connect --local <app>` first",
             )
         } else {
             e
@@ -348,13 +359,23 @@ fn load_profile() -> Result<SavedProfile, Box<dyn std::error::Error>> {
 }
 
 fn check_transport_security(url: &str, allow_insecure_http: bool) -> Result<(), String> {
+    if url.starts_with("unix://") {
+        #[cfg(unix)]
+        {
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Err("unix:// URLs are only supported on Unix platforms".to_owned());
+        }
+    }
     let rest = if let Some(r) = url.strip_prefix("https://") {
         let _ = r;
         return Ok(());
     } else if let Some(r) = url.strip_prefix("http://") {
         r
     } else {
-        return Err("URL must use https:// or http://".to_owned());
+        return Err("URL must use https://, http://, or unix://".to_owned());
     };
     if allow_insecure_http {
         return Ok(());
@@ -428,12 +449,44 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
             conn.manifest.bootstrap_token,
             Some(app.clone()),
         )
-    } else if let Some(url) = &args.url {
-        check_transport_security(url, args.allow_insecure_http)?;
-        let token = resolve_connect_token(&args)?;
-        (Client::new(url)?, url.clone(), token, None)
     } else {
-        return Err("provide either <URL> or --local <APP>".into());
+        #[cfg(unix)]
+        let resolved_socket: Option<PathBuf> = if let Some(sock) = &args.socket {
+            Some(sock.clone())
+        } else if args.url.is_none() {
+            Some(axp_client::default_local_run_dir()?.join("axp.sock"))
+        } else {
+            None
+        };
+
+        #[cfg(unix)]
+        if let Some(sock) = resolved_socket {
+            let sock_str = sock
+                .to_str()
+                .ok_or("Unix socket path must be valid UTF-8")?;
+            let token = resolve_connect_token(&args)?;
+            (
+                Client::new_unix(&sock)?,
+                format!("unix://{sock_str}"),
+                token,
+                None,
+            )
+        } else if let Some(url) = &args.url {
+            check_transport_security(url, args.allow_insecure_http)?;
+            let token = resolve_connect_token(&args)?;
+            (Client::new(url)?, url.clone(), token, None)
+        } else {
+            unreachable!("resolved_socket is Some when url is None")
+        }
+
+        #[cfg(not(unix))]
+        if let Some(url) = &args.url {
+            check_transport_security(url, args.allow_insecure_http)?;
+            let token = resolve_connect_token(&args)?;
+            (Client::new(url)?, url.clone(), token, None)
+        } else {
+            return Err("provide either <URL> or --local <APP>".into());
+        }
     };
 
     let discovery = client.discover().await?;
@@ -956,4 +1009,67 @@ pub async fn disconnect(args: DisconnectArgs) -> Result<(), Box<dyn std::error::
         println!("Disconnected.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct TestConnectCli {
+        #[command(flatten)]
+        args: ConnectArgs,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_args_accepts_socket_unix_url_and_bare() {
+        let sock = TestConnectCli::try_parse_from(["connect", "--socket", "/tmp/axp.sock"])
+            .expect("--socket parses");
+        assert_eq!(sock.args.socket, Some(PathBuf::from("/tmp/axp.sock")));
+        assert!(sock.args.url.is_none());
+        assert!(sock.args.local.is_none());
+
+        let unix_url = TestConnectCli::try_parse_from(["connect", "unix:///tmp/axp.sock"])
+            .expect("unix:// URL parses");
+        assert_eq!(unix_url.args.url.as_deref(), Some("unix:///tmp/axp.sock"));
+        assert!(unix_url.args.socket.is_none());
+
+        let bare = TestConnectCli::try_parse_from(["connect"]).expect("bare connect parses");
+        assert!(bare.args.socket.is_none());
+        assert!(bare.args.url.is_none());
+        assert!(bare.args.local.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_args_rejects_socket_conflicts() {
+        assert!(
+            TestConnectCli::try_parse_from([
+                "connect",
+                "--socket",
+                "/tmp/axp.sock",
+                "http://127.0.0.1:8080",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestConnectCli::try_parse_from([
+                "connect",
+                "--socket",
+                "/tmp/axp.sock",
+                "--local",
+                "myapp",
+            ])
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_transport_security_allows_unix_scheme() {
+        assert!(check_transport_security("unix:///tmp/axp.sock", false).is_ok());
+    }
 }

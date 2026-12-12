@@ -2182,3 +2182,123 @@ async fn client_opens_v0_2_session_and_delegates_resources_and_grants_over_http(
         "expected Error::Rpc, got {widen_err:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_dir = tmp.path().join("run");
+    std::fs::create_dir(&sock_dir).expect("create sock dir");
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700");
+    let sock_path = sock_dir.join("axp.sock");
+
+    let state = axp_transport::AppState::new()
+        .with_policy(axp_transport::ServerPolicy::default().with_allow_dev_none(true));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_path = sock_path.clone();
+    let server = tokio::spawn(async move {
+        axp_transport::serve_unix_with_shutdown(&serve_path, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Wait for the Unix socket listener to accept connections.
+    let mut ready = false;
+    for _ in 0..100 {
+        if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "Unix socket server did not start listening");
+
+    // Both `Client::new_unix` and `Client::new("unix://...")` must discover the server.
+    let client = Client::new_unix(&sock_path).expect("Client::new_unix");
+    let doc_direct = client.discover().await.expect("discover via new_unix");
+    assert_eq!(doc_direct.protocol_version, PROTOCOL_VERSION);
+
+    let url_client =
+        Client::new(format!("unix://{}", sock_path.display())).expect("Client::new unix://");
+    let doc_url = url_client.discover().await.expect("discover via unix://");
+    assert_eq!(doc_url.protocol_version, PROTOCOL_VERSION);
+
+    // Open session, start command job, attach SSE stream, mint attach ticket, and close session.
+    let workspace = tmp.path().to_string_lossy().into_owned();
+    let session = client
+        .open_session(&SessionOpenRequest::new(
+            workspace,
+            EnforcementTier::DevNone,
+            vec![Capability("proc.spawn".to_owned())],
+        ))
+        .await
+        .expect("open_session over UDS");
+
+    let started = client
+        .start_job(&JobStartRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            payload: JobPayload::Command {
+                command: "echo uds-ok".to_owned(),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: None,
+        })
+        .await
+        .expect("start_job over UDS");
+
+    wait_for_terminal_job(&client, &session, &started).await;
+
+    let attached = client
+        .attach_job(&JobAttachRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            job_id: started.job_id.clone(),
+            from_offset: 0,
+        })
+        .await
+        .expect("attach_job over UDS");
+
+    let saw_output = attached
+        .iter()
+        .any(|frame| String::from_utf8_lossy(&frame.data).contains("uds-ok"));
+    assert!(saw_output, "expected job output frame over UDS SSE");
+
+    let ticket = client
+        .attach_ticket(&axp_proto::JobAttachTicketRequest {
+            session_id: session.session_id.clone(),
+            cap_token: session.cap_token.clone(),
+            target: axp_proto::AttachTicketTarget::Job {
+                job_id: started.job_id.clone(),
+            },
+        })
+        .await
+        .expect("attach_ticket over UDS");
+    assert!(!ticket.ticket.is_empty());
+
+    client
+        .close_session(&SessionCloseRequest {
+            session_id: session.session_id,
+            cap_token: session.cap_token,
+        })
+        .await
+        .expect("close_session over UDS");
+
+    let _ = shutdown_tx.send(());
+    server
+        .await
+        .expect("server task join")
+        .expect("serve_unix_with_shutdown returned Ok");
+    assert!(
+        !sock_path.exists(),
+        "socket file should be removed on shutdown"
+    );
+}

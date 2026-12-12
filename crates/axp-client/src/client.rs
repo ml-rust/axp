@@ -172,19 +172,60 @@ fn parse_base_url(base_url: &str) -> Result<reqwest::Url> {
 impl Client {
     /// Create a client for an AXP server base URL.
     ///
-    /// The URL must be absolute, use `http` or `https`, include a host, and omit
-    /// credentials, query strings, and fragments.
+    /// The URL must be absolute, use `http`, `https`, or (on Unix) `unix://`,
+    /// include a host (for HTTP/HTTPS), and omit credentials, query strings,
+    /// and fragments.
     ///
     /// `axp-client` builds with plain HTTP by default (`reqwest`
     /// `default-features = false`). Enable a `reqwest` TLS feature or pass a
     /// TLS-enabled [`reqwest::Client`] via [`Client::with_http_client`] to
     /// connect to `https://` URLs.
     pub fn new(base_url: impl AsRef<str>) -> Result<Self> {
+        if let Some(raw_path) = base_url.as_ref().strip_prefix("unix://") {
+            #[cfg(unix)]
+            {
+                if raw_path.is_empty() {
+                    return Err(Error::InvalidBaseUrl(
+                        "unix:// URL must include a socket path".to_owned(),
+                    ));
+                }
+                if raw_path.contains('?') || raw_path.contains('#') {
+                    return Err(Error::InvalidBaseUrl(
+                        "unix:// URL must not include a query string or fragment".to_owned(),
+                    ));
+                }
+                return Self::new_unix(raw_path);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = raw_path;
+                return Err(Error::InvalidBaseUrl(
+                    "unix:// URLs are only supported on Unix platforms".to_owned(),
+                ));
+            }
+        }
         let base_url = parse_base_url(base_url.as_ref())?;
         // Keep connect bounded while leaving SSE attach streams untimed.
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()?;
+        Ok(Self { base_url, http })
+    }
+
+    /// Create a client connected to an AXP server listening on a Unix domain socket.
+    #[cfg(unix)]
+    pub fn new_unix(socket_path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let socket_path = socket_path.as_ref();
+        if socket_path.as_os_str().is_empty() {
+            return Err(Error::InvalidBaseUrl(
+                "Unix socket path must not be empty".to_owned(),
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .unix_socket(socket_path)
+            .build()?;
+        let base_url = reqwest::Url::parse("http://localhost/").expect("static URL");
         Ok(Self { base_url, http })
     }
 
@@ -904,5 +945,32 @@ mod tests {
         let custom = Client::with_http_client("http://example.test/api", reqwest::Client::new())
             .expect("valid base url");
         assert_eq!(custom.base_url.as_str(), "http://example.test/api/");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_unix_and_unix_url_scheme_work_and_reject_invalid_paths() {
+        let direct = Client::new_unix("/tmp/axp.sock").expect("new_unix");
+        assert_eq!(direct.base_url.as_str(), "http://localhost/");
+
+        let via_url = Client::new("unix:///tmp/axp.sock").expect("unix:// URL");
+        assert_eq!(via_url.base_url.as_str(), "http://localhost/");
+
+        assert!(matches!(
+            Client::new_unix(""),
+            Err(Error::InvalidBaseUrl(_))
+        ));
+
+        for bad in [
+            "unix://",
+            "unix:///tmp/axp.sock?token=abc",
+            "unix:///tmp/axp.sock#frag",
+        ] {
+            let err = Client::new(bad).expect_err("invalid unix:// URL must fail");
+            assert!(
+                matches!(err, Error::InvalidBaseUrl(_)),
+                "unexpected error for {bad}: {err:?}"
+            );
+        }
     }
 }
