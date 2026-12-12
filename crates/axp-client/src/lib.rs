@@ -4,12 +4,14 @@
 //! typed JSON-RPC requests using `axp-proto` payloads, and parses `job.attach`
 //! SSE streams into log frames.
 
+mod channel;
 mod client;
 mod error;
 mod local;
 mod rpc;
 mod sha256;
 
+pub use channel::{ChannelConnection, ChannelFrame, ChannelHello};
 pub use client::{AttachJobOptions, AttachedJob, AttachedJobEvents, Client, StateSubscription};
 pub use error::{Error, Result, RpcError};
 pub use local::{LocalConnection, default_local_run_dir, discover_local, discover_local_in};
