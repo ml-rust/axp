@@ -79,7 +79,7 @@ An unknown session, expired or closing session, and wrong token return the same 
 | `channel.list` | `session_id`, `cap_token`, optional `kind` | `entries` (array of `channel.status` objects) |
 | `channel.close` | `session_id`, `cap_token`, `channel_id` | `ok` |
 | `channel.attach_ticket` | `session_id`, `cap_token`, `channel_id`, `role` (`"control"` or `"observe"`) | `ticket`, `expires_at_millis` |
-| `lease.acquire` | `session_id`, `cap_token` (optional), `channel_id`, `mode` (`exclusive`, `request`, `takeover`), `ttl_ms` (optional), `actor` (optional), `note` (optional) | `lease_id`, `state`, `channel_id`, `control_epoch`, optional `depth`, optional `expires_at_millis` |
+| `lease.acquire` | `session_id`, `cap_token` (optional), `channel_id`, `mode` (`if_free`, `request`, `takeover`), `ttl_ms` (optional), `actor` (optional), `note` (optional) | `lease_id`, `state`, `channel_id`, `control_epoch`, optional `depth`, optional `expires_at_millis` |
 | `lease.renew` | `session_id`, `cap_token` (optional), `lease_id`, `ttl_ms` (optional) | `lease_id`, `expires_at_millis` |
 | `lease.release` | `session_id`, `cap_token` (optional), `lease_id`, `restore` (optional bool) | `ok`, `control_epoch` |
 

@@ -2524,4 +2524,16 @@ async fn rfc0004_14_state_audit_endings_and_unmanaged() {
         "channel_controller_busy"
     );
     assert!(u_busy_body["error"]["data"]["details"]["lease"].is_null());
+
+    // Lease-aware observer sending `role_ack` on an unmanaged channel must be closed with 1008.
+    let mut u_obs = unmanaged_server
+        .attach_ws(&ucid, "observe", &u2, &ut2, None)
+        .await
+        .expect("unmanaged observe attach");
+    u_obs.expect_hello().await;
+    u_obs
+        .send_json(&json!({ "type": "role_ack", "control_epoch": 0 }))
+        .await;
+    let (_, close_code) = u_obs.recv_until_close(Duration::from_secs(2)).await;
+    assert_eq!(close_code, Some(1008));
 }

@@ -102,6 +102,7 @@ pub struct ChannelRegistry {
     #[cfg_attr(not(unix), allow(dead_code))]
     counter: Arc<AtomicU64>,
     next_lease_id: Arc<AtomicU64>,
+    lease_index: Arc<RwLock<HashMap<LeaseId, ChannelId>>>,
     takeover_history: Arc<Mutex<HashMap<SessionId, VecDeque<tokio::time::Instant>>>>,
     state_store: Arc<RwLock<Option<WeakHostStateStore>>>,
     down_chunk_hook: Arc<RwLock<Option<DownChunkHook>>>,
@@ -134,6 +135,7 @@ impl ChannelRegistry {
             reserved: Arc::new(Mutex::new(HashMap::new())),
             counter: Arc::new(AtomicU64::new(1)),
             next_lease_id: Arc::new(AtomicU64::new(1)),
+            lease_index: Arc::new(RwLock::new(HashMap::new())),
             takeover_history: Arc::new(Mutex::new(HashMap::new())),
             state_store: Arc::new(RwLock::new(None)),
             down_chunk_hook: Arc::new(RwLock::new(None)),
@@ -185,6 +187,13 @@ impl ChannelRegistry {
     /// Replace the active [`ChannelLimitsPolicy`] used for newly opened channels.
     pub fn set_policy(&self, policy: ChannelLimitsPolicy) {
         *self.policy.write().unwrap_or_else(|p| p.into_inner()) = policy;
+    }
+
+    /// Validate and replace the active [`ChannelLimitsPolicy`] used for newly opened channels.
+    pub fn try_set_policy(&self, policy: ChannelLimitsPolicy) -> Result<()> {
+        policy.validate()?;
+        *self.policy.write().unwrap_or_else(|p| p.into_inner()) = policy;
+        Ok(())
     }
 
     /// Register a global `on_down_chunk` hook installed on newly opened channels.
@@ -472,7 +481,11 @@ impl ChannelRegistry {
                 true,
                 owner_has_lease_profile,
             )?;
-            channel.set_lease_context(Arc::clone(&self.next_lease_id), state_store);
+            channel.set_lease_context(
+                Arc::clone(&self.next_lease_id),
+                state_store,
+                Arc::clone(&self.lease_index),
+            );
 
             // Insert channel into map and release the open reservation atomically.
             {
@@ -648,7 +661,7 @@ impl ChannelRegistry {
             });
         }
 
-        if mode == LeaseMode::Takeover && !ch.is_held_by(caller) {
+        let reserved_takeover_ts = if mode == LeaseMode::Takeover && !ch.is_held_by(caller) {
             let max_per_min = ch.limits().max_takeovers_per_minute as usize;
             let now = tokio::time::Instant::now();
             let mut history = self
@@ -671,23 +684,29 @@ impl ChannelRegistry {
                     ),
                 ));
             }
-        }
+            entries.push_back(now);
+            Some(now)
+        } else {
+            None
+        };
 
-        let (resp, consumed_takeover) = ch.lease_acquire(caller, mode, ttl_ms, actor, note)?;
-        if consumed_takeover {
-            let now = tokio::time::Instant::now();
+        let res = ch.lease_acquire(caller, mode, ttl_ms, actor, note);
+        let rollback_reservation = match &res {
+            Ok((_, consumed_takeover)) => !*consumed_takeover,
+            Err(_) => true,
+        };
+        if rollback_reservation && let Some(ts) = reserved_takeover_ts {
             let mut history = self
                 .takeover_history
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let entries = history.entry(caller.clone()).or_default();
-            if let Some(cutoff) = now.checked_sub(Duration::from_secs(60)) {
-                while entries.front().is_some_and(|&ts| ts <= cutoff) {
-                    entries.pop_front();
-                }
+            if let Some(entries) = history.get_mut(caller)
+                && let Some(idx) = entries.iter().rposition(|t| *t == ts)
+            {
+                entries.remove(idx);
             }
-            entries.push_back(now);
         }
+        let (resp, _) = res?;
         Ok(resp)
     }
 
@@ -703,18 +722,31 @@ impl ChannelRegistry {
                 reason: "ttl_ms must be greater than 0".to_owned(),
             });
         }
-        let snapshot: Vec<Arc<Channel>> = {
-            let map = self.channels.read().unwrap_or_else(|p| p.into_inner());
-            map.values().cloned().collect()
+        let channel_id = {
+            self.lease_index
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(lease_id)
+                .cloned()
         };
-        for ch in snapshot {
-            if ch.has_lease_id(lease_id) {
-                return ch.lease_renew(caller, lease_id, ttl_ms);
-            }
-        }
-        Err(Error::LeaseNotFound {
-            lease_id: lease_id.clone(),
-        })
+        let Some(channel_id) = channel_id else {
+            return Err(Error::LeaseNotFound {
+                lease_id: lease_id.clone(),
+            });
+        };
+        let ch = {
+            self.channels
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&channel_id)
+                .cloned()
+        };
+        let Some(ch) = ch else {
+            return Err(Error::LeaseNotFound {
+                lease_id: lease_id.clone(),
+            });
+        };
+        ch.lease_renew(caller, lease_id, ttl_ms)
     }
 
     /// Release a held lease or cancel a pending request owned by `caller` (RFC 0004 §3, §4).
@@ -724,9 +756,24 @@ impl ChannelRegistry {
         lease_id: &LeaseId,
         restore: bool,
     ) -> Result<LeaseReleaseResponse> {
+        let channel_id = {
+            self.lease_index
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(lease_id)
+                .cloned()
+        };
+        let Some(channel_id) = channel_id else {
+            return Err(Error::LeaseNotFound {
+                lease_id: lease_id.clone(),
+            });
+        };
         let target = {
-            let map = self.channels.read().unwrap_or_else(|p| p.into_inner());
-            map.values().find(|ch| ch.has_lease_id(lease_id)).cloned()
+            self.channels
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&channel_id)
+                .cloned()
         };
         let Some(ch) = target else {
             return Err(Error::LeaseNotFound {

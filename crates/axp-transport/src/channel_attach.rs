@@ -789,7 +789,7 @@ async fn handle_channel_ws(
                                 }
                             }
                             ChannelControlFrame::RoleAck { control_epoch } => {
-                                if attachment.is_lease_aware() {
+                                if attachment.is_lease_managed() && attachment.is_lease_aware() {
                                     if attachment.ack_role(control_epoch) {
                                         role_ack_deadline = None;
                                     }

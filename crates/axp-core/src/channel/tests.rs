@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicUsize;
 
 #[cfg(unix)]
 use axp_proto::{Capability, NegotiatedProfile};
-use axp_proto::{ChannelDirectionSpec, DeliveryClass, EnforcementTier};
+use axp_proto::{ChannelDirectionSpec, DeliveryClass, EnforcementTier, LeaseMode};
 
 use super::*;
 #[cfg(unix)]
@@ -2087,4 +2087,80 @@ async fn lease_renew_request_limit_subscribe_and_session_end_handoff() {
         .close_channel(&parent_sid, &opened.channel_id)
         .await
         .expect("close");
+}
+
+#[tokio::test]
+async fn lease_release_with_queued_input_and_same_session_acquire_advances_epoch() {
+    let sessions = SessionStore::new();
+    let s1 = SessionId("s_drain_reacq".to_owned());
+    let gate = Arc::new(Notify::new());
+    let source = Arc::new(GatedSource {
+        gate: Arc::clone(&gate),
+    });
+    let (ch, _rx) = Channel::new(
+        ChannelId("c_drain_reacq".to_owned()),
+        "terminal".to_owned(),
+        s1.clone(),
+        None,
+        ChannelDirections {
+            down: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+            up: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+        },
+        ChannelBindingSpec::ws(),
+        ChannelLimitsPolicy::default(),
+        source,
+        sessions,
+        None,
+        None,
+        false,
+        true,
+    )
+    .expect("channel");
+
+    // Acquire explicit lease at epoch 0, attach controller, and queue upstream input
+    // so `lease_release` enters `DrainToFree`.
+    let (acq1, _) = ch
+        .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
+        .expect("acquire 1");
+    assert_eq!(acq1.control_epoch, 1);
+
+    let att = ch
+        .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .expect("attach");
+    let _ = att.try_enqueue_up_data(0, Bytes::from_static(b"queued-input"));
+
+    // Start `lease_release` concurrently; it will fence controller and wait for drain.
+    let ch_rel = Arc::clone(&ch);
+    let s1_rel = s1.clone();
+    let lid_rel = acq1.lease_id.clone();
+    let rel_task = tokio::spawn(async move {
+        ch_rel
+            .lease_release(&s1_rel, &lid_rel, false)
+            .await
+            .expect("lease_release")
+    });
+
+    // Yield so `lease_release` enters `DrainToFree` and sets `draining_free_epoch`.
+    tokio::task::yield_now().await;
+
+    // Immediately re-acquire with the same session while draining.
+    let (acq2, _) = ch
+        .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
+        .expect("acquire 2");
+    assert_eq!(acq2.control_epoch, 3);
+
+    let rel_resp = rel_task.await.expect("rel_task");
+    assert_eq!(rel_resp.control_epoch, 2);
+
+    // `epoch_history` must have recorded epoch 1's end seq, and `control_epoch` must be 3.
+    let st = ch.lock_state();
+    assert_eq!(st.lease.control_epoch, 3);
+    assert!(st.lease.find_epoch_end(1).is_some());
+    drop(st);
+
+    ch.close_sync(ChannelCloseReason::Client);
 }

@@ -249,6 +249,11 @@ impl AxpRuntime {
         self.channels.set_policy(policy);
     }
 
+    /// Validate and replace the runtime's active [`ChannelLimitsPolicy`] for newly opened channels.
+    pub fn try_set_channel_policy(&self, policy: ChannelLimitsPolicy) -> Result<()> {
+        self.channels.try_set_policy(policy)
+    }
+
     /// Borrow the runtime's [`ChannelRegistry`].
     pub fn channels(&self) -> &ChannelRegistry {
         &self.channels
