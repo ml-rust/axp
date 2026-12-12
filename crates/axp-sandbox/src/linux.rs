@@ -109,7 +109,12 @@ fn add_path_rule(
     let effective = if is_dir {
         rights
     } else {
-        rights & (AccessFs::Execute | AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate)
+        rights
+            & (AccessFs::Execute
+                | AccessFs::ReadFile
+                | AccessFs::WriteFile
+                | AccessFs::Truncate
+                | AccessFs::IoctlDev)
     };
     ruleset
         .add_rule(PathBeneath::new(path_fd, effective))
@@ -214,6 +219,14 @@ pub(crate) fn enforce(
         AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate,
         false,
     )?;
+    if policy.allow_tty {
+        ruleset = add_path_rule(
+            ruleset,
+            Path::new("/dev/tty"),
+            AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev,
+            false,
+        )?;
+    }
 
     // Policy-granted paths are required: relative or unreadable paths fail closed.
     for path in &policy.fs_read {

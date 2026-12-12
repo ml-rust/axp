@@ -20,6 +20,11 @@
 //!   `O_PATH` descriptor (Linux) and `libc::getrlimit` to clamp child limits.
 //! - `process::kill_process_group`: calls `libc::kill` on a validated negative
 //!   `pid_t` (`<= -2`).
+//! - `pty` (Unix): allocates a PTY pair (`libc::openpty`), configures
+//!   descriptor flags (`libc::fcntl`), performs non-blocking master I/O
+//!   (`libc::read`, `libc::write`), resizes the PTY (`TIOCSWINSZ`), signals the
+//!   child process group (`libc::kill` on `-pgid <= -2`), and installs a
+//!   `pre_exec` hook calling `libc::setsid` and `TIOCSCTTY`.
 pub use axp_proto::EnforcementTier;
 
 mod error;
@@ -29,6 +34,8 @@ pub mod macos;
 mod policy;
 mod probe;
 mod process;
+#[cfg(unix)]
+pub mod pty;
 #[cfg(target_os = "linux")]
 mod seccomp;
 pub mod windows;
@@ -38,4 +45,6 @@ pub use macos::build_sbpl_profile;
 pub use policy::{ResourceLimits, SandboxPolicy};
 pub use probe::{SandboxCapabilities, landlock_available, probe_capabilities};
 pub use process::kill_process_group;
+#[cfg(unix)]
+pub use pty::{PtyExitStatus, PtyHandle, PtyIo};
 pub use windows::{WindowsJobLimits, WindowsSandboxPlan};

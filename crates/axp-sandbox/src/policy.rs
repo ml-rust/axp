@@ -53,6 +53,9 @@ pub struct SandboxPolicy {
     /// Whether the child may create network sockets (coarse; domain allowlisting
     /// via the egress proxy is a later unit).
     pub allow_network: bool,
+    /// Whether the child may open and issue `ioctl`s on `/dev/tty` (for
+    /// interactive PTY sessions).
+    pub allow_tty: bool,
     /// Resource limits enforced on the child process.
     pub limits: ResourceLimits,
 }
@@ -72,6 +75,7 @@ impl SandboxPolicy {
             fs_write,
             allow_proc_spawn,
             allow_network,
+            allow_tty: false,
             limits: ResourceLimits::default(),
         }
     }
@@ -84,8 +88,15 @@ impl SandboxPolicy {
             fs_write: Vec::new(),
             allow_proc_spawn: true,
             allow_network: true,
+            allow_tty: false,
             limits: ResourceLimits::default(),
         }
+    }
+
+    /// Return this policy with `/dev/tty` access enabled or disabled.
+    pub fn with_tty(mut self, allow_tty: bool) -> Self {
+        self.allow_tty = allow_tty;
+        self
     }
 
     /// Return this policy with overridden child resource limits.
