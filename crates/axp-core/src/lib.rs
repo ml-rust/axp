@@ -53,7 +53,7 @@ pub use capability::{
 };
 pub use channel::{
     CHANNEL_STATE_URI_PREFIX, Channel, ChannelAttachment, ChannelCloseHook, ChannelDetachReason,
-    ChannelLimitsPolicy, ChannelOpenHook, ChannelRegistry, ChannelRingBuffer,
+    ChannelLimitsPolicy, ChannelOpenHook, ChannelRegistry, ChannelRingBuffer, ChannelUpWriter,
     DEFAULT_CLOSE_GRACE_MS, DEFAULT_CONTROLLER_STALL_MS, DEFAULT_MAX_BUFFERED_BYTES_PER_SESSION,
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAMES_PER_SEC, DEFAULT_MAX_OBSERVERS,
     DEFAULT_MAX_OPEN_CHANNELS_PER_SESSION, DEFAULT_PING_INTERVAL_MS, DEFAULT_REPLAY_BYTES,

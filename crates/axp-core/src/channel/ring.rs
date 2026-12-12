@@ -202,6 +202,23 @@ impl ChannelRingBuffer {
         }
         Ok(out)
     }
+
+    /// Read a single retained frame at `cursor` without allocating a `Vec`.
+    ///
+    /// - Returns `Err((earliest_seq, latest_seq))` (`slow_consumer`) if
+    ///   `cursor < earliest_seq`.
+    /// - Returns `Ok(None)` if `cursor >= next_seq`.
+    /// - Otherwise returns `Ok(Some(frame))`.
+    pub fn read_one_from(&self, cursor: u64) -> std::result::Result<Option<DownFrame>, (u64, u64)> {
+        if cursor < self.earliest_seq {
+            return Err((self.earliest_seq, self.latest_seq()));
+        }
+        if cursor >= self.next_seq {
+            return Ok(None);
+        }
+        let idx = usize::try_from(cursor - self.earliest_seq).unwrap_or(self.frames.len());
+        Ok(self.frames.get(idx).cloned())
+    }
 }
 
 #[cfg(test)]
