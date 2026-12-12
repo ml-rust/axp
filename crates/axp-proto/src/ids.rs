@@ -33,6 +33,22 @@ impl JobId {
     }
 }
 
+/// Opaque channel identifier (e.g. "ch_1"). Treat the inner string as opaque.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct ChannelId(pub String);
+
+impl ChannelId {
+    /// Borrow the identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +80,21 @@ mod tests {
         let id = JobId("j_5".into());
         let json = serde_json::to_string(&id).unwrap();
         let id2: JobId = serde_json::from_str(&json).unwrap();
+        assert_eq!(id, id2);
+    }
+
+    #[test]
+    fn channel_id_serializes_as_bare_string() {
+        let id = ChannelId("ch_1".into());
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, r#""ch_1""#);
+    }
+
+    #[test]
+    fn channel_id_round_trips() {
+        let id = ChannelId("ch_1".into());
+        let json = serde_json::to_string(&id).unwrap();
+        let id2: ChannelId = serde_json::from_str(&json).unwrap();
         assert_eq!(id, id2);
     }
 }
