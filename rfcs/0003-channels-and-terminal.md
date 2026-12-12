@@ -2,7 +2,7 @@
 
 |                    |                                                    |
 | ------------------ | -------------------------------------------------- |
-| **Status**         | Draft                                              |
+| **Status**         | Accepted                                           |
 | **Author(s)**      | AXP Maintainers                                    |
 | **Created**        | 2026-12-12                                         |
 | **Tracking issue** | https://github.com/ml-rust/axp/discussions/5       |
@@ -52,6 +52,7 @@ A client negotiates `axp.terminal` and asks for terminal grants:
   "protocol_version": "0.2.0",
   "resources": [{ "kind": "workspace", "id": "/home/dev/project" }],
   "sandbox_tier": "kernel-lsm",
+  "profiles": { "axp.channel": ["0.1"], "axp.terminal": ["0.1"] },
   "required_profiles": ["axp.terminal"],
   "capabilities": ["fs.read($workspace)", "fs.write($workspace)", "proc.spawn", "pty.open"]
 }
@@ -61,8 +62,9 @@ The response reports `pty.open` as three runtime-enforced channel grants:
 
 ```jsonc
 "profiles": {
-  "axp.channel":  { "version": "0.1", "optional": [] },
-  "axp.terminal": { "version": "0.1", "optional": [] }
+  "axp.core":     { "version": "0.2" },
+  "axp.channel":  { "version": "0.1" },
+  "axp.terminal": { "version": "0.1" }
 },
 "grants": [
   { "grant": "channel.open(terminal)",    "enforced_by": "runtime", "guarantees": ["channel.open_gate"] },
@@ -106,7 +108,7 @@ A reviewer agent gets a delegated session that can watch one terminal but not ty
 
 ```jsonc
 // POST <base>/ session.delegate
-{ "session_id": "s_1", "capabilities": ["channel.observe(terminal, c_1)"] }
+{ "session_id": "s_1", "capabilities": ["channel.observe(terminal,c_1)"] }
 ```
 
 The child session attaches to `c_1` with `role=observe`. It receives the same output. It cannot reach the parent's other terminals. Any data it sends closes its socket with a policy error. One controller and many observers can attach at once. Each attachment has its own window, so a slow observer is detached instead of stalling the terminal.
@@ -120,7 +122,7 @@ An agent that only needs the current screen reads it as host state:
 { "session_id": "s_1", "uri": "state://channel/c_1/screen" }
 // result value
 { "cols": 120, "rows": 40, "cursor": { "row": 4, "col": 2, "visible": true },
-  "alternate_screen": false, "revision": 812,
+  "alternate_screen": false, "down_seq": 812,
   "lines": ["$ cargo build --release", "   Compiling axp-core v0.3.0", "    Finished `release` profile", "", "$"] }
 ```
 
@@ -137,7 +139,8 @@ An agent that only needs the current screen reads it as host state:
 | `axp.channel` | `0.1` | `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, `<base>/channel/attach`, the `ws` binding, channel grants and guarantees |
 | `axp.terminal` | `0.1` | The `terminal` channel kind, the `pty.open` grant alias, teardown guarantees, and the optional member `snapshot` |
 
-- **Dependency:** a channel kind profile depends on `axp.channel`. A session that negotiates `axp.terminal` without `axp.channel` fails with `profile_unavailable`, `details.missing: ["axp.channel"]`. When `profiles` is omitted, the server adds `axp.channel` whenever it adds a kind profile.
+- **Dependency:** a channel kind profile depends on `axp.channel`. The server negotiates a kind profile only together with `axp.channel`. When the request's `profiles` map lists a kind profile without `axp.channel`, a required kind profile fails with `profile_unavailable` and `details.missing: ["axp.channel"]`, and an optional one is left out. When `profiles` is omitted, the server adds `axp.channel` whenever it adds a kind profile.
+- **Per-profile versions:** each profile negotiates its own version. `axp.channel` and `axp.terminal` start at `0.1`, while `axp.core` stays at `0.2`.
 - **Optional members:** `axp.channel` lists optional data-plane bindings beyond `ws` in `optional`, for example `["webrtc"]`. `ws` is required and never listed.
 - **Kinds are profiles:** each channel kind comes from exactly one profile. Core defines no kind. Vendor kinds use `x-<vendor>.<kind>` inside a vendor profile.
 - **Protocol version:** unchanged at `0.2.0`. Every addition here is additive under RFC 0002 §1.
@@ -216,10 +219,10 @@ Host policy also bounds these. Each limit fails as shown:
 
 | Host-wide or per-session limit | Error |
 | --- | --- |
-| Open channels per session | `channel.open` fails with `channel_limit`. |
-| Total buffered bytes per session | `channel.open` fails with `channel_limit`. |
-| Outstanding attach tickets per session | `channel.attach_ticket` fails with `channel_limit`. |
-| Observers per channel | The attach fails with `channel_limit`. |
+| Open channels per session | `channel.open` fails with `resource_limit`. |
+| Total buffered bytes per session | `channel.open` fails with `resource_limit`. |
+| Outstanding attach tickets per session | `channel.attach_ticket` fails with `resource_limit`. |
+| Observers per channel | The attach fails with `resource_limit`. |
 | Sequenced frames per second per attachment | The host sends `error` with kind `rate_limited`, then closes with `1008`. |
 | Retention of closed channels | The host frees the buffer. A later attach fails with `replay_gap`. |
 
@@ -229,12 +232,13 @@ Host policy also bounds these. Each limit fails as shown:
 | --- | --- | --- | --- |
 | `channel.open(<kind>)` | Opening a channel of that kind | `channel.open_gate` | `runtime` |
 | `channel.control(<kind>)` | Attaching as controller to any reachable channel of that kind | `channel.control_gate` | `runtime` |
-| `channel.control(<kind>, <channel_id>)` | Attaching as controller to that one channel | `channel.control_gate` | `runtime` |
+| `channel.control(<kind>,<channel_id>)` | Attaching as controller to that one channel | `channel.control_gate` | `runtime` |
 | `channel.observe(<kind>)` | Attaching as observer to any reachable channel of that kind | `channel.observe_gate` | `runtime` |
-| `channel.observe(<kind>, <channel_id>)` | Attaching as observer to that one channel | `channel.observe_gate` | `runtime` |
+| `channel.observe(<kind>,<channel_id>)` | Attaching as observer to that one channel | `channel.observe_gate` | `runtime` |
 
-- **Reach:** a session reaches the channels owned by itself, by its ancestor sessions and by its descendant sessions. It never reaches channels in unrelated sessions. `channel.list` returns exactly the reachable channels that some grant of the session covers.
-- **Instance grants:** a grant with a `channel_id` covers that channel only. A harness with ten terminals can hand a reviewer one of them. The named channel must be reachable when the grant is issued, or the call fails with `channel_not_found`. In practice, instance grants arrive through `session.delegate`.
+- **Grant syntax:** arguments are separated by a comma with no space, like every other capability string. The host rejects whitespace inside the parentheses with `invalid_params`.
+- **Reach:** a session reaches the channels owned by itself, by its ancestor sessions and by its descendant sessions. It never reaches channels in unrelated sessions. `channel.list` returns exactly the reachable channels that some grant of the session covers. Jobs stay owner-only. Channels reach across the delegation tree because delegation is how a reviewer gets access to its parent's terminal.
+- **Instance grants:** a grant with a `channel_id` covers that channel only. A harness with ten terminals can hand a reviewer one of them. The named channel must be reachable when the grant is issued, or the call fails with `not_found`. In practice, instance grants arrive through `session.delegate`.
 - **No implication between grants:** `channel.control` does not imply `channel.open`, and neither implies the other. A delegated controller can type into an existing terminal without the right to start new ones.
 - **Control includes observation:** a controller receives `down`. A session that holds a `channel.control` grant needs no matching `channel.observe` grant to read.
 - **Kind-defined grants:** a kind can require more grants at open time. `terminal` requires `proc.spawn` (§7).
@@ -261,7 +265,7 @@ flowchart LR
 
 - **Roles:** `control` or `observe`, fixed for the life of the attachment.
 - **One controller:** at most one `control` attachment per channel at a time. A second fails with kind `conflict`, reason `channel_controller_busy`, and `details.attached_at_millis`. Taking control away from a current controller belongs to a later leases RFC.
-- **Many observers:** up to `max_observers`. An extra one fails with reason `channel_limit`.
+- **Many observers:** up to `max_observers`. An extra one fails with reason `resource_limit`.
 - **Own window and cursor:** each attachment acknowledges `down` frames on its own. One attachment's acknowledgements never open another's window.
 - **Slow observer:** when an observer's cursor falls behind the oldest retained frame, the host sends `error` with reason `slow_consumer`, `details.earliest_seq` and `details.latest_seq`, then closes with `1013`. The observer can reattach from the live edge or re-read state.
 - **Slow controller:** when a controller's window stays full for longer than `controller_stall_ms`, the host detaches it the same way. The source resumes, and the control slot frees.
@@ -278,11 +282,13 @@ Every `axp.channel` host implements `ws`. It runs on the same listener as the JS
 ```text
 GET <base>/channel/attach?session_id=<id>&channel_id=<id>&role=<observe|control>[&from_seq=<n>]
 Authorization: Bearer <cap_token>          (non-browser clients)
-GET <base>/channel/attach?ticket=<ticket>[&from_seq=<n>]   (browsers)
+GET <base>/channel/attach?channel_id=<id>&role=<observe|control>&ticket=<ticket>[&from_seq=<n>]   (browsers)
 ```
 
-- **Checks:** the upgrade runs the same transport checks as other routes: `Host`, `Origin`, authentication, then profile availability, then grant, then parameters (RFC 0002 §3 order). The server rejects a disallowed `Origin` before the upgrade, which blocks cross-site WebSocket hijacking.
-- **Failures before the upgrade** return the usual HTTP status with an `ErrorDetail` body: `401`, `403`, `404`, `409` (`replay_gap`, `channel_controller_busy`, `channel_closed`) or `501`.
+- **Checks:** the upgrade runs the same transport checks as other routes: `Host`, `Origin`, authentication, then profile availability, then grant, then parameters (RFC 0002 §3 order).
+- **`Origin`:** every other route rejects any request that carries `Origin` with `403`, and this route keeps that default. Browsers always send `Origin` on a WebSocket upgrade. A host that serves a browser client lists that client's origins in the host policy `channel_allowed_origins`, which applies to `<base>/channel/attach` only. An upgrade whose `Origin` is not on the list fails with `403` before the upgrade. This blocks cross-site WebSocket hijacking.
+- **Ticket target:** a ticket is redeemed only when the query's `channel_id` and `role` match the ticket. A mismatch fails with `401` and consumes the ticket, as on `job/attach`.
+- **Failures before the upgrade** return the usual HTTP status with an `ErrorDetail` body: `400` (`resource_limit`), `401`, `403`, `404`, `409` (`replay_gap`, `channel_controller_busy`, `channel_closed`) or `501`.
 - **`cap_token` in the query** is rejected with `401`, as on `job/attach` since release `0.3.0`.
 
 **Messages after the upgrade:**
@@ -332,7 +338,8 @@ Kind profiles define source control frame types. A host closes, with `1008`, an 
 | `term` | `xterm-256color` | Value of `TERM`. |
 
 - **Grants at open:** `channel.open(terminal)` and `proc.spawn`. A session without a `workspace` fails with `workspace_required`, as for `command` jobs.
-- **Sandbox:** the process runs under the session's sandbox tier with the same enforcement as a `command` job. The grant report for `fs.*` applies unchanged. The PTY device reaches the process as an inherited descriptor, so the sandbox grants no `/dev` path access for it.
+- **Sandbox:** the process runs under the session's sandbox tier with the same enforcement as a `command` job. The grant report for `fs.*` applies unchanged.
+- **Terminal device:** the host opens the PTY's terminal side before the sandbox applies, and the process inherits it as stdin, stdout and stderr. Interactive programs such as `sudo`, `ssh`, `less` and editors also open `/dev/tty`. The sandbox therefore adds `/dev/tty` with read, write and device-ioctl rights. `/dev/tty` opens only the caller's own controlling terminal, so it reaches no other device. The sandbox grants no other `/dev` path for a terminal.
 - **Process group:** the process leads a new session and process group, with the PTY as its controlling terminal.
 - **Directions:** `down` is `reliable` PTY output. `up` is `reliable` input, written to the PTY in `seq` order.
 - **Source control frames, `up` only:**
@@ -356,7 +363,7 @@ A process that starts a new session or process group leaves the terminal's group
 | `terminal.group_teardown` | Close and session end signal the terminal's process group, then close the PTY. | Descendants that left the group keep running. | Offered |
 | `proc.tree_teardown` | Close and session end kill every descendant, through a containment boundary such as cgroup v2 `cgroup.kill`, a container or a VM. | Effects outside the host, such as remote API calls. | Not offered |
 
-A client that needs full cleanup sends `required_guarantees: ["proc.tree_teardown"]` and gets a session only from a host that can deliver it.
+A client that needs full cleanup sends `required_guarantees: ["proc.tree_teardown"]`. A host that cannot deliver it fails `session.open` with `guarantee_unavailable` (RFC 0002 §4).
 
 **Screen snapshot (optional member `snapshot`):**
 
@@ -375,11 +382,13 @@ state://channel/<channel_id>/screen
 | `alternate_screen` | `true` while a full-screen program, such as an editor, uses the alternate screen. |
 | `lines` | The visible rows as plain text, trailing spaces removed. No colour or style in `0.1`. |
 | `title` | Window title, when the program set one. |
-| `revision` | The last `down` seq the snapshot includes. |
+| `down_seq` | The last `down` seq the snapshot includes. |
 
-- **Access:** reading a screen requires a `channel.observe` or `channel.control` grant that covers the channel. `state.list` lists only covered screens.
+The state entry keeps its own `revision`, which the state store assigns as for any entry. `down_seq` ties the snapshot to the channel stream.
+
+- **Access:** entries under `state://channel/` are the first grant-gated host state. Reading a screen requires a `channel.observe` or `channel.control` grant that covers the channel. The rule applies to `state.read`, `state.read_batch`, `state.list` and `state.subscribe`. A read of an uncovered screen fails with `not_found`, a list leaves it out, and a subscription receives no events for it. Other state entries keep their current access rule.
 - **Changes:** `state.subscribe` with prefix `state://channel/<channel_id>/` reports new revisions. The host can merge rapid changes into one event.
-- **Rendering:** the host keeps a terminal emulator per channel and renders from it. The snapshot follows the `down` stream, so `revision` matches a point in it exactly.
+- **Rendering:** the host keeps a terminal emulator per channel and renders from it. The snapshot follows the `down` stream, so `down_seq` matches a point in it exactly.
 
 ### 8. Lifecycle
 
@@ -412,20 +421,30 @@ A binding moves the data plane off the WebSocket. The control plane stays in JSO
 
 ### 11. Error reasons
 
-New reasons use existing kinds and codes (RFC 0002 §6).
+New reasons use existing kinds and codes (RFC 0002 §6). Limits reuse `resource_limit`, with `details.limit` naming the limit. An unknown channel reuses `not_found`, as for unknown jobs and sessions.
 
 | Reason | JSON-RPC code / HTTP | Kind |
 | --- | --- | --- |
 | `channel_kind_unsupported` | `-32602` / `400` | `invalid_params` |
 | `binding_unsupported` | `-32602` / `400` | `invalid_params` |
-| `channel_limit` | `-32602` / `400` | `invalid_params` |
-| `channel_not_found` | `-32001` (`NOT_FOUND`) / `404` | `invalid_params` |
+| `resource_limit` (existing) | `-32602` / `400` | `invalid_params` |
+| `not_found` (existing) | `-32001` (`NOT_FOUND`) / `404` | `invalid_params` |
 | `channel_controller_busy` | `-32005` / `409` | `conflict` |
 | `channel_closed` | `-32005` / `409` | `conflict` |
 | `slow_consumer` | WebSocket `error` frame, then close `1013` | `conflict` |
 | `rate_limited` | WebSocket `error` frame, then close `1008` | `rate_limited` |
 
-`channel_kind_unsupported` covers a kind whose profile the session did not negotiate. A `channel_id` outside the session's reach returns `channel_not_found`, so a session cannot learn which channels exist elsewhere.
+`channel_kind_unsupported` covers a kind whose profile the session did not negotiate.
+
+### 12. Rust crate impact
+
+| Crate | Change |
+| --- | --- |
+| `axp-proto` | `channel.*` request and response types, frame types, `AttachTicketTarget::Channel { channel_id, role }`, four audit event variants, `PROFILE_CHANNEL` and `PROFILE_TERMINAL`. |
+| `axp-core` | Channel registry and replay buffers, `channel.*` variants in `RuntimeCapability` with two-argument parsing, delegation narrowing for instance grants, `pty.open` expansion, grant-gated `state://channel/` entries. |
+| `axp-sandbox` | PTY spawn with `setsid` and a controlling terminal, `/dev/tty` in the Linux and macOS terminal baseline. |
+| `axp-transport` | Per-profile version negotiation (today every profile negotiates `0.2`), the `<base>/channel/attach` WebSocket route, `channel_allowed_origins` for that route only. |
+| `axp-client` | `channel.*` methods and a WebSocket attach client. | A `channel_id` outside the session's reach returns `not_found`, so a session cannot learn which channels exist elsewhere.
 
 ## Conformance
 
@@ -436,14 +455,16 @@ The conformance suite tests each rule below against a running host, through a We
 - **Reconnect without duplicates:** a controller that drops mid-stream and resends from `up_next_seq` produces each input byte on the PTY exactly once.
 - **Order across reconnect:** keystrokes, `resize` and `signal` apply in `seq` order across a reconnect.
 - **Idempotent open:** a repeated `channel.open` with the same key starts one process. A changed fingerprint fails with `idempotency_conflict`.
-- **Instance scope:** a session holding `channel.observe(terminal, c_1)` cannot attach to, list or read the screen of `c_2`.
+- **Instance scope:** a session holding `channel.observe(terminal,c_1)` cannot attach to, list or read the screen of `c_2`.
 - **Delegation:** every widening listed in §4 fails with `delegation_widens`.
 - **Revocation:** revoking a delegated session closes its live attachments with `1008`.
 - **Malformed frames:** a short binary frame, a `seq` that skips ahead and an `ack` beyond the sent `seq` each close the socket with `1002`. An oversized frame closes it with `1009`.
 - **Replay gaps:** a `from_seq` outside retention fails with `replay_gap` and correct bounds.
 - **Session end:** closing, expiring or idling out the owner session closes its channels and tears down their sources.
 - **Limits:** a client that exceeds each limit in §3 gets the listed error, and host memory stays bounded.
-- **Sandbox parity:** a terminal process passes the same `fs.read_scope` and `fs.write_scope` tests as a `command` job.
+- **Sandbox parity:** a terminal process passes the same `fs.read_scope` and `fs.write_scope` tests as a `command` job. It can open `/dev/tty` and no other `/dev` path outside the baseline.
+- **Origin:** an upgrade with an `Origin` outside `channel_allowed_origins` fails with `403`. A ticket used with a different `channel_id` or `role` fails with `401`.
+- **Gated state:** a session without a covering grant gets `not_found` from `state.read` and `state.read_batch` for a screen, and never sees it in `state.list` or `state.subscribe`.
 - **Teardown:** a host that reports `proc.tree_teardown` leaves no descendant running after close, including one that called `setsid`.
 
 ## Security implications
@@ -452,12 +473,13 @@ The conformance suite tests each rule below against a running host, through a We
 - **Observe versus control:** watching never implies typing. Delegation can hand a reviewer output without input.
 - **Sandbox unchanged:** a terminal process gets exactly the sandbox and grant report of a `command` job. A terminal adds interactivity, not authority. `proc.spawn_gate` and the `fs.*` guarantees still apply.
 - **Controlling terminal injection:** `TIOCSTI` lets a process push input into its own controlling terminal. The process controls only its own PTY, so this reaches no other session. Hosts on Linux 6.2 or later can disable `TIOCSTI` with `dev.tty.legacy_tiocsti=0`.
-- **Cross-site WebSocket hijacking:** browsers do not apply CORS to WebSocket upgrades. The `Origin` check before the upgrade and the ban on query-string `cap_token` block this.
+- **Cross-site WebSocket hijacking:** browsers do not apply CORS to WebSocket upgrades. The default rejects every `Origin`. `channel_allowed_origins` admits named origins on `<base>/channel/attach` only. With the ban on query-string `cap_token`, this blocks hijacking.
+- **`/dev/tty`:** the terminal sandbox adds this one path. It resolves to the process's own controlling terminal and grants no other device.
 - **Revocation reaches the data plane:** closing a session or revoking a grant closes live sockets and external transports. A binding that cannot meet this rule cannot be offered.
 - **Instance scoping:** a reviewer can watch one terminal without reaching the others, so secrets in one terminal stay out of a delegate's reach.
 - **Teardown honesty:** the host names its teardown guarantee. A client that needs every descendant gone requires `proc.tree_teardown`, and a host without containment cannot claim it.
 - **Resource exhaustion:** per-attachment windows, slow-consumer detachment, rate limits and session buffer caps keep one client from exhausting host memory or stalling other clients.
-- **Snapshots:** a screen read needs the same grant as attaching. `state.list` hides screens a session cannot cover.
+- **Snapshots:** a screen read needs the same grant as attaching. Every state method hides screens a session cannot cover.
 - **Audit gap:** the audit log records who attached and when, not what they typed or saw. A host that needs keystroke records keeps them outside AXP.
 - **Honest limit:** the channel gates are runtime checks inside the host. They do not stop a compromised host from leaking channel data.
 
