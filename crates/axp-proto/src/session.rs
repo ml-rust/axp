@@ -436,6 +436,28 @@ pub struct SessionAuditEvent {
     pub kind: SessionAuditEventKind,
 }
 
+/// Per-destination egress traffic summary recorded in [`SessionAuditEventKind::EgressSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "rkyv", allow(unsafe_code))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+pub struct EgressDestinationSummary {
+    /// Destination hostname or IP literal.
+    pub host: String,
+    /// Destination TCP port.
+    pub port: u16,
+    /// Number of allowed connections to this destination.
+    pub allowed: u64,
+    /// Number of denied connection attempts to this destination.
+    pub denied: u64,
+    /// Total bytes sent upstream to this destination.
+    pub bytes_up: u64,
+    /// Total bytes received downstream from this destination.
+    pub bytes_down: u64,
+}
+
 /// Serializable audit event payloads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -570,6 +592,36 @@ pub enum SessionAuditEventKind {
         /// Why the lease ended.
         end_reason: LeaseEndReason,
     },
+    /// An outbound network egress attempt was denied by policy.
+    EgressDenied {
+        /// The id of the job that attempted egress, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<JobId>,
+        /// The id of the channel that attempted egress, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<ChannelId>,
+        /// Target hostname or IP literal.
+        host: String,
+        /// Target TCP port.
+        port: u16,
+        /// Machine-readable denial reason.
+        reason: String,
+    },
+    /// Aggregated outbound network egress summary emitted on session close or flush.
+    EgressSummary {
+        /// The id of the job associated with this summary, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<JobId>,
+        /// The id of the channel associated with this summary, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<ChannelId>,
+        /// Per-destination traffic and decision counters.
+        destinations: Vec<EgressDestinationSummary>,
+        /// Whether destination entries were truncated due to per-summary limits.
+        truncated: bool,
+    },
+    /// Per-session egress audit cap was reached; subsequent egress audit events were dropped.
+    EgressAuditTruncated,
     /// Forward-compatible catch-all for an event this version does not know.
     /// A newer host can add events without breaking `session.audit` for older
     /// clients. Its fields are dropped.
@@ -886,7 +938,7 @@ mod tests {
     fn session_audit_unknown_event_deserializes_as_unknown() {
         let value = serde_json::json!({
             "ts_millis": 42u64,
-            "event": "egress_summary",
+            "event": "future_unrecognized_event",
             "job_id": "j_9",
             "destinations": [{ "host": "crates.io", "port": 443 }],
             "truncated": false
@@ -1050,5 +1102,55 @@ mod tests {
                 id: "/tmp/ws".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn egress_audit_events_round_trip_serde() {
+        let denied = SessionAuditEvent {
+            ts_millis: 1_700_000_000_000,
+            kind: SessionAuditEventKind::EgressDenied {
+                job_id: Some(JobId("j_1".into())),
+                channel_id: None,
+                host: "example.com".into(),
+                port: 443,
+                reason: "not_granted".into(),
+            },
+        };
+        let denied_val = serde_json::to_value(&denied).unwrap();
+        assert_eq!(denied_val["event"], "egress_denied");
+        assert!(denied_val.get("channel_id").is_none());
+        let denied_back: SessionAuditEvent = serde_json::from_value(denied_val).unwrap();
+        assert_eq!(denied, denied_back);
+
+        let summary = SessionAuditEvent {
+            ts_millis: 1_700_000_000_100,
+            kind: SessionAuditEventKind::EgressSummary {
+                job_id: None,
+                channel_id: Some(ChannelId("ch_1".into())),
+                destinations: vec![EgressDestinationSummary {
+                    host: "api.github.com".into(),
+                    port: 443,
+                    allowed: 2,
+                    denied: 1,
+                    bytes_up: 512,
+                    bytes_down: 4096,
+                }],
+                truncated: false,
+            },
+        };
+        let summary_val = serde_json::to_value(&summary).unwrap();
+        assert_eq!(summary_val["event"], "egress_summary");
+        assert!(summary_val.get("job_id").is_none());
+        let summary_back: SessionAuditEvent = serde_json::from_value(summary_val).unwrap();
+        assert_eq!(summary, summary_back);
+
+        let trunc = SessionAuditEvent {
+            ts_millis: 1_700_000_000_200,
+            kind: SessionAuditEventKind::EgressAuditTruncated,
+        };
+        let trunc_val = serde_json::to_value(&trunc).unwrap();
+        assert_eq!(trunc_val["event"], "egress_audit_truncated");
+        let trunc_back: SessionAuditEvent = serde_json::from_value(trunc_val).unwrap();
+        assert_eq!(trunc, trunc_back);
     }
 }
