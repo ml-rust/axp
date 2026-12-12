@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChannelId, ErrorDetail, ResourceRef, SessionId};
+use crate::{
+    ChannelId, ErrorDetail, LeaseActor, LeaseId, LeaseRoleReason, LeaseStateView, PendingLeaseView,
+    ResourceRef, SessionId,
+};
 
 /// Length in bytes of the big-endian `u64` sequence header on binary channel frames.
 pub const BINARY_FRAME_HEADER_LEN: usize = 8;
@@ -195,6 +198,21 @@ pub struct ChannelLimits {
     pub controller_stall_ms: u64,
     /// Keepalive ping interval in milliseconds.
     pub ping_interval_ms: u64,
+    /// Maximum control-lease TTL in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lease_ttl_ms: Option<u64>,
+    /// Maximum control-lease stack depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lease_depth: Option<u32>,
+    /// Maximum concurrent pending lease requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lease_requests: Option<u32>,
+    /// Timeout in milliseconds for pending lease requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_request_timeout_ms: Option<u64>,
+    /// Maximum lease takeovers allowed per minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_takeovers_per_minute: Option<u32>,
 }
 
 /// Metadata describing an active channel attachment.
@@ -334,6 +352,9 @@ pub struct ChannelStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "rkyv", rkyv(with = crate::job::rkyv_json_opt::JsonOpt))]
     pub detail: Option<serde_json::Value>,
+    /// Current control-lease state, if `axp.lease` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<LeaseStateView>,
 }
 
 /// `channel.list` request.
@@ -531,6 +552,21 @@ pub enum ChannelControlFrame {
         up_next_seq: u64,
         /// Negotiated flow-control and liveness limits.
         limits: ChannelLimits,
+        /// Current control epoch, if `axp.lease` is active.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_epoch: Option<u64>,
+        /// Last upstream sequence number from the prior control epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_epoch_end_seq: Option<u64>,
+        /// Whether the prior epoch's end sequence is unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_epoch_unknown: Option<bool>,
+        /// Active lease identifier for this attachment, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_id: Option<LeaseId>,
+        /// Pending lease requests on this channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<Vec<PendingLeaseView>>,
     },
     /// Flow-control acknowledgement for a direction up to `seq`.
     Ack {
@@ -565,6 +601,51 @@ pub enum ChannelControlFrame {
         seq: u64,
         /// Signal name to deliver.
         name: TerminalSignal,
+    },
+    /// Role change notification sent by the server when control-lease ownership shifts.
+    Role {
+        /// New attachment role.
+        role: ChannelRole,
+        /// Reason for the role change.
+        reason: LeaseRoleReason,
+        /// New monotonic control epoch.
+        control_epoch: u64,
+        /// Next upstream sequence number expected in the new epoch.
+        up_next_seq: u64,
+        /// Final upstream sequence number of the previous epoch, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch_end_seq: Option<u64>,
+        /// Lease identifier associated with the new role, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_id: Option<LeaseId>,
+        /// Actor kind associated with the new holder, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+    },
+    /// Client acknowledgement of a `Role` transition.
+    RoleAck {
+        /// Control epoch being acknowledged.
+        control_epoch: u64,
+    },
+    /// Notification to the current controller that another session requested control.
+    LeaseRequest {
+        /// Optional actor kind of the requester.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+        /// Optional human-readable note from the requester.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        /// Expiration timestamp of the request in milliseconds since the Unix epoch.
+        expires_at_millis: u64,
+    },
+    /// Notification to a pending requester that its lease was granted.
+    LeaseGranted {
+        /// Granted lease identifier.
+        lease_id: LeaseId,
+        /// Control epoch for the granted lease.
+        control_epoch: u64,
+        /// Next upstream sequence number expected from the new controller.
+        up_next_seq: u64,
     },
     /// Forward-compatible catch-all for unknown control frame types.
     #[serde(other)]
@@ -702,6 +783,11 @@ mod tests {
             max_observers: 4,
             controller_stall_ms: 10_000,
             ping_interval_ms: 15_000,
+            max_lease_ttl_ms: Some(60_000),
+            max_lease_depth: Some(4),
+            max_lease_requests: Some(2),
+            lease_request_timeout_ms: Some(15_000),
+            max_takeovers_per_minute: Some(3),
         };
         let frames = [
             ChannelControlFrame::Hello {
@@ -710,6 +796,11 @@ mod tests {
                 down_next_seq: 1,
                 up_next_seq: 1,
                 limits,
+                control_epoch: Some(1),
+                prior_epoch_end_seq: Some(0),
+                prior_epoch_unknown: Some(false),
+                lease_id: Some(LeaseId("l_1".into())),
+                pending: Some(vec![]),
             },
             ChannelControlFrame::Ack {
                 dir: ChannelDirection::Down,
@@ -727,6 +818,26 @@ mod tests {
             ChannelControlFrame::Signal {
                 seq: 3,
                 name: TerminalSignal::Int,
+            },
+            ChannelControlFrame::Role {
+                role: ChannelRole::Observe,
+                reason: LeaseRoleReason::Takeover,
+                control_epoch: 2,
+                up_next_seq: 1,
+                epoch_end_seq: Some(3),
+                lease_id: Some(LeaseId("l_2".into())),
+                actor: Some(LeaseActor::Human),
+            },
+            ChannelControlFrame::RoleAck { control_epoch: 2 },
+            ChannelControlFrame::LeaseRequest {
+                actor: Some(LeaseActor::Human),
+                note: Some("need control".into()),
+                expires_at_millis: 20_000,
+            },
+            ChannelControlFrame::LeaseGranted {
+                lease_id: LeaseId("l_3".into()),
+                control_epoch: 3,
+                up_next_seq: 1,
             },
         ];
 

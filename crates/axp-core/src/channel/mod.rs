@@ -1,4 +1,4 @@
-//! Session-scoped, two-way ordered channels (RFC 0003 §§2–5, §7, §8, §10).
+//! Session-scoped, two-way ordered channels (RFC 0003 §§2–5, §7, §8, §10; RFC 0004).
 //!
 //! # Locking discipline
 //!
@@ -12,6 +12,7 @@
 //! recovered with `unwrap_or_else(|p| p.into_inner())`.
 
 mod attachment;
+pub mod lease;
 mod registry;
 pub mod ring;
 pub mod snapshot;
@@ -25,26 +26,30 @@ use std::pin::Pin;
 use std::sync::Weak;
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 #[cfg(any(unix, test))]
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_proto::{
-    ChannelAttachmentInfo, ChannelBindingSpec, ChannelCloseReason, ChannelDirections, ChannelId,
-    ChannelLimits, ChannelOpenResponse, ChannelRole, ChannelState, ChannelStatusResponse,
-    ResourceRef, SessionId, TerminalSignal,
+    ChannelAttachmentInfo, ChannelBindingSpec, ChannelCloseReason, ChannelControlFrame,
+    ChannelDirections, ChannelId, ChannelLimits, ChannelOpenResponse, ChannelRole, ChannelState,
+    ChannelStatusResponse, LeaseEndReason, LeaseId, LeaseOrigin, ResourceRef, SessionId,
+    StateEntry, TerminalSignal,
 };
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+use crate::state_store::WeakHostStateStore;
 use crate::{AuditEventKind, CapabilitySet, Error, Result, RuntimeCapability, SessionStore};
 
 pub use attachment::{
-    ChannelAttachment, ChannelDetachReason, ChannelUpWriter, DownEvent, UpApplyOutcome,
-    UpEnqueueOutcome, UpFrameError,
+    AttachmentCommand, ChannelAttachment, ChannelDetachReason, ChannelUpWriter, DownEvent,
+    HelloSnapshot, UpApplyOutcome, UpEnqueueOutcome, UpFrameError,
 };
+use lease::{HeldLease, LEASE_STATE_CONTENT_TYPE, LeaseTable};
+pub use lease::{lease_uri, parse_lease_uri};
 pub use registry::{ChannelRegistry, is_session_reachable};
 pub use ring::{ChannelRingBuffer, DownFrame};
 pub use snapshot::{
@@ -85,10 +90,25 @@ pub const DEFAULT_MAX_FRAMES_PER_SEC: u32 = 1_000;
 /// Default grace period in milliseconds between `SIGHUP` and `SIGKILL` on terminal close.
 pub const DEFAULT_CLOSE_GRACE_MS: u64 = 2_000;
 
+/// Default maximum control-lease TTL in milliseconds (5 minutes, RFC 0004 §7).
+pub const DEFAULT_MAX_LEASE_TTL_MS: u64 = 300_000;
+
+/// Default maximum lease depth (active holder + return stack, RFC 0004 §7).
+pub const DEFAULT_MAX_LEASE_DEPTH: u32 = 4;
+
+/// Default maximum pending lease requests per channel (RFC 0004 §7).
+pub const DEFAULT_MAX_LEASE_REQUESTS: u32 = 8;
+
+/// Default lifetime in milliseconds for a pending lease request (RFC 0004 §7).
+pub const DEFAULT_LEASE_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+/// Default maximum takeovers per session per minute (RFC 0004 §7).
+pub const DEFAULT_MAX_TAKEOVERS_PER_MINUTE: u32 = 10;
+
 /// Default WebSocket binding path returned by `channel.open`.
 pub const DEFAULT_WS_BINDING_PATH: &str = "/channel/attach";
 
-/// Configurable host policy governing channel limits, rate caps, and defaults (RFC 0003 §3, §7).
+/// Configurable host policy governing channel limits, rate caps, and defaults (RFC 0003 §3, §7; RFC 0004 §7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelLimitsPolicy {
     /// Maximum binary/data frame payload size in bytes.
@@ -115,6 +135,18 @@ pub struct ChannelLimitsPolicy {
     pub close_grace_ms: u64,
     /// Default command/shell argv when `terminal` `open` omits `params.argv`.
     pub default_shell: Vec<String>,
+    /// Channel kinds forced to be lease-managed regardless of owner profiles (RFC 0004 §2).
+    pub lease_managed_kinds: Vec<String>,
+    /// Maximum lease TTL in milliseconds (RFC 0004 §7).
+    pub max_lease_ttl_ms: u64,
+    /// Maximum lease stack depth (holder + return stack, RFC 0004 §7).
+    pub max_lease_depth: u32,
+    /// Maximum pending lease requests per channel (RFC 0004 §7).
+    pub max_lease_requests: u32,
+    /// Pending lease request timeout in milliseconds (RFC 0004 §7).
+    pub lease_request_timeout_ms: u64,
+    /// Maximum takeovers per session per minute (RFC 0004 §7).
+    pub max_takeovers_per_minute: u32,
 }
 
 impl Default for ChannelLimitsPolicy {
@@ -137,6 +169,12 @@ impl Default for ChannelLimitsPolicy {
             max_frames_per_sec: DEFAULT_MAX_FRAMES_PER_SEC,
             close_grace_ms: DEFAULT_CLOSE_GRACE_MS,
             default_shell,
+            lease_managed_kinds: vec!["terminal".to_owned()],
+            max_lease_ttl_ms: DEFAULT_MAX_LEASE_TTL_MS,
+            max_lease_depth: DEFAULT_MAX_LEASE_DEPTH,
+            max_lease_requests: DEFAULT_MAX_LEASE_REQUESTS,
+            lease_request_timeout_ms: DEFAULT_LEASE_REQUEST_TIMEOUT_MS,
+            max_takeovers_per_minute: DEFAULT_MAX_TAKEOVERS_PER_MINUTE,
         }
     }
 }
@@ -144,19 +182,35 @@ impl Default for ChannelLimitsPolicy {
 impl ChannelLimitsPolicy {
     /// Validate that this policy's limits are well-formed.
     ///
-    /// Rejects `max_up_frames == 0`, which would reject every input frame.
+    /// Rejects `max_up_frames == 0`, `max_lease_depth == 0`, and
+    /// `max_lease_ttl_ms < 3 * ping_interval_ms`.
     pub fn validate(&self) -> Result<()> {
         if self.max_up_frames == 0 {
             return Err(Error::InvalidParams {
                 reason: "channel max_up_frames must be at least 1".to_owned(),
             });
         }
+        if self.max_lease_depth == 0 {
+            return Err(Error::InvalidParams {
+                reason: "channel max_lease_depth must be at least 1".to_owned(),
+            });
+        }
+        let min_lease_ttl = 3u64.saturating_mul(self.ping_interval_ms);
+        if self.max_lease_ttl_ms < min_lease_ttl {
+            return Err(Error::InvalidParams {
+                reason: format!(
+                    "channel max_lease_ttl_ms ({}) must be at least 3 * ping_interval_ms ({min_lease_ttl})",
+                    self.max_lease_ttl_ms
+                ),
+            });
+        }
         Ok(())
     }
 
-    /// Convert this policy to the wire [`ChannelLimits`] reported in `channel.open` and `hello`.
+    /// Convert this policy to the wire [`ChannelLimits`] reported in `channel.open` and `hello`,
+    /// populating the RFC 0004 lease limits when `lease_managed` is `true`.
     #[must_use]
-    pub fn to_proto_limits(&self) -> ChannelLimits {
+    pub fn to_proto_limits_for(&self, lease_managed: bool) -> ChannelLimits {
         ChannelLimits {
             max_frame_bytes: self.max_frame_bytes,
             window_bytes: self.window_bytes,
@@ -165,7 +219,18 @@ impl ChannelLimitsPolicy {
             max_observers: self.max_observers,
             controller_stall_ms: self.controller_stall_ms,
             ping_interval_ms: self.ping_interval_ms,
+            max_lease_ttl_ms: lease_managed.then_some(self.max_lease_ttl_ms),
+            max_lease_depth: lease_managed.then_some(self.max_lease_depth),
+            max_lease_requests: lease_managed.then_some(self.max_lease_requests),
+            lease_request_timeout_ms: lease_managed.then_some(self.lease_request_timeout_ms),
+            max_takeovers_per_minute: lease_managed.then_some(self.max_takeovers_per_minute),
         }
+    }
+
+    /// Convert this policy to the wire [`ChannelLimits`] without lease limits.
+    #[must_use]
+    pub fn to_proto_limits(&self) -> ChannelLimits {
+        self.to_proto_limits_for(false)
     }
 }
 
@@ -214,7 +279,7 @@ pub(crate) enum BackpressureAction {
     WaitUntil(tokio::time::Instant),
 }
 
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -277,6 +342,8 @@ pub(crate) enum QueuedUpKind {
 
 pub(crate) struct QueuedUpItem {
     pub(crate) seq: u64,
+    #[allow(dead_code)]
+    pub(crate) attachment_id: u64,
     pub(crate) kind: QueuedUpKind,
     pub(crate) payload_bytes: u64,
     pub(crate) ack_tx: oneshot::Sender<UpApplyOutcome>,
@@ -294,6 +361,13 @@ pub(crate) struct AttachmentState {
     pub(crate) window_full_since: Option<tokio::time::Instant>,
     pub(crate) detach_tx: watch::Sender<Option<ChannelDetachReason>>,
     pub(crate) window_notify: Arc<Notify>,
+    pub(crate) lease_aware: bool,
+    pub(crate) hello_written: bool,
+    pub(crate) attach_requested_role: ChannelRole,
+    pub(crate) fenced_until_epoch: Option<u64>,
+    pub(crate) up_ack_min_seq: u64,
+    pub(crate) demoted_unstacked_since: Option<u64>,
+    pub(crate) cmd_tx: mpsc::UnboundedSender<AttachmentCommand>,
 }
 
 pub(crate) struct ChannelStateInner {
@@ -303,11 +377,38 @@ pub(crate) struct ChannelStateInner {
     pub(crate) ring: ChannelRingBuffer,
     pub(crate) up_next_seq: u64,
     pub(crate) last_applied_seq: Option<u64>,
+    pub(crate) in_flight_up_seq: Option<u64>,
     pub(crate) up_queued_bytes: u64,
     pub(crate) up_queued_frames: u32,
+    pub(crate) up_queue: VecDeque<QueuedUpItem>,
     pub(crate) controller: Option<AttachmentState>,
     pub(crate) observers: HashMap<u64, AttachmentState>,
     pub(crate) next_attachment_id: u64,
+    pub(crate) next_unstack_seq: u64,
+    pub(crate) lease: LeaseTable,
+}
+
+pub(crate) struct PendingDetach {
+    pub(crate) detach_tx: watch::Sender<Option<ChannelDetachReason>>,
+    pub(crate) reason: ChannelDetachReason,
+    pub(crate) window_notify: Arc<Notify>,
+    pub(crate) session_id: SessionId,
+    pub(crate) role: ChannelRole,
+}
+
+#[derive(Default)]
+pub(crate) struct LeasePostActions {
+    pub(crate) audits: Vec<(SessionId, AuditEventKind)>,
+    pub(crate) commands: Vec<(mpsc::UnboundedSender<AttachmentCommand>, AttachmentCommand)>,
+    pub(crate) detaches: Vec<PendingDetach>,
+    pub(crate) wake_windows: Vec<Arc<Notify>>,
+    pub(crate) wake_source: bool,
+    pub(crate) wake_lease_timer: bool,
+    pub(crate) wake_up_drain: bool,
+    pub(crate) notify_state_rev: Option<u64>,
+    pub(crate) notify_state_removed_rev: Option<u64>,
+    pub(crate) added_leases: Vec<LeaseId>,
+    pub(crate) removed_leases: Vec<LeaseId>,
 }
 
 /// Live or retained-closed channel instance managed by [`ChannelRegistry`].
@@ -322,11 +423,16 @@ pub struct Channel {
     state: Mutex<ChannelStateInner>,
     pub(crate) down_wake: Arc<Notify>,
     pub(crate) source_resume_notify: Arc<Notify>,
-    pub(crate) up_tx: mpsc::Sender<QueuedUpItem>,
+    pub(crate) up_wake: Arc<Notify>,
+    pub(crate) up_drain_notify: Arc<Notify>,
+    pub(crate) lease_timer_wake: Arc<Notify>,
     pub(crate) source: Arc<dyn ChannelSource>,
     pub(crate) sessions: SessionStore,
     down_chunk_hook: RwLock<Option<DownChunkHook>>,
     resize_hook: RwLock<Option<TerminalResizeHook>>,
+    state_store: RwLock<Option<WeakHostStateStore>>,
+    next_lease_id: RwLock<Arc<AtomicU64>>,
+    lease_index: RwLock<Arc<RwLock<HashMap<LeaseId, ChannelId>>>>,
     pub(crate) shutdown_tx: watch::Sender<Option<ChannelCloseReason>>,
     source_finished: AtomicBool,
     closed_notify: Arc<Notify>,
@@ -359,6 +465,7 @@ impl Channel {
         down_chunk_hook: Option<DownChunkHook>,
         resize_hook: Option<TerminalResizeHook>,
         has_background_source: bool,
+        owner_has_lease_profile: bool,
     ) -> crate::Result<(Arc<Self>, watch::Receiver<Option<ChannelCloseReason>>)> {
         limits.validate()?;
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -366,9 +473,9 @@ impl Channel {
                 reason: "channel requires an active Tokio runtime".to_owned(),
             }
         })?;
+        let lease_managed =
+            owner_has_lease_profile || limits.lease_managed_kinds.iter().any(|k| k == &kind);
         let (shutdown_tx, shutdown_rx) = watch::channel(None);
-        let up_queue_cap = usize::try_from(limits.max_up_frames).unwrap_or(256).max(1);
-        let (up_tx, mut up_rx) = mpsc::channel::<QueuedUpItem>(up_queue_cap);
         let ring_cap = usize::try_from(limits.replay_bytes).unwrap_or(usize::MAX);
         let channel = Arc::new(Self {
             channel_id,
@@ -385,19 +492,28 @@ impl Channel {
                 ring: ChannelRingBuffer::new(ring_cap),
                 up_next_seq: 0,
                 last_applied_seq: None,
+                in_flight_up_seq: None,
                 up_queued_bytes: 0,
                 up_queued_frames: 0,
+                up_queue: VecDeque::new(),
                 controller: None,
                 observers: HashMap::new(),
                 next_attachment_id: 1,
+                next_unstack_seq: 1,
+                lease: LeaseTable::new(lease_managed),
             }),
             down_wake: Arc::new(Notify::new()),
             source_resume_notify: Arc::new(Notify::new()),
-            up_tx,
+            up_wake: Arc::new(Notify::new()),
+            up_drain_notify: Arc::new(Notify::new()),
+            lease_timer_wake: Arc::new(Notify::new()),
             source,
             sessions,
             down_chunk_hook: RwLock::new(down_chunk_hook),
             resize_hook: RwLock::new(resize_hook),
+            state_store: RwLock::new(None),
+            next_lease_id: RwLock::new(Arc::new(AtomicU64::new(1))),
+            lease_index: RwLock::new(Arc::new(RwLock::new(HashMap::new()))),
             shutdown_tx,
             source_finished: AtomicBool::new(!has_background_source),
             closed_notify: Arc::new(Notify::new()),
@@ -406,14 +522,44 @@ impl Channel {
         // Spawn the channel-owned FIFO upstream writer task. It uses a `Weak`
         // reference so it never creates an `Arc` cycle, and it runs
         // independently of controller attachment lifetime so already-received
-        // frames always apply even after a controller disconnects.
+        // frames apply unless discarded on a hand-over to another session.
         let weak: Weak<Self> = Arc::downgrade(&channel);
         handle.spawn(async move {
-            while let Some(item) = up_rx.recv().await {
+            loop {
+                let wake = {
+                    let Some(ch) = weak.upgrade() else {
+                        break;
+                    };
+                    Arc::clone(&ch.up_wake)
+                };
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let item = {
+                    let Some(ch) = weak.upgrade() else {
+                        break;
+                    };
+                    let mut st = ch.lock_state();
+                    if st.state == ChannelState::Closed {
+                        break;
+                    }
+                    if let Some(item) = st.up_queue.pop_front() {
+                        st.in_flight_up_seq = Some(item.seq);
+                        Some(item)
+                    } else {
+                        None
+                    }
+                };
+                let Some(item) = item else {
+                    notified.await;
+                    continue;
+                };
                 let Some(ch) = weak.upgrade() else {
                     break;
                 };
                 if !ch.is_open() {
+                    let _ = item.ack_tx.send(UpApplyOutcome::Discarded);
                     break;
                 }
                 let (res, resize_dims) = match item.kind {
@@ -435,11 +581,182 @@ impl Channel {
             }
         });
 
+        // Spawn the per-channel lease expiry / pending request timeout task when
+        // this channel is lease-managed.
+        if lease_managed {
+            let weak_timer: Weak<Self> = Arc::downgrade(&channel);
+            let mut timer_shutdown_rx = shutdown_rx.clone();
+            handle.spawn(async move {
+                loop {
+                    let wake = {
+                        let Some(ch) = weak_timer.upgrade() else {
+                            break;
+                        };
+                        Arc::clone(&ch.lease_timer_wake)
+                    };
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    let deadline_ms = {
+                        let Some(ch) = weak_timer.upgrade() else {
+                            break;
+                        };
+                        if !ch.is_open() {
+                            break;
+                        }
+                        ch.next_lease_deadline_millis()
+                    };
+
+                    match deadline_ms {
+                        Some(dl_ms) => {
+                            let now = now_millis();
+                            if dl_ms <= now {
+                                if let Some(ch) = weak_timer.upgrade() {
+                                    ch.process_lease_timeouts(now);
+                                } else {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let wait =
+                                Duration::from_millis(dl_ms.saturating_sub(now).saturating_add(1));
+                            tokio::select! {
+                                _ = notified => {}
+                                _ = tokio::time::sleep(wait) => {
+                                    if let Some(ch) = weak_timer.upgrade() {
+                                        ch.process_lease_timeouts(now_millis());
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ = timer_shutdown_rx.changed() => {
+                                    if timer_shutdown_rx.borrow().is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            tokio::select! {
+                                _ = notified => {}
+                                _ = timer_shutdown_rx.changed() => {
+                                    if timer_shutdown_rx.borrow().is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         Ok((channel, shutdown_rx))
+    }
+
+    pub(crate) fn set_lease_context(
+        &self,
+        next_lease_id: Arc<AtomicU64>,
+        state_store: Option<WeakHostStateStore>,
+        lease_index: Arc<RwLock<HashMap<LeaseId, ChannelId>>>,
+    ) {
+        *self
+            .next_lease_id
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = next_lease_id;
+        *self.state_store.write().unwrap_or_else(|p| p.into_inner()) = state_store;
+        *self.lease_index.write().unwrap_or_else(|p| p.into_inner()) = lease_index;
+    }
+
+    pub(crate) fn set_state_store(&self, state_store: Option<WeakHostStateStore>) {
+        *self.state_store.write().unwrap_or_else(|p| p.into_inner()) = state_store;
+    }
+
+    pub(crate) fn alloc_lease_id(&self) -> LeaseId {
+        let counter = self
+            .next_lease_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        LeaseId(format!("l_{n}"))
+    }
+
+    pub(crate) fn notify_lease_state_changed(&self, revision: u64) {
+        let store = self
+            .state_store
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(weak) = store
+            && let Some(state) = weak.upgrade()
+        {
+            state.notify_changed(
+                lease_uri(&self.channel_id),
+                LEASE_STATE_CONTENT_TYPE,
+                revision,
+            );
+        }
+    }
+
+    fn notify_lease_state_removed(&self, revision: u64) {
+        let store = self
+            .state_store
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(weak) = store
+            && let Some(state) = weak.upgrade()
+        {
+            state.notify_removed(lease_uri(&self.channel_id), revision);
+        }
     }
 
     pub(crate) fn lock_state(&self) -> MutexGuard<'_, ChannelStateInner> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn attachment_role(&self, attachment_id: u64) -> Option<ChannelRole> {
+        let st = self.lock_state();
+        if st
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.id == attachment_id)
+        {
+            return Some(ChannelRole::Control);
+        }
+        st.observers.get(&attachment_id).map(|obs| obs.role)
+    }
+
+    /// Whether this channel is lease-managed (RFC 0004 §2).
+    #[must_use]
+    pub fn is_lease_managed(&self) -> bool {
+        self.lock_state().lease.enabled
+    }
+
+    pub(crate) fn lease_summary_meta(&self) -> (bool, bool, u64) {
+        let st = self.lock_state();
+        (
+            st.state == ChannelState::Open,
+            st.lease.enabled,
+            st.lease.state_revision,
+        )
+    }
+
+    pub(crate) fn read_lease_state_entry(&self, viewer: &SessionId) -> Option<StateEntry> {
+        let st = self.lock_state();
+        if st.state != ChannelState::Open || !st.lease.enabled {
+            return None;
+        }
+        let view = st.lease.project_view(viewer);
+        let value = serde_json::to_value(&view).ok()?;
+        Some(StateEntry {
+            uri: lease_uri(&self.channel_id),
+            content_type: LEASE_STATE_CONTENT_TYPE.to_owned(),
+            revision: st.lease.state_revision,
+            value,
+        })
     }
 
     pub(crate) fn finish_up_apply(
@@ -451,12 +768,38 @@ impl Channel {
     ) -> UpApplyOutcome {
         match res {
             Ok(()) => {
-                {
+                let actions = {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     st.last_applied_seq = Some(seq);
-                }
+                    st.in_flight_up_seq = None;
+                    let mut actions = LeasePostActions::default();
+                    if st.up_queue.is_empty() {
+                        actions.wake_up_drain = true;
+                        if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
+                            st.lease.draining_free_session = None;
+                            let epoch_end_seq =
+                                st.last_applied_seq.map_or(0, |s| s.saturating_add(1));
+                            st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
+                            st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                            st.lease.current_epoch_start_seq = st.up_next_seq;
+                            st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                            let new_epoch = st.lease.control_epoch;
+                            Self::finish_pending_drain_locked(
+                                &mut st,
+                                new_epoch,
+                                epoch_end_seq,
+                                &mut actions,
+                            );
+                            if st.lease.enabled {
+                                actions.notify_state_rev = Some(st.lease.state_revision);
+                            }
+                        }
+                    }
+                    actions
+                };
+                self.emit_post_actions(actions);
                 if let Some((cols, rows)) = resize_dims {
                     let hook = self
                         .resize_hook
@@ -474,6 +817,7 @@ impl Channel {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
+                    st.in_flight_up_seq = None;
                     st.last_applied_seq
                 };
 
@@ -564,19 +908,20 @@ impl Channel {
     /// Build a [`ChannelOpenResponse`] reflecting the channel's current state.
     #[must_use]
     pub fn open_response(&self) -> ChannelOpenResponse {
+        let lease_managed = self.is_lease_managed();
         ChannelOpenResponse {
             channel_id: self.channel_id.clone(),
             kind: self.kind.clone(),
             state: self.state(),
             directions: self.directions.clone(),
             binding: self.binding.clone(),
-            limits: self.limits.to_proto_limits(),
+            limits: self.limits.to_proto_limits_for(lease_managed),
         }
     }
 
-    /// Build a [`ChannelStatusResponse`] snapshot of this channel.
+    /// Build a [`ChannelStatusResponse`] snapshot of this channel projected for `viewer`.
     #[must_use]
-    pub fn status_snapshot(&self) -> ChannelStatusResponse {
+    pub fn status_snapshot(&self, viewer: &SessionId) -> ChannelStatusResponse {
         let st = self.lock_state();
         let mut attachments =
             Vec::with_capacity(st.observers.len() + usize::from(st.controller.is_some()));
@@ -593,6 +938,7 @@ impl Channel {
             });
         }
         attachments.sort_by_key(|a| a.attached_at_millis);
+        let lease = st.lease.enabled.then(|| st.lease.project_view(viewer));
         ChannelStatusResponse {
             channel_id: self.channel_id.clone(),
             kind: self.kind.clone(),
@@ -603,6 +949,7 @@ impl Channel {
             up_seq: st.up_next_seq,
             close_reason: st.close_reason,
             detail: st.detail.clone(),
+            lease,
         }
     }
 
@@ -651,9 +998,11 @@ impl Channel {
     /// If a controller's window has stayed full past `controller_stall_ms`,
     /// detaches the controller with [`ChannelDetachReason::SlowConsumer`] and
     /// returns [`BackpressureAction::Proceed`] so reading immediately resumes.
+    /// Under an explicit lease, detaching preserves the held lease and arms its
+    /// TTL timer (RFC 0004 §2).
     #[cfg(unix)]
     pub(crate) fn check_controller_backpressure(&self) -> BackpressureAction {
-        let detached = {
+        let actions = {
             let mut st = self.lock_state();
             if st.state == ChannelState::Closed {
                 return BackpressureAction::Closed;
@@ -677,17 +1026,17 @@ impl Channel {
 
             let earliest_seq = st.ring.earliest_seq();
             let latest_seq = st.ring.latest_seq();
-            let removed = st.controller.take();
-            removed.map(|att| (att, earliest_seq, latest_seq))
+            st.controller.take().map(|att| {
+                let reason = ChannelDetachReason::SlowConsumer {
+                    earliest_seq,
+                    latest_seq,
+                };
+                self.on_attachment_removed_locked(&mut st, att, true, reason)
+            })
         };
 
-        if let Some((att, earliest_seq, latest_seq)) = detached {
-            let _ = att.detach_tx.send(Some(ChannelDetachReason::SlowConsumer {
-                earliest_seq,
-                latest_seq,
-            }));
-            att.window_notify.notify_waiters();
-            self.record_detached_audit(&att.attaching_session_id, att.role);
+        if let Some(actions) = actions {
+            self.emit_post_actions(actions);
         }
         BackpressureAction::Proceed
     }
@@ -704,32 +1053,86 @@ impl Channel {
         reason: ChannelCloseReason,
         detail: Option<serde_json::Value>,
     ) -> bool {
-        let transitioned = {
+        let post_actions = {
             let mut st = self.lock_state();
             if st.state == ChannelState::Closed {
-                false
+                None
             } else {
                 st.state = ChannelState::Closed;
                 st.close_reason = Some(reason);
                 st.detail = detail;
+                Self::discard_up_queue_locked(&mut st);
                 st.up_queued_bytes = 0;
                 st.up_queued_frames = 0;
-                true
+
+                let mut actions = LeasePostActions::default();
+                actions.audits.push((
+                    self.owner_session_id.clone(),
+                    AuditEventKind::ChannelClosed {
+                        channel_id: self.channel_id.clone(),
+                        close_reason: reason,
+                    },
+                ));
+
+                if st.lease.enabled {
+                    st.lease.draining_free_epoch = None;
+                    st.lease.draining_free_session = None;
+                    st.lease.draining_finish = None;
+                    st.lease.return_stack.clear();
+                    if let Some(held) = st.lease.held.take() {
+                        let end_reason = if reason == ChannelCloseReason::SessionEnded
+                            && held.session_id == self.owner_session_id
+                        {
+                            LeaseEndReason::SessionEnded
+                        } else {
+                            LeaseEndReason::ChannelClosed
+                        };
+                        actions.removed_leases.push(held.lease_id.clone());
+                        actions.audits.push((
+                            held.session_id,
+                            AuditEventKind::LeaseEnded {
+                                channel_id: self.channel_id.clone(),
+                                lease_id: held.lease_id,
+                                end_reason,
+                            },
+                        ));
+                    }
+                    while let Some(req) = st.lease.pending.pop_front() {
+                        let end_reason = if reason == ChannelCloseReason::SessionEnded
+                            && req.session_id == self.owner_session_id
+                        {
+                            LeaseEndReason::SessionEnded
+                        } else {
+                            LeaseEndReason::ChannelClosed
+                        };
+                        actions.removed_leases.push(req.lease_id.clone());
+                        actions.audits.push((
+                            req.session_id,
+                            AuditEventKind::LeaseEnded {
+                                channel_id: self.channel_id.clone(),
+                                lease_id: req.lease_id,
+                                end_reason,
+                            },
+                        ));
+                    }
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_removed_rev = Some(st.lease.state_revision);
+                }
+                actions.wake_source = true;
+                actions.wake_up_drain = true;
+                actions.wake_lease_timer = true;
+                Some(actions)
             }
         };
-        if transitioned {
+
+        if let Some(actions) = post_actions {
             self.down_wake.notify_waiters();
-            self.source_resume_notify.notify_waiters();
-            record_session_audit(
-                &self.sessions,
-                &self.owner_session_id,
-                AuditEventKind::ChannelClosed {
-                    channel_id: self.channel_id.clone(),
-                    close_reason: reason,
-                },
-            );
+            self.up_wake.notify_waiters();
+            self.emit_post_actions(actions);
+            true
+        } else {
+            false
         }
-        transitioned
     }
 
     #[cfg(unix)]
@@ -771,47 +1174,68 @@ impl Channel {
         self.source_resume_notify.notify_waiters();
     }
 
-    /// Detach every live attachment held by `session_id` on this channel with `reason`.
-    pub(crate) fn detach_session_attachments(
-        &self,
-        session_id: &SessionId,
-        reason: ChannelDetachReason,
-    ) {
-        let mut detached_ctrl = false;
-        let removed: Vec<AttachmentState> = {
-            let mut st = self.lock_state();
-            let mut list = Vec::new();
-            if let Some(ctrl) = st
-                .controller
-                .take_if(|c| &c.attaching_session_id == session_id)
-            {
-                detached_ctrl = true;
-                list.push(ctrl);
-            }
-            let obs_ids: Vec<u64> = st
-                .observers
-                .iter()
-                .filter_map(|(&id, obs)| (&obs.attaching_session_id == session_id).then_some(id))
-                .collect();
-            for id in obs_ids {
-                if let Some(obs) = st.observers.remove(&id) {
-                    list.push(obs);
-                }
-            }
-            list
-        };
+    // ── Lease engine helpers ─────────────────────────────────────────────────
 
-        if detached_ctrl {
-            self.source_resume_notify.notify_waiters();
+    fn is_session_active_with_control(&self, session_id: &SessionId) -> bool {
+        let Some(handle) = self.sessions.get(session_id) else {
+            return false;
+        };
+        let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+        if guard.closing || guard.is_expired() {
+            return false;
         }
-        for att in removed {
-            let _ = att.detach_tx.send(Some(reason.clone()));
-            att.window_notify.notify_waiters();
-            self.record_detached_audit(&att.attaching_session_id, att.role);
+        has_covering_grant(
+            &guard.capabilities,
+            &self.kind,
+            &self.channel_id,
+            ChannelRole::Control,
+        )
+    }
+
+    pub(crate) fn discard_up_queue_locked(st: &mut ChannelStateInner) {
+        while let Some(item) = st.up_queue.pop_front() {
+            st.up_queued_bytes = st.up_queued_bytes.saturating_sub(item.payload_bytes);
+            st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
+            let _ = item.ack_tx.send(UpApplyOutcome::Discarded);
         }
     }
 
-    fn record_detached_audit(&self, attaching_session_id: &SessionId, role: ChannelRole) {
+    pub(crate) fn compute_epoch_end_seq(st: &ChannelStateInner) -> u64 {
+        st.in_flight_up_seq
+            .or(st.last_applied_seq)
+            .map_or(0, |s| s.saturating_add(1))
+    }
+
+    pub(crate) fn end_epoch_handover_locked(st: &mut ChannelStateInner) -> (u64, u64, u64) {
+        Self::discard_up_queue_locked(st);
+        let old_epoch = st.lease.control_epoch;
+        let epoch_end_seq = Self::compute_epoch_end_seq(st);
+        st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+        st.lease.current_epoch_start_seq = st.up_next_seq;
+        (old_epoch, st.lease.control_epoch, epoch_end_seq)
+    }
+
+    fn is_attachment_stacked(st: &ChannelStateInner, att_id: u64) -> bool {
+        st.lease
+            .return_stack
+            .iter()
+            .any(|e| e.demoted_attachment_id == Some(att_id))
+    }
+
+    fn counted_observers_len(st: &ChannelStateInner) -> usize {
+        st.observers
+            .keys()
+            .filter(|id| !Self::is_attachment_stacked(st, **id))
+            .count()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_detached_audit(
+        &self,
+        attaching_session_id: &SessionId,
+        role: ChannelRole,
+    ) {
         record_session_audit(
             &self.sessions,
             attaching_session_id,
@@ -829,10 +1253,33 @@ impl Channel {
         attaching_session_id: SessionId,
         role: ChannelRole,
         from_seq: Option<u64>,
+        lease_aware: bool,
+        prior_control_epoch: Option<u64>,
     ) -> Result<ChannelAttachment> {
         let attached_at_millis = now_millis();
-        let (id, initial_down_next_seq, initial_up_next_seq, detach_rx, window_notify) = {
+        let (
+            id,
+            initial_down_next_seq,
+            initial_up_next_seq,
+            detach_rx,
+            window_notify,
+            cmd_rx,
+            post_actions,
+        ) = {
             let mut st = self.lock_state();
+            let mut actions = LeasePostActions::default();
+
+            if st.lease.enabled
+                && let Some(ce) = prior_control_epoch
+                && ce > st.lease.control_epoch
+            {
+                return Err(Error::InvalidParams {
+                    reason: format!(
+                        "control_epoch ({ce}) exceeds current control_epoch ({})",
+                        st.lease.control_epoch
+                    ),
+                });
+            }
 
             match (st.state, role) {
                 (ChannelState::Closed, ChannelRole::Control) => {
@@ -841,15 +1288,38 @@ impl Channel {
                     });
                 }
                 (ChannelState::Open, ChannelRole::Control) => {
-                    if let Some(existing) = st.controller.as_ref() {
+                    if st.lease.enabled {
+                        if let Some(held) = st.lease.held.as_ref() {
+                            if held.session_id != attaching_session_id || st.controller.is_some() {
+                                let busy_at = st
+                                    .controller
+                                    .as_ref()
+                                    .map_or(held.acquired_at_millis, |c| c.attached_at_millis);
+                                return Err(Error::ChannelControllerBusy {
+                                    channel_id: self.channel_id.clone(),
+                                    attached_at_millis: busy_at,
+                                    lease: Some(Box::new(
+                                        st.lease.project_view(&attaching_session_id),
+                                    )),
+                                });
+                            }
+                        } else if let Some(existing) = st.controller.as_ref() {
+                            return Err(Error::ChannelControllerBusy {
+                                channel_id: self.channel_id.clone(),
+                                attached_at_millis: existing.attached_at_millis,
+                                lease: Some(Box::new(st.lease.project_view(&attaching_session_id))),
+                            });
+                        }
+                    } else if let Some(existing) = st.controller.as_ref() {
                         return Err(Error::ChannelControllerBusy {
                             channel_id: self.channel_id.clone(),
                             attached_at_millis: existing.attached_at_millis,
+                            lease: None,
                         });
                     }
                 }
                 (_, ChannelRole::Observe) => {
-                    if st.observers.len() >= self.limits.max_observers as usize {
+                    if Self::counted_observers_len(&st) >= self.limits.max_observers as usize {
                         return Err(Error::resource_limit(
                             "max_observers",
                             format!(
@@ -885,8 +1355,52 @@ impl Channel {
 
             let id = st.next_attachment_id;
             st.next_attachment_id = st.next_attachment_id.saturating_add(1);
+
+            if st.lease.enabled && role == ChannelRole::Control {
+                if st.lease.held.is_none() {
+                    Self::finalize_draining_epoch_locked(
+                        &mut st,
+                        &attaching_session_id,
+                        &mut actions,
+                    );
+                    self.cancel_session_pending_locked(
+                        &mut st,
+                        &attaching_session_id,
+                        LeaseEndReason::Cancelled,
+                        &mut actions,
+                    );
+                    let lease_id = self.alloc_lease_id();
+                    actions.added_leases.push(lease_id.clone());
+                    st.lease.held = Some(HeldLease {
+                        lease_id: lease_id.clone(),
+                        session_id: attaching_session_id.clone(),
+                        origin: LeaseOrigin::Implicit,
+                        actor: None,
+                        note: None,
+                        ttl_ms: self.limits.max_lease_ttl_ms,
+                        acquired_at_millis: attached_at_millis,
+                        expires_at_millis: None,
+                        implicit_attachment_id: Some(id),
+                    });
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                    actions.audits.push((
+                        attaching_session_id.clone(),
+                        AuditEventKind::LeaseAcquired {
+                            channel_id: self.channel_id.clone(),
+                            lease_id,
+                            mode: None,
+                            origin: LeaseOrigin::Implicit,
+                            actor: None,
+                        },
+                    ));
+                }
+                actions.wake_lease_timer = true;
+            }
+
             let (detach_tx, detach_rx) = watch::channel(None);
             let window_notify = Arc::new(Notify::new());
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let att_state = AttachmentState {
                 id,
                 role,
@@ -899,6 +1413,17 @@ impl Channel {
                 window_full_since: None,
                 detach_tx,
                 window_notify: Arc::clone(&window_notify),
+                lease_aware,
+                hello_written: false,
+                attach_requested_role: role,
+                fenced_until_epoch: None,
+                up_ack_min_seq: if lease_aware {
+                    st.lease.current_epoch_start_seq
+                } else {
+                    0
+                },
+                demoted_unstacked_since: None,
+                cmd_tx,
             };
             match role {
                 ChannelRole::Control => st.controller = Some(att_state),
@@ -906,29 +1431,40 @@ impl Channel {
                     st.observers.insert(id, att_state);
                 }
             }
-            (id, start_cursor, st.up_next_seq, detach_rx, window_notify)
+            actions.audits.push((
+                attaching_session_id.clone(),
+                AuditEventKind::ChannelAttached {
+                    channel_id: self.channel_id.clone(),
+                    role,
+                    attaching_session_id: attaching_session_id.clone(),
+                },
+            ));
+            (
+                id,
+                start_cursor,
+                st.up_next_seq,
+                detach_rx,
+                window_notify,
+                cmd_rx,
+                actions,
+            )
         };
 
-        record_session_audit(
-            &self.sessions,
-            &attaching_session_id,
-            AuditEventKind::ChannelAttached {
-                channel_id: self.channel_id.clone(),
-                role,
-                attaching_session_id: attaching_session_id.clone(),
-            },
-        );
+        self.emit_post_actions(post_actions);
 
         Ok(ChannelAttachment {
             channel: Arc::clone(self),
             id,
-            role,
+            attach_requested_role: role,
+            lease_aware,
+            prior_control_epoch,
             attaching_session_id,
             attached_at_millis,
             initial_down_next_seq,
             initial_up_next_seq,
             detach_rx,
             window_notify,
+            cmd_rx: Some(cmd_rx),
             detached: Arc::new(AtomicBool::new(false)),
             ended: false,
         })

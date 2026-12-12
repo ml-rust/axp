@@ -136,6 +136,10 @@ pub struct ServerPolicy {
 
     /// Optional sliding inactivity timeout applied to opened AXP sessions.
     pub session_idle_timeout: Option<Duration>,
+
+    /// Channel kinds governed by control leases even when the opening session
+    /// did not negotiate `axp.lease` (defaults to `["terminal"]`).
+    pub lease_managed_kinds: Vec<String>,
 }
 
 impl Default for ServerPolicy {
@@ -169,6 +173,7 @@ impl Default for ServerPolicy {
                 .map(|profile| (*profile).to_owned())
                 .collect(),
             session_idle_timeout: None,
+            lease_managed_kinds: vec!["terminal".to_owned()],
         }
     }
 }
@@ -357,6 +362,12 @@ impl ServerPolicy {
             .into_iter()
             .map(|p| p.as_ref().to_owned())
             .collect();
+        self
+    }
+
+    /// Configure channel kinds governed by control leases even without `axp.lease`.
+    pub fn with_lease_managed_kinds(mut self, kinds: Vec<String>) -> Self {
+        self.lease_managed_kinds = kinds;
         self
     }
 
@@ -550,6 +561,9 @@ impl AppState {
 
     /// Attach a [`ServerPolicy`] to this application state.
     pub fn with_policy(mut self, policy: ServerPolicy) -> Self {
+        let mut channel_policy = self.runtime.channels().policy();
+        channel_policy.lease_managed_kinds = policy.lease_managed_kinds.clone();
+        self.runtime.set_channel_policy(channel_policy);
         self.policy = policy;
         self
     }
@@ -1079,8 +1093,10 @@ mod tests {
                 "axp.artifact",
                 "axp.channel",
                 "axp.terminal",
+                "axp.lease",
             ]
         );
+        assert_eq!(default_policy.lease_managed_kinds, vec!["terminal"]);
         assert!(default_policy.channel_allowed_origins.is_empty());
 
         let custom = ServerPolicy::default()

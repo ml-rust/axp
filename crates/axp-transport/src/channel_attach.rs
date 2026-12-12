@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use axp_core::{
-    ChannelAttachment, ChannelDetachReason, DownEvent, TerminalControl, UpApplyOutcome,
-    UpEnqueueOutcome, UpFrameError,
+    AttachmentCommand, ChannelAttachment, ChannelDetachReason, DownEvent, TerminalControl,
+    UpApplyOutcome, UpEnqueueOutcome, UpFrameError,
 };
 use axp_proto::{
     AttachTicketTarget, BINARY_FRAME_HEADER_LEN, ChannelCloseReason, ChannelControlFrame,
@@ -55,6 +55,8 @@ struct ChannelAttachParams {
     role: ChannelRole,
     #[serde(default)]
     from_seq: Option<u64>,
+    #[serde(default)]
+    control_epoch: Option<u64>,
 }
 
 struct ChannelAttachError(TransportError);
@@ -257,14 +259,16 @@ pub(crate) async fn channel_attach_ws(State(state): State<AppState>, req: Reques
     }
 
     // 5. Attach to the channel pre-upgrade so domain errors return proper HTTP statuses.
-    let attachment =
-        match state
-            .runtime
-            .attach_channel(&session_id, &channel_id, role, params.from_seq)
-        {
-            Ok(att) => att,
-            Err(err) => return ChannelAttachError::from(err).into_response(),
-        };
+    let attachment = match state.runtime.attach_channel_with_epoch(
+        &session_id,
+        &channel_id,
+        role,
+        params.from_seq,
+        params.control_epoch,
+    ) {
+        Ok(att) => att,
+        Err(err) => return ChannelAttachError::from(err).into_response(),
+    };
 
     // 6. Upgrade to WebSocket (no mandatory `Sec-WebSocket-Protocol` requirement).
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
@@ -275,12 +279,13 @@ pub(crate) async fn channel_attach_ws(State(state): State<AppState>, req: Reques
         }
     };
 
+    let prior_control_epoch = params.control_epoch;
     let max_ws_bytes = usize::try_from(attachment.limits().max_frame_bytes)
         .unwrap_or(usize::MAX)
         .saturating_add(64);
     ws.max_message_size(max_ws_bytes)
         .max_frame_size(max_ws_bytes)
-        .on_upgrade(move |socket| handle_channel_ws(socket, attachment))
+        .on_upgrade(move |socket| handle_channel_ws(socket, attachment, prior_control_epoch))
 }
 
 // ── WebSocket session loop ─────────────────────────────────────────────────────
@@ -343,6 +348,8 @@ async fn handle_up_enqueue(
     socket: &mut WebSocket,
     attachment: &ChannelAttachment,
     ack_tx: Option<&tokio::sync::mpsc::Sender<tokio::sync::oneshot::Receiver<UpApplyOutcome>>>,
+    fenced: bool,
+    last_sent_up_ack: &mut Option<u64>,
     outcome: Result<UpEnqueueOutcome, UpFrameError>,
 ) -> bool {
     match outcome {
@@ -361,19 +368,26 @@ async fn handle_up_enqueue(
             }
         }
         Ok(UpEnqueueOutcome::Duplicate { ack_seq }) => {
-            if let Some(seq) = ack_seq {
-                send_control_frame(
+            if let Some(seq) = ack_seq
+                && !fenced
+            {
+                let ok = send_control_frame(
                     socket,
                     &ChannelControlFrame::Ack {
                         dir: ChannelDirection::Up,
                         seq,
                     },
                 )
-                .await
+                .await;
+                if ok {
+                    *last_sent_up_ack = Some(last_sent_up_ack.map_or(seq, |prev| prev.max(seq)));
+                }
+                ok
             } else {
                 true
             }
         }
+        Ok(UpEnqueueOutcome::Fenced) => true,
         Err(UpFrameError::UpWindowFull { up_next_seq }) => {
             send_up_window_full_and_close(socket, up_next_seq).await;
             false
@@ -398,28 +412,46 @@ async fn handle_up_control(
     socket: &mut WebSocket,
     attachment: &ChannelAttachment,
     ack_tx: Option<&tokio::sync::mpsc::Sender<tokio::sync::oneshot::Receiver<UpApplyOutcome>>>,
+    fenced: bool,
+    last_sent_up_ack: &mut Option<u64>,
     seq: u64,
     ctrl: TerminalControl,
 ) -> bool {
-    if attachment.role() == ChannelRole::Observe {
-        send_close(socket, 1008, "observer cannot send upstream frames").await;
-        return false;
-    }
     let outcome = attachment.try_enqueue_up_control(seq, ctrl);
-    handle_up_enqueue(socket, attachment, ack_tx, outcome).await
+    handle_up_enqueue(
+        socket,
+        attachment,
+        ack_tx,
+        fenced,
+        last_sent_up_ack,
+        outcome,
+    )
+    .await
 }
 
-async fn handle_up_work_result(socket: &mut WebSocket, res: UpWorkResult) -> bool {
+async fn handle_up_work_result(
+    socket: &mut WebSocket,
+    res: UpWorkResult,
+    fenced: bool,
+    last_sent_up_ack: &mut Option<u64>,
+) -> bool {
     match res {
         UpWorkResult::Ack(seq) => {
-            send_control_frame(
+            if fenced || last_sent_up_ack.is_some_and(|prev| seq <= prev) {
+                return true;
+            }
+            let ok = send_control_frame(
                 socket,
                 &ChannelControlFrame::Ack {
                     dir: ChannelDirection::Up,
                     seq,
                 },
             )
-            .await
+            .await;
+            if ok {
+                *last_sent_up_ack = Some(seq);
+            }
+            ok
         }
         UpWorkResult::SourceFailed { last_applied_seq } => {
             let end = ChannelControlFrame::End {
@@ -436,49 +468,66 @@ async fn handle_up_work_result(socket: &mut WebSocket, res: UpWorkResult) -> boo
     }
 }
 
-async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachment) {
-    // 1. Send initial `hello` handshake frame.
-    let hello = attachment.hello_frame();
-    if !send_control_frame(&mut socket, &hello).await {
+async fn handle_channel_ws(
+    mut socket: WebSocket,
+    mut attachment: ChannelAttachment,
+    prior_control_epoch: Option<u64>,
+) {
+    // 1. Send initial `hello` handshake frame at write-time.
+    let hello_snap = attachment.build_and_mark_hello(prior_control_epoch);
+    if !send_control_frame(&mut socket, &hello_snap.frame).await {
         attachment.detach();
         return;
     }
 
+    let role_ack_timeout =
+        Duration::from_millis(2_u64.saturating_mul(attachment.limits().ping_interval_ms.max(1)));
+    let mut role_ack_deadline: Option<tokio::time::Instant> = if hello_snap.needs_role_ack {
+        Some(tokio::time::Instant::now() + role_ack_timeout)
+    } else {
+        None
+    };
+    let mut last_sent_up_ack: Option<u64> = None;
+    let mut cmd_rx = attachment.take_command_rx();
+
     let max_frame_bytes = attachment.limits().max_frame_bytes;
     let mut rate_limiter = FrameRateLimiter::new(attachment.limits().max_frames_per_sec);
 
-    // 2. For controller attachments, forward apply acknowledgements from the
-    //    channel-owned FIFO upstream writer back to this WebSocket loop so slow
-    //    source writes never stall downstream reads, acks, or keepalive pings.
-    let (up_ack_tx, mut up_res_rx) = if attachment.role() == ChannelRole::Control {
-        let up_ack_queue_cap = (attachment.limits().max_up_frames as usize).saturating_add(64);
-        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<
-            tokio::sync::oneshot::Receiver<UpApplyOutcome>,
-        >(up_ack_queue_cap);
-        let (res_tx, res_rx) = tokio::sync::mpsc::channel::<UpWorkResult>(up_ack_queue_cap);
-        tokio::spawn(async move {
-            while let Some(oneshot_rx) = ack_rx.recv().await {
-                let mapped = match oneshot_rx.await {
-                    Ok(UpApplyOutcome::Applied { seq })
-                    | Ok(UpApplyOutcome::Duplicate { ack_seq: Some(seq) }) => {
-                        UpWorkResult::Ack(seq)
+    // 2. For controller or lease-aware attachments, forward apply acknowledgements
+    //    from the channel-owned FIFO upstream writer back to this WebSocket loop so
+    //    slow source writes never stall downstream reads, acks, or keepalive pings.
+    let (up_ack_tx, mut up_res_rx) =
+        if attachment.role() == ChannelRole::Control || attachment.is_lease_aware() {
+            let up_ack_queue_cap = (attachment.limits().max_up_frames as usize).saturating_add(64);
+            let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<
+                tokio::sync::oneshot::Receiver<UpApplyOutcome>,
+            >(up_ack_queue_cap);
+            let (res_tx, res_rx) = tokio::sync::mpsc::channel::<UpWorkResult>(up_ack_queue_cap);
+            tokio::spawn(async move {
+                while let Some(oneshot_rx) = ack_rx.recv().await {
+                    let mapped = match oneshot_rx.await {
+                        Ok(UpApplyOutcome::Applied { seq })
+                        | Ok(UpApplyOutcome::Duplicate { ack_seq: Some(seq) }) => {
+                            UpWorkResult::Ack(seq)
+                        }
+                        Ok(UpApplyOutcome::Duplicate { ack_seq: None })
+                        | Ok(UpApplyOutcome::Fenced)
+                        | Ok(UpApplyOutcome::Discarded) => continue,
+                        Ok(UpApplyOutcome::SourceFailed { last_applied_seq }) => {
+                            UpWorkResult::SourceFailed { last_applied_seq }
+                        }
+                        Err(_) => UpWorkResult::Stop,
+                    };
+                    let is_terminal = !matches!(mapped, UpWorkResult::Ack(_));
+                    if res_tx.send(mapped).await.is_err() || is_terminal {
+                        break;
                     }
-                    Ok(UpApplyOutcome::Duplicate { ack_seq: None }) => continue,
-                    Ok(UpApplyOutcome::SourceFailed { last_applied_seq }) => {
-                        UpWorkResult::SourceFailed { last_applied_seq }
-                    }
-                    Err(_) => UpWorkResult::Stop,
-                };
-                let is_terminal = !matches!(mapped, UpWorkResult::Ack(_));
-                if res_tx.send(mapped).await.is_err() || is_terminal {
-                    break;
                 }
-            }
-        });
-        (Some(ack_tx), Some(res_rx))
-    } else {
-        (None, None)
-    };
+            });
+            (Some(ack_tx), Some(res_rx))
+        } else {
+            (None, None)
+        };
 
     let ping_period = Duration::from_millis(attachment.limits().ping_interval_ms.max(1));
     let mut ping_timer =
@@ -541,11 +590,126 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                                 let _ = send_control_frame(&mut socket, &err_frame).await;
                                 send_close(&mut socket, 1013, "controller stalled").await;
                             }
+                            ChannelDetachReason::ControlTaken {
+                                control_epoch,
+                                epoch_end_seq,
+                            } => {
+                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
+                                    kind: ErrorKind::Conflict,
+                                    retryable: false,
+                                    retry_after_ms: None,
+                                    field_path: None,
+                                    details: Some(serde_json::json!({
+                                        "reason": "control_taken",
+                                        "control_epoch": control_epoch,
+                                        "epoch_end_seq": epoch_end_seq,
+                                    })),
+                                });
+                                let _ = send_control_frame(&mut socket, &err_frame).await;
+                                send_close(&mut socket, 1008, "control taken").await;
+                            }
+                            ChannelDetachReason::ObserverLimit => {
+                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
+                                    kind: ErrorKind::InvalidParams,
+                                    retryable: false,
+                                    retry_after_ms: None,
+                                    field_path: None,
+                                    details: Some(serde_json::json!({
+                                        "reason": "resource_limit",
+                                        "limit": "max_observers",
+                                    })),
+                                });
+                                let _ = send_control_frame(&mut socket, &err_frame).await;
+                                send_close(&mut socket, 1008, "max_observers exceeded").await;
+                            }
                             ChannelDetachReason::Closed => {
                                 send_close(&mut socket, 1000, "channel closed").await;
                             }
                         }
                         break;
+                    }
+                }
+            }
+            _ = async {
+                match role_ack_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                send_close(&mut socket, 1008, "role_ack timeout").await;
+                break;
+            }
+            cmd = async {
+                match cmd_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match cmd {
+                    Some(AttachmentCommand::RoleChanged { frame, final_up_ack }) => {
+                        if let Some(seq) = final_up_ack
+                            && last_sent_up_ack.is_none_or(|prev| seq > prev)
+                        {
+                            if !send_control_frame(
+                                &mut socket,
+                                &ChannelControlFrame::Ack {
+                                    dir: ChannelDirection::Up,
+                                    seq,
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            last_sent_up_ack = Some(seq);
+                        }
+                        if !send_control_frame(&mut socket, &frame).await {
+                            break;
+                        }
+                        role_ack_deadline = Some(tokio::time::Instant::now() + role_ack_timeout);
+                    }
+                    Some(AttachmentCommand::LeaseRequest(frame))
+                    | Some(AttachmentCommand::LeaseGranted(frame)) => {
+                        if !send_control_frame(&mut socket, &frame).await {
+                            break;
+                        }
+                    }
+                    Some(AttachmentCommand::ControlTaken {
+                        control_epoch,
+                        epoch_end_seq,
+                    }) => {
+                        let err_frame = ChannelControlFrame::Error(ErrorDetail {
+                            kind: ErrorKind::Conflict,
+                            retryable: false,
+                            retry_after_ms: None,
+                            field_path: None,
+                            details: Some(serde_json::json!({
+                                "reason": "control_taken",
+                                "control_epoch": control_epoch,
+                                "epoch_end_seq": epoch_end_seq,
+                            })),
+                        });
+                        let _ = send_control_frame(&mut socket, &err_frame).await;
+                        send_close(&mut socket, 1008, "control taken").await;
+                        break;
+                    }
+                    Some(AttachmentCommand::EvictObserver) => {
+                        let err_frame = ChannelControlFrame::Error(ErrorDetail {
+                            kind: ErrorKind::InvalidParams,
+                            retryable: false,
+                            retry_after_ms: None,
+                            field_path: None,
+                            details: Some(serde_json::json!({
+                                "reason": "resource_limit",
+                                "limit": "max_observers",
+                            })),
+                        });
+                        let _ = send_control_frame(&mut socket, &err_frame).await;
+                        send_close(&mut socket, 1008, "max_observers exceeded").await;
+                        break;
+                    }
+                    None => {
+                        cmd_rx = None;
                     }
                 }
             }
@@ -555,18 +719,20 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                     None => std::future::pending().await,
                 }
             } => {
-                if !handle_up_work_result(&mut socket, up_res).await {
+                if !handle_up_work_result(
+                    &mut socket,
+                    up_res,
+                    role_ack_deadline.is_some(),
+                    &mut last_sent_up_ack,
+                )
+                .await
+                {
                     break;
                 }
             }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Binary(raw))) => {
-                        if attachment.role() == ChannelRole::Observe {
-                            send_close(&mut socket, 1008, "observer cannot send upstream frames")
-                                .await;
-                            break;
-                        }
                         let Some((seq, payload_slice)) = decode_binary_frame(&raw) else {
                             send_close(&mut socket, 1002, "binary frame shorter than 8 bytes")
                                 .await;
@@ -582,8 +748,15 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                         }
                         let payload = raw.slice(BINARY_FRAME_HEADER_LEN..);
                         let outcome = attachment.try_enqueue_up_data(seq, payload);
-                        if !handle_up_enqueue(&mut socket, &attachment, up_ack_tx.as_ref(), outcome)
-                            .await
+                        if !handle_up_enqueue(
+                            &mut socket,
+                            &attachment,
+                            up_ack_tx.as_ref(),
+                            role_ack_deadline.is_some(),
+                            &mut last_sent_up_ack,
+                            outcome,
+                        )
+                        .await
                         {
                             break;
                         }
@@ -611,11 +784,32 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                                     break;
                                 }
                             }
+                            ChannelControlFrame::RoleAck { control_epoch } => {
+                                if attachment.is_lease_managed() && attachment.is_lease_aware() {
+                                    if attachment.ack_role(control_epoch) {
+                                        role_ack_deadline = None;
+                                    }
+                                } else if attachment.role() == ChannelRole::Observe {
+                                    send_close(&mut socket, 1008, "observer cannot send role_ack")
+                                        .await;
+                                    break;
+                                } else {
+                                    send_close(
+                                        &mut socket,
+                                        1002,
+                                        "unexpected client control frame",
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
                             ChannelControlFrame::Resize { seq, cols, rows } => {
                                 if !handle_up_control(
                                     &mut socket,
                                     &attachment,
                                     up_ack_tx.as_ref(),
+                                    role_ack_deadline.is_some(),
+                                    &mut last_sent_up_ack,
                                     seq,
                                     TerminalControl::Resize { cols, rows },
                                 )
@@ -629,6 +823,8 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                                     &mut socket,
                                     &attachment,
                                     up_ack_tx.as_ref(),
+                                    role_ack_deadline.is_some(),
+                                    &mut last_sent_up_ack,
                                     seq,
                                     TerminalControl::Signal(name),
                                 )
@@ -641,6 +837,9 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                             ChannelControlFrame::Hello { .. }
                             | ChannelControlFrame::End { .. }
                             | ChannelControlFrame::Error(_)
+                            | ChannelControlFrame::Role { .. }
+                            | ChannelControlFrame::LeaseRequest { .. }
+                            | ChannelControlFrame::LeaseGranted { .. }
                             | ChannelControlFrame::Ack {
                                 dir: ChannelDirection::Up,
                                 ..

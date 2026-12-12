@@ -1,0 +1,1712 @@
+//! Channel control lease table, state projection, and `HostStateStore` provider (RFC 0004).
+//!
+//! # Locking discipline
+//!
+//! No `std::sync` lock guard is held across `.await` or [`HostStateStore`] notifications.
+//!
+//! # Panic policy
+//!
+//! No `unwrap`, `expect`, or `panic!` in non-test code.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, RwLock, Weak};
+
+use axp_proto::{
+    ChannelId, ChannelRole, LeaseAcquireResponse, LeaseActor, LeaseEndReason, LeaseHolderRelation,
+    LeaseId, LeaseMode, LeaseOrigin, LeasePassReason, LeaseReleaseResponse, LeaseRenewResponse,
+    LeaseRoleReason, LeaseState, LeaseStateView, LeaseStatus, PendingLeaseView, SessionId,
+    StateEntry, StateSummary,
+};
+
+use super::{
+    AttachmentCommand, AttachmentState, CHANNEL_STATE_URI_PREFIX, Channel, ChannelControlFrame,
+    ChannelDetachReason, ChannelState, ChannelStateInner, LeasePostActions, PendingDetach,
+    now_millis, record_session_audit,
+};
+use crate::StateProvider;
+use crate::error::{Error, Result};
+use crate::session::AuditEventKind;
+
+/// Content type used for channel control-lease host state entries (`state://channel/<id>/lease`).
+pub(crate) const LEASE_STATE_CONTENT_TYPE: &str = "application/json";
+
+/// Maximum number of ended `(control_epoch, epoch_end_seq)` records retained per channel.
+pub(crate) const EPOCH_HISTORY_CAP: usize = 16;
+
+/// Build the host state URI for a lease-managed channel's lease state:
+/// `state://channel/<channel_id>/lease`.
+#[must_use]
+pub fn lease_uri(channel_id: &ChannelId) -> String {
+    format!("{CHANNEL_STATE_URI_PREFIX}{channel_id}/lease")
+}
+
+/// Extract `<channel_id>` from `state://channel/<channel_id>/lease`.
+///
+/// Returns `None` if `uri` does not match `state://channel/<channel_id>/lease`
+/// with a non-empty single-segment `<channel_id>`.
+#[must_use]
+pub fn parse_lease_uri(uri: &str) -> Option<ChannelId> {
+    let rest = uri.strip_prefix(CHANNEL_STATE_URI_PREFIX)?;
+    let id = rest.strip_suffix("/lease")?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    Some(ChannelId(id.to_owned()))
+}
+
+/// Active held lease on a lease-managed channel.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldLease {
+    pub(crate) lease_id: LeaseId,
+    pub(crate) session_id: SessionId,
+    pub(crate) origin: LeaseOrigin,
+    pub(crate) actor: Option<LeaseActor>,
+    pub(crate) note: Option<String>,
+    pub(crate) ttl_ms: u64,
+    pub(crate) acquired_at_millis: u64,
+    pub(crate) expires_at_millis: Option<u64>,
+    pub(crate) implicit_attachment_id: Option<u64>,
+}
+
+/// Previous holder displaced onto the channel's return stack by a takeover.
+#[derive(Debug, Clone)]
+pub(crate) struct ReturnStackEntry {
+    pub(crate) session_id: SessionId,
+    pub(crate) origin: LeaseOrigin,
+    pub(crate) actor: Option<LeaseActor>,
+    pub(crate) note: Option<String>,
+    pub(crate) ttl_ms: u64,
+    pub(crate) demoted_attachment_id: Option<u64>,
+}
+
+/// Queued `mode = "request"` lease entry waiting for control release/expiry.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingRequest {
+    pub(crate) lease_id: LeaseId,
+    pub(crate) session_id: SessionId,
+    pub(crate) actor: Option<LeaseActor>,
+    pub(crate) note: Option<String>,
+    pub(crate) ttl_ms: u64,
+    pub(crate) expires_at_millis: u64,
+}
+
+/// Deferred demotion/takeover notification emitted once a draining-to-free
+/// `up_queue` finishes (or is finalized by a subsequent `lease_acquire`/`attach`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingDrainFinish {
+    pub(crate) attachment_id: Option<u64>,
+    pub(crate) demoted_lease_aware: bool,
+}
+
+/// Per-channel control-lease state machine stored inside `ChannelStateInner`.
+#[derive(Debug)]
+pub(crate) struct LeaseTable {
+    pub(crate) enabled: bool,
+    pub(crate) control_epoch: u64,
+    pub(crate) epoch_history: VecDeque<(u64, u64)>,
+    pub(crate) held: Option<HeldLease>,
+    pub(crate) return_stack: Vec<ReturnStackEntry>,
+    pub(crate) pending: VecDeque<PendingRequest>,
+    pub(crate) state_revision: u64,
+    pub(crate) draining_free_epoch: Option<u64>,
+    pub(crate) draining_free_session: Option<SessionId>,
+    pub(crate) draining_finish: Option<PendingDrainFinish>,
+    pub(crate) current_epoch_start_seq: u64,
+}
+
+impl LeaseTable {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            control_epoch: 0,
+            epoch_history: VecDeque::with_capacity(EPOCH_HISTORY_CAP),
+            held: None,
+            return_stack: Vec::new(),
+            pending: VecDeque::new(),
+            state_revision: 1,
+            draining_free_epoch: None,
+            draining_free_session: None,
+            draining_finish: None,
+            current_epoch_start_seq: 0,
+        }
+    }
+
+    pub(crate) fn record_epoch_end(&mut self, epoch: u64, epoch_end_seq: u64) {
+        if self.epoch_history.len() >= EPOCH_HISTORY_CAP {
+            self.epoch_history.pop_front();
+        }
+        self.epoch_history.push_back((epoch, epoch_end_seq));
+    }
+
+    pub(crate) fn find_epoch_end(&self, epoch: u64) -> Option<u64> {
+        self.epoch_history
+            .iter()
+            .rev()
+            .find(|(e, _)| *e == epoch)
+            .map(|(_, end_seq)| *end_seq)
+    }
+
+    pub(crate) fn project_pending(&self, viewer: &SessionId) -> Vec<PendingLeaseView> {
+        self.pending
+            .iter()
+            .map(|req| PendingLeaseView {
+                holder: if &req.session_id == viewer {
+                    LeaseHolderRelation::SelfHolder
+                } else {
+                    LeaseHolderRelation::Other
+                },
+                actor: req.actor,
+                note: req.note.clone(),
+                expires_at_millis: req.expires_at_millis,
+            })
+            .collect()
+    }
+
+    pub(crate) fn project_view(&self, viewer: &SessionId) -> LeaseStateView {
+        let pending = self.project_pending(viewer);
+        match self.held.as_ref() {
+            Some(held) => LeaseStateView {
+                status: LeaseStatus::Held,
+                control_epoch: self.control_epoch,
+                holder: Some(if &held.session_id == viewer {
+                    LeaseHolderRelation::SelfHolder
+                } else {
+                    LeaseHolderRelation::Other
+                }),
+                actor: held.actor,
+                note: held.note.clone(),
+                origin: Some(held.origin),
+                acquired_at_millis: Some(held.acquired_at_millis),
+                expires_at_millis: held.expires_at_millis,
+                depth: u32::try_from(self.return_stack.len().saturating_add(1)).unwrap_or(u32::MAX),
+                pending,
+            },
+            None => LeaseStateView {
+                status: LeaseStatus::Free,
+                control_epoch: self.control_epoch,
+                holder: None,
+                actor: None,
+                note: None,
+                origin: None,
+                acquired_at_millis: None,
+                expires_at_millis: None,
+                depth: 0,
+                pending,
+            },
+        }
+    }
+
+    pub(crate) fn earliest_deadline_millis(&self, controller_attached: bool) -> Option<u64> {
+        if !self.enabled {
+            return None;
+        }
+        let held_deadline = if controller_attached {
+            None
+        } else {
+            self.held
+                .as_ref()
+                .filter(|h| h.origin == LeaseOrigin::Explicit)
+                .and_then(|h| h.expires_at_millis)
+        };
+        let pending_deadline = self.pending.iter().map(|p| p.expires_at_millis).min();
+        match (held_deadline, pending_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Lazy [`StateProvider`] exposing `state://channel/<id>/lease` summaries in
+/// `state.list` and `state.subscribe` for open lease-managed channels.
+///
+/// [`StateProvider::read`] always returns `None` because lease state carries
+/// per-reader `self`/`other` relations and is projected per session by
+/// `AxpRuntime::read_state` and `AxpRuntime::read_state_batch`.
+#[derive(Clone)]
+pub(crate) struct LeaseStateProvider {
+    channels: Weak<RwLock<HashMap<ChannelId, std::sync::Arc<Channel>>>>,
+}
+
+impl std::fmt::Debug for LeaseStateProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseStateProvider").finish()
+    }
+}
+
+impl LeaseStateProvider {
+    pub(crate) fn new(channels: Weak<RwLock<HashMap<ChannelId, std::sync::Arc<Channel>>>>) -> Self {
+        Self { channels }
+    }
+}
+
+impl StateProvider for LeaseStateProvider {
+    fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+        let Some(map_arc) = self.channels.upgrade() else {
+            return Vec::new();
+        };
+        let snapshot: Vec<std::sync::Arc<Channel>> = {
+            let guard = map_arc.read().unwrap_or_else(|p| p.into_inner());
+            guard.values().cloned().collect()
+        };
+        let mut entries: Vec<StateSummary> = snapshot
+            .into_iter()
+            .filter_map(|ch| {
+                let (is_open, lease_managed, revision) = ch.lease_summary_meta();
+                if !is_open || !lease_managed {
+                    return None;
+                }
+                let uri = lease_uri(ch.id());
+                if prefix.is_none_or(|p| uri.starts_with(p)) {
+                    Some(StateSummary {
+                        uri,
+                        content_type: LEASE_STATE_CONTENT_TYPE.to_owned(),
+                        revision,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.uri.cmp(&b.uri));
+        entries
+    }
+
+    fn read(&self, _uri: &str) -> Option<StateEntry> {
+        // Per-reader `self`/`other` projection is handled in `AxpRuntime::read_state`
+        // and `AxpRuntime::read_state_batch`.
+        None
+    }
+}
+
+impl Channel {
+    pub(crate) fn finish_pending_drain_locked(
+        st: &mut ChannelStateInner,
+        new_epoch: u64,
+        epoch_end_seq: u64,
+        actions: &mut LeasePostActions,
+    ) {
+        let Some(pending) = st.lease.draining_finish.take() else {
+            return;
+        };
+        let Some(att_id) = pending.attachment_id else {
+            return;
+        };
+        if pending.demoted_lease_aware {
+            if let Some(obs) = st.observers.get_mut(&att_id) {
+                if obs.fenced_until_epoch.is_some_and(|e| e < new_epoch) {
+                    obs.fenced_until_epoch = Some(new_epoch);
+                }
+                if obs.hello_written {
+                    let final_up_ack = if epoch_end_seq > obs.up_ack_min_seq {
+                        Some(epoch_end_seq.saturating_sub(1))
+                    } else {
+                        None
+                    };
+                    actions.commands.push((
+                        obs.cmd_tx.clone(),
+                        AttachmentCommand::RoleChanged {
+                            frame: ChannelControlFrame::Role {
+                                role: ChannelRole::Observe,
+                                reason: LeaseRoleReason::Released,
+                                control_epoch: new_epoch,
+                                up_next_seq: st.up_next_seq,
+                                epoch_end_seq: Some(epoch_end_seq),
+                                lease_id: None,
+                                actor: None,
+                            },
+                            final_up_ack,
+                        },
+                    ));
+                }
+            }
+        } else if let Some(obs) = st.observers.remove(&att_id) {
+            actions.detaches.push(PendingDetach {
+                detach_tx: obs.detach_tx,
+                reason: ChannelDetachReason::ControlTaken {
+                    control_epoch: new_epoch,
+                    epoch_end_seq,
+                },
+                window_notify: obs.window_notify,
+                session_id: obs.attaching_session_id,
+                role: ChannelRole::Control,
+            });
+            actions.commands.push((
+                obs.cmd_tx,
+                AttachmentCommand::ControlTaken {
+                    control_epoch: new_epoch,
+                    epoch_end_seq,
+                },
+            ));
+        }
+    }
+
+    pub(crate) fn finalize_draining_epoch_locked(
+        st: &mut ChannelStateInner,
+        caller_session: &SessionId,
+        actions: &mut LeasePostActions,
+    ) {
+        if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
+            let same_session =
+                st.lease.draining_free_session.take().as_ref() == Some(caller_session);
+            let epoch_end_seq = if same_session {
+                // Same-session reconnect/re-acquire preserves queued input;
+                // every queued frame `< st.up_next_seq` will apply.
+                st.up_next_seq
+            } else {
+                Self::discard_up_queue_locked(st);
+                Self::compute_epoch_end_seq(st)
+            };
+            st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
+            st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+            st.lease.current_epoch_start_seq = st.up_next_seq;
+            actions.wake_up_drain = true;
+            Self::finish_pending_drain_locked(st, st.lease.control_epoch, epoch_end_seq, actions);
+
+            // Free -> held transition for the new lease (without discarding `up_queue`
+            // on same-session reconnect).
+            let free_epoch = st.lease.control_epoch;
+            st.lease.record_epoch_end(free_epoch, epoch_end_seq);
+            st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+        } else {
+            Self::end_epoch_handover_locked(st);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn demote_controller_locked(
+        &self,
+        st: &mut ChannelStateInner,
+        reason: LeaseRoleReason,
+        new_epoch: u64,
+        epoch_end_seq: u64,
+        actor: Option<LeaseActor>,
+        unstacked: bool,
+        actions: &mut LeasePostActions,
+    ) -> Option<u64> {
+        let mut ctrl = st.controller.take()?;
+        if ctrl.lease_aware {
+            let final_up_ack = if epoch_end_seq > ctrl.up_ack_min_seq {
+                Some(epoch_end_seq.saturating_sub(1))
+            } else {
+                None
+            };
+            let att_id = ctrl.id;
+            let hello_written = ctrl.hello_written;
+            let cmd_tx = ctrl.cmd_tx.clone();
+            let win_notify = Arc::clone(&ctrl.window_notify);
+            ctrl.role = ChannelRole::Observe;
+            ctrl.fenced_until_epoch = Some(new_epoch);
+            ctrl.window_full_since = None;
+            if unstacked {
+                st.next_unstack_seq = st.next_unstack_seq.saturating_add(1);
+                ctrl.demoted_unstacked_since = Some(st.next_unstack_seq);
+            }
+            st.observers.insert(att_id, ctrl);
+            if hello_written {
+                actions.commands.push((
+                    cmd_tx,
+                    AttachmentCommand::RoleChanged {
+                        frame: ChannelControlFrame::Role {
+                            role: ChannelRole::Observe,
+                            reason,
+                            control_epoch: new_epoch,
+                            up_next_seq: st.up_next_seq,
+                            epoch_end_seq: Some(epoch_end_seq),
+                            lease_id: None,
+                            actor,
+                        },
+                        final_up_ack,
+                    },
+                ));
+            }
+            actions.wake_windows.push(win_notify);
+            actions.wake_source = true;
+            Some(att_id)
+        } else {
+            let detach_reason = ChannelDetachReason::ControlTaken {
+                control_epoch: new_epoch,
+                epoch_end_seq,
+            };
+            actions.detaches.push(PendingDetach {
+                detach_tx: ctrl.detach_tx,
+                reason: detach_reason,
+                window_notify: ctrl.window_notify,
+                session_id: ctrl.attaching_session_id,
+                role: ChannelRole::Control,
+            });
+            actions.commands.push((
+                ctrl.cmd_tx,
+                AttachmentCommand::ControlTaken {
+                    control_epoch: new_epoch,
+                    epoch_end_seq,
+                },
+            ));
+            actions.wake_source = true;
+            None
+        }
+    }
+
+    fn unstack_and_evict_observers_locked(
+        &self,
+        st: &mut ChannelStateInner,
+        actions: &mut LeasePostActions,
+    ) {
+        let mut newly_unstacked: Vec<u64> = st
+            .observers
+            .iter()
+            .filter_map(|(&id, obs)| {
+                (obs.attach_requested_role == ChannelRole::Control
+                    && obs.demoted_unstacked_since.is_none()
+                    && !Self::is_attachment_stacked(st, id))
+                .then_some(id)
+            })
+            .collect();
+        newly_unstacked.sort_unstable();
+        for id in newly_unstacked {
+            st.next_unstack_seq = st.next_unstack_seq.saturating_add(1);
+            let seq = st.next_unstack_seq;
+            if let Some(obs) = st.observers.get_mut(&id) {
+                obs.demoted_unstacked_since = Some(seq);
+            }
+        }
+
+        let mut counted = Self::counted_observers_len(st);
+        let max_obs = self.limits.max_observers as usize;
+        while counted > max_obs {
+            let victim_id = st
+                .observers
+                .iter()
+                .filter_map(|(&id, obs)| obs.demoted_unstacked_since.map(|seq| (seq, id)))
+                .min()
+                .map(|(_, id)| id);
+            let Some(id) = victim_id else {
+                break;
+            };
+            if let Some(obs) = st.observers.remove(&id) {
+                counted = counted.saturating_sub(1);
+                actions.detaches.push(PendingDetach {
+                    detach_tx: obs.detach_tx,
+                    reason: ChannelDetachReason::ObserverLimit,
+                    window_notify: obs.window_notify,
+                    session_id: obs.attaching_session_id,
+                    role: obs.role,
+                });
+                actions
+                    .commands
+                    .push((obs.cmd_tx, AttachmentCommand::EvictObserver));
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn pop_live_pending_locked(&self, st: &mut ChannelStateInner) -> Option<PendingRequest> {
+        while let Some(req) = st.lease.pending.pop_front() {
+            if self.is_session_active_with_control(&req.session_id) {
+                return Some(req);
+            }
+        }
+        None
+    }
+
+    fn pop_live_restore_locked(&self, st: &mut ChannelStateInner) -> Option<ReturnStackEntry> {
+        while let Some(entry) = st.lease.return_stack.pop() {
+            let implicit_ok = entry.origin != LeaseOrigin::Implicit
+                || entry
+                    .demoted_attachment_id
+                    .is_some_and(|id| st.observers.contains_key(&id));
+            if implicit_ok && self.is_session_active_with_control(&entry.session_id) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    fn notify_session_lease_granted_locked(
+        st: &ChannelStateInner,
+        session_id: &SessionId,
+        lease_id: &LeaseId,
+        control_epoch: u64,
+        actions: &mut LeasePostActions,
+    ) {
+        let frame = ChannelControlFrame::LeaseGranted {
+            lease_id: lease_id.clone(),
+            control_epoch,
+            up_next_seq: st.up_next_seq,
+        };
+        for obs in st.observers.values() {
+            if &obs.attaching_session_id == session_id && obs.hello_written {
+                actions.commands.push((
+                    obs.cmd_tx.clone(),
+                    AttachmentCommand::LeaseGranted(frame.clone()),
+                ));
+            }
+        }
+    }
+
+    fn install_granted_request_locked(
+        &self,
+        st: &mut ChannelStateInner,
+        req: PendingRequest,
+        from_session: &SessionId,
+        now: u64,
+        actions: &mut LeasePostActions,
+    ) {
+        let new_epoch = st.lease.control_epoch;
+        let expires_at = now.saturating_add(req.ttl_ms);
+        let to_session = req.session_id.clone();
+        let lease_id = req.lease_id.clone();
+        st.lease.held = Some(HeldLease {
+            lease_id: lease_id.clone(),
+            session_id: to_session.clone(),
+            origin: LeaseOrigin::Explicit,
+            actor: req.actor,
+            note: req.note,
+            ttl_ms: req.ttl_ms,
+            acquired_at_millis: now,
+            expires_at_millis: Some(expires_at),
+            implicit_attachment_id: None,
+        });
+        Self::notify_session_lease_granted_locked(st, &to_session, &lease_id, new_epoch, actions);
+        actions.audits.push((
+            from_session.clone(),
+            AuditEventKind::LeasePassed {
+                channel_id: self.channel_id.clone(),
+                from_session_id: from_session.clone(),
+                to_session_id: to_session.clone(),
+                reason: LeasePassReason::Granted,
+            },
+        ));
+        actions.audits.push((
+            to_session,
+            AuditEventKind::LeasePassed {
+                channel_id: self.channel_id.clone(),
+                from_session_id: from_session.clone(),
+                to_session_id: req.session_id,
+                reason: LeasePassReason::Granted,
+            },
+        ));
+        actions.wake_lease_timer = true;
+    }
+
+    pub(super) fn cancel_session_pending_locked(
+        &self,
+        st: &mut ChannelStateInner,
+        session_id: &SessionId,
+        end_reason: LeaseEndReason,
+        actions: &mut LeasePostActions,
+    ) -> bool {
+        let mut removed_any = false;
+        let mut i = 0;
+        while i < st.lease.pending.len() {
+            if &st.lease.pending[i].session_id == session_id {
+                if let Some(req) = st.lease.pending.remove(i) {
+                    removed_any = true;
+                    actions.removed_leases.push(req.lease_id.clone());
+                    actions.audits.push((
+                        req.session_id,
+                        AuditEventKind::LeaseEnded {
+                            channel_id: self.channel_id.clone(),
+                            lease_id: req.lease_id,
+                            end_reason,
+                        },
+                    ));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        removed_any
+    }
+
+    pub(crate) fn on_attachment_removed_locked(
+        &self,
+        st: &mut ChannelStateInner,
+        att: AttachmentState,
+        was_controller: bool,
+        reason: ChannelDetachReason,
+    ) -> LeasePostActions {
+        let mut actions = LeasePostActions::default();
+        let att_id = att.id;
+        let att_role = if was_controller {
+            ChannelRole::Control
+        } else {
+            att.role
+        };
+        let att_sid = att.attaching_session_id.clone();
+
+        actions.detaches.push(PendingDetach {
+            detach_tx: att.detach_tx,
+            reason: reason.clone(),
+            window_notify: att.window_notify,
+            session_id: att_sid,
+            role: att_role,
+        });
+        if was_controller {
+            actions.wake_source = true;
+        }
+
+        if !st.lease.enabled || st.state == ChannelState::Closed {
+            return actions;
+        }
+
+        let now = now_millis();
+
+        // Remove any implicit return-stack entry bound to this attachment.
+        let stack_before = st.lease.return_stack.len();
+        st.lease.return_stack.retain(|e| {
+            !(e.origin == LeaseOrigin::Implicit && e.demoted_attachment_id == Some(att_id))
+        });
+        let mut state_changed = st.lease.return_stack.len() != stack_before;
+
+        if was_controller && let Some(held) = st.lease.held.as_mut() {
+            match held.origin {
+                LeaseOrigin::Explicit => {
+                    // Explicit lease outlives detachment and starts/resets its TTL timer.
+                    held.expires_at_millis = Some(now.saturating_add(held.ttl_ms));
+                    actions.wake_lease_timer = true;
+                    state_changed = true;
+                }
+                LeaseOrigin::Implicit => {
+                    if held.implicit_attachment_id == Some(att_id)
+                        || held.session_id == att.attaching_session_id
+                    {
+                        let ended_held = st.lease.held.take();
+                        if let Some(ended) = ended_held {
+                            let end_reason = match reason {
+                                ChannelDetachReason::Revoked => LeaseEndReason::SessionEnded,
+                                _ => LeaseEndReason::Released,
+                            };
+                            actions.removed_leases.push(ended.lease_id.clone());
+                            actions.audits.push((
+                                ended.session_id.clone(),
+                                AuditEventKind::LeaseEnded {
+                                    channel_id: self.channel_id.clone(),
+                                    lease_id: ended.lease_id,
+                                    end_reason,
+                                },
+                            ));
+                            // Implicit end acts as `restore: false`: clear stack.
+                            st.lease.return_stack.clear();
+                            self.unstack_and_evict_observers_locked(st, &mut actions);
+
+                            if let Some(next_req) = self.pop_live_pending_locked(st) {
+                                Self::end_epoch_handover_locked(st);
+                                self.install_granted_request_locked(
+                                    st,
+                                    next_req,
+                                    &ended.session_id,
+                                    now,
+                                    &mut actions,
+                                );
+                            } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
+                                let old_epoch = st.lease.control_epoch;
+                                let epoch_end_seq = Self::compute_epoch_end_seq(st);
+                                st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+                                st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                                st.lease.current_epoch_start_seq = st.up_next_seq;
+                            } else {
+                                st.lease.draining_free_epoch = Some(st.lease.control_epoch);
+                                st.lease.draining_free_session = Some(ended.session_id.clone());
+                            }
+                            state_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if state_changed {
+            st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+            actions.notify_state_rev = Some(st.lease.state_revision);
+        }
+
+        actions
+    }
+
+    pub(crate) fn emit_post_actions(&self, actions: LeasePostActions) {
+        for (sid, kind) in actions.audits {
+            record_session_audit(&self.sessions, &sid, kind);
+        }
+        for detach in actions.detaches {
+            let _ = detach.detach_tx.send(Some(detach.reason));
+            detach.window_notify.notify_waiters();
+            self.record_detached_audit(&detach.session_id, detach.role);
+        }
+        for (cmd_tx, cmd) in actions.commands {
+            let _ = cmd_tx.send(cmd);
+        }
+        for win in actions.wake_windows {
+            win.notify_waiters();
+        }
+        if actions.wake_source {
+            self.source_resume_notify.notify_waiters();
+        }
+        if actions.wake_lease_timer {
+            self.lease_timer_wake.notify_waiters();
+        }
+        if actions.wake_up_drain {
+            self.up_drain_notify.notify_waiters();
+        }
+        if let Some(rev) = actions.notify_state_rev {
+            self.notify_lease_state_changed(rev);
+        }
+        if let Some(rev) = actions.notify_state_removed_rev {
+            self.notify_lease_state_removed(rev);
+        }
+        if !actions.added_leases.is_empty() || !actions.removed_leases.is_empty() {
+            let index = self
+                .lease_index
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let mut guard = index.write().unwrap_or_else(|p| p.into_inner());
+            for id in actions.removed_leases {
+                guard.remove(&id);
+            }
+            for id in actions.added_leases {
+                guard.insert(id, self.channel_id.clone());
+            }
+        }
+    }
+
+    pub(crate) fn next_lease_deadline_millis(&self) -> Option<u64> {
+        let st = self.lock_state();
+        if st.state != ChannelState::Open || !st.lease.enabled {
+            return None;
+        }
+        st.lease.earliest_deadline_millis(st.controller.is_some())
+    }
+
+    pub(crate) fn process_lease_timeouts(&self, now: u64) {
+        let actions = {
+            let mut st = self.lock_state();
+            if st.state != ChannelState::Open || !st.lease.enabled {
+                return;
+            }
+            let mut actions = LeasePostActions::default();
+            let mut changed = false;
+
+            // 1. Expire timed-out pending requests.
+            let mut i = 0;
+            while i < st.lease.pending.len() {
+                if st.lease.pending[i].expires_at_millis <= now {
+                    if let Some(req) = st.lease.pending.remove(i) {
+                        changed = true;
+                        actions.removed_leases.push(req.lease_id.clone());
+                        actions.audits.push((
+                            req.session_id,
+                            AuditEventKind::LeaseEnded {
+                                channel_id: self.channel_id.clone(),
+                                lease_id: req.lease_id,
+                                end_reason: LeaseEndReason::Expired,
+                            },
+                        ));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+
+            // 2. Expire held explicit lease if unattached and past deadline.
+            let should_expire_held = st.controller.is_none()
+                && st.lease.held.as_ref().is_some_and(|h| {
+                    h.origin == LeaseOrigin::Explicit
+                        && h.expires_at_millis.is_some_and(|exp| exp <= now)
+                });
+            if should_expire_held && let Some(held) = st.lease.held.take() {
+                changed = true;
+                actions.removed_leases.push(held.lease_id.clone());
+                actions.audits.push((
+                    held.session_id.clone(),
+                    AuditEventKind::LeaseEnded {
+                        channel_id: self.channel_id.clone(),
+                        lease_id: held.lease_id,
+                        end_reason: LeaseEndReason::Expired,
+                    },
+                ));
+                // Expiry acts as `restore: false`: clear return stack.
+                st.lease.return_stack.clear();
+                self.unstack_and_evict_observers_locked(&mut st, &mut actions);
+
+                if let Some(next_req) = self.pop_live_pending_locked(&mut st) {
+                    Self::end_epoch_handover_locked(&mut st);
+                    self.install_granted_request_locked(
+                        &mut st,
+                        next_req,
+                        &held.session_id,
+                        now,
+                        &mut actions,
+                    );
+                } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
+                    let old_epoch = st.lease.control_epoch;
+                    let epoch_end_seq = Self::compute_epoch_end_seq(&st);
+                    st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+                    st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                    st.lease.current_epoch_start_seq = st.up_next_seq;
+                } else {
+                    st.lease.draining_free_epoch = Some(st.lease.control_epoch);
+                    st.lease.draining_free_session = Some(held.session_id.clone());
+                }
+            }
+
+            if !changed {
+                return;
+            }
+            st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+            actions.notify_state_rev = Some(st.lease.state_revision);
+            actions
+        };
+
+        self.emit_post_actions(actions);
+    }
+
+    pub(crate) fn on_non_owner_session_closed(&self, session_id: &SessionId) {
+        let actions = {
+            let mut st = self.lock_state();
+            let mut actions = LeasePostActions::default();
+            let mut lease_changed = false;
+
+            // Remove any attachments owned by `session_id` without triggering implicit
+            // re-handover per attachment before we tear down the session's leases cleanly.
+            if let Some(ctrl) = st
+                .controller
+                .take_if(|c| &c.attaching_session_id == session_id)
+            {
+                actions.detaches.push(PendingDetach {
+                    detach_tx: ctrl.detach_tx,
+                    reason: ChannelDetachReason::Revoked,
+                    window_notify: ctrl.window_notify,
+                    session_id: ctrl.attaching_session_id,
+                    role: ChannelRole::Control,
+                });
+                actions.wake_source = true;
+            }
+            let obs_ids: Vec<u64> = st
+                .observers
+                .iter()
+                .filter_map(|(&id, obs)| (&obs.attaching_session_id == session_id).then_some(id))
+                .collect();
+            for id in obs_ids {
+                if let Some(obs) = st.observers.remove(&id) {
+                    actions.detaches.push(PendingDetach {
+                        detach_tx: obs.detach_tx,
+                        reason: ChannelDetachReason::Revoked,
+                        window_notify: obs.window_notify,
+                        session_id: obs.attaching_session_id,
+                        role: obs.role,
+                    });
+                }
+            }
+
+            if st.lease.enabled && st.state == ChannelState::Open {
+                let stack_before = st.lease.return_stack.len();
+                st.lease
+                    .return_stack
+                    .retain(|e| &e.session_id != session_id);
+                if st.lease.return_stack.len() != stack_before {
+                    lease_changed = true;
+                }
+                if self.cancel_session_pending_locked(
+                    &mut st,
+                    session_id,
+                    LeaseEndReason::SessionEnded,
+                    &mut actions,
+                ) {
+                    lease_changed = true;
+                }
+
+                if st
+                    .lease
+                    .held
+                    .as_ref()
+                    .is_some_and(|h| &h.session_id == session_id)
+                    && let Some(held) = st.lease.held.take()
+                {
+                    lease_changed = true;
+                    actions.removed_leases.push(held.lease_id.clone());
+                    actions.audits.push((
+                        held.session_id.clone(),
+                        AuditEventKind::LeaseEnded {
+                            channel_id: self.channel_id.clone(),
+                            lease_id: held.lease_id,
+                            end_reason: LeaseEndReason::SessionEnded,
+                        },
+                    ));
+                    // Session end acts as `restore: false`.
+                    st.lease.return_stack.clear();
+
+                    let now = now_millis();
+                    if let Some(next_req) = self.pop_live_pending_locked(&mut st) {
+                        Self::end_epoch_handover_locked(&mut st);
+                        self.install_granted_request_locked(
+                            &mut st,
+                            next_req,
+                            &held.session_id,
+                            now,
+                            &mut actions,
+                        );
+                    } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
+                        let old_epoch = st.lease.control_epoch;
+                        let epoch_end_seq = Self::compute_epoch_end_seq(&st);
+                        st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+                        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                        st.lease.current_epoch_start_seq = st.up_next_seq;
+                    } else {
+                        st.lease.draining_free_epoch = Some(st.lease.control_epoch);
+                        st.lease.draining_free_session = Some(held.session_id.clone());
+                    }
+                }
+
+                self.unstack_and_evict_observers_locked(&mut st, &mut actions);
+                if lease_changed {
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                }
+            }
+
+            actions
+        };
+
+        self.emit_post_actions(actions);
+    }
+
+    pub(crate) fn lease_acquire(
+        &self,
+        caller: &SessionId,
+        mode: LeaseMode,
+        ttl_ms: Option<u64>,
+        actor: Option<LeaseActor>,
+        note: Option<String>,
+    ) -> Result<(LeaseAcquireResponse, bool)> {
+        let now = now_millis();
+        let (resp, consumed_takeover, actions) = {
+            let mut st = self.lock_state();
+            if !st.lease.enabled {
+                return Err(Error::LeaseUnsupported {
+                    channel_id: self.channel_id.clone(),
+                });
+            }
+            if st.state == ChannelState::Closed {
+                return Err(Error::ChannelClosed {
+                    channel_id: self.channel_id.clone(),
+                });
+            }
+
+            let min_ttl = 3u64.saturating_mul(self.limits.ping_interval_ms);
+            let effective_ttl = ttl_ms
+                .unwrap_or(self.limits.max_lease_ttl_ms)
+                .clamp(min_ttl, self.limits.max_lease_ttl_ms);
+
+            let mut actions = LeasePostActions::default();
+
+            // 1. Caller already holds the lease.
+            if st
+                .lease
+                .held
+                .as_ref()
+                .is_some_and(|h| &h.session_id == caller)
+            {
+                let control_epoch = st.lease.control_epoch;
+                let depth = u32::try_from(st.lease.return_stack.len().saturating_add(1))
+                    .unwrap_or(u32::MAX);
+                let upgraded = if let Some(held) = st.lease.held.as_mut() {
+                    if held.origin == LeaseOrigin::Implicit {
+                        let expires_at = now.saturating_add(effective_ttl);
+                        held.origin = LeaseOrigin::Explicit;
+                        held.ttl_ms = effective_ttl;
+                        held.expires_at_millis = Some(expires_at);
+                        held.implicit_attachment_id = None;
+                        if actor.is_some() {
+                            held.actor = actor;
+                        }
+                        if note.is_some() {
+                            held.note = note;
+                        }
+                        Some((held.lease_id.clone(), held.actor, Some(expires_at)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let resp = if let Some((lease_id, held_actor, expires_at)) = upgraded {
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                    actions.wake_lease_timer = true;
+                    actions.audits.push((
+                        caller.clone(),
+                        AuditEventKind::LeaseAcquired {
+                            channel_id: self.channel_id.clone(),
+                            lease_id: lease_id.clone(),
+                            mode: Some(mode),
+                            origin: LeaseOrigin::Explicit,
+                            actor: held_actor,
+                        },
+                    ));
+                    LeaseAcquireResponse {
+                        lease_id,
+                        state: LeaseState::Held,
+                        channel_id: self.channel_id.clone(),
+                        control_epoch,
+                        depth: Some(depth),
+                        expires_at_millis: expires_at,
+                    }
+                } else {
+                    let (lease_id, expires_at) = st
+                        .lease
+                        .held
+                        .as_ref()
+                        .map(|h| (h.lease_id.clone(), h.expires_at_millis))
+                        .unwrap_or_else(|| (LeaseId(String::new()), None));
+                    LeaseAcquireResponse {
+                        lease_id,
+                        state: LeaseState::Held,
+                        channel_id: self.channel_id.clone(),
+                        control_epoch,
+                        depth: Some(depth),
+                        expires_at_millis: expires_at,
+                    }
+                };
+                (resp, false, actions)
+            } else if st.lease.held.is_none() {
+                // 2. Lease is currently free (any mode acquires it immediately).
+                Self::finalize_draining_epoch_locked(&mut st, caller, &mut actions);
+
+                self.cancel_session_pending_locked(
+                    &mut st,
+                    caller,
+                    LeaseEndReason::Cancelled,
+                    &mut actions,
+                );
+
+                let lease_id = self.alloc_lease_id();
+                actions.added_leases.push(lease_id.clone());
+                let expires_at = now.saturating_add(effective_ttl);
+                st.lease.held = Some(HeldLease {
+                    lease_id: lease_id.clone(),
+                    session_id: caller.clone(),
+                    origin: LeaseOrigin::Explicit,
+                    actor,
+                    note,
+                    ttl_ms: effective_ttl,
+                    acquired_at_millis: now,
+                    expires_at_millis: Some(expires_at),
+                    implicit_attachment_id: None,
+                });
+                st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                actions.notify_state_rev = Some(st.lease.state_revision);
+                actions.wake_lease_timer = true;
+                actions.audits.push((
+                    caller.clone(),
+                    AuditEventKind::LeaseAcquired {
+                        channel_id: self.channel_id.clone(),
+                        lease_id: lease_id.clone(),
+                        mode: Some(mode),
+                        origin: LeaseOrigin::Explicit,
+                        actor,
+                    },
+                ));
+                let resp = LeaseAcquireResponse {
+                    lease_id,
+                    state: LeaseState::Held,
+                    channel_id: self.channel_id.clone(),
+                    control_epoch: st.lease.control_epoch,
+                    depth: Some(
+                        u32::try_from(st.lease.return_stack.len().saturating_add(1))
+                            .unwrap_or(u32::MAX),
+                    ),
+                    expires_at_millis: Some(expires_at),
+                };
+                (resp, mode == LeaseMode::Takeover, actions)
+            } else {
+                // 3. Lease is held by another session.
+                match mode {
+                    LeaseMode::IfFree => {
+                        let attached_at_millis = st
+                            .controller
+                            .as_ref()
+                            .map(|c| c.attached_at_millis)
+                            .or_else(|| st.lease.held.as_ref().map(|h| h.acquired_at_millis))
+                            .unwrap_or(now);
+                        return Err(Error::ChannelControllerBusy {
+                            channel_id: self.channel_id.clone(),
+                            attached_at_millis,
+                            lease: Some(Box::new(st.lease.project_view(caller))),
+                        });
+                    }
+                    LeaseMode::Request => {
+                        if let Some(existing) =
+                            st.lease.pending.iter().find(|p| &p.session_id == caller)
+                        {
+                            return Ok((
+                                LeaseAcquireResponse {
+                                    lease_id: existing.lease_id.clone(),
+                                    state: LeaseState::Pending,
+                                    channel_id: self.channel_id.clone(),
+                                    control_epoch: st.lease.control_epoch,
+                                    depth: None,
+                                    expires_at_millis: Some(existing.expires_at_millis),
+                                },
+                                false,
+                            ));
+                        }
+                        if st.lease.pending.len() >= self.limits.max_lease_requests as usize {
+                            return Err(Error::resource_limit(
+                                "max_lease_requests",
+                                format!(
+                                    "max_lease_requests ({}) exceeded for channel `{}`",
+                                    self.limits.max_lease_requests, self.channel_id
+                                ),
+                            ));
+                        }
+                        let lease_id = self.alloc_lease_id();
+                        actions.added_leases.push(lease_id.clone());
+                        let req_expires_at =
+                            now.saturating_add(self.limits.lease_request_timeout_ms);
+                        let holder_sid = st.lease.held.as_ref().map(|h| h.session_id.clone());
+                        st.lease.pending.push_back(PendingRequest {
+                            lease_id: lease_id.clone(),
+                            session_id: caller.clone(),
+                            actor,
+                            note: note.clone(),
+                            ttl_ms: effective_ttl,
+                            expires_at_millis: req_expires_at,
+                        });
+                        st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                        actions.notify_state_rev = Some(st.lease.state_revision);
+                        actions.wake_lease_timer = true;
+                        if let Some(ctrl) = st.controller.as_ref()
+                            && ctrl.hello_written
+                        {
+                            actions.commands.push((
+                                ctrl.cmd_tx.clone(),
+                                AttachmentCommand::LeaseRequest(
+                                    ChannelControlFrame::LeaseRequest {
+                                        actor,
+                                        note,
+                                        expires_at_millis: req_expires_at,
+                                    },
+                                ),
+                            ));
+                        }
+                        actions.audits.push((
+                            caller.clone(),
+                            AuditEventKind::LeaseRequested {
+                                channel_id: self.channel_id.clone(),
+                                lease_id: lease_id.clone(),
+                                actor,
+                            },
+                        ));
+                        if let Some(hs) = holder_sid {
+                            actions.audits.push((
+                                hs,
+                                AuditEventKind::LeaseRequested {
+                                    channel_id: self.channel_id.clone(),
+                                    lease_id: lease_id.clone(),
+                                    actor,
+                                },
+                            ));
+                        }
+                        let resp = LeaseAcquireResponse {
+                            lease_id,
+                            state: LeaseState::Pending,
+                            channel_id: self.channel_id.clone(),
+                            control_epoch: st.lease.control_epoch,
+                            depth: None,
+                            expires_at_millis: Some(req_expires_at),
+                        };
+                        (resp, false, actions)
+                    }
+                    LeaseMode::Takeover => {
+                        let Some(prev_held) = st.lease.held.take() else {
+                            return Err(Error::ChannelClosed {
+                                channel_id: self.channel_id.clone(),
+                            });
+                        };
+
+                        self.cancel_session_pending_locked(
+                            &mut st,
+                            caller,
+                            LeaseEndReason::Cancelled,
+                            &mut actions,
+                        );
+
+                        let (_, new_epoch, epoch_end_seq) =
+                            Self::end_epoch_handover_locked(&mut st);
+                        let demoted_att_id = self.demote_controller_locked(
+                            &mut st,
+                            LeaseRoleReason::Takeover,
+                            new_epoch,
+                            epoch_end_seq,
+                            actor,
+                            false,
+                            &mut actions,
+                        );
+
+                        // Remove any duplicate entry of the taking session before pushing.
+                        st.lease.return_stack.retain(|e| &e.session_id != caller);
+
+                        let push_entry = !(prev_held.origin == LeaseOrigin::Implicit
+                            && demoted_att_id.is_none());
+                        let max_stack = (self.limits.max_lease_depth as usize).saturating_sub(1);
+                        if push_entry && max_stack > 0 {
+                            while st.lease.return_stack.len() >= max_stack {
+                                st.lease.return_stack.remove(0);
+                            }
+                            st.lease.return_stack.push(ReturnStackEntry {
+                                session_id: prev_held.session_id.clone(),
+                                origin: prev_held.origin,
+                                actor: prev_held.actor,
+                                note: prev_held.note,
+                                ttl_ms: prev_held.ttl_ms,
+                                demoted_attachment_id: demoted_att_id,
+                            });
+                        }
+
+                        self.unstack_and_evict_observers_locked(&mut st, &mut actions);
+
+                        let lease_id = self.alloc_lease_id();
+                        actions.added_leases.push(lease_id.clone());
+                        let expires_at = now.saturating_add(effective_ttl);
+                        st.lease.held = Some(HeldLease {
+                            lease_id: lease_id.clone(),
+                            session_id: caller.clone(),
+                            origin: LeaseOrigin::Explicit,
+                            actor,
+                            note,
+                            ttl_ms: effective_ttl,
+                            acquired_at_millis: now,
+                            expires_at_millis: Some(expires_at),
+                            implicit_attachment_id: None,
+                        });
+                        st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                        actions.notify_state_rev = Some(st.lease.state_revision);
+                        actions.wake_lease_timer = true;
+
+                        actions.audits.push((
+                            caller.clone(),
+                            AuditEventKind::LeaseAcquired {
+                                channel_id: self.channel_id.clone(),
+                                lease_id: lease_id.clone(),
+                                mode: Some(LeaseMode::Takeover),
+                                origin: LeaseOrigin::Explicit,
+                                actor,
+                            },
+                        ));
+                        actions.removed_leases.push(prev_held.lease_id.clone());
+                        let taken_event = AuditEventKind::LeaseTaken {
+                            channel_id: self.channel_id.clone(),
+                            lease_id: lease_id.clone(),
+                            taker_session_id: caller.clone(),
+                            previous_holder_session_id: prev_held.session_id.clone(),
+                            actor,
+                        };
+                        actions.audits.push((caller.clone(), taken_event.clone()));
+                        actions.audits.push((prev_held.session_id, taken_event));
+
+                        let resp = LeaseAcquireResponse {
+                            lease_id,
+                            state: LeaseState::Held,
+                            channel_id: self.channel_id.clone(),
+                            control_epoch: new_epoch,
+                            depth: Some(
+                                u32::try_from(st.lease.return_stack.len().saturating_add(1))
+                                    .unwrap_or(u32::MAX),
+                            ),
+                            expires_at_millis: Some(expires_at),
+                        };
+                        (resp, true, actions)
+                    }
+                }
+            }
+        };
+
+        self.emit_post_actions(actions);
+        Ok((resp, consumed_takeover))
+    }
+
+    pub(crate) fn is_held_by(&self, session_id: &SessionId) -> bool {
+        let st = self.lock_state();
+        st.lease
+            .held
+            .as_ref()
+            .is_some_and(|h| &h.session_id == session_id)
+    }
+
+    pub(crate) fn lease_renew(
+        &self,
+        caller: &SessionId,
+        lease_id: &LeaseId,
+        ttl_ms: Option<u64>,
+    ) -> Result<LeaseRenewResponse> {
+        let now = now_millis();
+        let (resp, actions) = {
+            let mut st = self.lock_state();
+            if !st.lease.enabled {
+                return Err(Error::LeaseUnsupported {
+                    channel_id: self.channel_id.clone(),
+                });
+            }
+            if st.state == ChannelState::Closed {
+                return Err(Error::LeaseNotFound {
+                    lease_id: lease_id.clone(),
+                });
+            }
+            if let Some(pending) = st.lease.pending.iter().find(|p| &p.lease_id == lease_id) {
+                if &pending.session_id == caller {
+                    return Err(Error::LeaseNotHeld {
+                        lease_id: lease_id.clone(),
+                    });
+                }
+                return Err(Error::LeaseNotFound {
+                    lease_id: lease_id.clone(),
+                });
+            }
+            let Some(held) = st.lease.held.as_mut() else {
+                return Err(Error::LeaseNotFound {
+                    lease_id: lease_id.clone(),
+                });
+            };
+            if &held.lease_id != lease_id || &held.session_id != caller {
+                return Err(Error::LeaseNotFound {
+                    lease_id: lease_id.clone(),
+                });
+            }
+            if held.origin == LeaseOrigin::Implicit {
+                return Err(Error::InvalidParams {
+                    reason: "cannot renew an implicit lease; call lease.acquire to upgrade it to an explicit lease"
+                        .to_owned(),
+                });
+            }
+            let min_ttl = 3u64.saturating_mul(self.limits.ping_interval_ms);
+            let effective_ttl = ttl_ms
+                .unwrap_or(held.ttl_ms)
+                .clamp(min_ttl, self.limits.max_lease_ttl_ms);
+            let new_expires = now.saturating_add(effective_ttl);
+            held.ttl_ms = effective_ttl;
+            held.expires_at_millis = Some(new_expires);
+            st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+            let actions = LeasePostActions {
+                notify_state_rev: Some(st.lease.state_revision),
+                wake_lease_timer: true,
+                ..Default::default()
+            };
+            (
+                LeaseRenewResponse {
+                    lease_id: lease_id.clone(),
+                    expires_at_millis: new_expires,
+                },
+                actions,
+            )
+        };
+        self.emit_post_actions(actions);
+        Ok(resp)
+    }
+
+    pub(crate) async fn lease_release(
+        &self,
+        caller: &SessionId,
+        lease_id: &LeaseId,
+        restore: bool,
+    ) -> Result<LeaseReleaseResponse> {
+        let (resp, actions) = {
+            let mut st = self.lock_state();
+            if !st.lease.enabled {
+                return Err(Error::LeaseUnsupported {
+                    channel_id: self.channel_id.clone(),
+                });
+            }
+            if st.state == ChannelState::Closed {
+                return Err(Error::LeaseNotFound {
+                    lease_id: lease_id.clone(),
+                });
+            }
+
+            if let Some(pos) = st
+                .lease
+                .pending
+                .iter()
+                .position(|p| &p.lease_id == lease_id)
+            {
+                let req = match st.lease.pending.get(pos) {
+                    Some(p) if &p.session_id == caller => st.lease.pending.remove(pos),
+                    _ => {
+                        return Err(Error::LeaseNotFound {
+                            lease_id: lease_id.clone(),
+                        });
+                    }
+                };
+                let mut actions = LeasePostActions::default();
+                if let Some(req) = req {
+                    actions.removed_leases.push(req.lease_id.clone());
+                    actions.audits.push((
+                        req.session_id,
+                        AuditEventKind::LeaseEnded {
+                            channel_id: self.channel_id.clone(),
+                            lease_id: req.lease_id,
+                            end_reason: LeaseEndReason::Cancelled,
+                        },
+                    ));
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                    actions.wake_lease_timer = true;
+                }
+                (
+                    LeaseReleaseResponse {
+                        ok: true,
+                        control_epoch: st.lease.control_epoch,
+                    },
+                    actions,
+                )
+            } else {
+                let held_matches = st
+                    .lease
+                    .held
+                    .as_ref()
+                    .is_some_and(|h| &h.lease_id == lease_id && &h.session_id == caller);
+                if !held_matches {
+                    return Err(Error::LeaseNotFound {
+                        lease_id: lease_id.clone(),
+                    });
+                }
+                let Some(held) = st.lease.held.take() else {
+                    return Err(Error::LeaseNotFound {
+                        lease_id: lease_id.clone(),
+                    });
+                };
+
+                let mut actions = LeasePostActions::default();
+                actions.removed_leases.push(held.lease_id.clone());
+                actions.audits.push((
+                    held.session_id.clone(),
+                    AuditEventKind::LeaseEnded {
+                        channel_id: self.channel_id.clone(),
+                        lease_id: held.lease_id,
+                        end_reason: LeaseEndReason::Released,
+                    },
+                ));
+
+                let allow_restore = restore && held.origin == LeaseOrigin::Explicit;
+                let restore_target = if allow_restore {
+                    self.pop_live_restore_locked(&mut st)
+                } else {
+                    st.lease.return_stack.clear();
+                    None
+                };
+                let pending_target = if restore_target.is_none() {
+                    self.pop_live_pending_locked(&mut st)
+                } else {
+                    None
+                };
+
+                let now = now_millis();
+
+                if restore_target.is_some() || pending_target.is_some() {
+                    // Hand-over to another session: discard queued input immediately.
+                    let (_, new_epoch, epoch_end_seq) = Self::end_epoch_handover_locked(&mut st);
+                    let target_actor = restore_target
+                        .as_ref()
+                        .and_then(|e| e.actor)
+                        .or_else(|| pending_target.as_ref().and_then(|p| p.actor));
+
+                    self.demote_controller_locked(
+                        &mut st,
+                        LeaseRoleReason::Released,
+                        new_epoch,
+                        epoch_end_seq,
+                        target_actor,
+                        true,
+                        &mut actions,
+                    );
+
+                    if let Some(entry) = restore_target {
+                        self.cancel_session_pending_locked(
+                            &mut st,
+                            &entry.session_id,
+                            LeaseEndReason::Cancelled,
+                            &mut actions,
+                        );
+                        let new_lease_id = self.alloc_lease_id();
+                        actions.added_leases.push(new_lease_id.clone());
+                        let (expires_at, implicit_att_id) = match entry.origin {
+                            LeaseOrigin::Explicit => (Some(now.saturating_add(entry.ttl_ms)), None),
+                            LeaseOrigin::Implicit => (None, entry.demoted_attachment_id),
+                        };
+                        st.lease.held = Some(HeldLease {
+                            lease_id: new_lease_id.clone(),
+                            session_id: entry.session_id.clone(),
+                            origin: entry.origin,
+                            actor: entry.actor,
+                            note: entry.note,
+                            ttl_ms: entry.ttl_ms,
+                            acquired_at_millis: now,
+                            expires_at_millis: expires_at,
+                            implicit_attachment_id: implicit_att_id,
+                        });
+
+                        let upgraded = entry
+                            .demoted_attachment_id
+                            .and_then(|id| st.observers.remove(&id));
+                        if let Some(mut obs) = upgraded {
+                            let hello_written = obs.hello_written;
+                            let cmd_tx = obs.cmd_tx.clone();
+                            let win_notify = Arc::clone(&obs.window_notify);
+                            obs.role = ChannelRole::Control;
+                            obs.fenced_until_epoch = Some(new_epoch);
+                            obs.demoted_unstacked_since = None;
+                            obs.window_full_since = if obs.unacked_bytes >= self.limits.window_bytes
+                            {
+                                Some(tokio::time::Instant::now())
+                            } else {
+                                None
+                            };
+                            st.controller = Some(obs);
+                            if hello_written {
+                                actions.commands.push((
+                                    cmd_tx,
+                                    AttachmentCommand::RoleChanged {
+                                        frame: ChannelControlFrame::Role {
+                                            role: ChannelRole::Control,
+                                            reason: LeaseRoleReason::Restored,
+                                            control_epoch: new_epoch,
+                                            up_next_seq: st.up_next_seq,
+                                            epoch_end_seq: None,
+                                            lease_id: Some(new_lease_id),
+                                            actor: entry.actor,
+                                        },
+                                        final_up_ack: None,
+                                    },
+                                ));
+                            }
+                            actions.wake_windows.push(win_notify);
+                            actions.wake_source = true;
+                        } else {
+                            Self::notify_session_lease_granted_locked(
+                                &st,
+                                &entry.session_id,
+                                &new_lease_id,
+                                new_epoch,
+                                &mut actions,
+                            );
+                        }
+
+                        actions.audits.push((
+                            held.session_id.clone(),
+                            AuditEventKind::LeasePassed {
+                                channel_id: self.channel_id.clone(),
+                                from_session_id: held.session_id.clone(),
+                                to_session_id: entry.session_id.clone(),
+                                reason: LeasePassReason::Restored,
+                            },
+                        ));
+                        actions.audits.push((
+                            entry.session_id.clone(),
+                            AuditEventKind::LeasePassed {
+                                channel_id: self.channel_id.clone(),
+                                from_session_id: held.session_id,
+                                to_session_id: entry.session_id,
+                                reason: LeasePassReason::Restored,
+                            },
+                        ));
+                        actions.wake_lease_timer = true;
+                    } else if let Some(req) = pending_target {
+                        self.install_granted_request_locked(
+                            &mut st,
+                            req,
+                            &held.session_id,
+                            now,
+                            &mut actions,
+                        );
+                    }
+
+                    self.unstack_and_evict_observers_locked(&mut st, &mut actions);
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                    (
+                        LeaseReleaseResponse {
+                            ok: true,
+                            control_epoch: new_epoch,
+                        },
+                        actions,
+                    )
+                } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
+                    // Release to free with nothing queued: finalize immediately.
+                    let old_epoch = st.lease.control_epoch;
+                    let epoch_end_seq = Self::compute_epoch_end_seq(&st);
+                    st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+                    st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                    let new_epoch = st.lease.control_epoch;
+
+                    self.demote_controller_locked(
+                        &mut st,
+                        LeaseRoleReason::Released,
+                        new_epoch,
+                        epoch_end_seq,
+                        None,
+                        true,
+                        &mut actions,
+                    );
+                    self.unstack_and_evict_observers_locked(&mut st, &mut actions);
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                    actions.wake_lease_timer = true;
+                    (
+                        LeaseReleaseResponse {
+                            ok: true,
+                            control_epoch: new_epoch,
+                        },
+                        actions,
+                    )
+                } else {
+                    // Release to free with queued/in-flight input: fence/demote controller
+                    // immediately and return non-blockingly; drain completion delivers
+                    // `RoleChanged`/`ControlTaken` via `finish_pending_drain_locked`.
+                    let drain_epoch = st.lease.control_epoch;
+                    let finalized_epoch = drain_epoch.saturating_add(1);
+                    st.lease.draining_free_epoch = Some(drain_epoch);
+                    st.lease.draining_free_session = Some(caller.clone());
+
+                    let mut demoted_id = None;
+                    let mut demoted_lease_aware = false;
+                    if let Some(mut ctrl) = st.controller.take() {
+                        demoted_id = Some(ctrl.id);
+                        demoted_lease_aware = ctrl.lease_aware;
+                        let win_notify = Arc::clone(&ctrl.window_notify);
+                        ctrl.role = ChannelRole::Observe;
+                        ctrl.fenced_until_epoch = Some(finalized_epoch);
+                        ctrl.window_full_since = None;
+                        st.next_unstack_seq = st.next_unstack_seq.saturating_add(1);
+                        ctrl.demoted_unstacked_since = Some(st.next_unstack_seq);
+                        st.observers.insert(ctrl.id, ctrl);
+                        actions.wake_windows.push(win_notify);
+                        actions.wake_source = true;
+                    }
+                    st.lease.draining_finish = Some(PendingDrainFinish {
+                        attachment_id: demoted_id,
+                        demoted_lease_aware,
+                    });
+
+                    self.unstack_and_evict_observers_locked(&mut st, &mut actions);
+                    st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                    actions.wake_lease_timer = true;
+
+                    (
+                        LeaseReleaseResponse {
+                            ok: true,
+                            control_epoch: finalized_epoch,
+                        },
+                        actions,
+                    )
+                }
+            }
+        };
+
+        self.emit_post_actions(actions);
+        Ok(resp)
+    }
+}

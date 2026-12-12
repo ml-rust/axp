@@ -334,6 +334,8 @@ pub enum Error {
         channel_id: axp_proto::ChannelId,
         /// Unix timestamp in milliseconds when the active controller attached.
         attached_at_millis: u64,
+        /// Current lease state on the channel, if lease-managed.
+        lease: Option<Box<axp_proto::LeaseStateView>>,
     },
 
     /// The channel has already closed and no longer accepts operations.
@@ -348,6 +350,27 @@ pub enum Error {
     ChannelNotFound {
         /// The unknown channel id.
         channel_id: axp_proto::ChannelId,
+    },
+
+    /// The referenced lease is no longer held by the caller.
+    #[error("lease `{lease_id}` is not held")]
+    LeaseNotHeld {
+        /// The lease id that is not held.
+        lease_id: axp_proto::LeaseId,
+    },
+
+    /// The referenced channel is not lease-managed.
+    #[error("channel `{channel_id}` is not lease-managed")]
+    LeaseUnsupported {
+        /// The channel id that does not support leases.
+        channel_id: axp_proto::ChannelId,
+    },
+
+    /// The referenced lease does not exist.
+    #[error("lease `{lease_id}` not found")]
+    LeaseNotFound {
+        /// The unknown lease id.
+        lease_id: axp_proto::LeaseId,
     },
 }
 

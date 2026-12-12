@@ -12,6 +12,7 @@ mod channel;
 mod discovery;
 mod ids;
 mod job;
+mod lease;
 mod session;
 mod state;
 mod tier;
@@ -22,12 +23,13 @@ pub use channel::*;
 pub use discovery::*;
 pub use ids::*;
 pub use job::*;
+pub use lease::*;
 pub use session::*;
 pub use state::*;
 pub use tier::*;
 pub use version::{
-    PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE,
-    PROFILE_TERMINAL, PROTOCOL_VERSION, PROTOCOL_VERSION_0_1, SUPPORTED_FEATURES,
+    PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_LEASE,
+    PROFILE_STATE, PROFILE_TERMINAL, PROTOCOL_VERSION, PROTOCOL_VERSION_0_1, SUPPORTED_FEATURES,
     SUPPORTED_PROFILES, SUPPORTED_PROTOCOL_VERSIONS, profile_version,
 };
 
@@ -308,6 +310,11 @@ mod rkyv_tests {
             max_observers: 4,
             controller_stall_ms: 10_000,
             ping_interval_ms: 15_000,
+            max_lease_ttl_ms: Some(60_000),
+            max_lease_depth: Some(4),
+            max_lease_requests: Some(2),
+            lease_request_timeout_ms: Some(15_000),
+            max_takeovers_per_minute: Some(3),
         };
 
         let ch_open_req = ChannelOpenRequest {
@@ -365,6 +372,23 @@ mod rkyv_tests {
             up_seq: 4,
             close_reason: Some(ChannelCloseReason::SourceEnded),
             detail: Some(serde_json::json!({"exit_code": 0})),
+            lease: Some(LeaseStateView {
+                status: LeaseStatus::Held,
+                control_epoch: 1,
+                holder: Some(LeaseHolderRelation::SelfHolder),
+                actor: Some(LeaseActor::Agent),
+                note: Some("active".into()),
+                origin: Some(LeaseOrigin::Explicit),
+                acquired_at_millis: Some(1_700_000_000_000),
+                expires_at_millis: Some(1_700_000_060_000),
+                depth: 1,
+                pending: vec![PendingLeaseView {
+                    holder: LeaseHolderRelation::Other,
+                    actor: Some(LeaseActor::Human),
+                    note: Some("takeover".into()),
+                    expires_at_millis: 1_700_000_015_000,
+                }],
+            }),
         };
         let bytes =
             rkyv::to_bytes::<Error>(&ch_status_resp).expect("serialize ChannelStatusResponse");
@@ -409,7 +433,17 @@ mod rkyv_tests {
                 role: ChannelRole::Control,
                 down_next_seq: 1,
                 up_next_seq: 1,
-                limits,
+                limits: limits.clone(),
+                control_epoch: Some(1),
+                prior_epoch_end_seq: Some(0),
+                prior_epoch_unknown: Some(false),
+                lease_id: Some(LeaseId("l_1".into())),
+                pending: Some(vec![PendingLeaseView {
+                    holder: LeaseHolderRelation::Other,
+                    actor: Some(LeaseActor::Human),
+                    note: Some("takeover".into()),
+                    expires_at_millis: 1_700_000_015_000,
+                }]),
             },
             ChannelControlFrame::Ack {
                 dir: ChannelDirection::Down,
@@ -484,5 +518,179 @@ mod rkyv_tests {
             rkyv::deserialize::<TerminalScreenSnapshot, Error>(archived)
                 .expect("deserialize TerminalScreenSnapshot");
         assert_eq!(term_snap, back);
+
+        let lease_id = LeaseId("l_1".into());
+        let bytes = rkyv::to_bytes::<Error>(&lease_id).expect("serialize LeaseId");
+        let archived = rkyv::access::<ArchivedLeaseId, Error>(&bytes).expect("access LeaseId");
+        let back: LeaseId =
+            rkyv::deserialize::<LeaseId, Error>(archived).expect("deserialize LeaseId");
+        assert_eq!(lease_id, back);
+
+        let lease_acq_req = LeaseAcquireRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: Some("ct_tok".into()),
+            channel_id: ChannelId("ch_1".into()),
+            mode: LeaseMode::Request,
+            ttl_ms: Some(30_000),
+            actor: Some(LeaseActor::Human),
+            note: Some("need control".into()),
+        };
+        let bytes = rkyv::to_bytes::<Error>(&lease_acq_req).expect("serialize LeaseAcquireRequest");
+        let archived = rkyv::access::<ArchivedLeaseAcquireRequest, Error>(&bytes)
+            .expect("access LeaseAcquireRequest");
+        let back: LeaseAcquireRequest = rkyv::deserialize::<LeaseAcquireRequest, Error>(archived)
+            .expect("deserialize LeaseAcquireRequest");
+        assert_eq!(lease_acq_req, back);
+
+        let lease_acq_resp = LeaseAcquireResponse {
+            lease_id: LeaseId("l_1".into()),
+            state: LeaseState::Pending,
+            channel_id: ChannelId("ch_1".into()),
+            control_epoch: 2,
+            depth: Some(1),
+            expires_at_millis: Some(1_700_000_030_000),
+        };
+        let bytes =
+            rkyv::to_bytes::<Error>(&lease_acq_resp).expect("serialize LeaseAcquireResponse");
+        let archived = rkyv::access::<ArchivedLeaseAcquireResponse, Error>(&bytes)
+            .expect("access LeaseAcquireResponse");
+        let back: LeaseAcquireResponse = rkyv::deserialize::<LeaseAcquireResponse, Error>(archived)
+            .expect("deserialize LeaseAcquireResponse");
+        assert_eq!(lease_acq_resp, back);
+
+        let lease_ren_req = LeaseRenewRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: Some("ct_tok".into()),
+            lease_id: LeaseId("l_1".into()),
+            ttl_ms: Some(60_000),
+        };
+        let bytes = rkyv::to_bytes::<Error>(&lease_ren_req).expect("serialize LeaseRenewRequest");
+        let archived = rkyv::access::<ArchivedLeaseRenewRequest, Error>(&bytes)
+            .expect("access LeaseRenewRequest");
+        let back: LeaseRenewRequest = rkyv::deserialize::<LeaseRenewRequest, Error>(archived)
+            .expect("deserialize LeaseRenewRequest");
+        assert_eq!(lease_ren_req, back);
+
+        let lease_ren_resp = LeaseRenewResponse {
+            lease_id: LeaseId("l_1".into()),
+            expires_at_millis: 1_700_000_060_000,
+        };
+        let bytes = rkyv::to_bytes::<Error>(&lease_ren_resp).expect("serialize LeaseRenewResponse");
+        let archived = rkyv::access::<ArchivedLeaseRenewResponse, Error>(&bytes)
+            .expect("access LeaseRenewResponse");
+        let back: LeaseRenewResponse = rkyv::deserialize::<LeaseRenewResponse, Error>(archived)
+            .expect("deserialize LeaseRenewResponse");
+        assert_eq!(lease_ren_resp, back);
+
+        let lease_rel_req = LeaseReleaseRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: Some("ct_tok".into()),
+            lease_id: LeaseId("l_1".into()),
+            restore: true,
+        };
+        let bytes = rkyv::to_bytes::<Error>(&lease_rel_req).expect("serialize LeaseReleaseRequest");
+        let archived = rkyv::access::<ArchivedLeaseReleaseRequest, Error>(&bytes)
+            .expect("access LeaseReleaseRequest");
+        let back: LeaseReleaseRequest = rkyv::deserialize::<LeaseReleaseRequest, Error>(archived)
+            .expect("deserialize LeaseReleaseRequest");
+        assert_eq!(lease_rel_req, back);
+
+        let lease_rel_resp = LeaseReleaseResponse {
+            ok: true,
+            control_epoch: 3,
+        };
+        let bytes =
+            rkyv::to_bytes::<Error>(&lease_rel_resp).expect("serialize LeaseReleaseResponse");
+        let archived = rkyv::access::<ArchivedLeaseReleaseResponse, Error>(&bytes)
+            .expect("access LeaseReleaseResponse");
+        let back: LeaseReleaseResponse = rkyv::deserialize::<LeaseReleaseResponse, Error>(archived)
+            .expect("deserialize LeaseReleaseResponse");
+        assert_eq!(lease_rel_resp, back);
+
+        let lease_frames = [
+            ChannelControlFrame::Hello {
+                channel_id: ChannelId("ch_1".into()),
+                role: ChannelRole::Control,
+                down_next_seq: 1,
+                up_next_seq: 1,
+                limits: limits.clone(),
+                control_epoch: Some(1),
+                prior_epoch_end_seq: Some(0),
+                prior_epoch_unknown: Some(false),
+                lease_id: Some(LeaseId("l_1".into())),
+                pending: Some(vec![]),
+            },
+            ChannelControlFrame::Role {
+                role: ChannelRole::Observe,
+                reason: LeaseRoleReason::Restored,
+                control_epoch: 2,
+                up_next_seq: 1,
+                epoch_end_seq: Some(4),
+                lease_id: Some(LeaseId("l_2".into())),
+                actor: Some(LeaseActor::Agent),
+            },
+            ChannelControlFrame::RoleAck { control_epoch: 2 },
+            ChannelControlFrame::LeaseRequest {
+                actor: Some(LeaseActor::Human),
+                note: Some("takeover".into()),
+                expires_at_millis: 1_700_000_015_000,
+            },
+            ChannelControlFrame::LeaseGranted {
+                lease_id: LeaseId("l_3".into()),
+                control_epoch: 3,
+                up_next_seq: 1,
+            },
+        ];
+        for frame in lease_frames {
+            let bytes = rkyv::to_bytes::<Error>(&frame).expect("serialize ChannelControlFrame");
+            let archived = rkyv::access::<ArchivedChannelControlFrame, Error>(&bytes)
+                .expect("access ChannelControlFrame");
+            let back: ChannelControlFrame =
+                rkyv::deserialize::<ChannelControlFrame, Error>(archived)
+                    .expect("deserialize ChannelControlFrame");
+            assert_eq!(frame, back);
+        }
+
+        let lease_events = [
+            SessionAuditEventKind::LeaseAcquired {
+                channel_id: ChannelId("ch_1".into()),
+                lease_id: LeaseId("l_1".into()),
+                mode: Some(LeaseMode::IfFree),
+                origin: LeaseOrigin::Implicit,
+                actor: Some(LeaseActor::Agent),
+            },
+            SessionAuditEventKind::LeaseRequested {
+                channel_id: ChannelId("ch_1".into()),
+                lease_id: LeaseId("l_2".into()),
+                actor: Some(LeaseActor::Human),
+            },
+            SessionAuditEventKind::LeaseTaken {
+                channel_id: ChannelId("ch_1".into()),
+                lease_id: LeaseId("l_3".into()),
+                taker_session_id: SessionId("s_2".into()),
+                previous_holder_session_id: SessionId("s_1".into()),
+                actor: Some(LeaseActor::Human),
+            },
+            SessionAuditEventKind::LeasePassed {
+                channel_id: ChannelId("ch_1".into()),
+                from_session_id: SessionId("s_2".into()),
+                to_session_id: SessionId("s_1".into()),
+                reason: LeasePassReason::Restored,
+            },
+            SessionAuditEventKind::LeaseEnded {
+                channel_id: ChannelId("ch_1".into()),
+                lease_id: LeaseId("l_3".into()),
+                end_reason: LeaseEndReason::Released,
+            },
+        ];
+        for event in lease_events {
+            let bytes = rkyv::to_bytes::<Error>(&event).expect("serialize SessionAuditEventKind");
+            let archived = rkyv::access::<ArchivedSessionAuditEventKind, Error>(&bytes)
+                .expect("access SessionAuditEventKind");
+            let back: SessionAuditEventKind =
+                rkyv::deserialize::<SessionAuditEventKind, Error>(archived)
+                    .expect("deserialize SessionAuditEventKind");
+            assert_eq!(event, back);
+        }
     }
 }
