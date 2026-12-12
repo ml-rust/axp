@@ -74,18 +74,17 @@ An unknown session, expired or closing session, and wrong token return the same 
 | `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
 | `job.respond` | `session_id`, `cap_token`, `job_id`, `approval_id`, `decision` (`approve` or `reject`), `input` (optional) | `ok` |
 | `job.attach_ticket` | `session_id`, `cap_token`, `kind` (`"job"` with `job_id`, or `"state_subscribe"` with optional `prefix`) | `ticket`, `expires_at_millis` |
-| `channel.open` | `session_id`, `cap_token`, `kind` (`"terminal"`), `config` (kind-specific, e.g. `command`, `args`, `cwd`, `cols`, `rows`, `env`, `capabilities`) | `channel_id`, `kind`, `status`, `attach_url` |
-| `channel.status` | `session_id`, `cap_token`, `channel_id` | `channel_id`, `kind`, `status`, `attached_clients`, optional `exit_code` |
-| `channel.list` | `session_id`, `cap_token`, optional `kind` | `channels` (array of channel summaries) |
-| `channel.close` | `session_id`, `cap_token`, `channel_id`, optional `signal` | `ok` |
-| `channel.attach_ticket` | `session_id`, `cap_token`, `channel_id`, optional `mode` (`"control"` or `"observe"`) | `ticket`, `expires_at_millis` |
+| `channel.open` | `session_id`, `cap_token`, `kind` (`"terminal"`), `resource` (optional), `params` (optional, kind-specific: `argv`, `cwd`, `env`, `cols`, `rows`, `term`), `bindings` (optional), `idempotency_key` (optional) | `channel_id`, `kind`, `state`, `directions`, `binding`, `limits` |
+| `channel.status` | `session_id`, `cap_token`, `channel_id` | `channel_id`, `kind`, `state`, `owner_session_id`, `attachments`, `down_seq`, `up_seq`, optional `close_reason`, optional `detail` |
+| `channel.list` | `session_id`, `cap_token`, optional `kind` | `entries` (array of `channel.status` objects) |
+| `channel.close` | `session_id`, `cap_token`, `channel_id` | `ok` |
+| `channel.attach_ticket` | `session_id`, `cap_token`, `channel_id`, `role` (`"control"` or `"observe"`) | `ticket`, `expires_at_millis` |
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
 When `axp.terminal` `0.1` is negotiated on Linux or macOS, `pty.open` expands to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)`. Without `axp.terminal` or on Windows, `pty.open` fails closed with `grant_unimplemented`.
 
 When `axp.terminal` (`snapshot` optional member) and `axp.state` are negotiated, `state://channel/<channel_id>/screen` exposes the terminal screen snapshot via `state.read`, gated by `channel.observe(terminal)` or `channel.control(terminal)` grants.
-
 
 `job.attach` and `state.subscribe` are streaming SSE endpoints, not JSON-RPC methods. Calling them through `POST <base>` returns `INVALID_REQUEST` pointing to `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe`.
 
