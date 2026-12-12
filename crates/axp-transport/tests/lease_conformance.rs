@@ -2537,3 +2537,57 @@ async fn rfc0004_14_state_audit_endings_and_unmanaged() {
     let (_, close_code) = u_obs.recv_until_close(Duration::from_secs(2)).await;
     assert_eq!(close_code, Some(1008));
 }
+
+#[tokio::test]
+async fn fenced_binary_flood_triggers_rate_limited_and_1008() {
+    let policy = ChannelLimitsPolicy {
+        max_frames_per_sec: 4,
+        ..ChannelLimitsPolicy::default()
+    };
+    let server = TestServer::start(policy, ServerPolicy::default().with_allow_dev_none(true)).await;
+    let (s1, t1) = server
+        .open_session(true, &["channel.takeover(terminal)"], false)
+        .await;
+    let (s2, t2) = server
+        .delegate_session(
+            &s1,
+            &t1,
+            &[
+                "channel.control(terminal)",
+                "channel.observe(terminal)",
+                "channel.takeover(terminal)",
+            ],
+        )
+        .await;
+
+    let cid = server
+        .open_terminal_channel(&s1, &t1, &["/bin/sh", "-c", "sleep 60"])
+        .await;
+
+    let mut ws1 = server
+        .attach_ws(&cid, "control", &s1, &t1, None)
+        .await
+        .expect("ws1");
+    ws1.expect_hello().await;
+
+    let _tk = server
+        .lease_acquire(&s2, &t2, &cid, "takeover", None, None, None)
+        .await;
+    ws1.recv_text_matching(true, Duration::from_secs(5), |f| f["type"] == "role")
+        .await;
+
+    // Flood binary frames while fenced (without sending `role_ack`):
+    // `max_frames_per_sec` must still be enforced and close with `rate_limited` + 1008.
+    for seq in 0..8u64 {
+        ws1.send_binary(seq, b"x").await;
+    }
+
+    let (frames, close_code) = ws1.recv_until_close(Duration::from_secs(2)).await;
+    assert_eq!(close_code, Some(1008));
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["type"] == "error" && f["details"]["reason"] == "rate_limited"),
+        "expected rate_limited error frame, got {frames:?}"
+    );
+}

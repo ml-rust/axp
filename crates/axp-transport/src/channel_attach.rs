@@ -742,9 +742,7 @@ async fn handle_channel_ws(
                             send_close(&mut socket, 1009, "frame too large").await;
                             break;
                         }
-                        if role_ack_deadline.is_none()
-                            && !rate_limiter.check_and_record(tokio::time::Instant::now())
-                        {
+                        if !rate_limiter.check_and_record(tokio::time::Instant::now()) {
                             send_rate_limited_and_close(&mut socket).await;
                             break;
                         }
@@ -768,9 +766,7 @@ async fn handle_channel_ws(
                             send_close(&mut socket, 1009, "message too big").await;
                             break;
                         }
-                        if role_ack_deadline.is_none()
-                            && !rate_limiter.check_and_record(tokio::time::Instant::now())
-                        {
+                        if !rate_limiter.check_and_record(tokio::time::Instant::now()) {
                             send_rate_limited_and_close(&mut socket).await;
                             break;
                         }

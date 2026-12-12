@@ -342,7 +342,6 @@ pub(crate) enum QueuedUpKind {
 
 pub(crate) struct QueuedUpItem {
     pub(crate) seq: u64,
-    pub(crate) epoch: u64,
     #[allow(dead_code)]
     pub(crate) attachment_id: u64,
     pub(crate) kind: QueuedUpKind,
@@ -379,7 +378,6 @@ pub(crate) struct ChannelStateInner {
     pub(crate) up_next_seq: u64,
     pub(crate) last_applied_seq: Option<u64>,
     pub(crate) in_flight_up_seq: Option<u64>,
-    pub(crate) in_flight_up_epoch: Option<u64>,
     pub(crate) up_queued_bytes: u64,
     pub(crate) up_queued_frames: u32,
     pub(crate) up_queue: VecDeque<QueuedUpItem>,
@@ -495,7 +493,6 @@ impl Channel {
                 up_next_seq: 0,
                 last_applied_seq: None,
                 in_flight_up_seq: None,
-                in_flight_up_epoch: None,
                 up_queued_bytes: 0,
                 up_queued_frames: 0,
                 up_queue: VecDeque::new(),
@@ -549,7 +546,6 @@ impl Channel {
                     }
                     if let Some(item) = st.up_queue.pop_front() {
                         st.in_flight_up_seq = Some(item.seq);
-                        st.in_flight_up_epoch = Some(item.epoch);
                         Some(item)
                     } else {
                         None
@@ -576,8 +572,7 @@ impl Channel {
                         (ch.source.apply_control(ctrl).await, dims)
                     }
                 };
-                let outcome =
-                    ch.finish_up_apply(item.seq, item.epoch, item.payload_bytes, res, resize_dims);
+                let outcome = ch.finish_up_apply(item.seq, item.payload_bytes, res, resize_dims);
                 let is_err = matches!(outcome, UpApplyOutcome::SourceFailed { .. });
                 let _ = item.ack_tx.send(outcome);
                 if is_err {
@@ -767,24 +762,21 @@ impl Channel {
     pub(crate) fn finish_up_apply(
         &self,
         seq: u64,
-        epoch: u64,
         payload_bytes: u64,
         res: std::io::Result<()>,
         resize_dims: Option<(u16, u16)>,
     ) -> UpApplyOutcome {
         match res {
             Ok(()) => {
-                let mut state_notify: Option<u64> = None;
-                let mut wake_drain = false;
-                {
+                let actions = {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     st.last_applied_seq = Some(seq);
                     st.in_flight_up_seq = None;
-                    st.in_flight_up_epoch = None;
+                    let mut actions = LeasePostActions::default();
                     if st.up_queue.is_empty() {
-                        wake_drain = true;
+                        actions.wake_up_drain = true;
                         if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
                             st.lease.draining_free_session = None;
                             let epoch_end_seq =
@@ -793,19 +785,21 @@ impl Channel {
                             st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
                             st.lease.current_epoch_start_seq = st.up_next_seq;
                             st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                            let new_epoch = st.lease.control_epoch;
+                            Self::finish_pending_drain_locked(
+                                &mut st,
+                                new_epoch,
+                                epoch_end_seq,
+                                &mut actions,
+                            );
                             if st.lease.enabled {
-                                state_notify = Some(st.lease.state_revision);
+                                actions.notify_state_rev = Some(st.lease.state_revision);
                             }
                         }
                     }
-                    let _ = epoch;
-                }
-                if wake_drain {
-                    self.up_drain_notify.notify_waiters();
-                }
-                if let Some(rev) = state_notify {
-                    self.notify_lease_state_changed(rev);
-                }
+                    actions
+                };
+                self.emit_post_actions(actions);
                 if let Some((cols, rows)) = resize_dims {
                     let hook = self
                         .resize_hook
@@ -824,7 +818,6 @@ impl Channel {
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     st.in_flight_up_seq = None;
-                    st.in_flight_up_epoch = None;
                     st.last_applied_seq
                 };
 
@@ -1084,7 +1077,7 @@ impl Channel {
                 if st.lease.enabled {
                     st.lease.draining_free_epoch = None;
                     st.lease.draining_free_session = None;
-                    st.lease.draining_is_explicit_release = false;
+                    st.lease.draining_finish = None;
                     st.lease.return_stack.clear();
                     if let Some(held) = st.lease.held.take() {
                         let end_reason = if reason == ChannelCloseReason::SessionEnded
