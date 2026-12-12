@@ -1,4 +1,32 @@
-//! Outbound network egress policy configuration (RFC 0005).
+//! Outbound network egress proxy engine, parsers, limits, and policy (RFC 0005).
+
+pub mod addr;
+pub mod http;
+pub mod limits;
+pub mod proxy;
+pub mod socks5;
+pub mod tls;
+
+pub use addr::{NormalizedHost, is_public_ip, normalize_request_host};
+pub use http::{
+    HttpMethod, HttpParseError, MAX_HTTP_HEAD_BYTES, ParsedHttpRequest, parse_http_head,
+    verify_basic_auth,
+};
+pub use limits::{
+    DnsResolver, EgressRuntimeState, FdBudgetGuard, SessionConnectionGuard, SystemDnsResolver,
+    TokenBucket, TotalConnectionGuard, TreeLimits, detect_soft_nofile,
+    effective_max_connections_total,
+};
+pub use proxy::{EgressOwner, EgressProxyHandle, generate_proxy_password, proxy_env_vars};
+pub use socks5::{
+    SOCKS5_CMD_BIND, SOCKS5_CMD_CONNECT, SOCKS5_CMD_UDP_ASSOCIATE, SOCKS5_METHOD_NO_ACCEPTABLE,
+    SOCKS5_METHOD_USERPASS, SOCKS5_REP_ADDR_NOT_SUPPORTED, SOCKS5_REP_CMD_NOT_SUPPORTED,
+    SOCKS5_REP_CONNECTION_REFUSED, SOCKS5_REP_GENERAL_FAILURE, SOCKS5_REP_HOST_UNREACHABLE,
+    SOCKS5_REP_NOT_ALLOWED, SOCKS5_REP_SUCCEEDED, Socks5Auth, Socks5Greeting, Socks5ParseError,
+    Socks5Request, Socks5Target, parse_socks5_auth, parse_socks5_greeting, parse_socks5_request,
+    socks5_reply, verify_socks5_auth,
+};
+pub use tls::{ClientHelloOutcome, MAX_TLS_CLIENT_HELLO_BYTES, inspect_tls_client_hello};
 
 use crate::capability::NetConnectTarget;
 

@@ -67,13 +67,21 @@ pub use channel::{
     parse_channel_state_uri, parse_lease_uri, screen_uri,
 };
 pub use egress::{
-    DEFAULT_EGRESS_CONNECT_RATE_PER_SECOND, DEFAULT_EGRESS_CONNECT_TIMEOUT_MS,
+    ClientHelloOutcome, DEFAULT_EGRESS_CONNECT_RATE_PER_SECOND, DEFAULT_EGRESS_CONNECT_TIMEOUT_MS,
     DEFAULT_EGRESS_IDLE_TIMEOUT_MS, DEFAULT_EGRESS_REQUEST_TIMEOUT_MS,
     DEFAULT_EGRESS_RESOLVE_TIMEOUT_MS,
     DEFAULT_MAX_EGRESS_AUDIT_EVENTS as EGRESS_DEFAULT_MAX_AUDIT_EVENTS,
     DEFAULT_MAX_EGRESS_CONNECTIONS, DEFAULT_MAX_EGRESS_CONNECTIONS_PER_SESSION,
     DEFAULT_MAX_EGRESS_CONNECTIONS_TOTAL, DEFAULT_MAX_EGRESS_HANDSHAKES,
-    DEFAULT_MAX_EGRESS_LOOKUPS, DEFAULT_MAX_EGRESS_LOOKUPS_TOTAL, EgressPolicy,
+    DEFAULT_MAX_EGRESS_LOOKUPS, DEFAULT_MAX_EGRESS_LOOKUPS_TOTAL, DnsResolver, EgressOwner,
+    EgressPolicy, EgressProxyHandle, EgressRuntimeState, FdBudgetGuard, HttpMethod, HttpParseError,
+    MAX_HTTP_HEAD_BYTES, MAX_TLS_CLIENT_HELLO_BYTES, NormalizedHost, ParsedHttpRequest,
+    SessionConnectionGuard, Socks5Auth, Socks5Greeting, Socks5ParseError, Socks5Request,
+    Socks5Target, SystemDnsResolver, TokenBucket, TotalConnectionGuard, TreeLimits,
+    detect_soft_nofile, effective_max_connections_total, generate_proxy_password,
+    inspect_tls_client_hello, is_public_ip, normalize_request_host, parse_http_head,
+    parse_socks5_auth, parse_socks5_greeting, parse_socks5_request, proxy_env_vars, socks5_reply,
+    verify_basic_auth, verify_socks5_auth,
 };
 pub use error::{Error, Result};
 pub use job::{
