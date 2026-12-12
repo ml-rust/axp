@@ -168,7 +168,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 | --------- | ---------- |
 | **Session** | Stateful execution context identified by `session_id`. Carries bound resources (including an optional `workspace`), sandbox tier, negotiated profiles, capability set, and audit stream. |
 | **Resources** | Typed `Vec<ResourceRef>` bindings (e.g. `workspace` root). Paths use `$workspace` / `$workspace/<relpath>`; default-deny outside granted paths. |
-| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(domain)`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` is implemented on Linux and macOS when `axp.terminal` `0.1` is negotiated (expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`, and failing closed with `grant_unimplemented` without `axp.terminal` or on Windows). `net.connect` fails closed on non-`dev-none` tiers (`grant_unenforced`). A holder can derive a weaker child grant, never a stronger one. |
+| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(<host>[:<port>])`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` is implemented on Linux and macOS when `axp.terminal` `0.1` is negotiated (expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`, and failing closed with `grant_unimplemented` without `axp.terminal` or on Windows). `net.connect` enforces `net.egress_scope` on `kernel-lsm` and `process-token` via a per-tree egress proxy and OS confinement, failing closed (`grant_unenforced`) when unavailable. A holder can derive a weaker child grant, never a stronger one. |
 | **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
 | **Provider** | Backend supplying capabilities: Native, CodeMode, MCP-Bridge, `McpStdioClientProvider`, or `InProcessProvider`. |
 | **Job** | Structured async execution (`command`, `code`, or `capability`) with an ordered, resumable log stream. |
@@ -268,7 +268,12 @@ The agent requests capabilities **abstractly**. A trusted supervisor compiles th
 
 ### 7.3 Network egress
 
-Operating systems provide no kernel primitive for domain allowlisting. The protocol design reserves `net.connect(<domain>)` for an out-of-process egress proxy. The current runtime fails closed (`grant_unenforced`) on non-`dev-none` tiers.
+Operating systems provide no kernel primitive for domain allowlisting. On `kernel-lsm` and `process-token`, AXP enforces `net.connect(<host>[:<port>])` (`net.egress_scope` guarantee) by combining a per-tree HTTP/SOCKS5 egress proxy in the supervisor with OS network confinement:
+
+- **Linux (`kernel-lsm`):** isolates each proxied process tree in a user and network namespace with no external routes, applies Landlock ABI 9 Unix socket resolution restrictions (falling back to blocking `socket(AF_UNIX)` on older kernels) plus seccomp filtering, drops all capabilities after namespace setup, and hides `/etc/resolv.conf` and `/etc/hosts`.
+- **macOS (`process-token`):** restricts Seatbelt profiles to loopback-only networking and a minimal non-networking `mach-lookup` allowlist.
+
+When egress enforcement cannot be initialized or is unavailable on the host, AXP fails closed with `grant_unenforced`.
 
 ### 7.4 Sandbox policy outside the agent's reach
 
@@ -278,7 +283,7 @@ Operating systems provide no kernel primitive for domain allowlisting. The proto
 
 ### 7.5 Honest limits
 
-In-OS sandboxes share the host kernel. Sandboxing limits **blast radius**. It does not stop prompt injection. Hardened deployments pair sandboxing with control/data-plane separation and human approval (`job.respond`) for sensitive actions. AXP records session lifecycle, job lifecycle, and approval events in `session.audit`. File mutations and network attempts are not audited.
+In-OS sandboxes share the host kernel. Sandboxing limits **blast radius**. It does not stop prompt injection. Hardened deployments pair sandboxing with control/data-plane separation and human approval (`job.respond`) for sensitive actions. AXP records session lifecycle, job lifecycle, approval events, and network egress denials/summaries in `session.audit`. File mutations are not audited.
 
 ---
 

@@ -85,6 +85,8 @@ An unknown session, expired or closing session, and wrong token return the same 
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
+`net.connect(<host>[:<port>])` grants network egress and reports the `net.egress_scope` guarantee on `kernel-lsm` and `process-token`. Hosts may be DNS names (domain-suffix matching), `=<name>` for exact host matching, IPv4 literals, or bracketed IPv6 literals (`[::1]:443`). Sandboxed tiers (`kernel-lsm`, `process-token`) reject `localhost`, wildcards, single-label names, non-ASCII names, and public suffixes; `dev-none` permits them without enforcement. When egress cannot be enforced or initialized, `session.open` or `job.start` fails closed with `grant_unenforced` and `details.cause` set to `egress_backend_unavailable`, `egress_setup_failed`, or `egress_limit`.
+
 When `axp.terminal` `0.1` is negotiated on Linux or macOS, `pty.open` expands to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)`. Without `axp.terminal` or on Windows, `pty.open` fails closed with `grant_unimplemented`.
 
 When `axp.terminal` (`snapshot` optional member) and `axp.state` are negotiated, `state://channel/<channel_id>/screen` exposes the terminal screen snapshot via `state.read`, gated by `channel.observe(terminal)` or `channel.control(terminal)` grants.
@@ -192,7 +194,7 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 
 ## Audit events
 
-`session.audit` returns events for six kinds:
+`session.audit` returns events for nine kinds:
 
 | `event` | Extra fields |
 | ------- | ------------ |
@@ -202,8 +204,11 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 | `job_finished` | `job_id`, `status` |
 | `approval_requested` | `job_id`, `approval_id`, `summary` |
 | `approval_responded` | `job_id`, `approval_id`, `decision` |
+| `egress_denied` | `job_id`, `host`, `port`, `reason` |
+| `egress_summary` | `job_id`, `allowed_connections`, `denied_connections`, `bytes_sent`, `bytes_received` |
+| `egress_audit_truncated` | `job_id`, `dropped_events` |
 
-The audit log does not record file writes, file reads, or network attempts.
+The audit log does not record file writes or file reads.
 
 ## Error codes
 
