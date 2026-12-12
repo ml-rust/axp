@@ -5771,4 +5771,47 @@ mod tests {
             "opaque workspace cwd error leaked host path `{host_path}` in `{msg}`"
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn proxied_command_job_misspelled_program_returns_job_spawn_not_egress_setup_failed() {
+        if !axp_sandbox::probe_egress(EnforcementTier::KernelLsm).await {
+            eprintln!("SKIP proxied_command_job_misspelled_program: KernelLsm egress unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::parse_str(&format!("fs.read({})", ws.root().display()))
+                .expect("cap"),
+            RuntimeCapability::parse_str("proc.spawn").expect("cap"),
+            RuntimeCapability::parse_str("net.connect(example.com:443)").expect("cap"),
+        ]);
+        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps, false);
+        assert!(policy.egress_proxy);
+        let egress_policy = EgressPolicy::default();
+        let egress_state = EgressRuntimeState::new(&egress_policy);
+
+        let cmd = tokio::process::Command::new("/nonexistent-axp-binary-rfc0005");
+        let res = spawn_sandboxed_command(
+            cmd,
+            Some(&ws),
+            Some(ws.root()),
+            std::process::Stdio::piped(),
+            &policy,
+            &caps,
+            &egress_policy,
+            &egress_state,
+        );
+        match res {
+            Err(Error::JobSpawn { reason }) => {
+                assert!(
+                    reason.contains("No such file") || reason.contains("os error 2"),
+                    "expected ENOENT spawn reason, got `{reason}`"
+                );
+            }
+            Err(other) => panic!("expected Error::JobSpawn, got {other:?}"),
+            Ok(_) => panic!("expected spawn failure for nonexistent binary"),
+        }
+    }
 }
