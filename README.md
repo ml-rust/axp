@@ -140,7 +140,8 @@ Each `data:` line holds the frame. The `data` field is a byte array. For `echo h
 Or use the built-in CLI client (persists an atomic `0600` session profile without storing bootstrap tokens):
 
 ```bash
-axp connect http://127.0.0.1:7300/ --workspace /absolute/path/to/project --sandbox-tier dev-none --capability tool:read_file
+# Connects to the default Unix domain socket on Unix (or pass --socket <PATH> / an http:// URL)
+axp connect --workspace /absolute/path/to/project --sandbox-tier dev-none --capability tool:read_file
 axp index
 axp describe read_file
 axp run read_file --params '{"path":"README.md"}'
@@ -234,7 +235,7 @@ To mount one or more tools from one provider, pass a JSON file with `--mcp-confi
 
 `axp-client` exposes `Client` for HTTP JSON-RPC calls, SSE streams, and artifact transfers:
 
-- Endpoint discovery: `discover`, `connect_local`, `connect_local_in`, `discover_local`, and `discover_local_in`.
+- Transport & discovery: HTTP/HTTPS and Unix domain sockets (`Client::new_unix` / `unix://` URLs on Unix), plus `discover`, `connect_local`, `connect_local_in`, `discover_local`, and `discover_local_in`.
 - Session and approvals: `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit`, and `respond_job`.
 - Discovery and host state: `index`, `describe`, `describe_batch`, `list_state`, `read_state`, `read_state_batch`, `subscribe_state`, and `subscribe_state_with_options`.
 - Jobs and streams: `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `attach_ticket`, `attach_job`, `attach_job_stream`, and `attach_job_events_stream`.

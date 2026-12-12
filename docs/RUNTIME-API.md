@@ -19,7 +19,7 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 For local ephemeral-port desktop hosts, `axp_transport::LocalEndpointGuard` writes `0600` manifests to `<run_dir>/<app>/<pid>.json` and `latest.json` (`$AXP_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/axp`), and `axp_client::Client::connect_local("<app>")` discovers and connects to live loopback instances automatically.
 On Unix, `axp serve` defaults to a `0600` Unix domain socket (`--socket <PATH>`, default `<runtime_dir>/axp.sock`) at base path `/`. Pass `--addr <socket-addr>` to opt into TCP (requires `--bootstrap-token-file` / `AXP_BOOTSTRAP_TOKEN` and `--workspace-root`).
 
-For terminal agents and interactive use, `axp` ships first-party CLI client commands: `axp connect <url> [--token-file <path> | --token-stdin]` (or `axp connect --local <app>`), `axp index`, `axp describe <name>`, `axp run <capability> [--params <json>]`, `axp artifact get <id> [-o <path>]`, and `axp disconnect`.
+For terminal agents and interactive use, `axp` ships first-party CLI client commands: `axp connect [<url> | --socket <path> | --local <app>] [--token-file <path> | --token-stdin]` (defaults to the local Unix socket on Unix when bare), `axp index`, `axp describe <name>`, `axp run <capability> [--params <json>]`, `axp artifact get <id> [-o <path>]`, and `axp disconnect`.
 
 Optional Cargo features: `axp-proto` provides `rkyv` for zero-copy derives, `axp-transport` provides `sonic` for `sonic-rs` JSON handling, and `axp-client` provides `tls` (`reqwest/rustls`, enabled in `axp-cli`).
 
