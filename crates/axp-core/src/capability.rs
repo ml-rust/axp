@@ -497,7 +497,11 @@ pub fn evaluate_grants(
                 return Err(Error::GrantUnimplemented { grant: wire.0 });
             }
             RuntimeCapability::ChannelOpen { kind } => {
-                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix)) {
+                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
+                    && !*os_enforced
+                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
+                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
                 }
                 let mut g = vec!["channel.open_gate".to_owned()];
@@ -507,7 +511,11 @@ pub fn evaluate_grants(
                 (axp_proto::EnforcedBy::Runtime, g)
             }
             RuntimeCapability::ChannelControl { kind, .. } => {
-                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix)) {
+                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
+                    && !*os_enforced
+                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
+                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
                 }
                 (
@@ -516,7 +524,11 @@ pub fn evaluate_grants(
                 )
             }
             RuntimeCapability::ChannelObserve { kind, .. } => {
-                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix)) {
+                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
+                    && !*os_enforced
+                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
+                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
                 }
                 (
@@ -1761,5 +1773,45 @@ mod tests {
                 Error::GuaranteeUnavailable { ref missing } if missing == &vec!["proc.tree_teardown".to_owned()]
             ));
         }
+    }
+
+    #[test]
+    fn evaluate_grants_rejects_terminal_channel_on_unsupported_sandbox_tier() {
+        let caps_open =
+            CapabilitySet::from_wire(&[axp_proto::Capability("channel.open(terminal)".to_owned())])
+                .unwrap();
+        let err = evaluate_grants(
+            &caps_open,
+            axp_proto::EnforcementTier::Container,
+            None,
+            false,
+            false,
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::GrantUnimplemented { ref grant } if grant == "channel.open(terminal)"),
+            "expected GrantUnimplemented for channel.open(terminal) on Container tier, got {err:?}"
+        );
+
+        let caps_pty = expand_channel_capabilities(
+            &CapabilitySet::from_wire(&[axp_proto::Capability("pty.open".to_owned())]).unwrap(),
+            true,
+        );
+        let err_pty = evaluate_grants(
+            &caps_pty,
+            axp_proto::EnforcementTier::Container,
+            None,
+            false,
+            false,
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_pty, Error::GrantUnimplemented { .. }),
+            "expected GrantUnimplemented for expanded pty.open on Container tier, got {err_pty:?}"
+        );
     }
 }
