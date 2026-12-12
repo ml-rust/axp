@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `protocol`: implement RFC 0002 (`0.2.0`) with `ResourceRef` bindings, `$workspace` paths, profile/guarantee negotiation, `GrantReport`, `SessionLifecycle`, `interrupted` job status, and structured `ErrorDetail` responses.
+- `proto` / `studio`: add `SessionOpenRequest::v0_2` and `ResourceRef::workspace` builders on `axp-proto`, and `StudioHost::open_session_without_workspace` on `axp-studio`.
+- `runtime`: add `session_idle_timeout` reaping and `replay_gap` (`409 Conflict` / `-32005`) reporting with `earliest_seq` and `latest_seq` bounds.
+
+### Changed
+
+- `protocol`: require explicit `fs.read($workspace)` in `0.2.0` while preserving `0.1.0` compatibility (rejecting mixed `0.1.0`/`0.2.0` fields with `version_field_mismatch`).
+
+### Security
+
+- `policy`: default `ServerPolicy` to `allow_dev_none = false` and `enforce_artifact_read_grant = true`, and fail closed on `pty.open` (`grant_unimplemented`) and non-`dev-none` `net.connect` (`grant_unenforced`).
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
