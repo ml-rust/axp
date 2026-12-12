@@ -1,28 +1,33 @@
 //! Thread-safe channel registry, session reachability, and slot reservation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicU64};
+use std::time::Duration;
 
 use axp_proto::{
     ChannelBindingSpec, ChannelCloseReason, ChannelCloseResponse, ChannelId, ChannelListResponse,
-    ChannelOpenResponse, ChannelRole, ChannelStatusResponse, EnforcementTier, ResourceRef,
-    SessionId,
+    ChannelOpenResponse, ChannelRole, ChannelStatusResponse, EnforcementTier, LeaseAcquireResponse,
+    LeaseActor, LeaseId, LeaseMode, LeaseReleaseResponse, LeaseRenewResponse, ResourceRef,
+    SessionId, StateEntry,
 };
 #[cfg(unix)]
 use axp_proto::{ChannelDirectionSpec, ChannelDirections, DeliveryClass};
 
+use super::lease::LeaseStateProvider;
 #[cfg(unix)]
 use super::record_session_audit;
 use super::{
-    Channel, ChannelAttachment, ChannelCloseHook, ChannelDetachReason, ChannelLimitsPolicy,
-    ChannelOpenHook, DownChunkHook, TerminalResizeHook, has_covering_grant, required_grant_string,
-    terminal,
+    Channel, ChannelAttachment, ChannelCloseHook, ChannelLimitsPolicy, ChannelOpenHook,
+    DownChunkHook, TerminalResizeHook, has_covering_grant, required_grant_string, terminal,
 };
 #[cfg(unix)]
 use crate::AuditEventKind;
-use crate::{CapabilitySet, Error, Result, SessionStore, Workspace};
+use crate::state_store::WeakHostStateStore;
+use crate::{
+    CapabilitySet, Error, HostStateStore, Result, RuntimeCapability, SessionStore, Workspace,
+};
 
 /// Returns `true` if `potential_ancestor` is a strict ancestor of `node` in the
 /// session delegation tree.
@@ -96,6 +101,9 @@ pub struct ChannelRegistry {
     reserved: Arc<Mutex<HashMap<SessionId, (usize, usize)>>>,
     #[cfg_attr(not(unix), allow(dead_code))]
     counter: Arc<AtomicU64>,
+    next_lease_id: Arc<AtomicU64>,
+    takeover_history: Arc<Mutex<HashMap<SessionId, VecDeque<tokio::time::Instant>>>>,
+    state_store: Arc<RwLock<Option<WeakHostStateStore>>>,
     down_chunk_hook: Arc<RwLock<Option<DownChunkHook>>>,
     resize_hook: Arc<RwLock<Option<TerminalResizeHook>>>,
     open_hook: Arc<RwLock<Option<ChannelOpenHook>>>,
@@ -125,11 +133,44 @@ impl ChannelRegistry {
             channels: Arc::new(RwLock::new(HashMap::new())),
             reserved: Arc::new(Mutex::new(HashMap::new())),
             counter: Arc::new(AtomicU64::new(1)),
+            next_lease_id: Arc::new(AtomicU64::new(1)),
+            takeover_history: Arc::new(Mutex::new(HashMap::new())),
+            state_store: Arc::new(RwLock::new(None)),
             down_chunk_hook: Arc::new(RwLock::new(None)),
             resize_hook: Arc::new(RwLock::new(None)),
             open_hook: Arc::new(RwLock::new(None)),
             close_hook: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn set_state_store(&self, state: HostStateStore) {
+        let weak = state.downgrade();
+        *self.state_store.write().unwrap_or_else(|p| p.into_inner()) = Some(weak.clone());
+        let snapshot: Vec<Arc<Channel>> = self
+            .channels
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for ch in snapshot {
+            ch.set_state_store(Some(weak.clone()));
+        }
+    }
+
+    pub(crate) fn lease_state_provider(&self) -> LeaseStateProvider {
+        LeaseStateProvider::new(Arc::downgrade(&self.channels))
+    }
+
+    /// Project `state://channel/<id>/lease` for `viewer` if `channel_id` is open and lease-managed.
+    #[must_use]
+    pub fn read_lease_state_entry(
+        &self,
+        viewer: &SessionId,
+        channel_id: &ChannelId,
+    ) -> Option<StateEntry> {
+        let ch = self.get(channel_id)?;
+        ch.read_lease_state_entry(viewer)
     }
 
     /// Return a clone of the current [`ChannelLimitsPolicy`].
@@ -361,6 +402,7 @@ impl ChannelRegistry {
         capabilities: &CapabilitySet,
         is_v0_2: bool,
         opaque_workspace: bool,
+        owner_has_lease_profile: bool,
         resource: Option<ResourceRef>,
         params: Option<serde_json::Value>,
         selected_binding: ChannelBindingSpec,
@@ -376,6 +418,7 @@ impl ChannelRegistry {
                 tier,
                 capabilities,
                 is_v0_2,
+                owner_has_lease_profile,
                 resource,
                 selected_binding,
                 validated,
@@ -408,6 +451,11 @@ impl ChannelRegistry {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            let state_store = self
+                .state_store
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
 
             let (channel, shutdown_rx) = Channel::new(
                 channel_id.clone(),
@@ -422,7 +470,9 @@ impl ChannelRegistry {
                 down_hook,
                 resize_hook,
                 true,
+                owner_has_lease_profile,
             )?;
+            channel.set_lease_context(Arc::clone(&self.next_lease_id), state_store);
 
             // Insert channel into map and release the open reservation atomically.
             {
@@ -430,6 +480,10 @@ impl ChannelRegistry {
                 map.insert(channel_id.clone(), Arc::clone(&channel));
             }
             drop(slot_guard);
+
+            if channel.is_lease_managed() {
+                channel.notify_lease_state_changed(1);
+            }
 
             let open_hook = self
                 .open_hook
@@ -490,7 +544,7 @@ impl ChannelRegistry {
         channel_id: &ChannelId,
     ) -> Result<ChannelStatusResponse> {
         let ch = self.lookup_checked(caller, caller_caps, channel_id, ChannelRole::Observe)?;
-        Ok(ch.status_snapshot())
+        Ok(ch.status_snapshot(caller))
     }
 
     /// Return all reachable channels covered by `caller_caps` (`ChannelControl`
@@ -512,7 +566,7 @@ impl ChannelRegistry {
                     && is_session_reachable(&self.sessions, caller, ch.owner_session_id())
                     && has_covering_grant(caller_caps, ch.kind(), ch.id(), ChannelRole::Observe)
             })
-            .map(|ch| ch.status_snapshot())
+            .map(|ch| ch.status_snapshot(caller))
             .collect();
         entries.sort_by(|a, b| a.channel_id.0.cmp(&b.channel_id.0));
         ChannelListResponse { entries }
@@ -531,6 +585,7 @@ impl ChannelRegistry {
     }
 
     /// Attach to `channel_id` as `role`, optionally replaying from `from_seq`.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_channel(
         &self,
         caller: &SessionId,
@@ -538,17 +593,155 @@ impl ChannelRegistry {
         channel_id: &ChannelId,
         role: ChannelRole,
         from_seq: Option<u64>,
+        lease_aware: bool,
+        control_epoch: Option<u64>,
     ) -> Result<ChannelAttachment> {
         let ch = self.lookup_checked(caller, caller_caps, channel_id, role)?;
-        ch.attach(caller.clone(), role, from_seq)
+        ch.attach(caller.clone(), role, from_seq, lease_aware, control_epoch)
+    }
+
+    /// Acquire (or request / take over) a control lease on `channel_id` (RFC 0004 §3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lease_acquire(
+        &self,
+        caller: &SessionId,
+        caller_caps: &CapabilitySet,
+        channel_id: &ChannelId,
+        mode: LeaseMode,
+        ttl_ms: Option<u64>,
+        actor: Option<LeaseActor>,
+        note: Option<String>,
+    ) -> Result<LeaseAcquireResponse> {
+        if ttl_ms == Some(0) {
+            return Err(Error::InvalidParams {
+                reason: "ttl_ms must be greater than 0".to_owned(),
+            });
+        }
+        if let Some(n) = note.as_ref()
+            && n.len() > 256
+        {
+            return Err(Error::InvalidParams {
+                reason: "note must be at most 256 bytes of UTF-8".to_owned(),
+            });
+        }
+
+        let ch = self.lookup_checked(caller, caller_caps, channel_id, ChannelRole::Control)?;
+        if mode == LeaseMode::Takeover {
+            let takeover_cap = RuntimeCapability::ChannelTakeover {
+                kind: ch.kind().to_owned(),
+                channel_id: Some(channel_id.clone()),
+            };
+            if !caller_caps.permits(&takeover_cap) {
+                return Err(Error::CapabilityDenied {
+                    required: format!("channel.takeover({},{channel_id})", ch.kind()),
+                });
+            }
+        }
+        if !ch.is_lease_managed() {
+            return Err(Error::LeaseUnsupported {
+                channel_id: channel_id.clone(),
+            });
+        }
+        if !ch.is_open() {
+            return Err(Error::ChannelClosed {
+                channel_id: channel_id.clone(),
+            });
+        }
+
+        if mode == LeaseMode::Takeover && !ch.is_held_by(caller) {
+            let max_per_min = ch.limits().max_takeovers_per_minute as usize;
+            let now = tokio::time::Instant::now();
+            let mut history = self
+                .takeover_history
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entries = history.entry(caller.clone()).or_default();
+            if let Some(cutoff) = now.checked_sub(Duration::from_secs(60)) {
+                while entries.front().is_some_and(|&ts| ts <= cutoff) {
+                    entries.pop_front();
+                }
+            }
+            if entries.len() >= max_per_min {
+                return Err(Error::resource_limit(
+                    "max_takeovers_per_minute",
+                    format!(
+                        "max_takeovers_per_minute ({}) exceeded for session `{}`",
+                        ch.limits().max_takeovers_per_minute,
+                        caller.as_str()
+                    ),
+                ));
+            }
+        }
+
+        let (resp, consumed_takeover) = ch.lease_acquire(caller, mode, ttl_ms, actor, note)?;
+        if consumed_takeover {
+            let now = tokio::time::Instant::now();
+            let mut history = self
+                .takeover_history
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entries = history.entry(caller.clone()).or_default();
+            if let Some(cutoff) = now.checked_sub(Duration::from_secs(60)) {
+                while entries.front().is_some_and(|&ts| ts <= cutoff) {
+                    entries.pop_front();
+                }
+            }
+            entries.push_back(now);
+        }
+        Ok(resp)
+    }
+
+    /// Renew a held lease owned by `caller` (RFC 0004 §3).
+    pub fn lease_renew(
+        &self,
+        caller: &SessionId,
+        lease_id: &LeaseId,
+        ttl_ms: Option<u64>,
+    ) -> Result<LeaseRenewResponse> {
+        if ttl_ms == Some(0) {
+            return Err(Error::InvalidParams {
+                reason: "ttl_ms must be greater than 0".to_owned(),
+            });
+        }
+        let snapshot: Vec<Arc<Channel>> = {
+            let map = self.channels.read().unwrap_or_else(|p| p.into_inner());
+            map.values().cloned().collect()
+        };
+        for ch in snapshot {
+            if ch.has_lease_id(lease_id) {
+                return ch.lease_renew(caller, lease_id, ttl_ms);
+            }
+        }
+        Err(Error::LeaseNotFound {
+            lease_id: lease_id.clone(),
+        })
+    }
+
+    /// Release a held lease or cancel a pending request owned by `caller` (RFC 0004 §3, §4).
+    pub async fn lease_release(
+        &self,
+        caller: &SessionId,
+        lease_id: &LeaseId,
+        restore: bool,
+    ) -> Result<LeaseReleaseResponse> {
+        let target = {
+            let map = self.channels.read().unwrap_or_else(|p| p.into_inner());
+            map.values().find(|ch| ch.has_lease_id(lease_id)).cloned()
+        };
+        let Some(ch) = target else {
+            return Err(Error::LeaseNotFound {
+                lease_id: lease_id.clone(),
+            });
+        };
+        ch.lease_release(caller, lease_id, restore).await
     }
 
     /// Session teardown hook invoked from `AxpRuntime::close_session`:
     ///
     /// 1. Closes every channel owned by `session_id` with [`ChannelCloseReason::SessionEnded`],
-    ///    triggers source teardown, and removes those channels from the registry.
-    /// 2. Detaches every live attachment held by `session_id` on any other channel
-    ///    with [`ChannelDetachReason::Revoked`].
+    ///    ending its leases and removing those channels from the registry.
+    /// 2. Ends leases, stack entries, pending requests, and attachments held by
+    ///    `session_id` on any other channel before the session's audit log closes.
     pub fn on_session_closed(&self, session_id: &SessionId) {
         let (owned, others): (Vec<Arc<Channel>>, Vec<Arc<Channel>>) = {
             let mut map = self.channels.write().unwrap_or_else(|p| p.into_inner());
@@ -570,6 +763,11 @@ impl ChannelRegistry {
             (owned, others)
         };
 
+        self.takeover_history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
+
         let close_hook = self
             .close_hook
             .read()
@@ -584,7 +782,7 @@ impl ChannelRegistry {
         }
 
         for ch in others {
-            ch.detach_session_attachments(session_id, ChannelDetachReason::Revoked);
+            ch.on_non_owner_session_closed(session_id);
         }
     }
 

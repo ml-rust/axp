@@ -17,6 +17,7 @@ use axp_proto::{
     ChannelState, ChannelStatusResponse, DescribeBatchResponse, EnforcementTier, IndexResponse,
     JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobPayload, JobRespondRequest,
     JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest, JobStatusResponse,
+    LeaseAcquireResponse, LeaseActor, LeaseId, LeaseMode, LeaseReleaseResponse, LeaseRenewResponse,
     ResourceRef, SessionId, StateListResponse, StateReadBatchResponse, StateReadResponse,
 };
 use tokio::sync::Notify;
@@ -26,7 +27,7 @@ use crate::{
     ChannelAttachment, ChannelLimitsPolicy, ChannelRegistry, Error, HostStateStore, JobEngine,
     JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result, RuntimeCapability,
     SessionOptions, SessionStore, StateUriFilter, TerminalScreenStore, Workspace, builtin_registry,
-    parse_channel_state_uri,
+    parse_channel_state_uri, parse_lease_uri,
 };
 
 const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
@@ -160,6 +161,8 @@ impl AxpRuntime {
         let artifacts = ArtifactStore::new();
         let state = HostStateStore::new();
         let channels = ChannelRegistry::new(sessions.clone(), ChannelLimitsPolicy::default());
+        channels.set_state_store(state.clone());
+        state.register_provider("channel_leases", Arc::new(channels.lease_state_provider()));
         let terminal_screens = Arc::new(TerminalScreenStore::new(state.clone()));
         state.register_provider("terminal_screens", terminal_screens.clone());
 
@@ -747,6 +750,14 @@ impl AxpRuntime {
                 uri: uri.to_owned(),
             });
         }
+        if let Some(channel_id) = parse_lease_uri(uri) {
+            return self
+                .channels
+                .read_lease_state_entry(session_id, &channel_id)
+                .ok_or_else(|| Error::StateNotFound {
+                    uri: uri.to_owned(),
+                });
+        }
         self.state.read(uri).ok_or_else(|| Error::StateNotFound {
             uri: uri.to_owned(),
         })
@@ -775,10 +786,15 @@ impl AxpRuntime {
             if !self.can_access_channel_state(session_id, uri) {
                 return Err(Error::StateNotFound { uri: uri.clone() });
             }
-            let entry = self
-                .state
-                .read(uri)
-                .ok_or_else(|| Error::StateNotFound { uri: uri.clone() })?;
+            let entry = if let Some(channel_id) = parse_lease_uri(uri) {
+                self.channels
+                    .read_lease_state_entry(session_id, &channel_id)
+                    .ok_or_else(|| Error::StateNotFound { uri: uri.clone() })?
+            } else {
+                self.state
+                    .read(uri)
+                    .ok_or_else(|| Error::StateNotFound { uri: uri.clone() })?
+            };
             entries.insert(uri.clone(), entry);
         }
         Ok(StateReadBatchResponse { entries })
@@ -1225,6 +1241,7 @@ impl AxpRuntime {
             is_v0_2,
             has_channel_profile,
             has_terminal_profile,
+            has_lease_profile,
             workspace,
             tier,
             capabilities,
@@ -1237,6 +1254,7 @@ impl AxpRuntime {
                 guard.is_v0_2(),
                 guard.has_profile(axp_proto::PROFILE_CHANNEL),
                 guard.has_profile(axp_proto::PROFILE_TERMINAL),
+                guard.has_profile(axp_proto::PROFILE_LEASE),
                 guard.workspace.clone(),
                 guard.tier,
                 guard.capabilities.clone(),
@@ -1317,6 +1335,7 @@ impl AxpRuntime {
             &capabilities,
             is_v0_2,
             opaque_workspace,
+            has_lease_profile,
             resource,
             params,
             selected_binding,
@@ -1365,9 +1384,91 @@ impl AxpRuntime {
         role: ChannelRole,
         from_seq: Option<u64>,
     ) -> Result<ChannelAttachment> {
-        let caps = self.active_channel_session_caps(session_id)?;
+        self.attach_channel_with_epoch(session_id, channel_id, role, from_seq, None)
+    }
+
+    /// Attach to a reachable channel with an optional prior `control_epoch` for
+    /// lease-managed reattach settlement (RFC 0004 §4).
+    pub fn attach_channel_with_epoch(
+        &self,
+        session_id: &SessionId,
+        channel_id: &ChannelId,
+        role: ChannelRole,
+        from_seq: Option<u64>,
+        control_epoch: Option<u64>,
+    ) -> Result<ChannelAttachment> {
+        let (caps, lease_aware) = {
+            let session = self.active_session(session_id)?;
+            let guard = session.read().unwrap_or_else(|p| p.into_inner());
+            if !guard.has_profile(axp_proto::PROFILE_CHANNEL) {
+                return Err(Error::ProfileUnavailable {
+                    missing: vec![axp_proto::PROFILE_CHANNEL.to_owned()],
+                });
+            }
+            (
+                guard.capabilities.clone(),
+                guard.has_profile(axp_proto::PROFILE_LEASE),
+            )
+        };
+        self.channels.attach_channel(
+            session_id,
+            &caps,
+            channel_id,
+            role,
+            from_seq,
+            lease_aware,
+            control_epoch,
+        )
+    }
+
+    fn active_lease_session_caps(&self, session_id: &SessionId) -> Result<CapabilitySet> {
+        let session = self.active_session(session_id)?;
+        let guard = session.read().unwrap_or_else(|p| p.into_inner());
+        if !guard.has_profile(axp_proto::PROFILE_LEASE) {
+            return Err(Error::ProfileUnavailable {
+                missing: vec![axp_proto::PROFILE_LEASE.to_owned()],
+            });
+        }
+        Ok(guard.capabilities.clone())
+    }
+
+    /// Acquire, request, or take over a control lease on `channel_id` (RFC 0004 §3).
+    pub fn lease_acquire(
+        &self,
+        session_id: &SessionId,
+        channel_id: &ChannelId,
+        mode: LeaseMode,
+        ttl_ms: Option<u64>,
+        actor: Option<LeaseActor>,
+        note: Option<String>,
+    ) -> Result<LeaseAcquireResponse> {
+        let caps = self.active_lease_session_caps(session_id)?;
         self.channels
-            .attach_channel(session_id, &caps, channel_id, role, from_seq)
+            .lease_acquire(session_id, &caps, channel_id, mode, ttl_ms, actor, note)
+    }
+
+    /// Renew a held control lease owned by `session_id` (RFC 0004 §3).
+    pub fn lease_renew(
+        &self,
+        session_id: &SessionId,
+        lease_id: &LeaseId,
+        ttl_ms: Option<u64>,
+    ) -> Result<LeaseRenewResponse> {
+        self.active_lease_session_caps(session_id)?;
+        self.channels.lease_renew(session_id, lease_id, ttl_ms)
+    }
+
+    /// Release a held lease or cancel a pending lease request owned by `session_id` (RFC 0004 §3, §4).
+    pub async fn lease_release(
+        &self,
+        session_id: &SessionId,
+        lease_id: &LeaseId,
+        restore: bool,
+    ) -> Result<LeaseReleaseResponse> {
+        self.active_lease_session_caps(session_id)?;
+        self.channels
+            .lease_release(session_id, lease_id, restore)
+            .await
     }
 
     /// Return all audit events currently retained for `session_id`.

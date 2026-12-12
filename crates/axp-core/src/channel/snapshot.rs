@@ -468,7 +468,9 @@ mod tests {
         let snap = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let evt = events.next().await.expect("state event");
-                assert_eq!(evt.uri, uri);
+                if evt.uri != uri {
+                    continue;
+                }
                 assert_eq!(evt.kind, StateChangeKind::Updated);
                 saw_update_event = true;
 
@@ -588,6 +590,7 @@ mod tests {
 
         let uri_c1 = screen_uri(&c1.channel_id);
         let uri_c2 = screen_uri(&c2.channel_id);
+        let lease_uri_c1 = super::super::lease_uri(&c1.channel_id);
 
         // Delegated child session with observe grant ONLY for c1.
         let obs = runtime
@@ -619,8 +622,9 @@ mod tests {
         let obs_list = runtime
             .list_state(&obs_sid, Some(CHANNEL_STATE_URI_PREFIX))
             .expect("obs list_state");
-        assert_eq!(obs_list.entries.len(), 1);
-        assert_eq!(obs_list.entries[0].uri, uri_c1);
+        assert_eq!(obs_list.entries.len(), 2);
+        assert!(obs_list.entries.iter().any(|e| e.uri == uri_c1));
+        assert!(obs_list.entries.iter().any(|e| e.uri == lease_uri_c1));
 
         assert!(runtime.read_state(&obs_sid, &uri_c1).is_ok());
         assert!(matches!(
@@ -684,19 +688,38 @@ mod tests {
             .subscribe_state(&other_sid, Some(CHANNEL_STATE_URI_PREFIX.to_owned()), 1)
             .expect("other subscribe");
 
-        // Drain initial registration event for c1 (c2 must be skipped!).
-        let init_evt = tokio::time::timeout(Duration::from_secs(2), obs_stream.next())
-            .await
-            .expect("obs initial event")
-            .expect("some event");
-        assert_eq!(init_evt.uri, uri_c1);
+        // Drain initial registration events for c1 (c2 must never appear!).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let evt = obs_stream.next().await.expect("some event");
+                assert!(
+                    evt.uri == uri_c1 || evt.uri == lease_uri_c1,
+                    "unexpected channel state event: {}",
+                    evt.uri
+                );
+                if evt.uri == uri_c1 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("obs initial screen event");
 
-        let init_checked_evt =
-            tokio::time::timeout(Duration::from_secs(2), obs_checked_stream.next())
-                .await
-                .expect("obs checked initial event")
-                .expect("some checked event");
-        assert_eq!(init_checked_evt.uri, uri_c1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let evt = obs_checked_stream.next().await.expect("some checked event");
+                assert!(
+                    evt.uri == uri_c1 || evt.uri == lease_uri_c1,
+                    "unexpected checked channel state event: {}",
+                    evt.uri
+                );
+                if evt.uri == uri_c1 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("obs checked initial screen event");
 
         // Push a chunk on c2 (unauthorized for obs), then a chunk on c1 (authorized for obs).
         let ch2 = runtime.channels().get(&c2.channel_id).expect("ch2");
@@ -704,18 +727,40 @@ mod tests {
         ch2.push_down_chunk(Bytes::from_static(b"SECRET_C2\r\n"));
         ch1.push_down_chunk(Bytes::from_static(b"VISIBLE_C1\r\n"));
 
-        let next_evt = tokio::time::timeout(Duration::from_secs(2), obs_stream.next())
-            .await
-            .expect("obs c1 update")
-            .expect("some c1 event");
-        assert_eq!(next_evt.uri, uri_c1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let evt = obs_stream.next().await.expect("some c1 event");
+                assert!(
+                    evt.uri == uri_c1 || evt.uri == lease_uri_c1,
+                    "unexpected channel state event: {}",
+                    evt.uri
+                );
+                if evt.uri == uri_c1 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("obs c1 update");
 
-        let next_checked_evt =
-            tokio::time::timeout(Duration::from_secs(2), obs_checked_stream.next())
-                .await
-                .expect("obs checked c1 update")
-                .expect("some checked c1 event");
-        assert_eq!(next_checked_evt.uri, uri_c1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let evt = obs_checked_stream
+                    .next()
+                    .await
+                    .expect("some checked c1 event");
+                assert!(
+                    evt.uri == uri_c1 || evt.uri == lease_uri_c1,
+                    "unexpected checked channel state event: {}",
+                    evt.uri
+                );
+                if evt.uri == uri_c1 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("obs checked c1 update");
 
         // Unrelated session receives no events for either c1 or c2.
         let other_res = tokio::time::timeout(Duration::from_millis(150), other_stream.next()).await;
@@ -763,7 +808,8 @@ mod tests {
             runtime
                 .state()
                 .list(Some(CHANNEL_STATE_URI_PREFIX))
-                .is_empty()
+                .iter()
+                .all(|e| e.uri != uri)
         );
 
         runtime.close_session(&sid).expect("close session");
