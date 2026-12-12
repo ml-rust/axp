@@ -243,7 +243,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 
 | Version | Meaning |
 | ------- | ------- |
-| Release `0.3.0` | The crates and the CLI. |
+| Release `0.4.0` | The crates and the CLI. |
 | Protocol `0.2.0` | The wire contract a client sends as `protocol_version` in `session.open`. A `0.2.0` server also accepts `0.1.0` clients. |
 | Profile `0.2` | One protocol profile, such as `axp.core` or `axp.execution`. Each profile has its own version. |
 

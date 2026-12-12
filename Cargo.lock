@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axp-client",
  "axp-proto",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "axp-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axp-proto",
  "axp-transport",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "axp-codemode"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror",
  "wasmtime",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "axp-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axp-codemode",
  "axp-proto",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "axp-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rkyv",
  "serde",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "axp-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axp-proto",
  "landlock",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "axp-studio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axp-core",
  "axp-proto",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "axp-transport"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-stream",
  "axp-core",

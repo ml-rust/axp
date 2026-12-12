@@ -6,7 +6,7 @@ This page lists the methods that `axp serve` exposes. For the design, read [AXP-
 
 | Version | Meaning |
 | ------- | ------- |
-| **AXP release `0.3.0`** | Version of the software distribution (crates and CLI) |
+| **AXP release `0.4.0`** | Version of the software distribution (crates and CLI) |
 | **AXP protocol `0.2.0`** | Version of the negotiated wire-level contract (`protocol_version` in `session.open`) |
 | **Profile version `0.2`** | Version of an individual protocol profile (`axp.core`, `axp.execution`, etc.) |
 
