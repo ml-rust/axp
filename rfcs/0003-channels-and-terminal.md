@@ -210,6 +210,7 @@ The `limits` object in the `channel.open` result and in `hello` carries the per-
 | --- | --- |
 | `max_frame_bytes` | Largest payload of one sequenced frame. |
 | `window_bytes` | Unacknowledged bytes in flight, per attachment and direction. |
+| `max_up_frames` | Unacknowledged `up` frames in flight, data and source control together. Bounds a client that sends many small frames, such as single keystrokes. |
 | `replay_bytes` | Retained `down` bytes. |
 | `max_observers` | Observer attachments at once. |
 | `controller_stall_ms` | Longest time a controller's window can stay full before the host detaches it (§5). |
@@ -316,6 +317,7 @@ Kind profiles define source control frame types. A host closes, with `1008`, an 
 - **Applied, not executed:** the host sends `ack` for an `up` seq only after it applied that frame completely to the source. Each kind defines "applied". For a terminal, it means every byte reached the PTY. It never means the shell ran a command.
 - **No partial acknowledgement:** if applying a frame fails part way, the host closes the channel with `close_reason: "error"` and `detail.last_applied_seq`. It never acknowledges a partly applied frame.
 - **Resend after reconnect:** the client keeps every unacknowledged `up` frame. After reattach, it resends from `hello.up_next_seq`, which is one past the highest seq the host received. The host discards any frame below `up_next_seq`. Each `up` seq therefore reaches the source at most once, and a resend fills every gap.
+- **Input window:** a client keeps its unacknowledged `up` frames within both `window_bytes` and `max_up_frames`. A frame that exceeds either limit is not accepted and does not advance `up_next_seq`. The host sends `error` with reason `up_window_full` and `details.up_next_seq`, then closes with `1013`. Frames accepted before it still apply. The client reattaches and resends from `up_next_seq`. A client that respects both limits never receives this error.
 - **Stronger semantics** belong to the kind. A kind that needs application-level confirmation, such as an accepted industrial command, sends it as a `down` source control frame.
 
 **Replay and reconnect:**
@@ -323,7 +325,7 @@ Kind profiles define source control frame types. A host closes, with `1008`, an 
 - **`down`:** a reattaching client passes `from_seq`, the first frame it lacks. Inside retention, the host replays from there, source control frames included. Outside it, the upgrade fails with `409`, reason `replay_gap`, `details.earliest_seq` and `details.latest_seq`. Omitted `from_seq` starts at the live edge.
 - **`latest` directions** ignore `from_seq` and start at the live edge.
 
-**WebSocket close codes:** `1000` after `end`, `1002` for a malformed frame (a binary frame shorter than 8 bytes, a `seq` that skips ahead in a `reliable` direction, or an `ack` beyond the last sent `seq`), `1008` for a policy error (an observer sent data, a grant was revoked, or a rate limit was hit), `1009` for a frame over `max_frame_bytes`, `1011` for a host error, `1013` for `slow_consumer`.
+**WebSocket close codes:** `1000` after `end`, `1002` for a malformed frame (a binary frame shorter than 8 bytes, a `seq` that skips ahead in a `reliable` direction, or an `ack` beyond the last sent `seq`), `1008` for a policy error (an observer sent data, a grant was revoked, or a rate limit was hit), `1009` for a frame over `max_frame_bytes`, `1011` for a host error, `1013` for `slow_consumer` and `up_window_full`.
 
 ### 7. The `terminal` kind (`axp.terminal` `0.1`)
 
@@ -432,6 +434,7 @@ New reasons use existing kinds and codes (RFC 0002 §6). Limits reuse `resource_
 | `channel_controller_busy` | `-32005` / `409` | `conflict` |
 | `channel_closed` | `-32005` / `409` | `conflict` |
 | `slow_consumer` | WebSocket `error` frame, then close `1013` | `conflict` |
+| `up_window_full` | WebSocket `error` frame, then close `1013` | `conflict` |
 | `rate_limited` | WebSocket `error` frame, then close `1008` | `rate_limited` |
 
 `channel_kind_unsupported` covers a kind whose profile the session did not negotiate. A `channel_id` outside the session's reach returns `not_found`, so a session cannot learn which channels exist elsewhere.
@@ -453,6 +456,7 @@ The conformance suite tests each rule below against a running host, through a We
 - **Slow observer:** an observer that stops acknowledging is detached with `slow_consumer`. The controller's throughput does not change.
 - **Stalled controller:** a controller whose window stays full past `controller_stall_ms` is detached, and the source resumes.
 - **Reconnect without duplicates:** a controller that drops mid-stream and resends from `up_next_seq` produces each input byte on the PTY exactly once.
+- **Input window:** a controller that exceeds `window_bytes` or `max_up_frames` gets `up_window_full` and close `1013`. Frames accepted before it still apply, and output to other attachments continues.
 - **Order across reconnect:** keystrokes, `resize` and `signal` apply in `seq` order across a reconnect.
 - **Idempotent open:** a repeated `channel.open` with the same key starts one process. A changed fingerprint fails with `idempotency_conflict`.
 - **Instance scope:** a session holding `channel.observe(terminal,c_1)` cannot attach to, list or read the screen of `c_2`.
