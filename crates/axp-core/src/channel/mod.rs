@@ -616,6 +616,21 @@ impl Channel {
         seq
     }
 
+    #[cfg(unix)]
+    fn is_controller_backpressured(&self, st: &ChannelStateInner) -> bool {
+        if st.state != ChannelState::Open {
+            return false;
+        }
+        let Some(ctrl) = st.controller.as_ref() else {
+            return false;
+        };
+        let unread = st.ring.unread_bytes_from(ctrl.cursor);
+        let in_flight = ctrl.unacked_bytes.saturating_add(unread);
+        in_flight >= self.limits.window_bytes
+            || (unread > 0
+                && unread.saturating_add(self.limits.max_frame_bytes) > self.limits.replay_bytes)
+    }
+
     /// Inspect controller window state for source reader backpressure.
     ///
     /// If a controller's window has stayed full past `controller_stall_ms`,
@@ -628,15 +643,17 @@ impl Channel {
             if st.state == ChannelState::Closed {
                 return BackpressureAction::Closed;
             }
-            let Some(ctrl) = st.controller.as_mut() else {
-                return BackpressureAction::Proceed;
-            };
-            if ctrl.unacked_bytes < self.limits.window_bytes {
-                ctrl.window_full_since = None;
+            if !self.is_controller_backpressured(&st) {
+                if let Some(ctrl) = st.controller.as_mut() {
+                    ctrl.window_full_since = None;
+                }
                 return BackpressureAction::Proceed;
             }
 
             let now = tokio::time::Instant::now();
+            let Some(ctrl) = st.controller.as_mut() else {
+                return BackpressureAction::Proceed;
+            };
             let since = *ctrl.window_full_since.get_or_insert(now);
             let deadline = since + Duration::from_millis(self.limits.controller_stall_ms);
             if now < deadline {
@@ -663,11 +680,7 @@ impl Channel {
     #[cfg(unix)]
     pub(crate) fn is_controller_paused(&self) -> bool {
         let st = self.lock_state();
-        st.state == ChannelState::Open
-            && st
-                .controller
-                .as_ref()
-                .is_some_and(|c| c.unacked_bytes >= self.limits.window_bytes)
+        self.is_controller_backpressured(&st)
     }
 
     /// Transition the channel from `Open` to `Closed` (idempotent: first transition wins).
@@ -1242,6 +1255,9 @@ impl ChannelAttachment {
 
             match step {
                 Step::Yield(ev) => {
+                    if self.role == ChannelRole::Control && matches!(ev, DownEvent::Data(_)) {
+                        self.channel.source_resume_notify.notify_waiters();
+                    }
                     if matches!(ev, DownEvent::End { .. } | DownEvent::Detached(_)) {
                         self.ended = true;
                     }
