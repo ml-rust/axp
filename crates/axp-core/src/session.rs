@@ -416,8 +416,31 @@ impl Session {
             }
             other => other,
         };
-        while self.audit_events.len() >= self.max_audit_events {
-            self.audit_events.pop_front();
+        fn is_egress_audit_kind(kind: &AuditEventKind) -> bool {
+            matches!(
+                kind,
+                AuditEventKind::EgressDenied { .. }
+                    | AuditEventKind::EgressSummary { .. }
+                    | AuditEventKind::EgressAuditTruncated
+            )
+        }
+
+        if is_egress_audit_kind(&kind) {
+            while self.audit_events.len() >= self.max_audit_events {
+                if let Some(idx) = self
+                    .audit_events
+                    .iter()
+                    .position(|e| is_egress_audit_kind(&e.kind))
+                {
+                    self.audit_events.remove(idx);
+                } else {
+                    return;
+                }
+            }
+        } else {
+            while self.audit_events.len() >= self.max_audit_events {
+                self.audit_events.pop_front();
+            }
         }
         self.audit_events.push_back(AuditEvent {
             timestamp: SystemTime::now(),
@@ -1324,5 +1347,94 @@ mod tests {
         assert!(matches!(events[2], AuditEventKind::EgressSummary { .. }));
         assert!(matches!(events[3], AuditEventKind::EgressAuditTruncated));
         assert!(matches!(events[4], AuditEventKind::JobStarted { .. }));
+    }
+
+    #[test]
+    fn egress_audit_never_evicts_lifecycle_events_when_max_audit_events_is_small() {
+        let store = SessionStore::new();
+        let cap = CapToken::generate().unwrap();
+
+        // Case 1: log is full of lifecycle events only -> egress event is skipped.
+        let handle = store
+            .open_with_options(
+                SessionId("s_egress_no_evict_1".into()),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                cap.clone(),
+                SessionOptions {
+                    max_egress_audit_events: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        {
+            let mut s = handle.write().unwrap();
+            s.set_max_audit_events(2);
+            s.record_audit(AuditEventKind::JobStarted {
+                job_id: JobId("j_1".into()),
+            });
+            s.record_audit(AuditEventKind::EgressDenied {
+                job_id: Some(JobId("j_1".into())),
+                channel_id: None,
+                host: "a.example.com".into(),
+                port: 443,
+                reason: "not_granted".into(),
+            });
+        }
+        {
+            let s = handle.read().unwrap();
+            let events: Vec<_> = s.audit_events().iter().map(|e| &e.kind).collect();
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[0], AuditEventKind::SessionOpened));
+            assert!(matches!(events[1], AuditEventKind::JobStarted { .. }));
+        }
+
+        // Case 2: room for 1 egress event -> subsequent egress evicts earliest egress, not lifecycle.
+        let handle2 = store
+            .open_with_options(
+                SessionId("s_egress_no_evict_2".into()),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                cap,
+                SessionOptions {
+                    max_egress_audit_events: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        {
+            let mut s = handle2.write().unwrap();
+            s.set_max_audit_events(3);
+            s.record_audit(AuditEventKind::JobStarted {
+                job_id: JobId("j_1".into()),
+            });
+            s.record_audit(AuditEventKind::EgressDenied {
+                job_id: Some(JobId("j_1".into())),
+                channel_id: None,
+                host: "a.example.com".into(),
+                port: 443,
+                reason: "not_granted".into(),
+            });
+            s.record_audit(AuditEventKind::EgressDenied {
+                job_id: Some(JobId("j_1".into())),
+                channel_id: None,
+                host: "b.example.com".into(),
+                port: 443,
+                reason: "not_granted".into(),
+            });
+        }
+        {
+            let s = handle2.read().unwrap();
+            let events: Vec<_> = s.audit_events().iter().map(|e| &e.kind).collect();
+            assert_eq!(events.len(), 3);
+            assert!(matches!(events[0], AuditEventKind::SessionOpened));
+            assert!(matches!(events[1], AuditEventKind::JobStarted { .. }));
+            assert!(matches!(
+                events[2],
+                AuditEventKind::EgressDenied { host, .. } if host == "b.example.com"
+            ));
+        }
     }
 }
