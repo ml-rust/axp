@@ -47,3 +47,4 @@ or internal refactors that don't change observable behavior. Send those as a nor
 | [0002](0002-resources-profiles-guarantees.md) | Resources, Profiles, Security Guarantees, and Session Lifecycle | Accepted |
 | [0003](0003-channels-and-terminal.md) | Channels and the Terminal Profile | Accepted |
 | [0004](0004-control-leases.md) | Control Leases and Takeover | Accepted |
+| [0005](0005-network-egress.md) | Network Egress Enforcement | Accepted |
