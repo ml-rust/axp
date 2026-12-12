@@ -12,7 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `core`: add control-lease state machine, takeover, return stack, `channel.takeover(<kind>[,<channel_id>])` (`channel.takeover_gate`), `lease_managed_kinds`, and `state://channel/<id>/lease`.
 - `transport`: add `lease.acquire`, `lease.renew`, and `lease.release` JSON-RPC methods, `control_epoch` query param on `GET <base>/channel/attach`, and `lease_not_held`/`lease_unsupported`/`control_taken` error reasons.
 - `client`: add `lease_acquire`, `lease_renew`, `lease_release`, `role_ack`, and `control_epoch` support on `Client` and `ChannelConnection`.
-- `tests`: add RFC 0004 lease conformance suite (`lease_conformance`).
+
+### Changed
+
+- `policy`: on hosts offering `axp.lease`, terminal channels are now lease-managed by default (`ServerPolicy.lease_managed_kinds = ["terminal"]`), so RFC 0003 clients can be closed with `control_taken` (`1008`) and have queued input discarded on takeover; hosts that want legacy unmanaged RFC 0003 behavior can set `ServerPolicy::with_lease_managed_kinds(vec![])`.
 
 ## [0.4.0] - 2026-12-12
 

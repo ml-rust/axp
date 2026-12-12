@@ -311,14 +311,12 @@ impl ChannelUpWriter {
                         up_next_seq: st.up_next_seq,
                     });
                 }
-                let epoch = st.lease.control_epoch;
                 st.up_next_seq = st.up_next_seq.saturating_add(1);
                 st.up_queued_bytes = st.up_queued_bytes.saturating_add(payload_bytes);
                 st.up_queued_frames = st.up_queued_frames.saturating_add(1);
                 let (ack_tx, ack_rx) = oneshot::channel();
                 st.up_queue.push_back(QueuedUpItem {
                     seq,
-                    epoch,
                     attachment_id: self.id,
                     kind,
                     payload_bytes,

@@ -1134,7 +1134,6 @@ fn v0_2_lease_options() -> SessionOptions {
     opts
 }
 
-#[cfg(unix)]
 fn full_lease_caps() -> CapabilitySet {
     CapabilitySet::new(vec![
         RuntimeCapability::ProcSpawn,
@@ -1505,20 +1504,20 @@ async fn handover_discards_up_queue_while_release_to_free_drains_it() {
     };
     tokio::task::yield_now().await;
 
-    let ch_rel = Arc::clone(&ch);
-    let lease_id_2 = l2.lease_id.clone();
-    let s2_clone = s2.clone();
-    let rel_task =
-        tokio::spawn(async move { ch_rel.lease_release(&s2_clone, &lease_id_2, false).await });
-    tokio::task::yield_now().await;
+    let rel_resp = ch
+        .lease_release(&s2, &l2.lease_id, false)
+        .await
+        .expect("release ok");
+    assert_eq!(rel_resp.control_epoch, 3);
+    // Input seq 3 is still gated; `RoleChanged` must not be emitted until drain completes.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), att2.recv_command())
+            .await
+            .is_err()
+    );
 
-    // Release-to-free must wait for seq 3 to apply!
-    assert!(!rel_task.is_finished());
     gate.notify_one();
     assert_eq!(rx3.await.expect("rx3"), UpApplyOutcome::Applied { seq: 3 });
-
-    let rel_resp = rel_task.await.expect("join").expect("release ok");
-    assert_eq!(rel_resp.control_epoch, 3);
     match att2.recv_command().await {
         Some(AttachmentCommand::RoleChanged {
             frame:
@@ -2131,36 +2130,296 @@ async fn lease_release_with_queued_input_and_same_session_acquire_advances_epoch
     let att = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, None)
         .expect("attach");
-    let _ = att.try_enqueue_up_data(0, Bytes::from_static(b"queued-input"));
+    let rx0 = match att
+        .try_enqueue_up_data(0, Bytes::from_static(b"queued-input"))
+        .expect("seq 0")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
 
-    // Start `lease_release` concurrently; it will fence controller and wait for drain.
-    let ch_rel = Arc::clone(&ch);
-    let s1_rel = s1.clone();
-    let lid_rel = acq1.lease_id.clone();
-    let rel_task = tokio::spawn(async move {
-        ch_rel
-            .lease_release(&s1_rel, &lid_rel, false)
-            .await
-            .expect("lease_release")
-    });
+    // `lease_release` returns immediately while input is gated.
+    let rel_resp = ch
+        .lease_release(&s1, &acq1.lease_id, false)
+        .await
+        .expect("lease_release");
+    assert_eq!(rel_resp.control_epoch, 2);
 
-    // Yield so `lease_release` enters `DrainToFree` and sets `draining_free_epoch`.
-    tokio::task::yield_now().await;
-
-    // Immediately re-acquire with the same session while draining.
+    // Immediately re-acquire with the same session while draining: queued input is preserved.
     let (acq2, _) = ch
         .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
         .expect("acquire 2");
     assert_eq!(acq2.control_epoch, 3);
 
-    let rel_resp = rel_task.await.expect("rel_task");
-    assert_eq!(rel_resp.control_epoch, 2);
+    // Open gate and verify queued input applies.
+    gate.notify_one();
+    assert_eq!(rx0.await.expect("rx0"), UpApplyOutcome::Applied { seq: 0 });
 
-    // `epoch_history` must have recorded epoch 1's end seq, and `control_epoch` must be 3.
+    // `epoch_history` must record epoch 1's end seq as 1 (`up_next_seq`), and `control_epoch` must be 3.
     let st = ch.lock_state();
     assert_eq!(st.lease.control_epoch, 3);
-    assert!(st.lease.find_epoch_end(1).is_some());
+    assert_eq!(st.lease.find_epoch_end(1), Some(1));
+    assert_eq!(st.last_applied_seq, Some(0));
     drop(st);
+
+    ch.close_sync(ChannelCloseReason::Client);
+}
+
+#[tokio::test]
+async fn non_blocking_lease_release_delivers_role_changed_on_drain_finish() {
+    let sessions = SessionStore::new();
+    let s1 = SessionId("s_nonblock_rel".to_owned());
+    let gate = Arc::new(Notify::new());
+    let source = Arc::new(GatedSource {
+        gate: Arc::clone(&gate),
+    });
+    let (ch, _rx) = Channel::new(
+        ChannelId("c_nonblock_rel".to_owned()),
+        "terminal".to_owned(),
+        s1.clone(),
+        None,
+        ChannelDirections {
+            down: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+            up: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+        },
+        ChannelBindingSpec::ws(),
+        ChannelLimitsPolicy::default(),
+        source,
+        sessions,
+        None,
+        None,
+        false,
+        true,
+    )
+    .expect("channel");
+
+    let (acq, _) = ch
+        .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
+        .expect("acquire");
+    assert_eq!(acq.control_epoch, 1);
+
+    let mut att = ch
+        .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .expect("attach");
+    let _ = att.build_and_mark_hello(None);
+
+    let rx0 = match att
+        .try_enqueue_up_data(0, Bytes::from_static(b"a"))
+        .expect("seq 0")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    tokio::task::yield_now().await;
+    let rx1 = match att
+        .try_enqueue_up_data(1, Bytes::from_static(b"b"))
+        .expect("seq 1")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+
+    // `lease_release` returns immediately even while GatedSource is blocked.
+    let rel_resp = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        ch.lease_release(&s1, &acq.lease_id, false),
+    )
+    .await
+    .expect("lease_release must not block on GatedSource")
+    .expect("lease_release ok");
+    assert_eq!(rel_resp.control_epoch, 2);
+
+    // Attachment is fenced at epoch 2.
+    {
+        let st = ch.lock_state();
+        let obs = st.observers.get(&att.id).expect("demoted observer");
+        assert_eq!(obs.fenced_until_epoch, Some(2));
+    }
+
+    // Drain both frames.
+    gate.notify_one();
+    assert_eq!(rx0.await.expect("rx0"), UpApplyOutcome::Applied { seq: 0 });
+    gate.notify_one();
+    assert_eq!(rx1.await.expect("rx1"), UpApplyOutcome::Applied { seq: 1 });
+
+    // Demoted attachment receives `RoleChanged` with `control_epoch: 2` and `epoch_end_seq: Some(2)`.
+    match att.recv_command().await {
+        Some(AttachmentCommand::RoleChanged {
+            frame:
+                ChannelControlFrame::Role {
+                    role: ChannelRole::Observe,
+                    reason: axp_proto::LeaseRoleReason::Released,
+                    control_epoch: 2,
+                    epoch_end_seq: Some(2),
+                    ..
+                },
+            final_up_ack: Some(1),
+        }) => {}
+        other => panic!("expected RoleChanged after drain, got {other:?}"),
+    }
+
+    // `ack_role(2)` unfences cleanly.
+    assert!(att.ack_role(2));
+    assert!(matches!(
+        att.try_enqueue_up_data(2, Bytes::from_static(b"c")),
+        Err(UpFrameError::ReadOnly)
+    ));
+
+    ch.close_sync(ChannelCloseReason::Client);
+}
+
+#[tokio::test]
+async fn same_session_reattach_during_drain_preserves_queue_and_reports_up_next_seq() {
+    let sessions = SessionStore::new();
+    let s1 = SessionId("s_reattach_drain".to_owned());
+    let gate = Arc::new(Notify::new());
+    let source = Arc::new(GatedSource {
+        gate: Arc::clone(&gate),
+    });
+    let (ch, _rx) = Channel::new(
+        ChannelId("c_reattach_drain".to_owned()),
+        "terminal".to_owned(),
+        s1.clone(),
+        None,
+        ChannelDirections {
+            down: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+            up: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+        },
+        ChannelBindingSpec::ws(),
+        ChannelLimitsPolicy::default(),
+        source,
+        sessions,
+        None,
+        None,
+        false,
+        true,
+    )
+    .expect("channel");
+
+    let att1 = ch
+        .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .expect("implicit attach");
+    let hello1 = att1.build_and_mark_hello(None);
+    assert!(matches!(
+        hello1.frame,
+        ChannelControlFrame::Hello {
+            control_epoch: Some(1),
+            ..
+        }
+    ));
+
+    let rx0 = match att1
+        .try_enqueue_up_data(0, Bytes::from_static(b"a"))
+        .expect("seq 0")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    tokio::task::yield_now().await;
+    let rx1 = match att1
+        .try_enqueue_up_data(1, Bytes::from_static(b"b"))
+        .expect("seq 1")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    let rx2 = match att1
+        .try_enqueue_up_data(2, Bytes::from_static(b"c"))
+        .expect("seq 2")
+    {
+        UpEnqueueOutcome::Queued(rx) => rx,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+
+    // Drop implicit attachment while seq 0 is in-flight and seqs 1..=2 are queued.
+    drop(att1);
+
+    // Same-session reattach with prior `control_epoch = 1` before drain finishes.
+    let att2 = ch
+        .attach(s1.clone(), ChannelRole::Control, None, true, Some(1))
+        .expect("same-session reattach");
+    let hello2 = att2.build_and_mark_hello(Some(1));
+    match hello2.frame {
+        ChannelControlFrame::Hello {
+            control_epoch: Some(3),
+            prior_epoch_end_seq: Some(3),
+            prior_epoch_unknown: None,
+            ..
+        } => {}
+        other => panic!("expected Hello(epoch=3, prior_epoch_end_seq=3), got {other:?}"),
+    }
+
+    // Open gate to drain seqs 0..=2; all 3 must apply.
+    gate.notify_one();
+    assert_eq!(rx0.await.expect("rx0"), UpApplyOutcome::Applied { seq: 0 });
+    gate.notify_one();
+    assert_eq!(rx1.await.expect("rx1"), UpApplyOutcome::Applied { seq: 1 });
+    gate.notify_one();
+    assert_eq!(rx2.await.expect("rx2"), UpApplyOutcome::Applied { seq: 2 });
+
+    let st = ch.lock_state();
+    assert_eq!(st.last_applied_seq, Some(2));
+    assert_eq!(st.lease.find_epoch_end(1), Some(3));
+    drop(st);
+
+    ch.close_sync(ChannelCloseReason::Client);
+}
+
+#[tokio::test]
+async fn lease_renew_rejects_implicit_lease() {
+    let sessions = SessionStore::new();
+    let s1 = SessionId("s_renew_implicit".to_owned());
+    let source = Arc::new(GatedSource {
+        gate: Arc::new(Notify::new()),
+    });
+    let (ch, _rx) = Channel::new(
+        ChannelId("c_renew_implicit".to_owned()),
+        "terminal".to_owned(),
+        s1.clone(),
+        None,
+        ChannelDirections {
+            down: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+            up: Some(ChannelDirectionSpec {
+                delivery: DeliveryClass::reliable(),
+            }),
+        },
+        ChannelBindingSpec::ws(),
+        ChannelLimitsPolicy::default(),
+        source,
+        sessions,
+        None,
+        None,
+        false,
+        true,
+    )
+    .expect("channel");
+
+    let _att = ch
+        .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .expect("implicit attach");
+    let lease_id = ch
+        .lock_state()
+        .lease
+        .held
+        .as_ref()
+        .expect("implicit lease held")
+        .lease_id
+        .clone();
+
+    let err = ch
+        .lease_renew(&s1, &lease_id, None)
+        .expect_err("renew on implicit lease must fail");
+    assert!(matches!(err, Error::InvalidParams { .. }));
 
     ch.close_sync(ChannelCloseReason::Client);
 }

@@ -90,6 +90,14 @@ pub(crate) struct PendingRequest {
     pub(crate) expires_at_millis: u64,
 }
 
+/// Deferred demotion/takeover notification emitted once a draining-to-free
+/// `up_queue` finishes (or is finalized by a subsequent `lease_acquire`/`attach`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingDrainFinish {
+    pub(crate) attachment_id: Option<u64>,
+    pub(crate) demoted_lease_aware: bool,
+}
+
 /// Per-channel control-lease state machine stored inside `ChannelStateInner`.
 #[derive(Debug)]
 pub(crate) struct LeaseTable {
@@ -102,7 +110,7 @@ pub(crate) struct LeaseTable {
     pub(crate) state_revision: u64,
     pub(crate) draining_free_epoch: Option<u64>,
     pub(crate) draining_free_session: Option<SessionId>,
-    pub(crate) draining_is_explicit_release: bool,
+    pub(crate) draining_finish: Option<PendingDrainFinish>,
     pub(crate) current_epoch_start_seq: u64,
 }
 
@@ -118,7 +126,7 @@ impl LeaseTable {
             state_revision: 1,
             draining_free_epoch: None,
             draining_free_session: None,
-            draining_is_explicit_release: false,
+            draining_finish: None,
             current_epoch_start_seq: 0,
         }
     }
@@ -273,6 +281,67 @@ impl StateProvider for LeaseStateProvider {
 }
 
 impl Channel {
+    pub(crate) fn finish_pending_drain_locked(
+        st: &mut ChannelStateInner,
+        new_epoch: u64,
+        epoch_end_seq: u64,
+        actions: &mut LeasePostActions,
+    ) {
+        let Some(pending) = st.lease.draining_finish.take() else {
+            return;
+        };
+        let Some(att_id) = pending.attachment_id else {
+            return;
+        };
+        if pending.demoted_lease_aware {
+            if let Some(obs) = st.observers.get_mut(&att_id) {
+                if obs.fenced_until_epoch.is_some_and(|e| e < new_epoch) {
+                    obs.fenced_until_epoch = Some(new_epoch);
+                }
+                if obs.hello_written {
+                    let final_up_ack = if epoch_end_seq > obs.up_ack_min_seq {
+                        Some(epoch_end_seq.saturating_sub(1))
+                    } else {
+                        None
+                    };
+                    actions.commands.push((
+                        obs.cmd_tx.clone(),
+                        AttachmentCommand::RoleChanged {
+                            frame: ChannelControlFrame::Role {
+                                role: ChannelRole::Observe,
+                                reason: LeaseRoleReason::Released,
+                                control_epoch: new_epoch,
+                                up_next_seq: st.up_next_seq,
+                                epoch_end_seq: Some(epoch_end_seq),
+                                lease_id: None,
+                                actor: None,
+                            },
+                            final_up_ack,
+                        },
+                    ));
+                }
+            }
+        } else if let Some(obs) = st.observers.remove(&att_id) {
+            actions.detaches.push(PendingDetach {
+                detach_tx: obs.detach_tx,
+                reason: ChannelDetachReason::ControlTaken {
+                    control_epoch: new_epoch,
+                    epoch_end_seq,
+                },
+                window_notify: obs.window_notify,
+                session_id: obs.attaching_session_id,
+                role: ChannelRole::Control,
+            });
+            actions.commands.push((
+                obs.cmd_tx,
+                AttachmentCommand::ControlTaken {
+                    control_epoch: new_epoch,
+                    epoch_end_seq,
+                },
+            ));
+        }
+    }
+
     pub(crate) fn finalize_draining_epoch_locked(
         st: &mut ChannelStateInner,
         caller_session: &SessionId,
@@ -281,18 +350,22 @@ impl Channel {
         if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
             let same_session =
                 st.lease.draining_free_session.take().as_ref() == Some(caller_session);
-            let is_explicit = std::mem::replace(&mut st.lease.draining_is_explicit_release, false);
-            if is_explicit || !same_session {
+            let epoch_end_seq = if same_session {
+                // Same-session reconnect/re-acquire preserves queued input;
+                // every queued frame `< st.up_next_seq` will apply.
+                st.up_next_seq
+            } else {
                 Self::discard_up_queue_locked(st);
-            }
-            let epoch_end_seq = Self::compute_epoch_end_seq(st);
+                Self::compute_epoch_end_seq(st)
+            };
             st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
             st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
             st.lease.current_epoch_start_seq = st.up_next_seq;
             actions.wake_up_drain = true;
+            Self::finish_pending_drain_locked(st, st.lease.control_epoch, epoch_end_seq, actions);
 
             // Free -> held transition for the new lease (without discarding `up_queue`
-            // on same-session implicit-detach reconnect).
+            // on same-session reconnect).
             let free_epoch = st.lease.control_epoch;
             st.lease.record_epoch_end(free_epoch, epoch_end_seq);
             st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
@@ -637,7 +710,6 @@ impl Channel {
                             } else {
                                 st.lease.draining_free_epoch = Some(st.lease.control_epoch);
                                 st.lease.draining_free_session = Some(ended.session_id.clone());
-                                st.lease.draining_is_explicit_release = false;
                             }
                             state_changed = true;
                         }
@@ -777,7 +849,6 @@ impl Channel {
                 } else {
                     st.lease.draining_free_epoch = Some(st.lease.control_epoch);
                     st.lease.draining_free_session = Some(held.session_id.clone());
-                    st.lease.draining_is_explicit_release = false;
                 }
             }
 
@@ -886,7 +957,6 @@ impl Channel {
                     } else {
                         st.lease.draining_free_epoch = Some(st.lease.control_epoch);
                         st.lease.draining_free_session = Some(held.session_id.clone());
-                        st.lease.draining_is_explicit_release = false;
                     }
                 }
 
@@ -1306,19 +1376,25 @@ impl Channel {
                     lease_id: lease_id.clone(),
                 });
             }
+            if held.origin == LeaseOrigin::Implicit {
+                return Err(Error::InvalidParams {
+                    reason: "cannot renew an implicit lease; call lease.acquire to upgrade it to an explicit lease"
+                        .to_owned(),
+                });
+            }
             let min_ttl = 3u64.saturating_mul(self.limits.ping_interval_ms);
             let effective_ttl = ttl_ms
                 .unwrap_or(held.ttl_ms)
                 .clamp(min_ttl, self.limits.max_lease_ttl_ms);
             let new_expires = now.saturating_add(effective_ttl);
-            let mut actions = LeasePostActions::default();
-            if held.origin == LeaseOrigin::Explicit {
-                held.ttl_ms = effective_ttl;
-                held.expires_at_millis = Some(new_expires);
-                st.lease.state_revision = st.lease.state_revision.saturating_add(1);
-                actions.notify_state_rev = Some(st.lease.state_revision);
-                actions.wake_lease_timer = true;
-            }
+            held.ttl_ms = effective_ttl;
+            held.expires_at_millis = Some(new_expires);
+            st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+            let actions = LeasePostActions {
+                notify_state_rev: Some(st.lease.state_revision),
+                wake_lease_timer: true,
+                ..Default::default()
+            };
             (
                 LeaseRenewResponse {
                     lease_id: lease_id.clone(),
@@ -1337,18 +1413,7 @@ impl Channel {
         lease_id: &LeaseId,
         restore: bool,
     ) -> Result<LeaseReleaseResponse> {
-        enum ReleaseOutcome {
-            Done(LeaseReleaseResponse, LeasePostActions),
-            DrainToFree {
-                drain_epoch: u64,
-                demoted_id: Option<u64>,
-                demoted_lease_aware: bool,
-                demoted_up_ack_min_seq: u64,
-                initial_actions: LeasePostActions,
-            },
-        }
-
-        let outcome = {
+        let (resp, actions) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
                 return Err(Error::LeaseUnsupported {
@@ -1390,7 +1455,7 @@ impl Channel {
                     actions.notify_state_rev = Some(st.lease.state_revision);
                     actions.wake_lease_timer = true;
                 }
-                ReleaseOutcome::Done(
+                (
                     LeaseReleaseResponse {
                         ok: true,
                         control_epoch: st.lease.control_epoch,
@@ -1561,7 +1626,7 @@ impl Channel {
                     self.unstack_and_evict_observers_locked(&mut st, &mut actions);
                     st.lease.state_revision = st.lease.state_revision.saturating_add(1);
                     actions.notify_state_rev = Some(st.lease.state_revision);
-                    ReleaseOutcome::Done(
+                    (
                         LeaseReleaseResponse {
                             ok: true,
                             control_epoch: new_epoch,
@@ -1589,7 +1654,7 @@ impl Channel {
                     st.lease.state_revision = st.lease.state_revision.saturating_add(1);
                     actions.notify_state_rev = Some(st.lease.state_revision);
                     actions.wake_lease_timer = true;
-                    ReleaseOutcome::Done(
+                    (
                         LeaseReleaseResponse {
                             ok: true,
                             control_epoch: new_epoch,
@@ -1598,22 +1663,21 @@ impl Channel {
                     )
                 } else {
                     // Release to free with queued/in-flight input: fence/demote controller
-                    // immediately, then drain `up_queue` before ending the epoch.
+                    // immediately and return non-blockingly; drain completion delivers
+                    // `RoleChanged`/`ControlTaken` via `finish_pending_drain_locked`.
                     let drain_epoch = st.lease.control_epoch;
+                    let finalized_epoch = drain_epoch.saturating_add(1);
                     st.lease.draining_free_epoch = Some(drain_epoch);
                     st.lease.draining_free_session = Some(caller.clone());
-                    st.lease.draining_is_explicit_release = true;
+
                     let mut demoted_id = None;
                     let mut demoted_lease_aware = false;
-                    let mut demoted_up_ack_min_seq = 0;
-
                     if let Some(mut ctrl) = st.controller.take() {
                         demoted_id = Some(ctrl.id);
                         demoted_lease_aware = ctrl.lease_aware;
-                        demoted_up_ack_min_seq = ctrl.up_ack_min_seq;
                         let win_notify = Arc::clone(&ctrl.window_notify);
                         ctrl.role = ChannelRole::Observe;
-                        ctrl.fenced_until_epoch = Some(drain_epoch);
+                        ctrl.fenced_until_epoch = Some(finalized_epoch);
                         ctrl.window_full_since = None;
                         st.next_unstack_seq = st.next_unstack_seq.saturating_add(1);
                         ctrl.demoted_unstacked_since = Some(st.next_unstack_seq);
@@ -1621,127 +1685,28 @@ impl Channel {
                         actions.wake_windows.push(win_notify);
                         actions.wake_source = true;
                     }
+                    st.lease.draining_finish = Some(PendingDrainFinish {
+                        attachment_id: demoted_id,
+                        demoted_lease_aware,
+                    });
 
                     self.unstack_and_evict_observers_locked(&mut st, &mut actions);
                     st.lease.state_revision = st.lease.state_revision.saturating_add(1);
                     actions.notify_state_rev = Some(st.lease.state_revision);
                     actions.wake_lease_timer = true;
 
-                    ReleaseOutcome::DrainToFree {
-                        drain_epoch,
-                        demoted_id,
-                        demoted_lease_aware,
-                        demoted_up_ack_min_seq,
-                        initial_actions: actions,
-                    }
+                    (
+                        LeaseReleaseResponse {
+                            ok: true,
+                            control_epoch: finalized_epoch,
+                        },
+                        actions,
+                    )
                 }
             }
         };
 
-        match outcome {
-            ReleaseOutcome::Done(resp, actions) => {
-                self.emit_post_actions(actions);
-                Ok(resp)
-            }
-            ReleaseOutcome::DrainToFree {
-                drain_epoch,
-                demoted_id,
-                demoted_lease_aware,
-                demoted_up_ack_min_seq,
-                initial_actions,
-            } => {
-                self.emit_post_actions(initial_actions);
-                loop {
-                    let notified = self.up_drain_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-
-                    let finished = {
-                        let mut st = self.lock_state();
-                        if st.lease.draining_free_epoch != Some(drain_epoch) {
-                            let epoch_end_seq = st
-                                .lease
-                                .find_epoch_end(drain_epoch)
-                                .unwrap_or_else(|| Self::compute_epoch_end_seq(&st));
-                            let finalized_epoch = drain_epoch.saturating_add(1);
-                            let mut actions = LeasePostActions::default();
-
-                            if let Some(att_id) = demoted_id {
-                                if demoted_lease_aware {
-                                    if let Some(obs) = st.observers.get_mut(&att_id) {
-                                        if obs.fenced_until_epoch == Some(drain_epoch) {
-                                            obs.fenced_until_epoch = Some(finalized_epoch);
-                                        }
-                                        if obs.hello_written {
-                                            let final_up_ack =
-                                                if epoch_end_seq > demoted_up_ack_min_seq {
-                                                    Some(epoch_end_seq.saturating_sub(1))
-                                                } else {
-                                                    None
-                                                };
-                                            actions.commands.push((
-                                                obs.cmd_tx.clone(),
-                                                AttachmentCommand::RoleChanged {
-                                                    frame: ChannelControlFrame::Role {
-                                                        role: ChannelRole::Observe,
-                                                        reason: LeaseRoleReason::Released,
-                                                        control_epoch: finalized_epoch,
-                                                        up_next_seq: st.up_next_seq,
-                                                        epoch_end_seq: Some(epoch_end_seq),
-                                                        lease_id: None,
-                                                        actor: None,
-                                                    },
-                                                    final_up_ack,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                } else if let Some(obs) = st.observers.remove(&att_id) {
-                                    actions.detaches.push(PendingDetach {
-                                        detach_tx: obs.detach_tx,
-                                        reason: ChannelDetachReason::ControlTaken {
-                                            control_epoch: finalized_epoch,
-                                            epoch_end_seq,
-                                        },
-                                        window_notify: obs.window_notify,
-                                        session_id: obs.attaching_session_id,
-                                        role: ChannelRole::Control,
-                                    });
-                                    actions.commands.push((
-                                        obs.cmd_tx,
-                                        AttachmentCommand::ControlTaken {
-                                            control_epoch: finalized_epoch,
-                                            epoch_end_seq,
-                                        },
-                                    ));
-                                }
-                            }
-
-                            self.unstack_and_evict_observers_locked(&mut st, &mut actions);
-                            let resp_epoch = if st.state == ChannelState::Closed {
-                                st.lease.control_epoch
-                            } else {
-                                finalized_epoch
-                            };
-                            Some((
-                                LeaseReleaseResponse {
-                                    ok: true,
-                                    control_epoch: resp_epoch,
-                                },
-                                actions,
-                            ))
-                        } else {
-                            None
-                        }
-                    };
-
-                    if let Some((resp, actions)) = finished {
-                        self.emit_post_actions(actions);
-                        return Ok(resp);
-                    }
-                    notified.await;
-                }
-            }
-        }
+        self.emit_post_actions(actions);
+        Ok(resp)
     }
 }
