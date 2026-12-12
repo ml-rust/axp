@@ -33,6 +33,21 @@ pub const PROFILE_STATE: &str = "axp.state";
 /// Artifact profile identifier (v0.2+).
 pub const PROFILE_ARTIFACT: &str = "axp.artifact";
 
+/// Channel profile identifier (v0.1+).
+pub const PROFILE_CHANNEL: &str = "axp.channel";
+
+/// Terminal profile identifier (v0.1+).
+pub const PROFILE_TERMINAL: &str = "axp.terminal";
+
+/// Returns the negotiated profile version string for a known profile identifier.
+pub fn profile_version(profile: &str) -> Option<&'static str> {
+    match profile {
+        PROFILE_CORE | PROFILE_EXECUTION | PROFILE_STATE | PROFILE_ARTIFACT => Some("0.2"),
+        PROFILE_CHANNEL | PROFILE_TERMINAL => Some("0.1"),
+        _ => None,
+    }
+}
+
 /// Supported v0.2 profile identifiers.
 pub const SUPPORTED_PROFILES: &[&str] = &[
     PROFILE_CORE,
@@ -75,5 +90,16 @@ mod tests {
                 "wait-ms",
             ]
         );
+    }
+
+    #[test]
+    fn profile_version_maps_known_profiles() {
+        assert_eq!(profile_version(PROFILE_CORE), Some("0.2"));
+        assert_eq!(profile_version(PROFILE_EXECUTION), Some("0.2"));
+        assert_eq!(profile_version(PROFILE_STATE), Some("0.2"));
+        assert_eq!(profile_version(PROFILE_ARTIFACT), Some("0.2"));
+        assert_eq!(profile_version(PROFILE_CHANNEL), Some("0.1"));
+        assert_eq!(profile_version(PROFILE_TERMINAL), Some("0.1"));
+        assert_eq!(profile_version("axp.unknown"), None);
     }
 }

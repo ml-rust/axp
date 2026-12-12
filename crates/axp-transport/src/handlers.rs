@@ -1079,6 +1079,11 @@ pub(crate) async fn job_attach_ticket(
         axp_proto::AttachTicketTarget::StateSubscribe { .. } => {
             require_session_profile(state, &req.session_id, PROFILE_STATE)?;
         }
+        axp_proto::AttachTicketTarget::Channel { .. } => {
+            return Err(TransportError::InvalidParams(
+                "use channel.attach_ticket for channel attachments".to_string(),
+            ));
+        }
     }
     let resp = state
         .mint_attach_ticket(req.session_id, req.target)

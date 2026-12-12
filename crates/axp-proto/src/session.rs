@@ -1,7 +1,10 @@
 //! Session lifecycle request, response, and audit event types.
 use serde::{Deserialize, Serialize};
 
-use crate::{ApprovalDecision, Capability, EnforcementTier, JobId, JobStatusProto, SessionId};
+use crate::{
+    ApprovalDecision, Capability, ChannelCloseReason, ChannelId, ChannelRole, EnforcementTier,
+    JobId, JobStatusProto, SessionId,
+};
 use std::collections::BTreeMap;
 
 /// Reference to a session-bound resource (v0.2+).
@@ -474,6 +477,38 @@ pub enum SessionAuditEventKind {
         approval_id: String,
         /// Decision recorded (`approve` or `reject`).
         decision: ApprovalDecision,
+    },
+    /// A channel was opened in this session.
+    ChannelOpened {
+        /// The id of the channel that opened.
+        channel_id: ChannelId,
+        /// The channel kind (e.g. `"terminal"`).
+        kind: String,
+    },
+    /// A session attached to a channel.
+    ChannelAttached {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The attachment role (`observe` or `control`).
+        role: ChannelRole,
+        /// The session that attached to the channel.
+        attaching_session_id: SessionId,
+    },
+    /// A session detached from a channel.
+    ChannelDetached {
+        /// The id of the channel.
+        channel_id: ChannelId,
+        /// The attachment role (`observe` or `control`).
+        role: ChannelRole,
+        /// The session that detached from the channel.
+        attaching_session_id: SessionId,
+    },
+    /// A channel was closed.
+    ChannelClosed {
+        /// The id of the channel that closed.
+        channel_id: ChannelId,
+        /// The reason the channel closed.
+        close_reason: ChannelCloseReason,
     },
 }
 

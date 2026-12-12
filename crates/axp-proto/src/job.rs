@@ -1,7 +1,7 @@
 //! `job.start` request and response types.
 use serde::{Deserialize, Serialize};
 
-use crate::{Capability, JobId, SessionId};
+use crate::{Capability, ChannelId, ChannelRole, JobId, SessionId};
 
 /// The work a job runs: a shell command, a code submission, or a named capability invocation.
 /// Internally tagged on `kind` so the receiver knows the execution path.
@@ -269,6 +269,13 @@ pub enum AttachTicketTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<String>,
     },
+    /// Attach to a channel's data plane (`GET /channel/attach`).
+    Channel {
+        /// The channel to attach to.
+        channel_id: ChannelId,
+        /// Attachment role (`observe` or `control`).
+        role: ChannelRole,
+    },
 }
 
 /// `job.attach_ticket` request: mint a short-lived, single-use SSE attach ticket.
@@ -486,7 +493,7 @@ pub enum ErrorKind {
 }
 
 #[cfg(feature = "rkyv")]
-mod rkyv_json_opt {
+pub(crate) mod rkyv_json_opt {
     use rkyv::{
         Archive, Place,
         option::ArchivedOption,
