@@ -14,9 +14,137 @@
 //! introduce hierarchical tool namespaces (e.g. `tool:git/*`), but no such
 //! semantics are inferred today; `Tool("git")` does NOT permit `Tool("gitx")`.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, PathBuf};
 
 use crate::{Error, Result, Workspace};
+
+/// Host component of a parsed `net.connect(...)` capability grant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NetConnectHost {
+    /// DNS subtree grant (`example.com` -> matches `example.com` and `*.example.com`).
+    Subtree(String),
+    /// DNS exact-host grant (`=registry.npmjs.org` -> matches only that host).
+    Exact(String),
+    /// IP literal grant (`10.0.4.20` or `[fd00::14]`).
+    Ip(IpAddr),
+    /// Legacy grant accepted only under `dev-none` (e.g. `localhost`, `*`, non-ASCII, `10.0.0`).
+    Legacy(String),
+}
+
+/// Parsed target of a `net.connect(...)` capability grant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetConnectTarget {
+    /// Host matcher.
+    pub host: NetConnectHost,
+    /// Optional port (`1..=65535`); `None` means any port.
+    pub port: Option<u16>,
+}
+
+impl NetConnectTarget {
+    /// Return a descriptive error if this grant uses [`NetConnectHost::Legacy`]
+    /// and is therefore rejected on sandboxed tiers.
+    pub fn strict_net_connect_error(&self) -> Option<String> {
+        let NetConnectHost::Legacy(text) = &self.host else {
+            return None;
+        };
+        let reason = if !text.is_ascii() {
+            format!(
+                "net.connect({text}) contains non-ASCII characters; use the A-label (punycode) form"
+            )
+        } else if is_public_suffix(text) {
+            format!(
+                "net.connect({text}) targets a public suffix; use a specific subdomain or exact form `={text}`"
+            )
+        } else if !text.contains('.') || text.contains('*') {
+            format!(
+                "net.connect({text}) uses a single-label name or wildcard, which is not allowed on sandboxed tiers"
+            )
+        } else {
+            format!("net.connect({text}) is not a valid strict DNS name or IP literal")
+        };
+        Some(reason)
+    }
+
+    /// Returns `true` if `self` (a parent grant) permits `child`.
+    pub fn permits(&self, child: &Self) -> bool {
+        if self.port.is_some() && self.port != child.port {
+            return false;
+        }
+        match (&self.host, &child.host) {
+            (NetConnectHost::Subtree(p), NetConnectHost::Subtree(c) | NetConnectHost::Exact(c)) => {
+                ends_with_dot_label(c, p)
+            }
+            (NetConnectHost::Exact(p), NetConnectHost::Exact(c)) => c == p,
+            (NetConnectHost::Ip(p), NetConnectHost::Ip(c)) => c == p,
+            (
+                NetConnectHost::Legacy(p),
+                NetConnectHost::Subtree(c) | NetConnectHost::Exact(c) | NetConnectHost::Legacy(c),
+            ) => ends_with_dot_label(c, p),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this grant covers a request to `(host, ip, port)`.
+    ///
+    /// Used by the egress proxy and follows the same host/port matching rules
+    /// as [`Self::permits`].
+    pub fn matches_destination(&self, host: &str, ip: Option<IpAddr>, port: u16) -> bool {
+        if let Some(allowed_port) = self.port
+            && allowed_port != port
+        {
+            return false;
+        }
+
+        if let Some(addr) = ip {
+            let norm_ip = normalize_ip(addr);
+            return matches!(self.host, NetConnectHost::Ip(allowed) if allowed == norm_ip);
+        }
+
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty()
+            || !trimmed.is_ascii()
+            || trimmed.contains('@')
+            || trimmed.contains('%')
+        {
+            return false;
+        }
+
+        // Check if `host` is an IP literal passed in string form.
+        let unbracketed = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        if let Ok(parsed_ip) = unbracketed.parse::<IpAddr>() {
+            let norm_ip = normalize_ip(parsed_ip);
+            return matches!(self.host, NetConnectHost::Ip(allowed) if allowed == norm_ip);
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        match &self.host {
+            NetConnectHost::Subtree(p) | NetConnectHost::Legacy(p) => {
+                ends_with_dot_label(&lower, p)
+            }
+            NetConnectHost::Exact(p) => lower == *p,
+            NetConnectHost::Ip(_) => false,
+        }
+    }
+}
+
+impl std::fmt::Display for NetConnectTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.host {
+            NetConnectHost::Subtree(name) | NetConnectHost::Legacy(name) => write!(f, "{name}")?,
+            NetConnectHost::Exact(name) => write!(f, "={name}")?,
+            NetConnectHost::Ip(IpAddr::V4(v4)) => write!(f, "{v4}")?,
+            NetConnectHost::Ip(IpAddr::V6(v6)) => write!(f, "[{v6}]")?,
+        }
+        if let Some(port) = self.port {
+            write!(f, ":{port}")?;
+        }
+        Ok(())
+    }
+}
 
 // ── Known verb prefixes ───────────────────────────────────────────────────────
 // Any string that starts with one of these prefixes MUST conform to the full
@@ -53,8 +181,8 @@ pub enum RuntimeCapability {
     FsWrite(PathBuf),
     /// Workspace-relative write access (`$workspace` or `$workspace/<relpath>`).
     FsWriteWorkspace(PathBuf),
-    /// Outbound TCP/UDP to a domain (and its sub-domains via attenuation).
-    NetConnect(String),
+    /// Outbound TCP/UDP to a target host (and optional port).
+    NetConnect(NetConnectTarget),
     /// Permission to spawn child processes.
     ProcSpawn,
     /// Permission to open a pseudo-terminal.
@@ -137,8 +265,8 @@ impl RuntimeCapability {
         if s.starts_with(PREFIX_NET_CONNECT) {
             let inner = extract_paren_inner(s, PREFIX_NET_CONNECT)
                 .ok_or_else(|| err("expected closing `)` for net.connect(...)"))?;
-            let domain = parse_domain(inner, s)?;
-            return Ok(RuntimeCapability::NetConnect(domain));
+            let target = parse_net_connect(inner, s)?;
+            return Ok(RuntimeCapability::NetConnect(target));
         }
 
         if s.starts_with(PREFIX_ARTIFACT_READ) {
@@ -244,8 +372,8 @@ impl RuntimeCapability {
     ///   (component-boundary containment).
     /// - `FsWrite(pp)` permits `FsWrite(cp)` iff `cp` is under `pp`.
     ///   A write grant does **not** permit a read grant (verbs are orthogonal).
-    /// - `NetConnect(pd)` permits `NetConnect(cd)` iff `cd == pd` **or**
-    ///   `cd` ends with `".<pd>"` (dot-suffix sub-domain check).
+    /// - `NetConnect(pt)` permits `NetConnect(ct)` per RFC 0005 §2 (port and
+    ///   host form rules).
     /// - `ProcSpawn` permits only `ProcSpawn`.
     /// - `PtyOpen` permits only `PtyOpen`.
     /// - `Tool(pn)` permits `Tool(cn)` iff `pn == cn` (exact match).
@@ -260,11 +388,8 @@ impl RuntimeCapability {
             (RuntimeCapability::FsWriteWorkspace(pp), RuntimeCapability::FsWriteWorkspace(cp)) => {
                 cp.starts_with(pp)
             }
-            (RuntimeCapability::NetConnect(pd), RuntimeCapability::NetConnect(cd)) => {
-                cd == pd
-                    || cd
-                        .strip_suffix(pd.as_str())
-                        .is_some_and(|p| p.ends_with('.'))
+            (RuntimeCapability::NetConnect(pt), RuntimeCapability::NetConnect(ct)) => {
+                pt.permits(ct)
             }
             (RuntimeCapability::ProcSpawn, RuntimeCapability::ProcSpawn) => true,
             (RuntimeCapability::PtyOpen, RuntimeCapability::PtyOpen) => true,
@@ -407,6 +532,19 @@ impl CapabilitySet {
     /// Returns `true` if any grant in this set permits `requested`.
     pub fn permits(&self, requested: &RuntimeCapability) -> bool {
         self.grants.iter().any(|g| g.permits(requested))
+    }
+
+    /// Validate that no `net.connect` grant in this set is a [`NetConnectHost::Legacy`]
+    /// grant. Sandboxed tiers reject legacy grants with [`Error::InvalidParams`].
+    pub fn validate_strict_net_connect(&self) -> Result<()> {
+        for grant in &self.grants {
+            if let RuntimeCapability::NetConnect(target) = grant
+                && let Some(reason) = target.strict_net_connect_error()
+            {
+                return Err(Error::InvalidParams { reason });
+            }
+        }
+        Ok(())
     }
 
     /// Resolve any workspace-relative (`$workspace`) grants against `workspace`.
@@ -585,9 +723,11 @@ pub fn evaluate_grants(
                     vec!["channel.takeover_gate".to_owned()],
                 )
             }
-            RuntimeCapability::NetConnect(_) => {
+            RuntimeCapability::NetConnect(target) => {
                 if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
+                } else if let Some(reason) = target.strict_net_connect_error() {
+                    return Err(Error::InvalidParams { reason });
                 } else {
                     return Err(Error::GrantUnenforced { grant: wire.0 });
                 }
@@ -828,40 +968,212 @@ fn parse_abs_path(raw: &str, original: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Validate a domain string from a `net.connect(...)` capability.
-fn parse_domain(raw: &str, original: &str) -> Result<String> {
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    }
+}
+
+fn ends_with_dot_label(child: &str, parent: &str) -> bool {
+    child == parent
+        || child
+            .strip_suffix(parent)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn is_public_suffix(name: &str) -> bool {
+    psl::suffix(name.as_bytes())
+        .is_some_and(|suffix| suffix.typ().is_some() && suffix.as_bytes() == name.as_bytes())
+}
+
+fn parse_port(port_str: &str, original: &str) -> Result<u16> {
+    let err = |reason: &str| Error::CapabilityParse {
+        raw: original.to_owned(),
+        reason: reason.to_owned(),
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err("port must be an integer in 1..=65535"));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| err("port must be in range 1..=65535"))?;
+    if port == 0 {
+        return Err(err("port 0 is not allowed (must be 1..=65535)"));
+    }
+    Ok(port)
+}
+
+fn validate_strict_dns_name(host: &str, original: &str) -> Result<String> {
+    let err = |reason: &str| Error::CapabilityParse {
+        raw: original.to_owned(),
+        reason: reason.to_owned(),
+    };
+    if host.is_empty() {
+        return Err(err("host must not be empty"));
+    }
+    if !host.is_ascii() {
+        return Err(err(
+            "DNS name must be ASCII; use the A-label (punycode) form for internationalized names",
+        ));
+    }
+    if host.len() > 253 {
+        return Err(err("DNS name must not exceed 253 bytes"));
+    }
+    let lower = host.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return Err(err(
+            "DNS name must have at least two labels (single-label names and wildcards are not allowed)",
+        ));
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(err("each DNS label must be 1 to 63 bytes"));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(err("DNS labels must not start or end with `-`"));
+        }
+        if !label
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(err(
+                "DNS labels may only contain ASCII letters, digits, and `-`",
+            ));
+        }
+    }
+    if let Some(last) = labels.last() {
+        if last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x") {
+            return Err(err(
+                "final DNS label must not be all digits or start with `0x`",
+            ));
+        }
+    }
+    Ok(lower)
+}
+
+/// Parse a `net.connect(...)` target per RFC 0005 §2.
+fn parse_net_connect(inner: &str, original: &str) -> Result<NetConnectTarget> {
     let err = |reason: &str| Error::CapabilityParse {
         raw: original.to_owned(),
         reason: reason.to_owned(),
     };
 
-    if raw.is_empty() {
-        return Err(err("domain must not be empty"));
+    if inner.is_empty() {
+        return Err(err("target must not be empty"));
     }
-    if raw.contains('/') {
-        return Err(err("domain must not contain `/`"));
+    if inner.chars().any(char::is_whitespace) {
+        return Err(err("target must not contain whitespace"));
     }
-    if raw.chars().any(char::is_whitespace) {
-        return Err(err("domain must not contain whitespace"));
-    }
-    if raw.contains("://") {
+    if inner.contains("://") {
         return Err(err(
-            "domain must not contain `://` (bare domain expected, not a URL)",
+            "target must not contain `://` (host expected, not a URL)",
         ));
     }
-    if raw.contains(':') {
-        return Err(err(
-            "port notation not supported (use bare domain without `:port`)",
-        ));
+    if inner.contains('/') {
+        return Err(err("target must not contain `/`"));
     }
-    if raw.starts_with('.') || raw.ends_with('.') {
-        return Err(err("domain must not start or end with `.`"));
-    }
-    if raw.contains("..") {
-        return Err(err("domain must not contain consecutive dots `..`"));
+    if inner.contains('@') {
+        return Err(err("target must not contain `@` (userinfo is not allowed)"));
     }
 
-    Ok(raw.to_lowercase())
+    // Bracketed IPv6 literal: `[addr]` or `[addr]:port`
+    if inner.starts_with('[') {
+        let close_idx = inner
+            .find(']')
+            .ok_or_else(|| err("unclosed `[` in IPv6 literal"))?;
+        let addr_str = &inner[1..close_idx];
+        let rest = &inner[close_idx + 1..];
+        if addr_str.contains('%') {
+            return Err(err("IPv6 literal must not contain a zone id (`%`)"));
+        }
+        let v6: Ipv6Addr = addr_str.parse().map_err(|_| err("invalid IPv6 literal"))?;
+        let ip = normalize_ip(IpAddr::V6(v6));
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            Some(parse_port(port_str, original)?)
+        } else {
+            return Err(err("unexpected characters after `]` in IPv6 literal"));
+        };
+        return Ok(NetConnectTarget {
+            host: NetConnectHost::Ip(ip),
+            port,
+        });
+    }
+
+    if inner.contains('[') || inner.contains(']') {
+        return Err(err("invalid bracket placement in net.connect target"));
+    }
+
+    // Exact DNS name: `=name` or `=name:port`
+    if let Some(after_eq) = inner.strip_prefix('=') {
+        let (host_part, port) = if let Some((h, p)) = after_eq.split_once(':') {
+            if p.contains(':') {
+                return Err(err("invalid `:port` syntax"));
+            }
+            (h, Some(parse_port(p, original)?))
+        } else {
+            (after_eq, None)
+        };
+        let lower = validate_strict_dns_name(host_part, original)?;
+        return Ok(NetConnectTarget {
+            host: NetConnectHost::Exact(lower),
+            port,
+        });
+    }
+
+    // Subtree DNS, IPv4 literal, or Legacy (no port)
+    let (host_part, port) = if let Some((h, p)) = inner.split_once(':') {
+        if p.contains(':') {
+            return Err(err(
+                "unbracketed IPv6 literals are not supported; wrap IPv6 addresses in `[...]`",
+            ));
+        }
+        (h, Some(parse_port(p, original)?))
+    } else {
+        (inner, None)
+    };
+
+    if let Ok(v4) = host_part.parse::<Ipv4Addr>() {
+        return Ok(NetConnectTarget {
+            host: NetConnectHost::Ip(IpAddr::V4(v4)),
+            port,
+        });
+    }
+
+    match validate_strict_dns_name(host_part, original) {
+        Ok(lower) if !is_public_suffix(&lower) => Ok(NetConnectTarget {
+            host: NetConnectHost::Subtree(lower),
+            port,
+        }),
+        strict_res => {
+            let legacy_ok = port.is_none()
+                && !host_part.is_empty()
+                && !host_part.starts_with('.')
+                && !host_part.ends_with('.')
+                && !host_part.contains("..");
+            if legacy_ok {
+                return Ok(NetConnectTarget {
+                    host: NetConnectHost::Legacy(host_part.to_lowercase()),
+                    port: None,
+                });
+            }
+            match strict_res {
+                Ok(lower) => Err(Error::CapabilityParse {
+                    raw: original.to_owned(),
+                    reason: format!(
+                        "public suffix `{lower}` is not allowed as a subtree grant; use `={lower}` for an exact host"
+                    ),
+                }),
+                Err(e) => Err(e),
+            }
+        }
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -885,9 +1197,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_net_connect() {
+    fn parse_net_connect_subtree() {
         let cap = RuntimeCapability::parse_str("net.connect(example.com)").unwrap();
-        assert_eq!(cap, RuntimeCapability::NetConnect("example.com".to_owned()));
+        assert_eq!(
+            cap,
+            RuntimeCapability::NetConnect(NetConnectTarget {
+                host: NetConnectHost::Subtree("example.com".to_owned()),
+                port: None,
+            })
+        );
     }
 
     #[test]
@@ -928,7 +1246,10 @@ mod tests {
 
     #[test]
     fn display_net_connect() {
-        let cap = RuntimeCapability::NetConnect("example.com".to_owned());
+        let cap = RuntimeCapability::NetConnect(NetConnectTarget {
+            host: NetConnectHost::Subtree("example.com".to_owned()),
+            port: None,
+        });
         assert_eq!(cap.to_string(), "net.connect(example.com)");
     }
 
@@ -963,7 +1284,7 @@ mod tests {
         let caps = vec![
             RuntimeCapability::FsRead(PathBuf::from("/proj/src")),
             RuntimeCapability::FsWrite(PathBuf::from("/tmp")),
-            RuntimeCapability::NetConnect("api.example.com".to_owned()),
+            RuntimeCapability::parse_str("net.connect(api.example.com)").unwrap(),
             RuntimeCapability::ProcSpawn,
             RuntimeCapability::PtyOpen,
             RuntimeCapability::Tool("cargo".to_owned()),
@@ -1020,10 +1341,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_err_net_connect_port_notation() {
+    fn parse_err_net_connect_single_label_with_port() {
         assert!(
             RuntimeCapability::parse_str("net.connect(host:443)").is_err(),
-            "port notation must be rejected"
+            "single-label host with port must be rejected"
         );
     }
 
@@ -1063,12 +1384,18 @@ mod tests {
         let parent = RuntimeCapability::parse_str("net.connect(Example.COM)").unwrap();
         assert_eq!(
             parent,
-            RuntimeCapability::NetConnect("example.com".to_owned())
+            RuntimeCapability::NetConnect(NetConnectTarget {
+                host: NetConnectHost::Subtree("example.com".to_owned()),
+                port: None,
+            })
         );
         let child = RuntimeCapability::parse_str("net.connect(API.EXAMPLE.com)").unwrap();
         assert_eq!(
             child,
-            RuntimeCapability::NetConnect("api.example.com".to_owned())
+            RuntimeCapability::NetConnect(NetConnectTarget {
+                host: NetConnectHost::Subtree("api.example.com".to_owned()),
+                port: None,
+            })
         );
         assert!(parent.permits(&child));
     }
@@ -1171,22 +1498,22 @@ mod tests {
 
     #[test]
     fn net_connect_permits_subdomain() {
-        let parent = RuntimeCapability::NetConnect("example.com".to_owned());
-        let child = RuntimeCapability::NetConnect("api.example.com".to_owned());
+        let parent = RuntimeCapability::parse_str("net.connect(example.com)").unwrap();
+        let child = RuntimeCapability::parse_str("net.connect(api.example.com)").unwrap();
         assert!(parent.permits(&child));
     }
 
     #[test]
     fn net_connect_permits_equal_domain() {
-        let cap = RuntimeCapability::NetConnect("example.com".to_owned());
+        let cap = RuntimeCapability::parse_str("net.connect(example.com)").unwrap();
         assert!(cap.permits(&cap));
     }
 
     /// Critical suffix trap: `evil-example.com` must NOT match `example.com`.
     #[test]
     fn net_connect_does_not_permit_suffix_trap() {
-        let parent = RuntimeCapability::NetConnect("example.com".to_owned());
-        let trap = RuntimeCapability::NetConnect("evil-example.com".to_owned());
+        let parent = RuntimeCapability::parse_str("net.connect(example.com)").unwrap();
+        let trap = RuntimeCapability::parse_str("net.connect(evil-example.com)").unwrap();
         assert!(
             !parent.permits(&trap),
             "evil-example.com must NOT be permitted by example.com (suffix trap)"
@@ -1195,12 +1522,172 @@ mod tests {
 
     #[test]
     fn net_connect_does_not_permit_tld_only() {
-        let parent = RuntimeCapability::NetConnect("example.com".to_owned());
-        let tld = RuntimeCapability::NetConnect("com".to_owned());
+        let parent = RuntimeCapability::parse_str("net.connect(example.com)").unwrap();
+        let tld = RuntimeCapability::parse_str("net.connect(com)").unwrap();
         assert!(
             !parent.permits(&tld),
             "bare TLD must not be permitted by example.com"
         );
+    }
+
+    #[test]
+    fn rfc0005_net_connect_parsing_and_strict_validation() {
+        // Legacy grants parse on all tiers, accepted under dev-none, rejected under strict validation.
+        for legacy in [
+            "net.connect(localhost)",
+            "net.connect(*)",
+            "net.connect(bücher.de)",
+            "net.connect(github.io)",
+            "net.connect(co.uk)",
+            "net.connect(s3.amazonaws.com)",
+            "net.connect(10.0.0)",
+        ] {
+            let cap = RuntimeCapability::parse_str(legacy).expect(legacy);
+            let RuntimeCapability::NetConnect(target) = &cap else {
+                panic!("expected NetConnect for {legacy}");
+            };
+            assert!(
+                matches!(target.host, NetConnectHost::Legacy(_)),
+                "expected Legacy for {legacy}, got {target:?}"
+            );
+            assert!(target.strict_net_connect_error().is_some());
+
+            let set = CapabilitySet::new(vec![cap.clone()]);
+            assert!(matches!(
+                set.validate_strict_net_connect(),
+                Err(Error::InvalidParams { .. })
+            ));
+            assert!(
+                evaluate_grants(
+                    &set,
+                    axp_proto::EnforcementTier::DevNone,
+                    None,
+                    false,
+                    false,
+                    false,
+                    &[]
+                )
+                .is_ok()
+            );
+            assert!(matches!(
+                evaluate_grants(
+                    &set,
+                    axp_proto::EnforcementTier::KernelLsm,
+                    None,
+                    false,
+                    false,
+                    false,
+                    &[]
+                ),
+                Err(Error::InvalidParams { .. })
+            ));
+        }
+
+        // Non-ASCII with port fails at parse time with punycode guidance.
+        let non_ascii_port = RuntimeCapability::parse_str("net.connect(bücher.de:443)");
+        assert!(matches!(
+            &non_ascii_port,
+            Err(Error::CapabilityParse { reason, .. }) if reason.contains("punycode")
+        ));
+
+        // Port 0 rejected everywhere.
+        for zero_port in [
+            "net.connect(example.com:0)",
+            "net.connect(=github.io:0)",
+            "net.connect([::1]:0)",
+            "net.connect(10.0.4.20:0)",
+        ] {
+            assert!(
+                RuntimeCapability::parse_str(zero_port).is_err(),
+                "expected port 0 rejection for {zero_port}"
+            );
+        }
+
+        // Userinfo and zone id rejected.
+        assert!(RuntimeCapability::parse_str("net.connect(user@example.com)").is_err());
+        assert!(RuntimeCapability::parse_str("net.connect([fe80::1%eth0])").is_err());
+
+        // Exact form allowed on public suffixes and with port.
+        let exact_psl = RuntimeCapability::parse_str("net.connect(=github.io)").unwrap();
+        assert_eq!(exact_psl.to_string(), "net.connect(=github.io)");
+        assert!(
+            CapabilitySet::new(vec![exact_psl])
+                .validate_strict_net_connect()
+                .is_ok()
+        );
+
+        let exact_port = RuntimeCapability::parse_str("net.connect(=index.crates.io:443)").unwrap();
+        assert_eq!(exact_port.to_string(), "net.connect(=index.crates.io:443)");
+        let reports = evaluate_grants(
+            &CapabilitySet::new(vec![exact_port]),
+            axp_proto::EnforcementTier::DevNone,
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reports[0].enforced_by, axp_proto::EnforcedBy::None);
+
+        // IPv4-mapped IPv6 canonicalizes to IPv4.
+        let mapped = RuntimeCapability::parse_str("net.connect([::ffff:10.0.4.20])").unwrap();
+        assert_eq!(mapped.to_string(), "net.connect(10.0.4.20)");
+        assert_eq!(
+            mapped,
+            RuntimeCapability::NetConnect(NetConnectTarget {
+                host: NetConnectHost::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 4, 20))),
+                port: None,
+            })
+        );
+
+        // IPv6 canonicalizes per RFC 5952.
+        let v6 = RuntimeCapability::parse_str("net.connect([2001:DB8::0:1])").unwrap();
+        assert_eq!(v6.to_string(), "net.connect([2001:db8::1])");
+    }
+
+    #[test]
+    fn rfc0005_net_connect_permits_and_destination_matching() {
+        let p = |s: &str| RuntimeCapability::parse_str(s).unwrap();
+
+        // Legacy localhost over a.localhost
+        assert!(p("net.connect(localhost)").permits(&p("net.connect(a.localhost)")));
+        // Strict parent never permits Legacy child
+        assert!(!p("net.connect(example.com)").permits(&p("net.connect(*)")));
+        // Legacy 0.0.5 never permits IP 10.0.0.5
+        assert!(!p("net.connect(0.0.5)").permits(&p("net.connect(10.0.0.5)")));
+        // Port narrowing
+        assert!(p("net.connect(example.com:443)").permits(&p("net.connect(api.example.com:443)")));
+        assert!(!p("net.connect(example.com:443)").permits(&p("net.connect(example.com)")));
+        // Subtree vs Exact
+        assert!(p("net.connect(npmjs.org)").permits(&p("net.connect(=registry.npmjs.org)")));
+        assert!(!p("net.connect(=npmjs.org)").permits(&p("net.connect(registry.npmjs.org)")));
+        assert!(p("net.connect(=npmjs.org)").permits(&p("net.connect(=npmjs.org)")));
+        // IP port narrowing
+        assert!(p("net.connect(10.0.4.20)").permits(&p("net.connect(10.0.4.20:443)")));
+        assert!(!p("net.connect(10.0.4.20:443)").permits(&p("net.connect(10.0.4.20)")));
+
+        // Destination matching
+        let RuntimeCapability::NetConnect(github) = p("net.connect(github.com)") else {
+            panic!("expected NetConnect");
+        };
+        assert!(github.matches_destination("GITHUB.COM.", None, 443));
+        assert!(github.matches_destination("api.github.com", None, 80));
+        assert!(!github.matches_destination("evil-github.com", None, 443));
+
+        let RuntimeCapability::NetConnect(exact) = p("net.connect(=registry.npmjs.org:443)") else {
+            panic!("expected NetConnect");
+        };
+        assert!(exact.matches_destination("registry.npmjs.org", None, 443));
+        assert!(!exact.matches_destination("registry.npmjs.org", None, 80));
+        assert!(!exact.matches_destination("cdn.registry.npmjs.org", None, 443));
+
+        let RuntimeCapability::NetConnect(ip_grant) = p("net.connect(10.0.4.20)") else {
+            panic!("expected NetConnect");
+        };
+        let mapped_v6: IpAddr = "::ffff:10.0.4.20".parse().unwrap();
+        assert!(ip_grant.matches_destination("", Some(mapped_v6), 443));
+        assert!(ip_grant.matches_destination("[::ffff:10.0.4.20]", None, 443));
     }
 
     // ── Attenuation — other verbs ─────────────────────────────────────────────
@@ -1434,7 +1921,9 @@ mod tests {
 
     #[test]
     fn evaluate_grants_net_connect_allowed_only_under_dev_none() {
-        let set = CapabilitySet::new(vec![RuntimeCapability::NetConnect("example.com".into())]);
+        let set = CapabilitySet::new(vec![
+            RuntimeCapability::parse_str("net.connect(example.com)").unwrap(),
+        ]);
         let reports = evaluate_grants(
             &set,
             axp_proto::EnforcementTier::DevNone,

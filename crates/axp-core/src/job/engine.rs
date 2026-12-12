@@ -3451,7 +3451,7 @@ mod tests {
         let sessions = SessionStore::new();
         let session_caps = CapabilitySet::new(vec![
             RuntimeCapability::ProcSpawn,
-            RuntimeCapability::NetConnect("example.com".into()),
+            RuntimeCapability::parse_str("net.connect(example.com)").unwrap(),
             RuntimeCapability::FsRead(std::path::PathBuf::from("/outside/a")),
             RuntimeCapability::FsRead(std::path::PathBuf::from("/outside/b")),
             RuntimeCapability::Tool("read_file".into()),

@@ -48,8 +48,8 @@ pub use artifact::{
 pub use auth::CapToken;
 pub use builtins::builtin_registry;
 pub use capability::{
-    CapabilitySet, RuntimeCapability, evaluate_grants, expand_channel_capabilities,
-    wire_capability_for,
+    CapabilitySet, NetConnectHost, NetConnectTarget, RuntimeCapability, evaluate_grants,
+    expand_channel_capabilities, wire_capability_for,
 };
 pub use channel::{
     AttachmentCommand, CHANNEL_STATE_URI_PREFIX, Channel, ChannelAttachment, ChannelCloseHook,
