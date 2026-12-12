@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::ops::Bound;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_proto::{
@@ -17,6 +17,9 @@ use crate::{Error, Result, SessionStore};
 
 /// Default maximum number of [`StateChangeEvent`] entries retained in the replay ring buffer.
 pub const DEFAULT_STATE_EVENT_CAPACITY: usize = 1024;
+
+/// Dynamic URI access filter applied to [`StateEventStream`] notifications.
+pub type StateUriFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// On-demand provider for host state URIs.
 ///
@@ -94,6 +97,23 @@ pub struct HostStateStore {
     notify: Arc<Notify>,
 }
 
+/// Weak handle to a [`HostStateStore`] that avoids `Arc` reference cycles when
+/// stored inside a lazy [`StateProvider`] registered on that store.
+#[derive(Clone)]
+pub(crate) struct WeakHostStateStore {
+    inner: Weak<RwLock<StateStoreInner>>,
+    notify: Weak<Notify>,
+}
+
+impl WeakHostStateStore {
+    pub(crate) fn upgrade(&self) -> Option<HostStateStore> {
+        Some(HostStateStore {
+            inner: self.inner.upgrade()?,
+            notify: self.notify.upgrade()?,
+        })
+    }
+}
+
 impl std::fmt::Debug for HostStateStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let guard = self.read_inner();
@@ -126,6 +146,13 @@ impl HostStateStore {
         Self {
             inner: Arc::new(RwLock::new(StateStoreInner::new(event_capacity))),
             notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakHostStateStore {
+        WeakHostStateStore {
+            inner: Arc::downgrade(&self.inner),
+            notify: Arc::downgrade(&self.notify),
         }
     }
 
@@ -339,6 +366,7 @@ impl HostStateStore {
             prefix,
             cursor: from_seq,
             session_guard: None,
+            uri_filter: None,
         }
     }
 
@@ -357,6 +385,7 @@ impl HostStateStore {
             prefix,
             cursor: from_seq,
             session_guard: Some((sessions, session_id)),
+            uri_filter: None,
         }
     }
 
@@ -419,6 +448,7 @@ pub struct StateEventStream {
     prefix: Option<String>,
     cursor: u64,
     session_guard: Option<(SessionStore, SessionId)>,
+    uri_filter: Option<StateUriFilter>,
 }
 
 const _: fn() = || {
@@ -427,9 +457,25 @@ const _: fn() = || {
 };
 
 impl StateEventStream {
+    /// Attach a dynamic URI access filter to this stream.
+    ///
+    /// Events for which `filter` returns `false` are silently skipped while
+    /// advancing the stream cursor past them.
+    #[must_use]
+    pub fn with_uri_filter(mut self, filter: StateUriFilter) -> Self {
+        self.uri_filter = Some(filter);
+        self
+    }
+
     /// Yield the next matching [`StateChangeEvent`] at or after the current cursor,
     /// or `None` once the owning session closes/expires or the store shuts down.
     pub async fn next(&mut self) -> Option<StateChangeEvent> {
+        enum Step {
+            Yield(StateChangeEvent),
+            Closed,
+            Wait,
+        }
+
         loop {
             let notified = self.store.notify.notified();
             tokio::pin!(notified);
@@ -452,32 +498,47 @@ impl StateEventStream {
                 }
             }
 
-            let step = {
-                let inner = self.store.read_inner();
-                let found = inner
-                    .events
-                    .iter()
-                    .find(|evt| {
-                        evt.seq >= self.cursor
-                            && self
-                                .prefix
-                                .as_deref()
-                                .is_none_or(|p| evt.uri.starts_with(p))
-                    })
-                    .cloned();
-                match found {
-                    Some(evt) => {
-                        self.cursor = evt.seq.saturating_add(1);
-                        Ok(Some(evt))
+            let step = loop {
+                let candidate = {
+                    let inner = self.store.read_inner();
+                    let found = inner
+                        .events
+                        .iter()
+                        .find(|evt| {
+                            evt.seq >= self.cursor
+                                && self
+                                    .prefix
+                                    .as_deref()
+                                    .is_none_or(|p| evt.uri.starts_with(p))
+                        })
+                        .cloned();
+                    match found {
+                        Some(evt) => Ok(evt),
+                        None if inner.closed => Err(true),
+                        None => Err(false),
                     }
-                    None if inner.closed => Ok(None),
-                    None => Err(()),
+                };
+
+                match candidate {
+                    Ok(evt) => {
+                        self.cursor = evt.seq.saturating_add(1);
+                        if self
+                            .uri_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter(&evt.uri))
+                        {
+                            break Step::Yield(evt);
+                        }
+                    }
+                    Err(true) => break Step::Closed,
+                    Err(false) => break Step::Wait,
                 }
             };
 
             match step {
-                Ok(event) => return event,
-                Err(()) => match wait_budget {
+                Step::Yield(event) => return Some(event),
+                Step::Closed => return None,
+                Step::Wait => match wait_budget {
                     Some(rem) => {
                         let _ = tokio::time::timeout(rem, notified).await;
                     }
@@ -718,5 +779,37 @@ mod tests {
                 "expected from_seq={seq} to succeed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn uri_filter_silently_skips_unauthorized_events_and_advances_cursor() {
+        let store = HostStateStore::new();
+        store.set(
+            "state://channel/c_2/screen",
+            "application/json",
+            serde_json::json!(1),
+        );
+        store.set(
+            "state://channel/c_1/screen",
+            "application/json",
+            serde_json::json!(2),
+        );
+
+        let mut stream = store
+            .subscribe(Some("state://channel/".to_owned()), 1)
+            .with_uri_filter(Arc::new(|uri| uri == "state://channel/c_1/screen"));
+
+        let first = stream.next().await.expect("should yield c_1 event");
+        assert_eq!(first.uri, "state://channel/c_1/screen");
+        assert_eq!(first.seq, 2);
+
+        // Unauthorized event followed by store close ends the stream cleanly.
+        store.set(
+            "state://channel/c_2/screen",
+            "application/json",
+            serde_json::json!(3),
+        );
+        store.close_subscribers();
+        assert!(stream.next().await.is_none());
     }
 }
