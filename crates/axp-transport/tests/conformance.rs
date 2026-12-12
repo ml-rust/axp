@@ -5909,3 +5909,117 @@ async fn vendor_profile_negotiation_respects_policy_and_version() {
         json!(["x-calibr.cad"])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0002_job_attach_replay_gap() {
+    let bootstrap = "rfc0002-replay-gap-bootstrap";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let policy = axp_transport::ServerPolicy::default()
+        .with_bootstrap_token(bootstrap)
+        .expect("bootstrap token")
+        .with_allow_dev_none(true)
+        .with_workspace_roots([dir.path()])
+        .expect("workspace roots");
+    let base = spawn_server_with(AppState::new().with_policy(policy)).await;
+    let client = reqwest::Client::new();
+
+    let open: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {bootstrap}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["proc.spawn"],
+                "resources": [{"kind": "workspace", "id": dir.path()}]
+            }
+        }))
+        .send()
+        .await
+        .expect("session.open")
+        .json()
+        .await
+        .expect("json");
+    let sid = open["result"]["session_id"].as_str().expect("session_id");
+    let token = open["result"]["cap_token"].as_str().expect("cap_token");
+
+    // Start a command job (emits both legacy log frames and structured event frames).
+    let sub: Value = client
+        .post(format!("{base}/"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "job.start",
+            "params": {
+                "session_id": sid,
+                "cap_token": token,
+                "kind": "command",
+                "command": "echo replay-gap-check",
+                "wait_ms": 5000
+            }
+        }))
+        .send()
+        .await
+        .expect("job.start command")
+        .json()
+        .await
+        .expect("json");
+    let jid = sub["result"]["job_id"].as_str().expect("job_id");
+
+    for fmt in ["log", "structured"] {
+        // Attach from 0 to drain and find the last SSE id.
+        let full_resp = client
+            .get(format!(
+                "{base}/job/attach?session_id={sid}&job_id={jid}&format={fmt}&from_offset=0"
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("full attach");
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        let full_body = full_resp.text().await.expect("body");
+        let last_seq: u64 = full_body
+            .lines()
+            .filter_map(|l| l.strip_prefix("id:"))
+            .filter_map(|v| v.trim().parse::<u64>().ok())
+            .max()
+            .expect("at least one SSE id");
+        // Valid Last-Event-ID at last_seq returns 200 OK with empty tail
+        // (attach_sse resumes at Last-Event-ID + 1).
+        let eos_resp = client
+            .get(format!(
+                "{base}/job/attach?session_id={sid}&job_id={jid}&format={fmt}"
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("last-event-id", last_seq.to_string())
+            .send()
+            .await
+            .expect("eos attach");
+        assert_eq!(eos_resp.status(), StatusCode::OK);
+        let eos_body = eos_resp.text().await.expect("eos body");
+        assert!(
+            !eos_body.lines().any(|l| l.starts_with("id:")),
+            "expected empty tail for {fmt} at {last_seq}: {eos_body}"
+        );
+
+        // Out-of-window Last-Event-ID returns 409 Conflict with replay_gap details.
+        let gap_resp = client
+            .get(format!(
+                "{base}/job/attach?session_id={sid}&job_id={jid}&format={fmt}"
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("last-event-id", "1000000")
+            .send()
+            .await
+            .expect("gap attach");
+        assert_eq!(gap_resp.status(), StatusCode::CONFLICT);
+        let gap_json: Value = gap_resp.json().await.expect("gap json");
+        assert_eq!(gap_json["error"]["data"]["details"]["reason"], "replay_gap");
+        assert!(gap_json["error"]["data"]["details"]["earliest_seq"].is_u64());
+        assert_eq!(gap_json["error"]["data"]["details"]["latest_seq"], last_seq);
+    }
+}

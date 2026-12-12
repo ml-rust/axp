@@ -400,47 +400,148 @@ mod tests {
     async fn attach_resume_past_last_seq_omits_earlier_frames() {
         let (state, sid, token, jid, _dir) = finished_job().await;
         let router = build_router(state);
-        // Resume from a very high offset: every existing frame is before it, so
-        // the replayed body must not contain the `hello` payload.
-        let uri = format!(
-            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=1000000",
+
+        // First attach from 0 to discover the last sequence number.
+        let full_uri = format!(
+            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=0",
             sid.0, token, jid.0
         );
-        let resp = router
+        let full_resp = router
+            .clone()
             .oneshot(
                 Request::builder()
-                    .uri(uri)
+                    .uri(full_uri)
                     .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
             )
             .await
             .expect("response");
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        let full_bytes = to_bytes(full_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let full_body = String::from_utf8_lossy(&full_bytes);
+        let last_seq: u64 = full_body
+            .lines()
+            .filter_map(|l| l.strip_prefix("id:"))
+            .filter_map(|v| v.trim().parse::<u64>().ok())
+            .max()
+            .expect("at least one SSE id");
+        let next_seq = last_seq + 1;
 
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-        let body = String::from_utf8_lossy(&bytes);
-        // No frames at or after the (huge) offset, so no log bytes replay.
-        assert!(
-            collected_log_bytes(&body).is_empty(),
-            "resume past last seq must not replay earlier frames: {body}"
+        // Exact end-of-stream offset returns 200 OK with empty tail.
+        let eos_uri = format!(
+            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset={next_seq}",
+            sid.0, token, jid.0
         );
+        let eos_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(eos_uri)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(eos_resp.status(), StatusCode::OK);
+        let eos_bytes = to_bytes(eos_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let eos_body = String::from_utf8_lossy(&eos_bytes);
+        assert!(
+            collected_log_bytes(&eos_body).is_empty(),
+            "resume at next_seq must not replay earlier frames: {eos_body}"
+        );
+
+        // Out-of-window offset returns 409 Conflict with replay_gap details.
+        let gap_uri = format!(
+            "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=1000000",
+            sid.0, token, jid.0
+        );
+        let gap_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(gap_uri)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(gap_resp.status(), StatusCode::CONFLICT);
+        let gap_bytes = to_bytes(gap_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let gap_json: serde_json::Value = serde_json::from_slice(&gap_bytes).expect("gap json");
+        assert_eq!(gap_json["error"]["data"]["details"]["reason"], "replay_gap");
+        assert!(gap_json["error"]["data"]["details"]["earliest_seq"].is_u64());
+        assert_eq!(gap_json["error"]["data"]["details"]["latest_seq"], last_seq);
     }
 
     #[tokio::test]
     async fn attach_last_event_id_header_overrides_from_offset() {
         let (state, sid, token, jid, _dir) = finished_job().await;
         let router = build_router(state);
-        // from_offset=0 would replay everything, but Last-Event-ID past the end
-        // must win and suppress the replay.
+
+        // Discover last_seq from offset 0.
         let uri = format!(
             "/job/attach?session_id={}&cap_token={}&job_id={}&from_offset=0",
             sid.0, token, jid.0
         );
-        let resp = router
+        let full_resp = router
+            .clone()
             .oneshot(
                 Request::builder()
-                    .uri(uri)
+                    .uri(&uri)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        let full_bytes = to_bytes(full_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let full_body = String::from_utf8_lossy(&full_bytes);
+        let last_seq: u64 = full_body
+            .lines()
+            .filter_map(|l| l.strip_prefix("id:"))
+            .filter_map(|v| v.trim().parse::<u64>().ok())
+            .max()
+            .expect("at least one SSE id");
+        // Last-Event-ID at last_seq overrides from_offset=0 and returns empty tail
+        // (attach_sse resumes at Last-Event-ID + 1).
+        let eos_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "localhost")
+                    .header("last-event-id", last_seq.to_string())
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(eos_resp.status(), StatusCode::OK);
+        let eos_bytes = to_bytes(eos_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let eos_body = String::from_utf8_lossy(&eos_bytes);
+        assert!(
+            collected_log_bytes(&eos_body).is_empty(),
+            "Last-Event-ID must override from_offset and suppress replay: {eos_body}"
+        );
+
+        // Out-of-window Last-Event-ID returns 409 Conflict with replay_gap details.
+        let gap_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
                     .header(header::HOST, "localhost")
                     .header("last-event-id", "1000000")
                     .body(Body::empty())
@@ -448,15 +549,14 @@ mod tests {
             )
             .await
             .expect("response");
-
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-        let body = String::from_utf8_lossy(&bytes);
-        // Header offset is past the end, so despite from_offset=0 nothing replays.
-        assert!(
-            collected_log_bytes(&body).is_empty(),
-            "Last-Event-ID must override from_offset and suppress replay: {body}"
-        );
+        assert_eq!(gap_resp.status(), StatusCode::CONFLICT);
+        let gap_bytes = to_bytes(gap_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let gap_json: serde_json::Value = serde_json::from_slice(&gap_bytes).expect("gap json");
+        assert_eq!(gap_json["error"]["data"]["details"]["reason"], "replay_gap");
+        assert!(gap_json["error"]["data"]["details"]["earliest_seq"].is_u64());
+        assert_eq!(gap_json["error"]["data"]["details"]["latest_seq"], last_seq);
     }
 
     #[tokio::test]
