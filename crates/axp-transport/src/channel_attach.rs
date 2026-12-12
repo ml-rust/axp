@@ -310,10 +310,44 @@ async fn send_rate_limited_and_close(socket: &mut WebSocket) {
     send_close(socket, 1008, "rate limited").await;
 }
 
+const UP_QUEUE_CAPACITY: usize = 64;
+
+enum UpWorkItem {
+    Data { seq: u64, payload: Bytes },
+    Control { seq: u64, ctrl: TerminalControl },
+}
+
+enum UpWorkResult {
+    Ack(u64),
+    Close(u16, &'static str),
+    SourceFailed { last_applied_seq: Option<u64> },
+    Stop,
+}
+
+async fn enqueue_up_work(
+    socket: &mut WebSocket,
+    up_tx: Option<&tokio::sync::mpsc::Sender<UpWorkItem>>,
+    item: UpWorkItem,
+) -> bool {
+    let Some(tx) = up_tx else {
+        send_close(socket, 1008, "observer cannot send upstream frames").await;
+        return false;
+    };
+    match tx.try_send(item) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            send_close(socket, 1013, "upstream queue full").await;
+            false
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 async fn handle_up_control(
     socket: &mut WebSocket,
-    attachment: &mut ChannelAttachment,
+    attachment: &ChannelAttachment,
     rate_limiter: &mut FrameRateLimiter,
+    up_tx: Option<&tokio::sync::mpsc::Sender<UpWorkItem>>,
     seq: u64,
     ctrl: TerminalControl,
 ) -> bool {
@@ -325,16 +359,12 @@ async fn handle_up_control(
         send_rate_limited_and_close(socket).await;
         return false;
     }
-    let res = attachment.apply_up_control(seq, ctrl).await;
-    handle_up_result(socket, res).await
+    enqueue_up_work(socket, up_tx, UpWorkItem::Control { seq, ctrl }).await
 }
 
-async fn handle_up_result(
-    socket: &mut WebSocket,
-    res: Result<UpApplyOutcome, UpFrameError>,
-) -> bool {
+async fn handle_up_work_result(socket: &mut WebSocket, res: UpWorkResult) -> bool {
     match res {
-        Ok(UpApplyOutcome::Applied { seq }) | Ok(UpApplyOutcome::Duplicate { ack_seq: seq }) => {
+        UpWorkResult::Ack(seq) => {
             send_control_frame(
                 socket,
                 &ChannelControlFrame::Ack {
@@ -344,7 +374,7 @@ async fn handle_up_result(
             )
             .await
         }
-        Ok(UpApplyOutcome::SourceFailed { last_applied_seq }) => {
+        UpWorkResult::SourceFailed { last_applied_seq } => {
             let end = ChannelControlFrame::End {
                 close_reason: ChannelCloseReason::Error,
                 detail: Some(serde_json::json!({
@@ -355,19 +385,11 @@ async fn handle_up_result(
             send_close(socket, 1011, "source failed").await;
             false
         }
-        Err(UpFrameError::Malformed { .. }) => {
-            send_close(socket, 1002, "malformed upstream frame").await;
+        UpWorkResult::Close(code, reason) => {
+            send_close(socket, code, reason).await;
             false
         }
-        Err(UpFrameError::TooLarge { .. }) => {
-            send_close(socket, 1009, "frame too large").await;
-            false
-        }
-        Err(UpFrameError::ReadOnly) => {
-            send_close(socket, 1008, "observer cannot send upstream frames").await;
-            false
-        }
-        Err(UpFrameError::ChannelClosed | UpFrameError::Detached) => false,
+        UpWorkResult::Stop => false,
     }
 }
 
@@ -381,6 +403,47 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
 
     let max_frame_bytes = attachment.limits().max_frame_bytes;
     let mut rate_limiter = FrameRateLimiter::new(attachment.limits().max_frames_per_sec);
+
+    // 2. For controller attachments, decouple upstream frame application onto a
+    //    bounded FIFO worker so slow source writes never stall downstream reads,
+    //    acks, or keepalive pings.
+    let (up_tx, mut up_res_rx) = if attachment.role() == ChannelRole::Control {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<UpWorkItem>(UP_QUEUE_CAPACITY);
+        let (res_tx, res_rx) = tokio::sync::mpsc::channel::<UpWorkResult>(UP_QUEUE_CAPACITY);
+        let writer = attachment.up_writer();
+        tokio::spawn(async move {
+            while let Some(item) = rx.recv().await {
+                let res = match item {
+                    UpWorkItem::Data { seq, payload } => writer.apply_up_data(seq, payload).await,
+                    UpWorkItem::Control { seq, ctrl } => writer.apply_up_control(seq, ctrl).await,
+                };
+                let mapped = match res {
+                    Ok(UpApplyOutcome::Applied { seq })
+                    | Ok(UpApplyOutcome::Duplicate { ack_seq: seq }) => UpWorkResult::Ack(seq),
+                    Ok(UpApplyOutcome::SourceFailed { last_applied_seq }) => {
+                        UpWorkResult::SourceFailed { last_applied_seq }
+                    }
+                    Err(UpFrameError::Malformed { .. }) => {
+                        UpWorkResult::Close(1002, "malformed upstream frame")
+                    }
+                    Err(UpFrameError::TooLarge { .. }) => {
+                        UpWorkResult::Close(1009, "frame too large")
+                    }
+                    Err(UpFrameError::ReadOnly) => {
+                        UpWorkResult::Close(1008, "observer cannot send upstream frames")
+                    }
+                    Err(UpFrameError::ChannelClosed | UpFrameError::Detached) => UpWorkResult::Stop,
+                };
+                let is_terminal = !matches!(mapped, UpWorkResult::Ack(_));
+                if res_tx.send(mapped).await.is_err() || is_terminal {
+                    break;
+                }
+            }
+        });
+        (Some(tx), Some(res_rx))
+    } else {
+        (None, None)
+    };
 
     let ping_period = Duration::from_millis(attachment.limits().ping_interval_ms.max(1));
     let mut ping_timer =
@@ -451,6 +514,16 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                     }
                 }
             }
+            Some(up_res) = async {
+                match up_res_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !handle_up_work_result(&mut socket, up_res).await {
+                    break;
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Binary(raw))) => {
@@ -473,8 +546,13 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                             break;
                         }
                         let payload = raw.slice(BINARY_FRAME_HEADER_LEN..);
-                        let res = attachment.apply_up_data(seq, payload).await;
-                        if !handle_up_result(&mut socket, res).await {
+                        if !enqueue_up_work(
+                            &mut socket,
+                            up_tx.as_ref(),
+                            UpWorkItem::Data { seq, payload },
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -496,8 +574,9 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                             ChannelControlFrame::Resize { seq, cols, rows } => {
                                 if !handle_up_control(
                                     &mut socket,
-                                    &mut attachment,
+                                    &attachment,
                                     &mut rate_limiter,
+                                    up_tx.as_ref(),
                                     seq,
                                     TerminalControl::Resize { cols, rows },
                                 )
@@ -509,8 +588,9 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
                             ChannelControlFrame::Signal { seq, name } => {
                                 if !handle_up_control(
                                     &mut socket,
-                                    &mut attachment,
+                                    &attachment,
                                     &mut rate_limiter,
+                                    up_tx.as_ref(),
                                     seq,
                                     TerminalControl::Signal(name),
                                 )
@@ -558,6 +638,7 @@ async fn handle_channel_ws(mut socket: WebSocket, mut attachment: ChannelAttachm
         }
     }
 
+    drop(up_tx);
     attachment.detach();
 }
 

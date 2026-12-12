@@ -911,9 +911,190 @@ impl Channel {
             initial_up_next_seq,
             detach_rx,
             window_notify,
-            detached: AtomicBool::new(false),
+            detached: Arc::new(AtomicBool::new(false)),
             ended: false,
         })
+    }
+}
+
+/// Cloneable upstream writer handle derived from a [`ChannelAttachment`].
+///
+/// Allows a WebSocket or transport handler to apply upstream (`up`) data and
+/// control frames on a dedicated worker task while the connection loop continues
+/// servicing downstream frames, acks, and keepalive pings without blocking.
+/// Dropping this handle does **not** detach the parent [`ChannelAttachment`].
+#[derive(Clone)]
+pub struct ChannelUpWriter {
+    channel: Arc<Channel>,
+    id: u64,
+    role: ChannelRole,
+    attaching_session_id: SessionId,
+    detach_rx: watch::Receiver<Option<ChannelDetachReason>>,
+    detached: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for ChannelUpWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelUpWriter")
+            .field("channel_id", &self.channel.channel_id)
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("attaching_session_id", &self.attaching_session_id)
+            .finish()
+    }
+}
+
+impl ChannelUpWriter {
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire) || self.detach_rx.borrow().is_some()
+    }
+
+    fn touch_activity(&self) {
+        touch_session(&self.channel.sessions, &self.attaching_session_id);
+        if self.attaching_session_id != self.channel.owner_session_id {
+            touch_session(&self.channel.sessions, &self.channel.owner_session_id);
+        }
+    }
+
+    /// Apply a sequenced upstream data frame (`up` direction) in strict `seq` order.
+    pub async fn apply_up_data(
+        &self,
+        seq: u64,
+        payload: Bytes,
+    ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
+        if self.role != ChannelRole::Control {
+            return Err(UpFrameError::ReadOnly);
+        }
+        if self.is_detached() {
+            return Err(UpFrameError::Detached);
+        }
+        if (payload.len() as u64) > self.channel.limits.max_frame_bytes {
+            return Err(UpFrameError::TooLarge {
+                len: payload.len(),
+                max: self.channel.limits.max_frame_bytes,
+            });
+        }
+        self.touch_activity();
+
+        let _apply_guard = self.channel.up_apply_mutex.lock().await;
+        let prep = self.prepare_up_seq(seq)?;
+        if let Some(dup) = prep {
+            return Ok(dup);
+        }
+
+        let res = self.channel.source.write_all(&payload).await;
+        self.finish_up_apply(seq, res, None)
+    }
+
+    /// Apply a sequenced upstream source control frame (`resize` or `signal`) in
+    /// the same sequence space as upstream data frames.
+    pub async fn apply_up_control(
+        &self,
+        seq: u64,
+        ctrl: TerminalControl,
+    ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
+        if self.role != ChannelRole::Control {
+            return Err(UpFrameError::ReadOnly);
+        }
+        if self.is_detached() {
+            return Err(UpFrameError::Detached);
+        }
+        if matches!(
+            ctrl,
+            TerminalControl::Resize { cols: 0, .. } | TerminalControl::Resize { rows: 0, .. }
+        ) {
+            return Err(UpFrameError::Malformed {
+                reason: "resize cols and rows must be greater than 0".to_owned(),
+            });
+        }
+        self.touch_activity();
+
+        let _apply_guard = self.channel.up_apply_mutex.lock().await;
+        let prep = self.prepare_up_seq(seq)?;
+        if let Some(dup) = prep {
+            return Ok(dup);
+        }
+
+        let res = self.channel.source.apply_control(ctrl).await;
+        let resize_dims = match ctrl {
+            TerminalControl::Resize { cols, rows } => Some((cols, rows)),
+            TerminalControl::Signal(_) => None,
+        };
+        self.finish_up_apply(seq, res, resize_dims)
+    }
+
+    fn prepare_up_seq(
+        &self,
+        seq: u64,
+    ) -> std::result::Result<Option<UpApplyOutcome>, UpFrameError> {
+        let mut st = self.channel.lock_state();
+        if st.state == ChannelState::Closed {
+            return Err(UpFrameError::ChannelClosed);
+        }
+        if !st.controller.as_ref().is_some_and(|c| c.id == self.id) {
+            return Err(UpFrameError::Detached);
+        }
+        if seq > st.up_next_seq {
+            return Err(UpFrameError::Malformed {
+                reason: format!(
+                    "upstream seq {seq} skips ahead of expected {}",
+                    st.up_next_seq
+                ),
+            });
+        }
+        if seq < st.up_next_seq {
+            return Ok(Some(UpApplyOutcome::Duplicate {
+                ack_seq: st.up_next_seq.saturating_sub(1),
+            }));
+        }
+        st.up_next_seq = st.up_next_seq.saturating_add(1);
+        Ok(None)
+    }
+
+    fn finish_up_apply(
+        &self,
+        seq: u64,
+        res: std::io::Result<()>,
+        resize_dims: Option<(u16, u16)>,
+    ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
+        match res {
+            Ok(()) => {
+                {
+                    let mut st = self.channel.lock_state();
+                    st.last_applied_seq = Some(seq);
+                }
+                if let Some((cols, rows)) = resize_dims {
+                    let hook = self
+                        .channel
+                        .resize_hook
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook(&self.channel.channel_id, cols, rows);
+                    }
+                }
+                Ok(UpApplyOutcome::Applied { seq })
+            }
+            Err(err) => {
+                let last_applied_seq = {
+                    let st = self.channel.lock_state();
+                    st.last_applied_seq
+                };
+                self.channel.transition_closed(
+                    ChannelCloseReason::Error,
+                    Some(serde_json::json!({
+                        "last_applied_seq": last_applied_seq,
+                        "error": err.to_string(),
+                    })),
+                );
+                let _ = self
+                    .channel
+                    .shutdown_tx
+                    .send(Some(ChannelCloseReason::Error));
+                Ok(UpApplyOutcome::SourceFailed { last_applied_seq })
+            }
+        }
     }
 }
 
@@ -932,7 +1113,7 @@ pub struct ChannelAttachment {
     initial_up_next_seq: u64,
     detach_rx: watch::Receiver<Option<ChannelDetachReason>>,
     window_notify: Arc<Notify>,
-    detached: AtomicBool,
+    detached: Arc<AtomicBool>,
     ended: bool,
 }
 
@@ -1012,6 +1193,20 @@ impl ChannelAttachment {
             down_next_seq: self.initial_down_next_seq,
             up_next_seq: self.initial_up_next_seq,
             limits: self.proto_limits(),
+        }
+    }
+
+    /// Derive a cloneable upstream writer handle for applying `up` frames
+    /// concurrently with downstream reads.
+    #[must_use]
+    pub fn up_writer(&self) -> ChannelUpWriter {
+        ChannelUpWriter {
+            channel: Arc::clone(&self.channel),
+            id: self.id,
+            role: self.role,
+            attaching_session_id: self.attaching_session_id.clone(),
+            detach_rx: self.detach_rx.clone(),
+            detached: Arc::clone(&self.detached),
         }
     }
 
@@ -1129,9 +1324,8 @@ impl ChannelAttachment {
                         }
                     } else if cursor < next_seq {
                         if unacked_bytes < self.channel.limits.window_bytes {
-                            match st.ring.read_from(cursor, 1) {
-                                Ok(mut frames) if !frames.is_empty() => {
-                                    let frame = frames.remove(0);
+                            match st.ring.read_one_from(cursor) {
+                                Ok(Some(frame)) => {
                                     let frame_len = frame.payload.len() as u64;
                                     let att_opt = match self.role {
                                         ChannelRole::Control => st.controller.as_mut(),
@@ -1150,7 +1344,7 @@ impl ChannelAttachment {
                                     }
                                     Step::Yield(DownEvent::Data(frame))
                                 }
-                                Ok(_) => Step::WaitOpen,
+                                Ok(None) => Step::WaitOpen,
                                 Err((e_seq, l_seq)) => {
                                     let removed = match self.role {
                                         ChannelRole::Control => st.controller.take(),
@@ -1375,28 +1569,7 @@ impl ChannelAttachment {
         seq: u64,
         payload: Bytes,
     ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
-        if self.role != ChannelRole::Control {
-            return Err(UpFrameError::ReadOnly);
-        }
-        if self.is_detached() {
-            return Err(UpFrameError::Detached);
-        }
-        if (payload.len() as u64) > self.channel.limits.max_frame_bytes {
-            return Err(UpFrameError::TooLarge {
-                len: payload.len(),
-                max: self.channel.limits.max_frame_bytes,
-            });
-        }
-        self.touch_activity();
-
-        let _apply_guard = self.channel.up_apply_mutex.lock().await;
-        let prep = self.prepare_up_seq(seq)?;
-        if let Some(dup) = prep {
-            return Ok(dup);
-        }
-
-        let res = self.channel.source.write_all(&payload).await;
-        self.finish_up_apply(seq, res, None)
+        self.up_writer().apply_up_data(seq, payload).await
     }
 
     /// Apply a sequenced upstream source control frame (`resize` or `signal`) in
@@ -1406,108 +1579,7 @@ impl ChannelAttachment {
         seq: u64,
         ctrl: TerminalControl,
     ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
-        if self.role != ChannelRole::Control {
-            return Err(UpFrameError::ReadOnly);
-        }
-        if self.is_detached() {
-            return Err(UpFrameError::Detached);
-        }
-        if matches!(
-            ctrl,
-            TerminalControl::Resize { cols: 0, .. } | TerminalControl::Resize { rows: 0, .. }
-        ) {
-            return Err(UpFrameError::Malformed {
-                reason: "resize cols and rows must be greater than 0".to_owned(),
-            });
-        }
-        self.touch_activity();
-
-        let _apply_guard = self.channel.up_apply_mutex.lock().await;
-        let prep = self.prepare_up_seq(seq)?;
-        if let Some(dup) = prep {
-            return Ok(dup);
-        }
-
-        let res = self.channel.source.apply_control(ctrl).await;
-        let resize_dims = match ctrl {
-            TerminalControl::Resize { cols, rows } => Some((cols, rows)),
-            TerminalControl::Signal(_) => None,
-        };
-        self.finish_up_apply(seq, res, resize_dims)
-    }
-
-    fn prepare_up_seq(
-        &self,
-        seq: u64,
-    ) -> std::result::Result<Option<UpApplyOutcome>, UpFrameError> {
-        let mut st = self.channel.lock_state();
-        if st.state == ChannelState::Closed {
-            return Err(UpFrameError::ChannelClosed);
-        }
-        if !st.controller.as_ref().is_some_and(|c| c.id == self.id) {
-            return Err(UpFrameError::Detached);
-        }
-        if seq > st.up_next_seq {
-            return Err(UpFrameError::Malformed {
-                reason: format!(
-                    "upstream seq {seq} skips ahead of expected {}",
-                    st.up_next_seq
-                ),
-            });
-        }
-        if seq < st.up_next_seq {
-            return Ok(Some(UpApplyOutcome::Duplicate {
-                ack_seq: st.up_next_seq.saturating_sub(1),
-            }));
-        }
-        st.up_next_seq = st.up_next_seq.saturating_add(1);
-        Ok(None)
-    }
-
-    fn finish_up_apply(
-        &self,
-        seq: u64,
-        res: std::io::Result<()>,
-        resize_dims: Option<(u16, u16)>,
-    ) -> std::result::Result<UpApplyOutcome, UpFrameError> {
-        match res {
-            Ok(()) => {
-                {
-                    let mut st = self.channel.lock_state();
-                    st.last_applied_seq = Some(seq);
-                }
-                if let Some((cols, rows)) = resize_dims {
-                    let hook = self
-                        .channel
-                        .resize_hook
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if let Some(hook) = hook {
-                        hook(&self.channel.channel_id, cols, rows);
-                    }
-                }
-                Ok(UpApplyOutcome::Applied { seq })
-            }
-            Err(err) => {
-                let last_applied_seq = {
-                    let st = self.channel.lock_state();
-                    st.last_applied_seq
-                };
-                self.channel.transition_closed(
-                    ChannelCloseReason::Error,
-                    Some(serde_json::json!({
-                        "last_applied_seq": last_applied_seq,
-                        "error": err.to_string(),
-                    })),
-                );
-                let _ = self
-                    .channel
-                    .shutdown_tx
-                    .send(Some(ChannelCloseReason::Error));
-                Ok(UpApplyOutcome::SourceFailed { last_applied_seq })
-            }
-        }
+        self.up_writer().apply_up_control(seq, ctrl).await
     }
 
     /// Explicitly detach this attachment, freeing the controller slot immediately,
@@ -1765,6 +1837,42 @@ impl ChannelRegistry {
                     policy.max_open_channels_per_session
                 ),
             });
+        }
+        if buffered_bytes
+            .saturating_add(pending_bytes)
+            .saturating_add(new_bytes)
+            > policy.max_buffered_bytes_per_session
+        {
+            let mut closed_retained: Vec<(u64, &str, &Arc<Channel>, usize)> = channels_guard
+                .values()
+                .filter_map(|ch| {
+                    if ch.owner_session_id() == session_id && !ch.is_open() {
+                        let budget = ch.retained_budget_bytes();
+                        if budget > 0 {
+                            let seq = ch
+                                .channel_id
+                                .0
+                                .strip_prefix("c_")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(u64::MAX);
+                            return Some((seq, ch.channel_id.0.as_str(), ch, budget));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            closed_retained.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            for (_, _, ch, budget) in closed_retained {
+                if buffered_bytes
+                    .saturating_add(pending_bytes)
+                    .saturating_add(new_bytes)
+                    <= policy.max_buffered_bytes_per_session
+                {
+                    break;
+                }
+                ch.free_retention();
+                buffered_bytes = buffered_bytes.saturating_sub(budget);
+            }
         }
         if buffered_bytes
             .saturating_add(pending_bytes)
@@ -2871,13 +2979,13 @@ mod tests {
             .await;
         assert!(matches!(third, Err(Error::ResourceLimit { .. })));
 
-        // Closing c1 lowers open count to 1, but retained replay buffers still sum to 1024 bytes,
-        // so opening another channel exceeds max_buffered_bytes_per_session (1024).
+        // Closing c1 lowers open count to 1; opening c3 exceeds max_buffered_bytes_per_session
+        // (1024) unless c1's closed retention is automatically evicted oldest-first.
         runtime
             .close_channel(&sid, &c1.channel_id)
             .await
             .expect("close c1");
-        let over_buf = runtime
+        let c3 = runtime
             .open_channel(
                 &sid,
                 "terminal",
@@ -2886,12 +2994,23 @@ mod tests {
                 vec![],
                 None,
             )
-            .await;
-        assert!(matches!(over_buf, Err(Error::ResourceLimit { .. })));
+            .await
+            .expect("open c3 after evicting c1 closed retention");
+
+        // Late observe attach to evicted closed channel c1 must fail with ReplayGap.
+        let late_obs = runtime.attach_channel(&sid, &c1.channel_id, ChannelRole::Observe, Some(0));
+        assert!(
+            matches!(late_obs, Err(Error::ReplayGap { .. })),
+            "expected ReplayGap for evicted closed channel, got {late_obs:?}"
+        );
 
         runtime
             .close_channel(&sid, &c2.channel_id)
             .await
             .expect("close c2");
+        runtime
+            .close_channel(&sid, &c3.channel_id)
+            .await
+            .expect("close c3");
     }
 }
