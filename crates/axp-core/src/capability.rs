@@ -42,6 +42,11 @@ pub struct NetConnectTarget {
 }
 
 impl NetConnectTarget {
+    /// Parse a `net.connect(...)` target expression (host, `=host`, IP, or `host:port`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        parse_net_connect(raw.trim(), raw)
+    }
+
     /// Return a descriptive error if this grant uses [`NetConnectHost::Legacy`]
     /// and is therefore rejected on sandboxed tiers.
     pub fn strict_net_connect_error(&self) -> Option<String> {
@@ -729,7 +734,7 @@ pub fn evaluate_grants(
                 } else if let Some(reason) = target.strict_net_connect_error() {
                     return Err(Error::InvalidParams { reason });
                 } else {
-                    return Err(Error::GrantUnenforced { grant: wire.0 });
+                    return Err(Error::grant_unenforced(wire.0));
                 }
             }
             RuntimeCapability::FsRead(_) | RuntimeCapability::FsReadWorkspace(_) => {
@@ -740,7 +745,7 @@ pub fn evaluate_grants(
                 {
                     (axp_proto::EnforcedBy::Os, vec!["fs.read_scope".to_owned()])
                 } else {
-                    return Err(Error::GrantUnenforced { grant: wire.0 });
+                    return Err(Error::grant_unenforced(wire.0));
                 }
             }
             RuntimeCapability::FsWrite(_) | RuntimeCapability::FsWriteWorkspace(_) => {
@@ -751,7 +756,7 @@ pub fn evaluate_grants(
                 {
                     (axp_proto::EnforcedBy::Os, vec!["fs.write_scope".to_owned()])
                 } else {
-                    return Err(Error::GrantUnenforced { grant: wire.0 });
+                    return Err(Error::grant_unenforced(wire.0));
                 }
             }
             RuntimeCapability::ProcSpawn => (
@@ -770,7 +775,7 @@ pub fn evaluate_grants(
                 } else if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
                 } else {
-                    return Err(Error::GrantUnenforced { grant: wire.0 });
+                    return Err(Error::grant_unenforced(wire.0));
                 }
             }
         };
@@ -1948,7 +1953,7 @@ mod tests {
                 false,
                 &[]
             ),
-            Err(Error::GrantUnenforced { ref grant }) if grant == "net.connect(example.com)"
+            Err(Error::GrantUnenforced { ref grant, .. }) if grant == "net.connect(example.com)"
         ));
     }
 
@@ -1979,7 +1984,7 @@ mod tests {
                 false,
                 &[]
             ),
-            Err(Error::GrantUnenforced { ref grant }) if grant == "artifact.read(*)"
+            Err(Error::GrantUnenforced { ref grant, .. }) if grant == "artifact.read(*)"
         ));
     }
 
@@ -2074,7 +2079,7 @@ mod tests {
                 false,
                 &[]
             ),
-            Err(Error::GrantUnenforced { ref grant }) if grant == "fs.read(/proj)"
+            Err(Error::GrantUnenforced { ref grant, .. }) if grant == "fs.read(/proj)"
         ));
     }
 

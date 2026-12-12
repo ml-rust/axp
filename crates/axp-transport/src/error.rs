@@ -184,13 +184,21 @@ impl TransportError {
                     field_path: None,
                     details: Some(serde_json::json!({ "reason": "delegation_widens" })),
                 },
-                CoreError::GrantUnenforced { .. } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "grant_unenforced" })),
-                },
+                CoreError::GrantUnenforced { cause, .. } => {
+                    let details = match cause {
+                        Some(c) => {
+                            serde_json::json!({ "reason": "grant_unenforced", "cause": c })
+                        }
+                        None => serde_json::json!({ "reason": "grant_unenforced" }),
+                    };
+                    ErrorDetail {
+                        kind: ErrorKind::Forbidden,
+                        retryable: false,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: Some(details),
+                    }
+                }
                 CoreError::GrantUnimplemented { .. } => ErrorDetail {
                     kind: ErrorKind::Forbidden,
                     retryable: false,
@@ -692,10 +700,23 @@ mod tests {
             (
                 axp_core::Error::GrantUnenforced {
                     grant: "net.connect(example.com)".into(),
+                    cause: None,
                 },
                 DENIED,
                 ErrorKind::Forbidden,
                 serde_json::json!({ "reason": "grant_unenforced" }),
+            ),
+            (
+                axp_core::Error::GrantUnenforced {
+                    grant: "net.connect(example.com)".into(),
+                    cause: Some("egress_backend_unavailable".into()),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({
+                    "reason": "grant_unenforced",
+                    "cause": "egress_backend_unavailable",
+                }),
             ),
             (
                 axp_core::Error::GrantUnimplemented {

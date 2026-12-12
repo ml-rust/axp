@@ -29,6 +29,7 @@ mod auth;
 mod builtins;
 mod capability;
 pub mod channel;
+pub mod egress;
 mod error;
 mod job;
 mod mcp;
@@ -65,6 +66,15 @@ pub use channel::{
     UpApplyOutcome, UpEnqueueOutcome, UpFrameError, is_session_reachable, lease_uri,
     parse_channel_state_uri, parse_lease_uri, screen_uri,
 };
+pub use egress::{
+    DEFAULT_EGRESS_CONNECT_RATE_PER_SECOND, DEFAULT_EGRESS_CONNECT_TIMEOUT_MS,
+    DEFAULT_EGRESS_IDLE_TIMEOUT_MS, DEFAULT_EGRESS_REQUEST_TIMEOUT_MS,
+    DEFAULT_EGRESS_RESOLVE_TIMEOUT_MS,
+    DEFAULT_MAX_EGRESS_AUDIT_EVENTS as EGRESS_DEFAULT_MAX_AUDIT_EVENTS,
+    DEFAULT_MAX_EGRESS_CONNECTIONS, DEFAULT_MAX_EGRESS_CONNECTIONS_PER_SESSION,
+    DEFAULT_MAX_EGRESS_CONNECTIONS_TOTAL, DEFAULT_MAX_EGRESS_HANDSHAKES,
+    DEFAULT_MAX_EGRESS_LOOKUPS, DEFAULT_MAX_EGRESS_LOOKUPS_TOTAL, EgressPolicy,
+};
 pub use error::{Error, Result};
 pub use job::{
     AppendLogEvent, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,
@@ -84,7 +94,8 @@ pub use registry::ProviderRegistry;
 pub use runtime::{AxpRuntime, DelegatedSession, MAX_STATE_READ_BATCH_URIS};
 pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
-    AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, Session, SessionOptions, SessionStore,
+    AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS, Session,
+    SessionOptions, SessionStore,
 };
 pub use state_store::{
     DEFAULT_STATE_EVENT_CAPACITY, HostStateStore, StateEventStream, StateProvider, StateUriFilter,

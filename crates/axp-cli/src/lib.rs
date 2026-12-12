@@ -261,6 +261,7 @@ fn build_serve_state(
     args: ServeArgs,
     policy: axp_transport::ServerPolicy,
 ) -> std::io::Result<axp_transport::AppState> {
+    policy.validate_startup().map_err(invalid_input)?;
     let state = match mcp_mount(args)? {
         Some(ServeMcpMount::Tool(mount)) => axp_transport::AppState::with_mcp_tool(
             mount.provider_id,
