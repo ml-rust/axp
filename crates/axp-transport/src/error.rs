@@ -160,14 +160,14 @@ impl TransportError {
                     field_path: None,
                     details: Some(serde_json::json!({ "reason": "resource_kind_unsupported" })),
                 },
-                CoreError::ResourceLimit { reason } => ErrorDetail {
+                CoreError::ResourceLimit { limit, .. } => ErrorDetail {
                     kind: ErrorKind::InvalidParams,
                     retryable: false,
                     retry_after_ms: None,
                     field_path: None,
                     details: Some(serde_json::json!({
                         "reason": "resource_limit",
-                        "limit": infer_resource_limit_name(reason),
+                        "limit": limit,
                     })),
                 },
                 CoreError::WorkspaceRequired => ErrorDetail {
@@ -362,28 +362,6 @@ impl TransportError {
             message: self.to_string(),
             data: serde_json::to_value(self.to_error_detail()).ok(),
         }
-    }
-}
-
-fn infer_resource_limit_name(reason: &str) -> &'static str {
-    if reason.contains("max_open_channels_per_session") {
-        "max_open_channels_per_session"
-    } else if reason.contains("max_buffered_bytes_per_session") {
-        "max_buffered_bytes_per_session"
-    } else if reason.contains("max_observers") || reason.contains("observer") {
-        "max_observers"
-    } else if reason.contains("global attach ticket") {
-        "max_attach_tickets_global"
-    } else if reason.contains("per-session attach ticket") {
-        "max_attach_tickets_per_session"
-    } else if reason.contains("attach ticket") {
-        "attach_tickets"
-    } else if reason.contains("workspace") {
-        "max_workspaces_per_session"
-    } else if reason.contains("max_sessions") {
-        "max_sessions"
-    } else {
-        "resource_limit"
     }
 }
 
@@ -654,9 +632,7 @@ mod tests {
                 serde_json::json!({ "reason": "resource_kind_unsupported" }),
             ),
             (
-                axp_core::Error::ResourceLimit {
-                    reason: "max 1 workspace".into(),
-                },
+                axp_core::Error::resource_limit("max_workspaces_per_session", "max 1 workspace"),
                 INVALID_PARAMS,
                 ErrorKind::InvalidParams,
                 serde_json::json!({
@@ -800,7 +776,7 @@ mod tests {
             ("max_observers (16) reached", "max_observers"),
             (
                 "global attach ticket limit (1024) exceeded",
-                "max_attach_tickets_global",
+                "max_attach_tickets",
             ),
             (
                 "per-session attach ticket limit (64) exceeded",
@@ -813,9 +789,8 @@ mod tests {
         ];
 
         for (reason, expected_limit) in cases {
-            let te = TransportError::Runtime(axp_core::Error::ResourceLimit {
-                reason: reason.to_owned(),
-            });
+            let te =
+                TransportError::Runtime(axp_core::Error::resource_limit(expected_limit, reason));
             let detail = te.to_error_detail();
             assert_eq!(
                 detail.details,

@@ -241,6 +241,8 @@ pub enum Error {
     /// A resource binding exceeded a host-enforced resource limit.
     #[error("resource limit exceeded: {reason}")]
     ResourceLimit {
+        /// Machine-readable identifier of the limit that was exceeded.
+        limit: String,
         /// Human-readable explanation of the limit that was exceeded.
         reason: String,
     },
@@ -347,6 +349,17 @@ pub enum Error {
         /// The unknown channel id.
         channel_id: axp_proto::ChannelId,
     },
+}
+
+impl Error {
+    /// Construct a [`Error::ResourceLimit`] with a machine-readable `limit` name
+    /// and a human-readable `reason`.
+    pub fn resource_limit(limit: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::ResourceLimit {
+            limit: limit.into(),
+            reason: reason.into(),
+        }
+    }
 }
 
 impl From<crate::SchemaValidationError> for Error {

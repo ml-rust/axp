@@ -657,22 +657,22 @@ impl AppState {
             .unwrap_or_else(|p| p.into_inner());
         map.retain(|_, entry| entry.expires_at > now);
         if map.len() >= MAX_ATTACH_TICKETS_GLOBAL {
-            return Err(axp_core::Error::ResourceLimit {
-                reason: format!(
-                    "global attach ticket limit ({MAX_ATTACH_TICKETS_GLOBAL}) exceeded"
-                ),
-            });
+            return Err(axp_core::Error::resource_limit(
+                "max_attach_tickets",
+                format!("global attach ticket limit ({MAX_ATTACH_TICKETS_GLOBAL}) exceeded"),
+            ));
         }
         let session_count = map
             .values()
             .filter(|entry| entry.session_id == session_id)
             .count();
         if session_count >= MAX_ATTACH_TICKETS_PER_SESSION {
-            return Err(axp_core::Error::ResourceLimit {
-                reason: format!(
+            return Err(axp_core::Error::resource_limit(
+                "max_attach_tickets_per_session",
+                format!(
                     "per-session attach ticket limit ({MAX_ATTACH_TICKETS_PER_SESSION}) exceeded"
                 ),
-            });
+            ));
         }
         map.insert(
             digest,

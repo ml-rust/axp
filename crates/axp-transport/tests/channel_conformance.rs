@@ -678,6 +678,90 @@ async fn rfc0003_03_reconnect_without_duplicates() {
     }
 }
 
+#[tokio::test]
+async fn rfc0003_03b_disconnect_with_unacked_input() {
+    let server = TestServer::start_default().await;
+    let (sid, tok) = server.open_terminal_session(&[], false).await;
+
+    // `sleep 1; cat` ensures the PTY is not reading while Controller 1 blasts
+    // 160 KiB (> PTY kernel buffer) and disconnects without waiting for acks.
+    let script = "stty -echo raw; echo READY_03B; sleep 1; cat";
+    let cid = server
+        .open_terminal_channel(&sid, &tok, &["/bin/sh", "-c", script])
+        .await;
+
+    let mut ctrl1 = server
+        .attach_ws(&cid, "control", &sid, &tok, Some(0))
+        .await
+        .expect("ctrl1 attach");
+    ctrl1.expect_hello().await;
+    ctrl1
+        .recv_data_containing("READY_03B", true, Duration::from_secs(5))
+        .await;
+
+    // Send 40 frames of 4000 bytes (160 KiB) + 1 trailing marker frame without
+    // awaiting any `ack(up)` frames, then close/drop immediately.
+    let mut expected_payload = String::with_capacity(40 * 4000 + 32);
+    for seq in 0..40u64 {
+        let prefix = format!("F{seq:02}:");
+        let mut chunk = String::with_capacity(4000);
+        chunk.push_str(&prefix);
+        while chunk.len() < 4000 {
+            chunk.push('x');
+        }
+        expected_payload.push_str(&chunk);
+        ctrl1.send_binary(seq, chunk.as_bytes()).await;
+    }
+    let before_marker = "\nBEFORE_DISCONNECT\n";
+    expected_payload.push_str(before_marker);
+    ctrl1.send_binary(40, before_marker.as_bytes()).await;
+
+    // Give the server loop a brief moment to read the already-flushed WS frames
+    // from the loopback socket before dropping the connection.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(ctrl1);
+
+    // Reattach Controller 2 (retrying briefly while Controller 1 finishes detaching).
+    let mut ctrl2 = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match server.attach_ws(&cid, "control", &sid, &tok, Some(0)).await {
+                Ok(ws) => break ws,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("ctrl2 attach failed: {err:?}"),
+            }
+        }
+    };
+    let hello2 = ctrl2.expect_hello().await;
+    assert_eq!(
+        hello2["up_next_seq"].as_u64(),
+        Some(41),
+        "hello2.up_next_seq must reflect all 41 frames received from ctrl1: {hello2}"
+    );
+
+    // Send trailing marker from Controller 2; it must enqueue strictly after
+    // all 41 frames from Controller 1.
+    ctrl2.send_binary(41, b"AFTER_RECONNECT\n").await;
+    ctrl2.wait_up_ack(41, true, Duration::from_secs(10)).await;
+
+    let full_out = ctrl2
+        .recv_data_containing("AFTER_RECONNECT", true, Duration::from_secs(10))
+        .await;
+
+    let before_pos = full_out
+        .find(&expected_payload)
+        .expect("all 160 KiB + BEFORE_DISCONNECT from ctrl1 must arrive intact");
+    let after_pos = full_out
+        .find("AFTER_RECONNECT")
+        .expect("AFTER_RECONNECT marker must arrive");
+    assert!(
+        before_pos + expected_payload.len() <= after_pos,
+        "ctrl1 payload must arrive strictly before AFTER_RECONNECT"
+    );
+}
+
 // ── 4. Order across reconnect ──────────────────────────────────────────────────
 
 #[tokio::test]
