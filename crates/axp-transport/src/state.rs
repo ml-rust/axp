@@ -584,9 +584,13 @@ impl AppState {
             });
             expired
         };
+        let had_expired = !expired.is_empty();
         for sid in expired {
             let _ = self.runtime.close_session(&sid);
             self.cleanup_ephemeral_workspace(&sid);
+        }
+        if had_expired {
+            self.purge_inactive_attach_tickets();
         }
     }
 
