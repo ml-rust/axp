@@ -136,6 +136,7 @@ pub fn default_loopback_policy(
 ///
 /// Enforces `axp-transport`'s security middleware (strict `Host` check, `403` on any
 /// `Origin` header, and `policy.max_request_body_bytes` body limit).
+#[allow(deprecated)]
 pub fn build_loopback_router_with_policy(runtime: AxpRuntime, policy: ServerPolicy) -> Router {
     axp_transport::build_router(AppState::with_runtime(runtime).with_policy(policy))
 }

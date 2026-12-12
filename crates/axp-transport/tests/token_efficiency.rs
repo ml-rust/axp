@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Discovery byte and token-estimate efficiency tests comparing AXP against MCP `tools/list`.
 //!
 //! Constructs an [`InProcessProvider`] with realistic nested engineering tool schemas

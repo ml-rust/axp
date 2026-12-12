@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Real-HTTP tests for `axp-client` against `axp_transport::serve`.
 
 use std::time::Duration;

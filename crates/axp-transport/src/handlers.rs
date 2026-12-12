@@ -1861,6 +1861,7 @@ pub(crate) async fn get_artifact(
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use axp_proto::SessionId;
     use serde_json::{Value, json};

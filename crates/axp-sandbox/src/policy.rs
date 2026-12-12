@@ -147,17 +147,28 @@ impl EgressHandoff {
             let Some(h) = &self.linux else {
                 return false;
             };
-            let mut byte = 0u8;
-            // SAFETY: `parent_fd` is a valid open `OwnedFd` and `byte` is 1-byte stack storage.
-            let n = unsafe {
-                libc::recv(
-                    h.parent_fd.as_raw_fd(),
-                    (&mut byte as *mut u8).cast::<libc::c_void>(),
-                    1,
-                    libc::MSG_DONTWAIT | libc::MSG_PEEK,
-                )
-            };
-            n == 1 && byte == b'E'
+            // Drain queued datagrams (step 5 may have queued the listener byte
+            // before step 6 failed and queued `b'E'`). Calling `recv` without
+            // `msg_control` safely discards any `SCM_RIGHTS` fd in the kernel.
+            for _ in 0..4 {
+                let mut byte = 0u8;
+                // SAFETY: `parent_fd` is a valid open `OwnedFd` and `byte` is 1-byte stack storage.
+                let n = unsafe {
+                    libc::recv(
+                        h.parent_fd.as_raw_fd(),
+                        (&mut byte as *mut u8).cast::<libc::c_void>(),
+                        1,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n == 1 && byte == b'E' {
+                    return true;
+                }
+                if n <= 0 {
+                    break;
+                }
+            }
+            false
         }
         #[cfg(not(target_os = "linux"))]
         {

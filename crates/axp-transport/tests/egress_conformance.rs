@@ -47,7 +47,9 @@ struct TestHttpServer {
 impl TestHttpServer {
     async fn start(runtime: AxpRuntime, policy: ServerPolicy) -> Self {
         let workspace = tempfile::tempdir().expect("create temp workspace");
-        let state = AppState::with_runtime(runtime.clone()).with_policy(policy);
+        let state = AppState::with_runtime(runtime.clone())
+            .try_with_policy(policy)
+            .expect("valid test ServerPolicy");
         let router = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1560,6 +1562,38 @@ fi
             .expect("egress_summary event");
         assert!(denied_idx < summary_idx);
     }
+
+    // Misspelled program on a proxied tree must NOT be reported as egress_setup_failed / grant_unenforced.
+    let bad_ch = srv
+        .rpc(
+            "channel.open",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "terminal",
+                "params": {
+                    "argv": ["/nonexistent-axp-binary-rfc0005"],
+                    "cols": 80,
+                    "rows": 24,
+                },
+            }),
+        )
+        .await;
+    assert!(bad_ch.get("error").is_some(), "expected error: {bad_ch}");
+    let bad_reason = bad_ch["error"]["data"]["details"]["reason"]
+        .as_str()
+        .unwrap_or("");
+    let bad_cause = bad_ch["error"]["data"]["details"]["cause"]
+        .as_str()
+        .unwrap_or("");
+    assert_ne!(
+        bad_reason, "grant_unenforced",
+        "misspelled program must not report grant_unenforced: {bad_ch}"
+    );
+    assert_ne!(
+        bad_cause, "egress_setup_failed",
+        "misspelled program must not report egress_setup_failed: {bad_ch}"
+    );
 
     // dev-none job with net.connect receives NO proxy env vars
     let dev_open = srv

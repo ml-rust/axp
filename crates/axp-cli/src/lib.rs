@@ -279,7 +279,7 @@ fn build_serve_state(
         .map_err(std::io::Error::other)?,
         None => axp_transport::AppState::new(),
     };
-    Ok(state.with_policy(policy))
+    state.try_with_policy(policy).map_err(invalid_input)
 }
 
 const BOOTSTRAP_TOKEN_ENV: &str = "AXP_BOOTSTRAP_TOKEN";

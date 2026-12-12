@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![allow(deprecated)]
 //! Raw wire-level conformance suite for RFC 0004 (Control Leases and Takeover).
 //!
 //! Exercises all conformance rules in `rfcs/0004-control-leases.md` §Conformance

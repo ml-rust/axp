@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![allow(deprecated)]
 //! Raw wire-level conformance suite for RFC 0003 (Channels and Terminal).
 //!
 //! Exercises all 16 rules in `rfcs/0003-channels-and-terminal.md` §Conformance

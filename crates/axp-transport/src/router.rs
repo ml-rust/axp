@@ -775,6 +775,7 @@ pub(crate) fn redact_query_secrets(uri: &str) -> std::borrow::Cow<'_, str> {
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use serde_json::json;
 
