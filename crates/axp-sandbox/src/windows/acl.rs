@@ -563,10 +563,14 @@ mod win {
                 reason: format!("path is not valid UTF-8: {}", path.display()),
             })?;
         let normalized = raw.replace('/', "\\");
-        if normalized.starts_with(r"\\?\") {
-            Ok(PathBuf::from(normalized))
+        let base = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+        let trimmed = base.trim_end_matches('\\');
+        // A bare drive (`C:`) under `\\?\` opens the raw volume device rather than
+        // the root directory (`\\?\C:\`), causing `GetFileInformationByHandleEx`
+        // to fail with `ERROR_INVALID_FUNCTION` (os error 1).
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            Ok(PathBuf::from(format!(r"\\?\{trimmed}\")))
         } else {
-            let trimmed = normalized.trim_end_matches('\\');
             Ok(PathBuf::from(format!(r"\\?\{trimmed}")))
         }
     }
