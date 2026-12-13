@@ -44,6 +44,7 @@ pub fn kill_process_group(_pgid: u32) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::kill_process_group;
 
     #[cfg(unix)]

@@ -409,8 +409,7 @@ mod win {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_ALLOTTED_SPACE_EXCEEDED, ERROR_FILE_NOT_FOUND,
         ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
-        ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
-        OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+        ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_REVISION_INFORMATION,
@@ -1923,6 +1922,7 @@ mod win {
         is_non_surrogate_reparse: bool,
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn flush_apply_batch(
         journal: &AclJournal,
         profile_name: &WindowsProfileId,
@@ -2431,7 +2431,7 @@ mod win {
         while idx > 0 {
             let first = &applied_objects[idx - 1];
             let vol = canonical_volume_guid(&first.volume_guid);
-            let mut batch_end = idx;
+            let batch_end = idx;
             let mut batch_start = idx;
             while batch_start > 0 && (batch_end - batch_start) < GRANT_BATCH_SIZE {
                 let candidate = &applied_objects[batch_start - 1];
