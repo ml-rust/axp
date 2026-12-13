@@ -20,11 +20,16 @@ path = "src/main.rs"
 
 [features]
 env-oci = ["dep:axp-env-oci"]
+env-vz = ["dep:axp-env-vz"]
+env-hcs = ["dep:axp-env-hcs"]
 
 [dependencies]
 axp-client = { workspace = true, features = ["tls"] }
 axp-core = { workspace = true }
 axp-env-oci = { workspace = true, optional = true }
+axp-env-vm = { workspace = true }
+axp-env-vz = { workspace = true, optional = true }
+axp-env-hcs = { workspace = true, optional = true }
 axp-proto = { workspace = true }
 axp-sandbox = { workspace = true }
 base64 = { workspace = true }
@@ -34,6 +39,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

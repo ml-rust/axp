@@ -165,7 +165,10 @@ version = "0.7.0"
 dependencies = [
  "axp-client",
  "axp-core",
+ "axp-env-hcs",
  "axp-env-oci",
+ "axp-env-vm",
+ "axp-env-vz",
  "axp-proto",
  "axp-sandbox",
  "axp-transport",
@@ -173,6 +176,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

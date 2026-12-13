@@ -4,6 +4,7 @@
 
 mod client_cmd;
 mod demo;
+mod env_cmd;
 mod mcp_config;
 use clap::Parser;
 
@@ -35,6 +36,11 @@ pub enum Command {
     },
     /// Close the active AXP session and remove the saved local profile.
     Disconnect(client_cmd::DisconnectArgs),
+    /// Manage VM rootfs images and guest-kit bundles.
+    Env {
+        #[command(subcommand)]
+        command: env_cmd::EnvCommand,
+    },
     /// Run demos against an existing AXP runtime.
     Demo(demo::DemoArgs),
 }
@@ -166,6 +172,13 @@ pub fn run() -> std::process::ExitCode {
         Some(Command::Disconnect(args)) => {
             run_current_thread("disconnect error", client_cmd::disconnect(args))
         }
+        Some(Command::Env { command }) => match env_cmd::run(command) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("env error: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Some(Command::Demo(args)) => run_async("demo error", demo::run(args)),
     }
 }
@@ -264,11 +277,11 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
 
 fn build_serve_state(
     args: ServeArgs,
-    policy: axp_transport::ServerPolicy,
+    mut policy: axp_transport::ServerPolicy,
 ) -> std::io::Result<axp_transport::AppState> {
     policy.validate_startup().map_err(invalid_input)?;
     // The directory of each config or token file is reserved: a grant that
-    // covers it is refused (RFC 0007 §4).
+    // covers it is refused (RFC 0007 §4, RFC 0008 §4).
     let reserved_dirs: Vec<std::path::PathBuf> = [
         args.bootstrap_token_file.as_deref(),
         args.env_config.as_deref(),
@@ -283,7 +296,21 @@ fn build_serve_state(
             .unwrap_or(abs)
     })
     .collect();
+    let vm_state_root = env_cmd::default_vm_state_root();
+    policy = policy
+        .with_reserved_config_dirs(reserved_dirs.clone())
+        .with_reserved_state_root(Some(vm_state_root.clone()));
     axp_core::set_windows_reserved_extra_dirs(reserved_dirs);
+    #[cfg_attr(
+        not(any(feature = "env-vz", feature = "env-hcs")),
+        allow(unused_variables)
+    )]
+    let vm_kit_override_sha256 = args
+        .env_config
+        .as_deref()
+        .map(read_env_config_file)
+        .transpose()?
+        .and_then(|cfg| cfg.vm_kit_override_sha256);
     let state = match mcp_mount(args)? {
         Some(ServeMcpMount::Tool(mount)) => axp_transport::AppState::with_mcp_tool(
             mount.provider_id,
@@ -327,6 +354,69 @@ fn build_serve_state(
                 ));
             }
         }
+        #[cfg(feature = "env-vz")]
+        {
+            let egress_policy = state.policy.egress_policy();
+            let egress_runtime_state = axp_core::egress::EgressRuntimeState::new(&egress_policy);
+            let provider = axp_env_vz::VzEnvironmentProvider::new(axp_env_vz::VzProviderConfig {
+                state_root: vm_state_root.clone(),
+                vm_kit_override_sha256: vm_kit_override_sha256.clone(),
+                egress_policy,
+                egress_runtime_state,
+                host_id: "local".to_owned(),
+            });
+            state
+                .runtime
+                .environments()
+                .register_provider(std::sync::Arc::new(provider))
+                .map_err(|e| invalid_input(e.to_string()))?;
+        }
+        #[cfg(not(feature = "env-vz"))]
+        {
+            if state
+                .policy
+                .environment_templates
+                .iter()
+                .any(|t| t.provider == "vz")
+            {
+                return Err(invalid_input(
+                    "environment template uses provider `vz`, but `axp-cli` was built without the `env-vz` feature",
+                ));
+            }
+        }
+        #[cfg(feature = "env-hcs")]
+        {
+            let egress_policy = state.policy.egress_policy();
+            let egress_runtime_state = axp_core::egress::EgressRuntimeState::new(&egress_policy);
+            let defaults = axp_env_hcs::HcsProviderConfig::default();
+            let provider =
+                axp_env_hcs::HcsEnvironmentProvider::new(axp_env_hcs::HcsProviderConfig {
+                    state_root: vm_state_root,
+                    vm_kit_override_sha256,
+                    max_grant_walk_objects: defaults.max_grant_walk_objects,
+                    egress_policy,
+                    egress_runtime_state,
+                    host_id: defaults.host_id,
+                });
+            state
+                .runtime
+                .environments()
+                .register_provider(std::sync::Arc::new(provider))
+                .map_err(|e| invalid_input(e.to_string()))?;
+        }
+        #[cfg(not(feature = "env-hcs"))]
+        {
+            if state
+                .policy
+                .environment_templates
+                .iter()
+                .any(|t| t.provider == "hcs")
+            {
+                return Err(invalid_input(
+                    "environment template uses provider `hcs`, but `axp-cli` was built without the `env-hcs` feature",
+                ));
+            }
+        }
     }
     Ok(state)
 }
@@ -355,37 +445,36 @@ fn build_server_policy(args: &ServeArgs) -> std::io::Result<axp_transport::Serve
     build_server_policy_with_env(args, std::env::var(BOOTSTRAP_TOKEN_ENV))
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct EnvConfigFile {
-    #[serde(default)]
-    environment_templates: Vec<axp_core::environment::EnvironmentTemplateConfig>,
-    #[serde(default)]
-    host_environments: Vec<axp_core::environment::HostEnvironmentConfig>,
-    max_environments: Option<usize>,
-    max_environments_per_root_session: Option<usize>,
-    max_environment_cpus_total: Option<u64>,
-    max_environment_memory_bytes_total: Option<u64>,
-    max_environment_disk_bytes_total: Option<u64>,
-    environment_create_rate_per_minute: Option<u32>,
-    environment_allow_create: Option<bool>,
-}
-
-fn apply_env_config(
-    mut policy: axp_transport::ServerPolicy,
+fn read_env_config_file(
     path: &std::path::Path,
-) -> std::io::Result<axp_transport::ServerPolicy> {
+) -> std::io::Result<axp_core::environment::EnvironmentConfigFile> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         invalid_input(format!(
             "failed to read --env-config `{}`: {e}",
             path.display()
         ))
     })?;
-    let cfg: EnvConfigFile = serde_json::from_str(&raw).map_err(|e| {
-        invalid_input(format!(
-            "failed to parse --env-config `{}`: {e}",
-            path.display()
-        ))
-    })?;
+    let cfg: axp_core::environment::EnvironmentConfigFile =
+        serde_json::from_str(&raw).map_err(|e| {
+            invalid_input(format!(
+                "failed to parse --env-config `{}`: {e}",
+                path.display()
+            ))
+        })?;
+    cfg.validate().map_err(|e| invalid_input(e.to_string()))?;
+    Ok(cfg)
+}
+
+fn apply_env_config(
+    mut policy: axp_transport::ServerPolicy,
+    path: &std::path::Path,
+) -> std::io::Result<axp_transport::ServerPolicy> {
+    let cfg = read_env_config_file(path)?;
+    if let Some(hash) = &cfg.vm_kit_override_sha256 {
+        eprintln!(
+            "WARNING: vm_kit_override_sha256 is set ({hash}); guest-kit verification is using an emergency override"
+        );
+    }
     policy = policy
         .with_environment_templates(cfg.environment_templates)
         .with_host_environments(cfg.host_environments);
@@ -394,6 +483,9 @@ fn apply_env_config(
     }
     if let Some(v) = cfg.max_environments_per_root_session {
         policy = policy.with_max_environments_per_root_session(v);
+    }
+    if let Some(v) = cfg.max_environments_creating {
+        policy = policy.with_max_environments_creating(v);
     }
     if let Some(v) = cfg.max_environment_cpus_total {
         policy = policy.with_max_environment_cpus_total(v);
@@ -1028,5 +1120,68 @@ mod tests {
         assert_eq!(policy.max_environments, 12);
         assert!(!policy.environment_allow_create);
         assert!(args.env_config.is_some());
+    }
+
+    #[test]
+    fn cli_parses_env_image_add_and_kit_add() {
+        let cli = Cli::try_parse_from([
+            "axp",
+            "env",
+            "image",
+            "add",
+            "/tmp/rootfs.img",
+            "--state-root",
+            "/tmp/vm-state",
+            "--vhd",
+        ])
+        .expect("parse env image add");
+        match cli.command {
+            Some(Command::Env {
+                command:
+                    env_cmd::EnvCommand::Image {
+                        command: env_cmd::EnvImageCommand::Add(args),
+                    },
+            }) => {
+                assert_eq!(args.file, std::path::PathBuf::from("/tmp/rootfs.img"));
+                assert_eq!(
+                    args.state_root,
+                    Some(std::path::PathBuf::from("/tmp/vm-state"))
+                );
+                assert!(args.vhd);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "axp",
+            "env",
+            "kit",
+            "add",
+            "/tmp/kit.tar.gz",
+            "--env-config",
+            "/etc/axp/env.json",
+            "--state-root",
+            "/tmp/vm-state",
+        ])
+        .expect("parse env kit add");
+        match cli.command {
+            Some(Command::Env {
+                command:
+                    env_cmd::EnvCommand::Kit {
+                        command: env_cmd::EnvKitCommand::Add(args),
+                    },
+            }) => {
+                assert_eq!(args.file, std::path::PathBuf::from("/tmp/kit.tar.gz"));
+                assert_eq!(
+                    args.env_config,
+                    Some(std::path::PathBuf::from("/etc/axp/env.json"))
+                );
+                assert_eq!(
+                    args.state_root,
+                    Some(std::path::PathBuf::from("/tmp/vm-state"))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
