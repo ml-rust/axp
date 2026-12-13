@@ -2,7 +2,9 @@
 //! share pinning, state provider, and lifecycle registry.
 
 pub mod config;
+mod lifecycle;
 pub mod provider;
+mod reconcile;
 pub mod registry;
 pub mod shares;
 pub mod state;

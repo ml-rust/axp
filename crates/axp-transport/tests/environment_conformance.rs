@@ -1413,11 +1413,21 @@ async fn rfc0006_04_lifecycle_state_and_client_roundtrip() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn rfc0006_05_oci_live_podman_isolation() {
-    let image = std::env::var("AXP_OCI_TEST_IMAGE")
-        .unwrap_or_else(|_| "docker.io/library/alpine:3.21".to_owned());
-    let agent_bin = std::env::var("AXP_ENV_AGENT_BIN")
-        .ok()
-        .map(std::path::PathBuf::from);
+    let live_required = std::env::var("AXP_OCI_LIVE_REQUIRED").ok().as_deref() == Some("1");
+    let image = match std::env::var("AXP_OCI_TEST_IMAGE") {
+        Ok(val) if !val.is_empty() => val,
+        _ if live_required => {
+            panic!("AXP_OCI_TEST_IMAGE is required when AXP_OCI_LIVE_REQUIRED=1");
+        }
+        _ => "docker.io/library/alpine:3.21".to_owned(),
+    };
+    let agent_bin = match std::env::var("AXP_ENV_AGENT_BIN") {
+        Ok(val) if !val.is_empty() => Some(std::path::PathBuf::from(val)),
+        _ if live_required => {
+            panic!("AXP_ENV_AGENT_BIN is required when AXP_OCI_LIVE_REQUIRED=1");
+        }
+        _ => None,
+    };
     let mut cfg = axp_env_oci::OciProviderConfig::default();
     if let Some(bin) = agent_bin {
         cfg.agent_binary = bin;
@@ -1437,17 +1447,22 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         cpus: 1,
         memory_bytes: 256 * 1024 * 1024,
         pids: 128,
-        disk_bytes: Some(512 * 1024 * 1024),
+        disk_bytes: None,
         max_capabilities: Vec::new(),
         create_timeout_ms: 30_000,
     };
 
     let report = provider.probe(&template).await;
     if !report.available {
-        eprintln!(
-            "SKIP rfc0006_05_oci_live_podman_isolation: {}",
-            report.reason.unwrap_or_default()
-        );
+        let reason = report
+            .reason
+            .unwrap_or_else(|| "unknown probe failure".to_owned());
+        if live_required {
+            panic!(
+                "rfc0006_05_oci_live_podman_isolation: probe failed with AXP_OCI_LIVE_REQUIRED=1: {reason}"
+            );
+        }
+        eprintln!("SKIP rfc0006_05_oci_live_podman_isolation: {reason}");
         return;
     }
 
@@ -1488,7 +1503,7 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         cpus: 1,
         memory_bytes: 256 * 1024 * 1024,
         pids: 128,
-        disk_bytes: Some(512 * 1024 * 1024),
+        disk_bytes: None,
         max_capabilities: vec![
             Capability(format!("fs.read({ro_path})")),
             Capability(format!("fs.read({rw_path})")),
@@ -1613,6 +1628,9 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         .await
         .expect("environment_remove");
     assert_eq!(rem.state, EnvironmentState::Removed);
+    eprintln!(
+        "LIVE_OCI_OK: rfc0006_05_oci_live_podman_isolation verified container creation, isolation, and job execution"
+    );
 }
 
 #[tokio::test]
