@@ -529,7 +529,15 @@ fn build_and_bind_vm(
             VZVirtioBlockDeviceConfiguration::alloc(),
             &root_att.into_super(),
         );
-        root_blk.setBlockDeviceIdentifier(&NSString::from_str("axp-root"));
+        let can_set_root_id: bool = unsafe {
+            objc2::msg_send![
+                &*root_blk,
+                respondsToSelector: objc2::sel!(setBlockDeviceIdentifier:)
+            ]
+        };
+        if can_set_root_id {
+            root_blk.setBlockDeviceIdentifier(&NSString::from_str("axp-root"));
+        }
         let mut storage_devices = vec![root_blk.into_super()];
 
         if let Some(rw_path) = &cfg.writable_disk_path {
@@ -549,7 +557,15 @@ fn build_and_bind_vm(
                 VZVirtioBlockDeviceConfiguration::alloc(),
                 &rw_att.into_super(),
             );
-            rw_blk.setBlockDeviceIdentifier(&NSString::from_str("axp-data"));
+            let can_set_rw_id: bool = unsafe {
+                objc2::msg_send![
+                    &*rw_blk,
+                    respondsToSelector: objc2::sel!(setBlockDeviceIdentifier:)
+                ]
+            };
+            if can_set_rw_id {
+                rw_blk.setBlockDeviceIdentifier(&NSString::from_str("axp-data"));
+            }
             storage_devices.push(rw_blk.into_super());
         }
         vm_cfg.setStorageDevices(&NSArray::from_retained_slice(&storage_devices));

@@ -119,6 +119,10 @@ impl EnvironmentProvider for HcsEnvironmentProvider {
         false
     }
 
+    fn uses_in_process_egress(&self) -> bool {
+        true
+    }
+
     fn memory_overhead_bytes(&self) -> u64 {
         HCS_MEMORY_OVERHEAD_BYTES
     }
@@ -738,6 +742,63 @@ mod win_impl {
             }
         };
 
+        let probe_handle =
+            Arc::clone(&ctrl_server).into_handle(validation_res.unwrap_or_default(), None);
+
+        // §14 Read-only root disk probe check: hash store VHD before and after running
+        // `/proc/self/exe --self-check ro-disk /dev/sda` inside the scratch VM.
+        let hash_file = |path: &Path| -> std::result::Result<[u8; 32], String> {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+            let mut file = std::fs::File::open(path)
+                .map_err(|e| format!("failed to open {} for hashing: {e}", path.display()))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| format!("failed to read {} for hashing: {e}", path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hasher.finalize().into())
+        };
+        let vhd_hash_before = hash_file(root_vhd_path)?;
+        let ro_disk_exec = EnvironmentExec {
+            argv: vec![
+                "/proc/self/exe".to_owned(),
+                "--self-check".to_owned(),
+                "ro-disk".to_owned(),
+                "/dev/sda".to_owned(),
+            ],
+            env: Vec::new(),
+            cwd: PathBuf::from("/"),
+            tty: false,
+            terminal_size: None,
+            stdin: false,
+            proxy_password: None,
+        };
+        let ro_disk_ok = match probe_handle.spawn(ro_disk_exec).await {
+            Ok(mut proc) => matches!(
+                proc.wait().await,
+                Ok(status) if status.code == Some(0)
+            ),
+            Err(_) => false,
+        };
+        let vhd_hash_after = hash_file(root_vhd_path)?;
+        if !ro_disk_ok || vhd_hash_before != vhd_hash_after {
+            listeners.stop();
+            ctrl_server.shutdown();
+            let _ = sys.terminate();
+            logger.abort();
+            return Err(
+                "HCS probe VM read-only root disk check failed or store VHD was modified"
+                    .to_owned(),
+            );
+        }
+
         // Test read-only share refusal and link containment inside scratch VM if shares_ok.
         if shares_ok && !pinned_shares.is_empty() {
             let ro_guest = &pinned_shares[0].guest_path;
@@ -753,8 +814,6 @@ mod win_impl {
                 stdin: false,
                 proxy_password: None,
             };
-            let probe_handle =
-                Arc::clone(&ctrl_server).into_handle(validation_res.unwrap_or_default(), None);
             let check_ok = match probe_handle.spawn(exec).await {
                 Ok(mut proc) => matches!(
                     proc.wait().await,
@@ -818,11 +877,19 @@ mod win_impl {
         let pinned_shares =
             validate_and_pin_hcs_shares(&spec.shares, config.max_grant_walk_objects)?;
 
+        let generation = if spec.host_managed {
+            state_mgr
+                .next_generation(&spec.environment_id)?
+                .max(spec.generation)
+        } else {
+            spec.generation.max(1)
+        };
+
         // Step 1: Create state directory before any compute system exists (RFC 0008 §5).
         let owner_record = EnvOwnerRecord {
             host_id: spec.host_id.clone(),
             environment_id: spec.environment_id.clone(),
-            generation: spec.generation,
+            generation,
             owner: if spec.host_managed {
                 EnvOwnerKind::Host
             } else {
@@ -922,7 +989,7 @@ mod win_impl {
 
         let boot_cfg = VmBootConfig {
             environment_id: spec.environment_id.clone(),
-            generation: spec.generation,
+            generation,
             rootfs: match spec.template.rootfs {
                 RootfsMode::Writable => VmRootfsMode::Writable,
                 RootfsMode::ReadOnly => VmRootfsMode::ReadOnly,
@@ -934,7 +1001,7 @@ mod win_impl {
                 .as_ref()
                 .map(|_| VmDiskLocator::ScsiLun(1)),
             shares: share_mounts,
-            has_egress: spec.has_network,
+            has_egress: spec.egress_proxy.is_some(),
             bus: VmBusKind::Vmbus,
         };
 
@@ -949,7 +1016,7 @@ mod win_impl {
         guard.boot_initramfs_path = Some(initramfs_path.clone());
 
         // Step 5: Build HCS JSON and create compute system.
-        let vm_id = build_hcs_compute_system_id(&spec.environment_id, spec.generation);
+        let vm_id = build_hcs_compute_system_id(&spec.environment_id, generation);
         let _ = std::fs::write(env_dir_path.join(HCS_ID_FILE), vm_id.as_bytes());
         let console_pipe_name = generate_console_pipe_name();
 
@@ -957,7 +1024,7 @@ mod win_impl {
             host_id: spec.host_id.clone(),
             kernel_path: kernel_path.clone(),
             initramfs_path: initramfs_path.clone(),
-            kernel_cmd_line: build_hcs_kernel_cmdline(&spec.environment_id, spec.generation),
+            kernel_cmd_line: build_hcs_kernel_cmdline(&spec.environment_id, generation),
             cpus: spec.template.cpus,
             memory_bytes: spec.template.memory_bytes,
             root_vhd_path: root_vhd_path.clone(),
@@ -1033,17 +1100,7 @@ mod win_impl {
         }
 
         // Step 9: Start control server + optional in-process egress proxy, bind Hyper-V listeners.
-        let egress_proxy = if spec.has_network {
-            Some(Arc::new(EgressProxyHandle::spawn_in_process(
-                Vec::new(),
-                config.egress_policy.clone(),
-                config.egress_runtime_state.clone(),
-                config.egress_runtime_state.resolver(),
-                None,
-            )))
-        } else {
-            None
-        };
+        let egress_proxy = spec.egress_proxy.clone();
 
         let expected_shares: Vec<ExpectedVmShare> = guard
             .pinned_shares
@@ -1086,7 +1143,7 @@ mod win_impl {
 
         let (ctrl_server, ports) = VmControlServer::start(VmControlConfig {
             environment_id: spec.environment_id.clone(),
-            generation: spec.generation,
+            generation,
             key,
             shares: share_specs_for_ctrl,
             share_identities: expected_shares,

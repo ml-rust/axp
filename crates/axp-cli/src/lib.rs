@@ -282,7 +282,8 @@ fn build_serve_state(
     policy.validate_startup().map_err(invalid_input)?;
     // The directory of each config or token file is reserved: a grant that
     // covers it is refused (RFC 0007 §4, RFC 0008 §4).
-    let reserved_dirs: Vec<std::path::PathBuf> = [
+    #[allow(unused_mut)]
+    let mut reserved_dirs: Vec<std::path::PathBuf> = [
         args.bootstrap_token_file.as_deref(),
         args.env_config.as_deref(),
         args.mcp_config.as_deref(),
@@ -296,6 +297,8 @@ fn build_serve_state(
             .unwrap_or(abs)
     })
     .collect();
+    #[cfg(feature = "env-oci")]
+    reserved_dirs.push(axp_env_oci::OciProviderConfig::default().state_root);
     let vm_state_root = env_cmd::default_vm_state_root();
     policy = policy
         .with_reserved_config_dirs(reserved_dirs.clone())

@@ -771,6 +771,7 @@ mod tests {
             ],
             has_network: false,
             egress_socket_path: None,
+            egress_proxy: None,
         };
 
         let args = build_run_args(&PodmanRunParams {

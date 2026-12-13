@@ -144,7 +144,7 @@ pub struct ShareSpec {
 }
 
 /// Specification handed to [`EnvironmentProvider::create`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct EnvironmentSpec {
     /// Host identifier stamped on provider labels.
     pub host_id: String,
@@ -166,7 +166,49 @@ pub struct EnvironmentSpec {
     pub has_network: bool,
     /// Host path to the runtime's shared Unix egress socket when `has_network == true`.
     pub egress_socket_path: Option<PathBuf>,
+    /// In-process egress proxy handle for VM providers using vsock/Hyper-V sockets.
+    pub egress_proxy: Option<std::sync::Arc<crate::egress::EgressProxyHandle>>,
 }
+
+impl std::fmt::Debug for EnvironmentSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvironmentSpec")
+            .field("host_id", &self.host_id)
+            .field("environment_id", &self.environment_id)
+            .field("generation", &self.generation)
+            .field("template", &self.template)
+            .field("config_hash", &self.config_hash)
+            .field("host_managed", &self.host_managed)
+            .field("owner_session_id", &self.owner_session_id)
+            .field("shares", &self.shares)
+            .field("has_network", &self.has_network)
+            .field("egress_socket_path", &self.egress_socket_path)
+            .field("egress_proxy", &self.egress_proxy.as_ref().map(|_| ".."))
+            .finish()
+    }
+}
+
+impl PartialEq for EnvironmentSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.host_id == other.host_id
+            && self.environment_id == other.environment_id
+            && self.generation == other.generation
+            && self.template == other.template
+            && self.config_hash == other.config_hash
+            && self.host_managed == other.host_managed
+            && self.owner_session_id == other.owner_session_id
+            && self.shares == other.shares
+            && self.has_network == other.has_network
+            && self.egress_socket_path == other.egress_socket_path
+            && match (&self.egress_proxy, &other.egress_proxy) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for EnvironmentSpec {}
 
 /// Persistent metadata for an existing environment discovered after restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +368,13 @@ pub trait EnvironmentProvider: Send + Sync + 'static {
     /// `max_environment_memory_bytes_total` (256 MiB for VM providers).
     fn memory_overhead_bytes(&self) -> u64 {
         0
+    }
+
+    /// Whether this provider routes guest egress through an in-process
+    /// [`EgressProxyHandle`](crate::egress::EgressProxyHandle) (e.g. via vsock
+    /// or Hyper-V sockets) instead of a host Unix domain socket.
+    fn uses_in_process_egress(&self) -> bool {
+        false
     }
 }
 

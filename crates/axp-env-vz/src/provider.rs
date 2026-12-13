@@ -38,7 +38,22 @@ impl Default for VzProviderConfig {
         let state_root = std::env::var_os("AXP_VM_STATE_ROOT")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("axp-env-vz"));
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    std::env::var_os("HOME")
+                        .filter(|h| !h.is_empty())
+                        .map(|h| {
+                            PathBuf::from(h)
+                                .join("Library")
+                                .join("Application Support")
+                                .join("axp")
+                                .join("env-vm")
+                        })
+                        .unwrap_or_else(|| std::env::temp_dir().join("axp-env-vm"))
+                } else {
+                    std::env::temp_dir().join("axp-env-vm")
+                }
+            });
         let egress_policy = EgressPolicy::default();
         let egress_runtime_state = EgressRuntimeState::new(&egress_policy);
         Self {
@@ -95,6 +110,10 @@ impl EnvironmentProvider for VzEnvironmentProvider {
 
     fn survives_restart(&self) -> bool {
         false
+    }
+
+    fn uses_in_process_egress(&self) -> bool {
+        true
     }
 
     fn memory_overhead_bytes(&self) -> u64 {
@@ -1081,7 +1100,7 @@ mod macos_impl {
                 .as_ref()
                 .map(|_| VmDiskLocator::VirtioSerial("axp-data".to_owned())),
             shares: vm_share_mounts,
-            has_egress: spec.has_network,
+            has_egress: spec.egress_proxy.is_some(),
             bus: VmBusKind::Virtio,
         };
 
@@ -1094,23 +1113,11 @@ mod macos_impl {
         )?;
         guard.boot_initramfs_path = Some(boot_initramfs_path.clone());
 
-        // Start egress proxy (if standalone) or Unix socket relay (if EnvironmentRegistry-managed).
-        let (in_process_proxy, external_egress_sock) = if spec.has_network {
-            match spec.egress_socket_path.clone() {
-                Some(sock_path) => (None, Some(sock_path)),
-                None => {
-                    let proxy = EgressProxyHandle::spawn_in_process(
-                        Vec::new(),
-                        config.egress_policy.clone(),
-                        config.egress_runtime_state.clone(),
-                        Arc::new(SystemDnsResolver),
-                        None,
-                    );
-                    (Some(Arc::new(proxy)), None)
-                }
-            }
+        let in_process_proxy = spec.egress_proxy.clone();
+        let external_egress_sock = if spec.egress_proxy.is_none() && spec.has_network {
+            spec.egress_socket_path.clone()
         } else {
-            (None, None)
+            None
         };
 
         let (control_server, ports): (Arc<VmControlServer>, VmControlPorts) =

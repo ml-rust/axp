@@ -767,9 +767,13 @@ pub fn check_reserved_path_by_identity(
     let share_leaf_id = path_object_id(share_root);
 
     for res in &reserved {
-        if let Some(res_id) = path_object_id(res)
-            && share_ancestor_ids.contains(&res_id)
-        {
+        if let Some(res_id) = path_object_id(res) {
+            if share_ancestor_ids.contains(&res_id) {
+                return Err(Error::EnvironmentPathReserved {
+                    path: share_root.to_path_buf(),
+                });
+            }
+        } else if share_root.starts_with(res) || res.starts_with(share_root) {
             return Err(Error::EnvironmentPathReserved {
                 path: share_root.to_path_buf(),
             });
@@ -843,4 +847,32 @@ pub fn validate_create_grants(capabilities: &[Capability]) -> Result<Vec<Runtime
     }
 
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_existent_reserved_path_is_rejected_lexically() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let share_dir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&share_dir).expect("create share_dir");
+
+        // Reserved path inside share_dir that does not exist on disk yet.
+        let uncreated_reserved = share_dir.join("state_root");
+        let policy = EnvironmentPolicy {
+            reserved_state_root: Some(uncreated_reserved.clone()),
+            ..EnvironmentPolicy::default()
+        };
+        let err = check_reserved_path_by_identity(&share_dir, false, "vz", &policy)
+            .expect_err("share containing uncreated reserved path must be rejected");
+        assert!(matches!(err, Error::EnvironmentPathReserved { .. }));
+
+        // Share inside an uncreated reserved path.
+        let nested_share = uncreated_reserved.join("sub");
+        let err2 = check_reserved_path_by_identity(&nested_share, false, "vz", &policy)
+            .expect_err("share inside uncreated reserved path must be rejected");
+        assert!(matches!(err2, Error::EnvironmentPathReserved { .. }));
+    }
 }

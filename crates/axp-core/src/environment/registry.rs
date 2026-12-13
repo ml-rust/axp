@@ -1257,6 +1257,7 @@ impl EnvironmentRegistry {
             shares: pinned.shares,
             has_network,
             egress_socket_path: None,
+            egress_proxy: None,
         };
 
         let registry = self.clone();
