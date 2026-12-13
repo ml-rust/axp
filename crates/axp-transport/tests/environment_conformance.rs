@@ -1633,11 +1633,26 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         .environment_remove(&EnvironmentRemoveRequest {
             session_id: sess.session_id.clone(),
             cap_token: sess.cap_token.clone(),
-            environment_id: env_id,
+            environment_id: env_id.clone(),
         })
         .await
         .expect("environment_remove");
-    assert_eq!(rem.state, EnvironmentState::Removed);
+    assert!(matches!(
+        rem.state,
+        EnvironmentState::Removing | EnvironmentState::Removed
+    ));
+    if rem.state != EnvironmentState::Removed {
+        let final_st = client
+            .environment_status(&EnvironmentStatusRequest {
+                session_id: sess.session_id.clone(),
+                cap_token: sess.cap_token.clone(),
+                environment_id: env_id,
+                wait_ms: Some(15_000),
+            })
+            .await
+            .expect("environment_status after remove");
+        assert_eq!(final_st.state, EnvironmentState::Removed);
+    }
     eprintln!(
         "LIVE_OCI_OK: rfc0006_05_oci_live_podman_isolation verified container creation, isolation, and job execution"
     );
