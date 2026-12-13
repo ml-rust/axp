@@ -51,7 +51,7 @@ impl Workspace {
         })?;
         #[cfg(target_os = "windows")]
         let canonical = {
-            let stripped = axp_sandbox::strip_verbatim_drive_prefix(&canonical);
+            let stripped = axp_sandbox::windows::process::strip_verbatim_drive_prefix(&canonical);
             let s = stripped.to_string_lossy();
             if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\Volume{") {
                 return Err(Error::InvalidWorkspace {

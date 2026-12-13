@@ -638,7 +638,7 @@ impl ChannelRegistry {
         let validated = terminal::parse_terminal_params(params, &policy, ws, opaque_workspace)?;
         let slot_guard = self.reserve_session_slot(session_id, &policy)?;
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (
                 tier,
@@ -747,6 +747,7 @@ impl ChannelRegistry {
                 },
             );
 
+            #[cfg(unix)]
             let egress_proxy = prepared_proxy.map(|prep| {
                 let resolver = egress_state.resolver();
                 EgressProxyHandle::spawn(
@@ -764,8 +765,14 @@ impl ChannelRegistry {
             });
 
             let pump_channel = Arc::clone(&channel);
+            #[cfg(unix)]
             tokio::spawn(async move {
                 terminal::run_terminal_pump(pump_channel, pty_handle, shutdown_rx, egress_proxy)
+                    .await;
+            });
+            #[cfg(windows)]
+            tokio::spawn(async move {
+                terminal::run_terminal_pump(pump_channel, pty_handle, shutdown_rx, prepared_proxy)
                     .await;
             });
 
