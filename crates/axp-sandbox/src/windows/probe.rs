@@ -1266,10 +1266,11 @@ mod win {
             None => {
                 let mut diag = String::new();
                 if via_cmd {
+                    let start_b = format!("start /b /wait {}", checker_stripped.display());
                     for (label, test_cmd) in [
                         ("builtin", "echo BUILTIN_OK"),
                         ("system32", r"C:\Windows\System32\whoami.exe"),
-                        ("start_b", &format!("start /b /wait {}", checker_stripped.display())),
+                        ("start_b", start_b.as_str()),
                     ] {
                         if let Ok(dj) = WindowsJobObject::create(&limits)
                             && let Ok(deb) = build_sandbox_env(temp_dir)
