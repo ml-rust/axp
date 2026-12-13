@@ -111,6 +111,10 @@ impl Workspace {
     /// before checking [`Path::starts_with`] on full path components, so
     /// `/proj-extra` and `/proj/sub/../..` are NOT considered inside `/proj`.
     pub fn contains(&self, path: &Path) -> bool {
+        #[cfg(target_os = "windows")]
+        let stripped = axp_sandbox::windows::process::strip_verbatim_drive_prefix(path);
+        #[cfg(target_os = "windows")]
+        let path = stripped.as_path();
         if !path.is_absolute()
             || path
                 .components()

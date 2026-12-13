@@ -341,6 +341,8 @@ pub(crate) fn resolve_cwd_with_opacity(
             path: violation_path(base),
         });
     };
+    #[cfg(target_os = "windows")]
+    let canonical = axp_sandbox::windows::process::strip_verbatim_drive_prefix(&canonical);
     if !workspace.contains(&canonical) || !canonical.is_dir() {
         return Err(Error::WorkspaceViolation {
             path: violation_path(base),
