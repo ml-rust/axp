@@ -67,6 +67,47 @@ pub fn landlock_abi_v9_available() -> bool {
     *ABI_V9_AVAILABLE
 }
 
+/// Opaque Landlock ruleset restricting `AccessFs::ResolveUnix` (pathname Unix sockets).
+pub struct ResolveUnixRuleset(RulesetCreated);
+
+impl ResolveUnixRuleset {
+    /// Enforce the `ResolveUnix` Landlock ruleset on the current thread/process.
+    pub fn apply(self) -> crate::Result<()> {
+        match self.0.restrict_self() {
+            Ok(status) if status.ruleset != RulesetStatus::NotEnforced => Ok(()),
+            Ok(_) => Err(SandboxError::Apply {
+                reason: "Landlock ResolveUnix ruleset was not enforced".to_string(),
+            }),
+            Err(e) => Err(SandboxError::Apply {
+                reason: format!("Landlock ResolveUnix restrict_self failed: {e}"),
+            }),
+        }
+    }
+}
+
+/// Kernel support status for Landlock `AccessFs::ResolveUnix` (ABI V9, Linux 7.1+).
+pub enum ResolveUnixSupport {
+    /// Kernel supports ABI V9; holds the ready-to-apply ruleset.
+    Supported(ResolveUnixRuleset),
+    /// Kernel lacks ABI V9 (`AccessFs::ResolveUnix` unavailable).
+    Unsupported,
+}
+
+/// Build a Landlock ruleset handling `AccessFs::ResolveUnix` with no path grants.
+///
+/// Returns [`ResolveUnixSupport::Unsupported`] on kernels lacking Landlock ABI V9
+/// (Linux < 7.1), or [`ResolveUnixSupport::Supported`] on Linux 7.1+.
+pub fn build_resolve_unix_ruleset() -> crate::Result<ResolveUnixSupport> {
+    match Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::ResolveUnix)
+        .and_then(|r| r.create())
+    {
+        Ok(ruleset) => Ok(ResolveUnixSupport::Supported(ResolveUnixRuleset(ruleset))),
+        Err(_) => Ok(ResolveUnixSupport::Unsupported),
+    }
+}
+
 /// Add a single `PathBeneath` rule to the ruleset.
 ///
 /// `required` sets error handling when the path is invalid or cannot open:
@@ -376,5 +417,14 @@ mod tests {
         assert_eq!(core_res, libc::RLIMIT_CORE);
         assert_eq!(core_lim.rlim_cur, 0);
         assert_eq!(core_lim.rlim_max, 0);
+    }
+
+    #[test]
+    fn build_resolve_unix_ruleset_matches_abi_v9_availability() {
+        let support = build_resolve_unix_ruleset().expect("build_resolve_unix_ruleset");
+        assert_eq!(
+            matches!(support, ResolveUnixSupport::Supported(_)),
+            landlock_abi_v9_available()
+        );
     }
 }

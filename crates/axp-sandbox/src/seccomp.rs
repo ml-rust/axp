@@ -445,29 +445,109 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, BpfProgram), San
     #[cfg(target_arch = "x86_64")]
     prepend_x32_guard(&mut main_prog)?;
 
-    // Return ENOSYS for `clone3` on every policy so glibc falls back to
-    // `clone`. seccomp cannot read `clone3`'s flags (they sit behind a
-    // pointer), but it can read `clone`'s flags in register `arg 0`, where the
-    // namespace and `CLONE_THREAD` rules above apply.
-    let clone3_prog = {
-        let mut clone3_rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-        clone3_rules.insert(libc::SYS_clone3 as i64, vec![]);
-        let clone3_filter = SeccompFilter::new(
-            clone3_rules,
-            SeccompAction::Allow,
-            SeccompAction::Errno(libc::ENOSYS as u32),
-            target_arch,
-        )
-        .map_err(|e| SandboxError::Apply {
-            reason: format!("seccomp clone3 filter build failed: {e}"),
-        })?;
-        let prog: BpfProgram = clone3_filter.try_into().map_err(|e| SandboxError::Apply {
-            reason: format!("seccomp clone3 BPF compile failed: {e}"),
-        })?;
-        prog
-    };
+    let clone3_prog = build_clone3_enosys_prog(target_arch)?;
 
     Ok((main_prog, clone3_prog))
+}
+
+/// Build the secondary `-ENOSYS` `clone3` fallback filter so glibc falls back
+/// to `clone`, whose flags sit in register `arg 0` where seccomp can read them.
+#[allow(clippy::unnecessary_cast)]
+fn build_clone3_enosys_prog(target_arch: TargetArch) -> Result<BpfProgram, SandboxError> {
+    let mut clone3_rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    clone3_rules.insert(libc::SYS_clone3 as i64, vec![]);
+    let clone3_filter = SeccompFilter::new(
+        clone3_rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        target_arch,
+    )
+    .map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp clone3 filter build failed: {e}"),
+    })?;
+    clone3_filter.try_into().map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp clone3 BPF compile failed: {e}"),
+    })
+}
+
+/// Pre-compiled seccomp-bpf filters for environment tree (§8.2) confinement.
+pub struct EnvTreeSeccompFilter {
+    main_prog: BpfProgram,
+    clone3_prog: BpfProgram,
+}
+
+impl EnvTreeSeccompFilter {
+    /// Install the seccomp filters on the calling thread.
+    ///
+    /// Async-signal-safe: performs zero heap allocations and is safe to call
+    /// after `clone`/`fork` before `exec`.
+    pub fn apply(&self) -> std::io::Result<()> {
+        if apply_filter(&self.main_prog).is_err() {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        if apply_filter(&self.clone3_prog).is_err() {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
+    }
+}
+
+/// Build the §8.2 environment tree seccomp-bpf filter in the parent process.
+#[allow(clippy::unnecessary_cast)]
+pub fn build_env_tree_seccomp(allow_unix: bool) -> Result<EnvTreeSeccompFilter, SandboxError> {
+    let target_arch: TargetArch =
+        std::env::consts::ARCH
+            .try_into()
+            .map_err(|e| SandboxError::Apply {
+                reason: format!(
+                    "seccomp unsupported target arch {}: {e:?}",
+                    std::env::consts::ARCH
+                ),
+            })?;
+
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    for syscall in denied_syscalls() {
+        rules.insert(syscall, vec![]);
+    }
+
+    rules.insert(
+        libc::SYS_socket as i64,
+        build_proxied_socket_rules(allow_unix)?,
+    );
+    if allow_unix {
+        rules.insert(
+            libc::SYS_socketpair as i64,
+            build_proxied_socketpair_rules()?,
+        );
+    } else {
+        rules.insert(libc::SYS_socketpair as i64, vec![]);
+    }
+
+    rules.insert(libc::SYS_clone as i64, build_namespace_clone_rules()?);
+
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        target_arch,
+    )
+    .map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp env tree filter build failed: {e}"),
+    })?;
+
+    let mut main_prog: BpfProgram = filter.try_into().map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp env tree BPF compile failed: {e}"),
+    })?;
+
+    #[cfg(target_arch = "x86_64")]
+    prepend_x32_guard(&mut main_prog)?;
+
+    let clone3_prog = build_clone3_enosys_prog(target_arch)?;
+
+    Ok(EnvTreeSeccompFilter {
+        main_prog,
+        clone3_prog,
+    })
 }
 
 /// Build seccomp-bpf filters enforcing the baseline denylist and `policy`'s
