@@ -93,6 +93,18 @@ jobs:
           cargo check -p axp-transport --no-default-features --features sonic --all-targets
       - name: Test axp-sandbox
         run: cargo nextest run -p axp-sandbox
+      - name: Check and test vz provider (macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          cargo check -p axp-env-vz --all-targets
+          cargo check -p axp-cli --features env-vz
+          cargo test -p axp-env-vz
+      - name: Check and test hcs provider (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          cargo check -p axp-env-hcs --all-targets
+          cargo check -p axp-cli --features env-hcs
+          cargo test -p axp-env-hcs
       - name: Build axp-cli helper for Windows conformance
         if: matrix.os == 'windows-latest'
         run: cargo build -p axp-cli
@@ -111,7 +123,7 @@ jobs:
         run: cargo nextest run -p axp-transport --test windows_conformance --no-capture
 
   fuzz:
-    name: Fuzz Egress Parsers (Linux)
+    name: Fuzz Parsers (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -120,9 +132,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
-      - name: Run egress fuzz targets
+      - name: Run fuzz targets
         run: |
           cargo fuzz run egress_http_head --target x86_64-unknown-linux-gnu -- -max_total_time=10
           cargo fuzz run egress_socks5 --target x86_64-unknown-linux-gnu -- -max_total_time=10
           cargo fuzz run egress_tls_client_hello --target x86_64-unknown-linux-gnu -- -max_total_time=10
           cargo fuzz run egress_grant_parse --target x86_64-unknown-linux-gnu -- -max_total_time=10
+          cargo fuzz run env_control_frame --target x86_64-unknown-linux-gnu -- -max_total_time=15

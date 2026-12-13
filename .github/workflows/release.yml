@@ -155,12 +155,81 @@ jobs:
             done
           done
 
+  # ── Release Binaries ────────────────────────────────────────────────────────
+  build-binaries:
+    name: Build Release Binaries (${{ matrix.os }})
+    needs: validate-version
+    if: inputs.github_release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            features: env-oci
+            bin_name: axp
+            artifact_name: axp-linux-x86_64
+          - os: macos-latest
+            features: env-vz
+            bin_name: axp
+            artifact_name: axp-macos-aarch64
+          - os: windows-latest
+            features: env-hcs
+            bin_name: axp.exe
+            artifact_name: axp-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Set version from tag
+        shell: bash
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+
+      - name: Build axp-cli release binary
+        shell: bash
+        run: cargo build --release -p axp-cli --features "${{ matrix.features }}"
+
+      - name: Sign macOS binary with virtualization entitlement
+        if: matrix.os == 'macos-latest'
+        env:
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APPLE_CODESIGN_IDENTITY}" ]]; then
+            codesign --force --options runtime \
+              --entitlements guest-kit/entitlements/axp-vz.plist \
+              -s "${APPLE_CODESIGN_IDENTITY}" \
+              target/release/axp
+          else
+            codesign --force \
+              --entitlements guest-kit/entitlements/axp-vz.plist \
+              -s - \
+              target/release/axp
+          fi
+
+      - name: Stage release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.artifact_name }}"
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/${{ matrix.artifact_name }}
+
   # ── GitHub Release ──────────────────────────────────────────────────────────
   # Independent of publish-crate: a crates.io outage must not block cutting the
   # release, and re-running this stage alone is the fix for a bad release body.
   github-release:
     name: Create GitHub Release
-    needs: validate-version
+    needs: [validate-version, build-binaries]
     if: inputs.github_release
     runs-on: ubuntu-latest
     permissions:
@@ -170,6 +239,11 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
+
+      - name: Download release binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
 
       # The changelog is the release notes. Auto-generated notes list commit
       # subjects, which describe what was done to the code; the changelog
@@ -209,5 +283,6 @@ jobs:
           tag_name: ${{ inputs.tag }}
           name: axp ${{ needs.validate-version.outputs.version }}
           body_path: /tmp/release-notes.md
+          files: release-artifacts/**/*
           draft: false
           prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
