@@ -164,6 +164,8 @@ name = "axp-cli"
 version = "0.6.0"
 dependencies = [
  "axp-client",
+ "axp-core",
+ "axp-env-oci",
  "axp-proto",
  "axp-transport",
  "base64 0.22.1",

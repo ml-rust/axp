@@ -168,6 +168,24 @@ pub struct ServerPolicy {
     pub egress_idle_timeout_ms: u64,
     /// Per-session cap on egress audit events.
     pub max_egress_audit_events: usize,
+    /// Configured environment templates for `environment.create`.
+    pub environment_templates: Vec<axp_core::environment::EnvironmentTemplateConfig>,
+    /// Configured host-managed static environments.
+    pub host_environments: Vec<axp_core::environment::HostEnvironmentConfig>,
+    /// Maximum total concurrent environments across the runtime.
+    pub max_environments: usize,
+    /// Maximum concurrent environments per root session.
+    pub max_environments_per_root_session: usize,
+    /// Maximum aggregate CPU quota across all active environments.
+    pub max_environment_cpus_total: u64,
+    /// Maximum aggregate memory quota in bytes across all active environments.
+    pub max_environment_memory_bytes_total: u64,
+    /// Optional maximum aggregate disk quota in bytes across all active environments.
+    pub max_environment_disk_bytes_total: Option<u64>,
+    /// Sustained `environment.create` rate limit per minute.
+    pub environment_create_rate_per_minute: u32,
+    /// Whether `environment.create` (and `environment.remove`) are enabled on this host.
+    pub environment_allow_create: bool,
 }
 
 impl Default for ServerPolicy {
@@ -217,6 +235,18 @@ impl Default for ServerPolicy {
             egress_connect_timeout_ms: axp_core::DEFAULT_EGRESS_CONNECT_TIMEOUT_MS,
             egress_idle_timeout_ms: axp_core::DEFAULT_EGRESS_IDLE_TIMEOUT_MS,
             max_egress_audit_events: axp_core::EGRESS_DEFAULT_MAX_AUDIT_EVENTS,
+            environment_templates: Vec::new(),
+            host_environments: Vec::new(),
+            max_environments: axp_core::environment::DEFAULT_MAX_ENVIRONMENTS,
+            max_environments_per_root_session:
+                axp_core::environment::DEFAULT_MAX_ENVIRONMENTS_PER_ROOT_SESSION,
+            max_environment_cpus_total: axp_core::environment::DEFAULT_MAX_ENVIRONMENT_CPUS_TOTAL,
+            max_environment_memory_bytes_total:
+                axp_core::environment::DEFAULT_MAX_ENVIRONMENT_MEMORY_BYTES_TOTAL,
+            max_environment_disk_bytes_total: None,
+            environment_create_rate_per_minute:
+                axp_core::environment::DEFAULT_ENVIRONMENT_CREATE_RATE_PER_MINUTE,
+            environment_allow_create: true,
         }
     }
 }
@@ -584,6 +614,93 @@ impl ServerPolicy {
         self
     }
 
+    /// Configure environment templates for `environment.create`.
+    pub fn with_environment_templates(
+        mut self,
+        templates: Vec<axp_core::environment::EnvironmentTemplateConfig>,
+    ) -> Self {
+        self.environment_templates = templates;
+        self
+    }
+
+    /// Configure host-managed static environments.
+    pub fn with_host_environments(
+        mut self,
+        envs: Vec<axp_core::environment::HostEnvironmentConfig>,
+    ) -> Self {
+        self.host_environments = envs;
+        self
+    }
+
+    /// Configure maximum total concurrent environments across the runtime.
+    pub fn with_max_environments(mut self, max: usize) -> Self {
+        self.max_environments = max;
+        self
+    }
+
+    /// Configure maximum concurrent environments per root session.
+    pub fn with_max_environments_per_root_session(mut self, max: usize) -> Self {
+        self.max_environments_per_root_session = max;
+        self
+    }
+
+    /// Configure maximum aggregate CPU quota across all active environments.
+    pub fn with_max_environment_cpus_total(mut self, max: u64) -> Self {
+        self.max_environment_cpus_total = max;
+        self
+    }
+
+    /// Configure maximum aggregate memory quota in bytes across all active environments.
+    pub fn with_max_environment_memory_bytes_total(mut self, max: u64) -> Self {
+        self.max_environment_memory_bytes_total = max;
+        self
+    }
+
+    /// Configure optional maximum aggregate disk quota in bytes across all active environments.
+    pub fn with_max_environment_disk_bytes_total(mut self, max: Option<u64>) -> Self {
+        self.max_environment_disk_bytes_total = max;
+        self
+    }
+
+    /// Configure sustained `environment.create` rate limit per minute.
+    pub fn with_environment_create_rate_per_minute(mut self, rate: u32) -> Self {
+        self.environment_create_rate_per_minute = rate;
+        self
+    }
+
+    /// Configure whether `environment.create` and `environment.remove` are enabled.
+    pub fn with_environment_allow_create(mut self, allow: bool) -> Self {
+        self.environment_allow_create = allow;
+        self
+    }
+
+    /// Build an [`axp_core::environment::EnvironmentPolicy`] snapshot from this server policy.
+    pub fn environment_policy(&self) -> axp_core::environment::EnvironmentPolicy {
+        axp_core::environment::EnvironmentPolicy {
+            environment_templates: self.environment_templates.clone(),
+            host_environments: self.host_environments.clone(),
+            max_environments: self.max_environments,
+            max_environments_per_root_session: self.max_environments_per_root_session,
+            max_environment_cpus_total: self.max_environment_cpus_total,
+            max_environment_memory_bytes_total: self.max_environment_memory_bytes_total,
+            max_environment_disk_bytes_total: self.max_environment_disk_bytes_total,
+            environment_create_rate_per_minute: self.environment_create_rate_per_minute,
+        }
+    }
+
+    /// Return the effective list of enabled profiles, automatically including
+    /// [`axp_proto::PROFILE_ENVIRONMENT`] when templates or host environments are configured.
+    pub fn effective_enabled_profiles(&self) -> Vec<String> {
+        let mut profiles = self.enabled_profiles.clone();
+        let has_env = !self.environment_templates.is_empty() || !self.host_environments.is_empty();
+        if has_env && !profiles.iter().any(|p| p == axp_proto::PROFILE_ENVIRONMENT) {
+            profiles.push(axp_proto::PROFILE_ENVIRONMENT.to_owned());
+        } else if !has_env {
+            profiles.retain(|p| p != axp_proto::PROFILE_ENVIRONMENT);
+        }
+        profiles
+    }
+
     /// Build an [`EgressPolicy`] snapshot from this server policy's egress fields.
     pub fn egress_policy(&self) -> EgressPolicy {
         EgressPolicy {
@@ -633,6 +750,9 @@ impl ServerPolicy {
                 ));
             }
         }
+        self.environment_policy()
+            .validate()
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -752,6 +872,9 @@ impl AppState {
         channel_policy.lease_managed_kinds = policy.lease_managed_kinds.clone();
         self.runtime.set_channel_policy(channel_policy);
         self.runtime.set_egress_policy(policy.egress_policy());
+        self.runtime
+            .environments()
+            .set_policy(policy.environment_policy());
         self.policy = policy;
         self
     }

@@ -61,6 +61,17 @@ where
     L::Addr: std::fmt::Debug,
     F: Future<Output = ()> + Send + 'static,
 {
+    if state.runtime.environments().has_environments_or_templates() {
+        let _ = state
+            .runtime
+            .environments()
+            .startup_reconcile(
+                &state.policy.host_id,
+                false,
+                &std::collections::HashSet::new(),
+            )
+            .await;
+    }
     let router = build_router(state.clone());
     let reaper_handle = state.policy.session_idle_timeout.map(|idle| {
         let interval = (idle / 2).clamp(
@@ -666,6 +677,10 @@ pub(crate) async fn dispatch_with_headers(
         "job.attach_ticket" => handlers::job_attach_ticket(state, req.params).await,
         "job.cancel" => handlers::job_cancel(state, req.params).await,
         "job.respond" => handlers::job_respond(state, req.params).await,
+        "environment.create" => handlers::environment_create(state, req.params).await,
+        "environment.status" => handlers::environment_status(state, req.params).await,
+        "environment.list" => handlers::environment_list(state, req.params).await,
+        "environment.remove" => handlers::environment_remove(state, req.params).await,
         "channel.open" => handlers::channel_open(state, req.params).await,
         "channel.status" => handlers::channel_status(state, req.params).await,
         "channel.list" => handlers::channel_list(state, req.params).await,
