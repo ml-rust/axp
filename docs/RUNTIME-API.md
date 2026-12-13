@@ -90,13 +90,13 @@ An unknown session, expired or closing session, and wrong token return the same 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
 On Windows, `process-token` runs commands and ConPTY terminal channels inside an AppContainer token bound to a Win32 Job Object (`proc.tree_teardown` on `proc.spawn`, also advertised on `dev-none`):
-- **LPAC vs Standard AppContainer:** `windows_appcontainer_mode` (`auto`, `lpac`, `standard`) controls whether Less Privileged AppContainer (LPAC) is probed. `fs.read_scope` and `fs.write_scope` are advertised only when LPAC is active.
+- **LPAC vs Standard AppContainer:** `windows_appcontainer_mode` (`auto` or `standard`) controls whether Less Privileged AppContainer (LPAC) is probed. `fs.read_scope` and `fs.write_scope` are advertised only when LPAC is active.
 - **ACL walk limit:** `max_grant_walk_objects` (default `1_000_000`, must be `> 0`) bounds AppContainer ACL labelling walks; skipped hard links or reparse points emit a `grant_acl_partial` audit event.
 - **Error reasons (`details.reason`):** `path_reserved`, `batch_program`, `command_multiline`, `command_too_long`, `program_not_found`, and `cpu_time_limit` (on `timeout` errors).
 
 `net.connect(<host>[:<port>])` grants network egress and reports the `net.egress_scope` guarantee on `kernel-lsm` and `process-token`. Hosts may be DNS names (domain-suffix matching), `=<name>` for exact host matching, IPv4 literals, or bracketed IPv6 literals (`[::1]:443`). Sandboxed tiers (`kernel-lsm`, `process-token`) reject `localhost`, wildcards, single-label names, non-ASCII names, and public suffixes; `dev-none` permits them without enforcement. When egress cannot be enforced or initialized, `session.open` or `job.start` fails closed with `grant_unenforced` and `details.cause` set to `egress_backend_unavailable`, `egress_setup_failed`, or `egress_limit`.
 
-When `axp.terminal` `0.1` is negotiated on Linux or macOS, `pty.open` expands to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)`. Without `axp.terminal` or on Windows, `pty.open` fails closed with `grant_unimplemented`.
+When `axp.terminal` `0.1` is negotiated on Linux, macOS, or Windows, `pty.open` expands to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)`. Without `axp.terminal`, `pty.open` fails closed with `grant_unimplemented`.
 
 When `axp.terminal` (`snapshot` optional member) and `axp.state` are negotiated, `state://channel/<channel_id>/screen` exposes the terminal screen snapshot via `state.read`, gated by `channel.observe(terminal)` or `channel.control(terminal)` grants.
 
