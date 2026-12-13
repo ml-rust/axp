@@ -1393,6 +1393,12 @@ mod win {
                 ),
             });
         }
+        std::io::Seek::seek(&mut file, io::SeekFrom::Start(0)).map_err(|e| {
+            WindowsSandboxError::Unavailable {
+                tier: EnforcementTier::ProcessToken,
+                reason: format!("failed to rewind private helper `{}`: {e}", path.display()),
+            }
+        })?;
         Ok(file)
     }
 
