@@ -183,30 +183,7 @@ impl EnvironmentProvider for VzEnvironmentProvider {
         axp_env_vm::shares::check_vm_share_overlaps(&vm_paths, true, true)?;
         #[cfg(target_os = "macos")]
         {
-            for share in shares {
-                let path = std::path::Path::new(&share.source);
-                let _fd = macos_impl::open_no_follow_any(path).map_err(|e| {
-                    Error::EnvironmentShareInvalid {
-                        source: share.source.clone(),
-                        cause: axp_core::EnvironmentShareInvalidCause::PathForm,
-                        reason: format!("failed to open share `{}`: {e}", share.source),
-                    }
-                })?;
-                if !macos_impl::is_apfs(path).unwrap_or(false) {
-                    return Err(Error::EnvironmentShareInvalid {
-                        source: share.source.clone(),
-                        cause: axp_core::EnvironmentShareInvalidCause::FilesystemUnsupported,
-                        reason: format!("share `{}` must be on APFS", share.source),
-                    });
-                }
-                if macos_impl::has_mount_below(path).unwrap_or(false) {
-                    return Err(Error::EnvironmentShareInvalid {
-                        source: share.source.clone(),
-                        cause: axp_core::EnvironmentShareInvalidCause::MountBelow,
-                        reason: format!("share `{}` has a mount point below it", share.source),
-                    });
-                }
-            }
+            let _ = macos_impl::validate_and_pin_shares(shares)?;
         }
         Ok(())
     }
@@ -1323,7 +1300,7 @@ mod macos_impl {
         ))
     }
 
-    fn validate_and_pin_shares(shares: &[ShareSpec]) -> Result<Vec<ValidatedVzShare>> {
+    pub(super) fn validate_and_pin_shares(shares: &[ShareSpec]) -> Result<Vec<ValidatedVzShare>> {
         validate_vm_share_count(shares)?;
 
         let mut validated = Vec::with_capacity(shares.len());
