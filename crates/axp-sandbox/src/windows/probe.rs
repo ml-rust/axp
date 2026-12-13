@@ -1237,7 +1237,13 @@ mod win {
 
         let (app_name, cmd_line) = if via_cmd {
             let cmd_stripped = strip_verbatim_drive_prefix(cmd_exe);
-            let full = format!(r#"{} /d /s /c "{inner_cmd}""#, cmd_stripped.display());
+            // Windows 11 24H2 / Server 2025 (build 26100+) `cmd.exe` direct ExecPgm
+            // fails with `Access is denied.` inside AppContainer, whereas `start /b /wait`
+            // launches the child in the same AppContainer, Job Object, and stdio pipes.
+            let full = format!(
+                r#"{} /d /s /c "start /b /wait "" {inner_cmd}""#,
+                cmd_stripped.display()
+            );
             (cmd_stripped, full)
         } else {
             (checker_stripped, inner_cmd)
@@ -2692,7 +2698,11 @@ mod win {
             "conpty-wait" => {
                 CONPTY_CTRL_C_SEEN.store(false, Ordering::SeqCst);
                 CONPTY_CTRL_BREAK_SEEN.store(false, Ordering::SeqCst);
-                // SAFETY: installs console control handler recording CTRL_C / CTRL_BREAK.
+                // SAFETY: re-enable CTRL_C delivery (in case launched via `start /b`)
+                // and install console control handler recording CTRL_C / CTRL_BREAK.
+                unsafe {
+                    let _ = SetConsoleCtrlHandler(None, 0);
+                }
                 if unsafe { SetConsoleCtrlHandler(Some(conpty_wait_ctrl_handler), 1) } == 0 {
                     return 1;
                 }
