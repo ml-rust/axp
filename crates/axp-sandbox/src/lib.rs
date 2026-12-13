@@ -6,8 +6,9 @@
 //!   (`sandbox_init`) and resource limits on the child process; [`build_sbpl_profile`]
 //!   is exposed on all platforms for testing and inspection.
 //! - Windows (`ProcessToken`): translates [`SandboxPolicy`] into
-//!   [`WindowsSandboxPlan`] and fails closed until an AppContainer + Job Object
-//!   process-creation wrapper is wired.
+//!   [`WindowsSandboxPlan`] and provides AppContainer profiles, private
+//!   desktops, Job Objects, and `CreateProcessW` attribute-list launches
+//!   (`axp_sandbox::windows`).
 //!
 //! # `unsafe` policy
 //! This crate is the only crate in the workspace permitted to use `unsafe`.
@@ -38,6 +39,10 @@
 //!   (`libc::read`, `libc::write`), resizes the PTY (`TIOCSWINSZ`), signals the
 //!   child process group (`libc::kill` on `-pgid <= -2`), and installs a
 //!   `pre_exec` hook calling `libc::setsid` and `TIOCSCTTY`.
+//! - `windows::{profile, job, process}` (Windows): wraps Win32 AppContainer
+//!   profile creation/deletion, private desktop DACLs, reparse-safe tree
+//!   deletion, Job Object + IOCP limit monitoring, and `CreateProcessW` with
+//!   `STARTUPINFOEXW` proc-thread attribute lists and async stdio pipes.
 pub use axp_proto::EnforcementTier;
 
 #[cfg(target_os = "linux")]
@@ -74,4 +79,12 @@ pub use pty::{PtyExitStatus, PtyHandle, PtyIo};
 #[cfg(target_os = "linux")]
 pub use seccomp::{EnvTreeSeccompFilter, build_env_tree_seccomp};
 pub use share::{ShareIdentity, ShareResolveError, resolve_share_dir};
-pub use windows::{WindowsAppContainerMode, WindowsJobLimits, WindowsSandboxPlan};
+pub use windows::{
+    GrantPartialCounts, WindowsAppContainerMode, WindowsGrantCause, WindowsJobExit,
+    WindowsJobLimits, WindowsProbeMode, WindowsProfileId, WindowsSandboxError, WindowsSandboxPlan,
+};
+#[cfg(target_os = "windows")]
+pub use windows::{
+    WindowsAppContainerLaunch, WindowsAppContainerProfile, WindowsChild, WindowsCommandSpec,
+    WindowsJobObject, WindowsPipeReader, WindowsPipeWriter, spawn_windows_process,
+};

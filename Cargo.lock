@@ -265,12 +265,17 @@ name = "axp-sandbox"
 version = "0.7.0"
 dependencies = [
  "axp-proto",
+ "getrandom 0.2.17",
  "landlock",
  "libc",
  "seccompiler",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
