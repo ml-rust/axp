@@ -2187,7 +2187,8 @@ mod win {
             report.mode = final_mode;
             set_windows_probe_mode_cache(Some(final_mode));
             eprintln!(
-                "axp-sandbox: Windows dev-none startup checks (13/17) failed; failing closed"
+                "axp-sandbox: Windows dev-none startup checks (13/17) failed; failing closed: {:?}",
+                report.notes
             );
             return report;
         }
