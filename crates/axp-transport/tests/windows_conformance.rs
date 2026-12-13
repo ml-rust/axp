@@ -257,7 +257,10 @@ mod windows_live {
             .iter()
             .find(|g| g["grant"] == "proc.spawn")
             .expect("proc.spawn grant");
-        let proc_guarantees = proc_grant["guarantees"].as_array().unwrap();
+        let proc_guarantees = proc_grant["guarantees"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         assert!(
             proc_guarantees.iter().any(|g| g == "proc.tree_teardown"),
             "missing proc.tree_teardown: {proc_grant}"
@@ -271,7 +274,10 @@ mod windows_live {
                     .is_some_and(|s| s.starts_with("fs.read"))
             })
             .expect("fs.read grant");
-        let read_guarantees = read_grant["guarantees"].as_array().unwrap();
+        let read_guarantees = read_grant["guarantees"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let has_read_scope = read_guarantees.iter().any(|g| g == "fs.read_scope");
         if mode == WindowsProbeMode::Lpac {
             assert!(
