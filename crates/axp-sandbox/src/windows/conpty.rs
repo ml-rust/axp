@@ -397,7 +397,10 @@ mod win {
 
         let mut pi = PROCESS_INFORMATION::default();
         // Outside AppContainer and outside the tree's Job Object (RFC 0007 §7).
-        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+        // Do NOT pass `CREATE_NO_WINDOW`: it detaches the helper from `hpcon` into
+        // a separate hidden console, preventing `GenerateConsoleCtrlEvent` from
+        // reaching processes attached to the ConPTY.
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
         // SAFETY: all wide buffers, `si.lpAttributeList`, `inherited`, and `env_buf` stay valid
         // across `CreateProcessW`.
         let ok = unsafe {
