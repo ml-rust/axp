@@ -278,6 +278,12 @@ fn negotiate_profiles(
             execution_optional_members()
         } else if name == PROFILE_TERMINAL {
             vec!["snapshot".to_owned()]
+        } else if name == axp_proto::PROFILE_ENVIRONMENT {
+            if policy.environment_allow_create && !policy.environment_templates.is_empty() {
+                vec!["create".to_owned()]
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -290,9 +296,10 @@ fn negotiate_profiles(
         );
     };
 
+    let effective_profiles = policy.effective_enabled_profiles();
     match requested {
         None => {
-            for name in &policy.enabled_profiles {
+            for name in &effective_profiles {
                 insert_supported(&mut negotiated, name);
             }
             if (negotiated.contains_key(PROFILE_TERMINAL) || negotiated.contains_key(PROFILE_LEASE))
@@ -314,7 +321,7 @@ fn negotiate_profiles(
                 if name == PROFILE_CORE {
                     continue;
                 }
-                let enabled = policy.enabled_profiles.iter().any(|p| p == name);
+                let enabled = effective_profiles.iter().any(|p| p == name);
                 let matches_version = supported_version(name)
                     .is_some_and(|expected| versions.iter().any(|v| v == expected));
                 if enabled && matches_version {
@@ -653,8 +660,26 @@ pub(crate) async fn open_session_with_policy(
         .into());
     }
 
+    let env_default_tier = if req.sandbox_tier.is_none() && is_v0_2 {
+        req.resources
+            .as_deref()
+            .and_then(|rs| rs.iter().find(|r| r.kind == "environment"))
+            .and_then(|r| {
+                state
+                    .runtime
+                    .environments()
+                    .get_environment_binding_snapshot(&r.id)
+                    .ok()
+            })
+            .filter(|snap| snap.host_managed)
+            .map(|snap| snap.tier)
+    } else {
+        None
+    };
+
     let sandbox_tier = req
         .sandbox_tier
+        .or(env_default_tier)
         .or(state.policy.default_sandbox_tier)
         .ok_or_else(|| TransportError::InvalidParams("missing sandbox_tier".into()))?;
 
@@ -737,7 +762,9 @@ pub(crate) async fn open_session_with_policy(
             }
         }
 
-        let (workspace, resources, opaque_workspace, mut ephemeral_guard) = match &req.resources {
+        let (workspace, resources, opaque_workspace, mut ephemeral_guard, env_snap) = match &req
+            .resources
+        {
             None => match &state.policy.default_workspace {
                 Some(crate::DefaultWorkspace::Shared(root)) => {
                     let ws =
@@ -755,7 +782,7 @@ pub(crate) async fn open_session_with_policy(
                         kind: "workspace".to_owned(),
                         id: "ws_default".to_owned(),
                     }];
-                    (Some(ws), res, true, EphemeralDirGuard(None))
+                    (Some(ws), res, true, EphemeralDirGuard(None), None)
                 }
                 Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
                     let dir_path = create_ephemeral_session_dir(root).map_err(|_| {
@@ -781,16 +808,19 @@ pub(crate) async fn open_session_with_policy(
                         kind: "workspace".to_owned(),
                         id: "ws_default".to_owned(),
                     }];
-                    (Some(ws), res, true, guard)
+                    (Some(ws), res, true, guard, None)
                 }
                 Some(crate::DefaultWorkspace::Empty) => {
-                    (None, Vec::new(), false, EphemeralDirGuard(None))
+                    (None, Vec::new(), false, EphemeralDirGuard(None), None)
                 }
                 None => return Err(axp_core::Error::WorkspaceRequired.into()),
             },
-            Some(list) if list.is_empty() => (None, Vec::new(), false, EphemeralDirGuard(None)),
+            Some(list) if list.is_empty() => {
+                (None, Vec::new(), false, EphemeralDirGuard(None), None)
+            }
             Some(list) => {
                 let mut bound_ws: Option<Workspace> = None;
+                let mut bound_env: Option<axp_core::environment::EnvironmentBindingSnapshot> = None;
                 let mut resolved_refs = Vec::with_capacity(list.len());
                 for r in list {
                     if let Some(h) = &r.host
@@ -803,6 +833,63 @@ pub(crate) async fn open_session_with_policy(
                             ),
                         }
                         .into());
+                    }
+                    if r.kind == "environment" {
+                        if !negotiated_profiles.contains_key(axp_proto::PROFILE_ENVIRONMENT) {
+                            return Err(axp_core::Error::ResourceKindUnsupported {
+                                kind: "environment".to_owned(),
+                            }
+                            .into());
+                        }
+                        if bound_env.is_some() {
+                            return Err(axp_core::Error::resource_limit(
+                                "max_environments_per_session",
+                                "at most one environment resource may be bound per session",
+                            )
+                            .into());
+                        }
+                        let snap = state
+                            .runtime
+                            .environments()
+                            .get_environment_binding_snapshot(&r.id)?;
+                        if !snap.host_managed {
+                            return Err(axp_core::Error::EnvironmentNotFound {
+                                environment_id: r.id.clone(),
+                            }
+                            .into());
+                        }
+                        match snap.state {
+                            axp_proto::EnvironmentState::Running => {}
+                            axp_proto::EnvironmentState::Creating => {
+                                return Err(axp_core::Error::EnvironmentNotReady {
+                                    environment_id: r.id.clone(),
+                                }
+                                .into());
+                            }
+                            _ => {
+                                return Err(axp_core::Error::ResourceUnavailable {
+                                    reason: format!(
+                                        "environment `{}` is in state {:?}",
+                                        r.id, snap.state
+                                    ),
+                                }
+                                .into());
+                            }
+                        }
+                        if sandbox_tier != snap.tier {
+                            return Err(axp_core::Error::EnvironmentTierMismatch {
+                                requested: sandbox_tier,
+                                environment: snap.tier,
+                            }
+                            .into());
+                        }
+                        resolved_refs.push(ResourceRef {
+                            host: Some(state.policy.host_id.clone()),
+                            kind: "environment".to_owned(),
+                            id: r.id.clone(),
+                        });
+                        bound_env = Some(snap);
+                        continue;
                     }
                     if r.kind != "workspace" {
                         return Err(axp_core::Error::ResourceKindUnsupported {
@@ -833,7 +920,13 @@ pub(crate) async fn open_session_with_policy(
                     });
                     bound_ws = Some(ws);
                 }
-                (bound_ws, resolved_refs, false, EphemeralDirGuard(None))
+                (
+                    bound_ws,
+                    resolved_refs,
+                    false,
+                    EphemeralDirGuard(None),
+                    bound_env,
+                )
             }
         };
 
@@ -860,6 +953,36 @@ pub(crate) async fn open_session_with_policy(
             }
         }
 
+        if let Some(env_snap) = &env_snap {
+            let can_observe = resolved_caps.permits(
+                &axp_core::RuntimeCapability::EnvironmentObserve(env_snap.environment_id.clone()),
+            );
+            let can_bind = resolved_caps.permits(&axp_core::RuntimeCapability::EnvironmentBind(
+                env_snap.environment_id.clone(),
+            ));
+            if !can_bind {
+                if !can_observe {
+                    return Err(axp_core::Error::EnvironmentNotFound {
+                        environment_id: env_snap.environment_id.clone(),
+                    }
+                    .into());
+                }
+                return Err(axp_core::Error::CapabilityDenied {
+                    required: format!("environment.bind({})", env_snap.environment_id),
+                }
+                .into());
+            }
+            state
+                .runtime
+                .environments()
+                .check_binding_invariant_for_caps(
+                    &env_snap.environment_id,
+                    can_observe,
+                    &resolved_caps,
+                    workspace.as_ref(),
+                )?;
+        }
+
         let has_net_connect = resolved_caps
             .grants()
             .iter()
@@ -870,7 +993,13 @@ pub(crate) async fn open_session_with_policy(
             axp_core::EgressAvailability::BackendUnavailable
         };
         let required_guarantees = req.required_guarantees.as_deref().unwrap_or(&[]);
-        let grants = axp_core::evaluate_grants_with_egress(
+        let bound_ctx = env_snap
+            .as_ref()
+            .map(|s| axp_core::BoundEnvironmentContext {
+                guarantees: &s.guarantees,
+                grants_enforced: s.grants_enforced,
+            });
+        let grants = axp_core::evaluate_grants_with_context(
             &resolved_caps,
             sandbox_tier,
             workspace.as_ref(),
@@ -879,6 +1008,7 @@ pub(crate) async fn open_session_with_policy(
             has_terminal_profile,
             required_guarantees,
             egress,
+            bound_ctx,
         )?;
 
         let id = state.next_session_id();
@@ -916,7 +1046,9 @@ pub(crate) async fn open_session_with_policy(
                 opaque_workspace,
                 idle_timeout: state.policy.session_idle_timeout,
                 max_egress_audit_events: state.policy.max_egress_audit_events,
-                bound_environment: None,
+                bound_environment: env_snap
+                    .as_ref()
+                    .map(|s| (s.environment_id.clone(), s.generation)),
             },
         )?;
         if let Some(dir) = ephemeral_guard.0.take() {
@@ -1556,6 +1688,108 @@ pub(crate) async fn lease_release(
         .lease_release(&req.session_id, &req.lease_id, req.restore)
         .await
         .map_err(map_session_missing_to_unauthorized)?;
+    to_value(&resp)
+}
+
+// ── Environment handlers (RFC 0006) ────────────────────────────────────────────
+
+fn has_environment_create_member(
+    state: &AppState,
+    session_id: &SessionId,
+) -> Result<bool, TransportError> {
+    Ok(state
+        .sessions
+        .get(session_id)
+        .ok_or(TransportError::Unauthorized)?
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .negotiated_profiles
+        .get(axp_proto::PROFILE_ENVIRONMENT)
+        .is_some_and(|p| p.optional.iter().any(|m| m == "create")))
+}
+
+fn require_environment_create_member(
+    state: &AppState,
+    session_id: &SessionId,
+) -> Result<(), TransportError> {
+    if !has_environment_create_member(state, session_id)? {
+        return Err(axp_core::Error::NotImplemented(
+            "environment create/remove is not enabled on this host",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Handle `environment.create`: create a new host-managed environment from a template.
+pub(crate) async fn environment_create(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<axp_proto::EnvironmentCreateRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    require_environment_create_member(state, &req.session_id)?;
+    let resp = state
+        .runtime
+        .environments()
+        .create_environment(
+            &req.session_id,
+            &req.template,
+            &req.capabilities,
+            req.required_guarantees.as_deref(),
+            req.idempotency_key.as_deref(),
+        )
+        .await?;
+    to_value(&resp)
+}
+
+/// Handle `environment.status`: return current status of a reachable environment.
+pub(crate) async fn environment_status(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<axp_proto::EnvironmentStatusRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    let resp = state
+        .runtime
+        .environments()
+        .status(&req.session_id, req.environment_id.as_str(), req.wait_ms)
+        .await?;
+    to_value(&resp)
+}
+
+/// Handle `environment.list`: list reachable environments and templates.
+pub(crate) async fn environment_list(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<axp_proto::EnvironmentListRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    let allow_create = has_environment_create_member(state, &req.session_id)?;
+    let mut resp = state.runtime.environments().list(&req.session_id).await?;
+    if !allow_create {
+        resp.templates.clear();
+    }
+    to_value(&resp)
+}
+
+/// Handle `environment.remove`: remove a dynamically created environment.
+pub(crate) async fn environment_remove(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<axp_proto::EnvironmentRemoveRequest>(params)?;
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    require_environment_create_member(state, &req.session_id)?;
+    let resp = state
+        .runtime
+        .environments()
+        .remove(&req.session_id, req.environment_id.as_str())
+        .await?;
     to_value(&resp)
 }
 

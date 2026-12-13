@@ -526,6 +526,38 @@ impl Client {
         self.rpc("lease.release", request).await
     }
 
+    /// Create a new host-managed environment from a template (`environment.create`).
+    pub async fn environment_create(
+        &self,
+        request: &axp_proto::EnvironmentCreateRequest,
+    ) -> Result<axp_proto::EnvironmentCreateResponse> {
+        self.rpc("environment.create", request).await
+    }
+
+    /// Query the status of a reachable environment (`environment.status`).
+    pub async fn environment_status(
+        &self,
+        request: &axp_proto::EnvironmentStatusRequest,
+    ) -> Result<axp_proto::EnvironmentStatusResponse> {
+        self.rpc("environment.status", request).await
+    }
+
+    /// List reachable environments and templates (`environment.list`).
+    pub async fn environment_list(
+        &self,
+        request: &axp_proto::EnvironmentListRequest,
+    ) -> Result<axp_proto::EnvironmentListResponse> {
+        self.rpc("environment.list", request).await
+    }
+
+    /// Remove a dynamically created environment (`environment.remove`).
+    pub async fn environment_remove(
+        &self,
+        request: &axp_proto::EnvironmentRemoveRequest,
+    ) -> Result<axp_proto::EnvironmentRemoveResponse> {
+        self.rpc("environment.remove", request).await
+    }
+
     /// Attach to a channel's WebSocket data plane using bearer authentication (`session_id` + `cap_token`).
     pub async fn channel_attach(
         &self,

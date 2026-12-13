@@ -115,6 +115,10 @@ pub struct ServeArgs {
     /// JSON static MCP config file to expose through the served runtime.
     #[arg(long = "mcp-config")]
     pub mcp_config: Option<std::path::PathBuf>,
+
+    /// JSON environment templates and host environments config file.
+    #[arg(long = "env-config", value_name = "PATH")]
+    pub env_config: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -279,7 +283,34 @@ fn build_serve_state(
         .map_err(std::io::Error::other)?,
         None => axp_transport::AppState::new(),
     };
-    state.try_with_policy(policy).map_err(invalid_input)
+    let state = state.try_with_policy(policy).map_err(invalid_input)?;
+    if !state.policy.environment_templates.is_empty() || !state.policy.host_environments.is_empty()
+    {
+        #[cfg(feature = "env-oci")]
+        {
+            let provider =
+                axp_env_oci::OciEnvironmentProvider::new(axp_env_oci::OciProviderConfig::default());
+            state
+                .runtime
+                .environments()
+                .register_provider(std::sync::Arc::new(provider))
+                .map_err(|e| invalid_input(e.to_string()))?;
+        }
+        #[cfg(not(feature = "env-oci"))]
+        {
+            if state
+                .policy
+                .environment_templates
+                .iter()
+                .any(|t| t.provider == "oci")
+            {
+                return Err(invalid_input(
+                    "environment template uses provider `oci`, but `axp-cli` was built without the `env-oci` feature",
+                ));
+            }
+        }
+    }
+    Ok(state)
 }
 
 const BOOTSTRAP_TOKEN_ENV: &str = "AXP_BOOTSTRAP_TOKEN";
@@ -304,6 +335,64 @@ fn validate_serve_addr(
 
 fn build_server_policy(args: &ServeArgs) -> std::io::Result<axp_transport::ServerPolicy> {
     build_server_policy_with_env(args, std::env::var(BOOTSTRAP_TOKEN_ENV))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EnvConfigFile {
+    #[serde(default)]
+    environment_templates: Vec<axp_core::environment::EnvironmentTemplateConfig>,
+    #[serde(default)]
+    host_environments: Vec<axp_core::environment::HostEnvironmentConfig>,
+    max_environments: Option<usize>,
+    max_environments_per_root_session: Option<usize>,
+    max_environment_cpus_total: Option<u64>,
+    max_environment_memory_bytes_total: Option<u64>,
+    max_environment_disk_bytes_total: Option<u64>,
+    environment_create_rate_per_minute: Option<u32>,
+    environment_allow_create: Option<bool>,
+}
+
+fn apply_env_config(
+    mut policy: axp_transport::ServerPolicy,
+    path: &std::path::Path,
+) -> std::io::Result<axp_transport::ServerPolicy> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        invalid_input(format!(
+            "failed to read --env-config `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    let cfg: EnvConfigFile = serde_json::from_str(&raw).map_err(|e| {
+        invalid_input(format!(
+            "failed to parse --env-config `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    policy = policy
+        .with_environment_templates(cfg.environment_templates)
+        .with_host_environments(cfg.host_environments);
+    if let Some(v) = cfg.max_environments {
+        policy = policy.with_max_environments(v);
+    }
+    if let Some(v) = cfg.max_environments_per_root_session {
+        policy = policy.with_max_environments_per_root_session(v);
+    }
+    if let Some(v) = cfg.max_environment_cpus_total {
+        policy = policy.with_max_environment_cpus_total(v);
+    }
+    if let Some(v) = cfg.max_environment_memory_bytes_total {
+        policy = policy.with_max_environment_memory_bytes_total(v);
+    }
+    if let Some(v) = cfg.max_environment_disk_bytes_total {
+        policy = policy.with_max_environment_disk_bytes_total(Some(v));
+    }
+    if let Some(v) = cfg.environment_create_rate_per_minute {
+        policy = policy.with_environment_create_rate_per_minute(v);
+    }
+    if let Some(v) = cfg.environment_allow_create {
+        policy = policy.with_environment_allow_create(v);
+    }
+    Ok(policy)
 }
 
 fn build_server_policy_with_env(
@@ -362,6 +451,10 @@ fn build_server_policy_with_env(
         policy = policy
             .with_default_capabilities_wire(&wire)
             .map_err(invalid_input)?;
+    }
+
+    if let Some(env_config_path) = &args.env_config {
+        policy = apply_env_config(policy, env_config_path)?;
     }
 
     Ok(policy)
@@ -875,5 +968,47 @@ mod tests {
         let err = build_server_policy_with_env(&bad_args, Err(std::env::VarError::NotPresent))
             .expect_err("missing leading slash must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn env_config_parses_json_into_server_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("env.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "environment_templates": [
+                    {
+                        "name": "py-dev",
+                        "provider": "oci",
+                        "tier": "container",
+                        "image": "python:3.12-slim",
+                        "cpus": 2,
+                        "memory_bytes": 1073741824
+                    }
+                ],
+                "max_environments": 12,
+                "environment_allow_create": false
+            }"#,
+        )
+        .expect("write env.json");
+
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--env-config",
+            cfg_path.to_str().expect("utf8 path"),
+        ])
+        .expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+        let policy = apply_env_config(axp_transport::ServerPolicy::default(), &cfg_path)
+            .expect("apply_env_config");
+        assert_eq!(policy.environment_templates.len(), 1);
+        assert_eq!(policy.environment_templates[0].name, "py-dev");
+        assert_eq!(policy.max_environments, 12);
+        assert!(!policy.environment_allow_create);
+        assert!(args.env_config.is_some());
     }
 }
