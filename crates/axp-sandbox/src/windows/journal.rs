@@ -508,7 +508,7 @@ mod win {
     use windows_sys::core::PWSTR;
 
     use super::{
-        GrantJournalRecord, JOURNAL_LOCK_TIMEOUT, JournalEntry, JournalReplay, ObjectJournalRecord,
+        JOURNAL_LOCK_TIMEOUT, JournalEntry, JournalReplay, ObjectJournalRecord,
         ProfileJournalRecord, SweepAction, classify_profile_for_sweep, encode_journal_line,
         parse_scratch_dir_owner, parse_tmp_dir_owner, replay_journal_bytes, volume_lock_filename,
     };
@@ -959,8 +959,10 @@ mod win {
                 )),
             })?;
 
-        let mut ov = OVERLAPPED::default();
-        ov.hEvent = ov_event.as_raw();
+        let mut ov = OVERLAPPED {
+            hEvent: ov_event.as_raw(),
+            ..Default::default()
+        };
 
         // SAFETY: `file_h` was opened with `FILE_FLAG_OVERLAPPED`; `ov` stays pinned
         // on this stack frame until either synchronous completion or `GetOverlappedResult(..., TRUE)`.

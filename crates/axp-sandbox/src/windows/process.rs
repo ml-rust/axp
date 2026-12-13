@@ -1177,7 +1177,8 @@ mod win {
         // 4. AppContainer SECURITY_CAPABILITIES + optional LPAC policy + private desktop.
         let mut sec_caps = SECURITY_CAPABILITIES::default();
         let mut all_app_packages_policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-        let mut desktop_w: Vec<u16> = Vec::new();
+        // Holds the desktop name until `CreateProcessW` returns.
+        let mut desktop_w: Option<Vec<u16>> = None;
         if let Some(ac) = &spec.app_container {
             sec_caps.AppContainerSid = ac.sid.as_psid();
             sec_caps.Capabilities = ptr::null_mut();
@@ -1227,8 +1228,8 @@ mod win {
             }
 
             if spec.pseudoconsole.is_none() && !spec.allow_proc_spawn {
-                desktop_w = to_wide_nul(&ac.desktop_name);
-                si.StartupInfo.lpDesktop = desktop_w.as_mut_ptr() as PWSTR;
+                let desktop = desktop_w.insert(to_wide_nul(&ac.desktop_name));
+                si.StartupInfo.lpDesktop = desktop.as_mut_ptr() as PWSTR;
             }
         }
 

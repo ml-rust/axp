@@ -521,7 +521,8 @@ impl JobEngine {
 
         // 4. Enforce payload-level requirements against `effective_caps` and build
         //    the command + sandbox policy (or dispatch code/in-process jobs).
-        let (cmd, policy) = match &req.payload {
+        #[cfg_attr(target_os = "windows", allow(unused_variables))]
+        let (cmd, policy): (tokio::process::Command, SandboxPolicy) = match &req.payload {
             JobPayload::Command { command } => {
                 if !effective_caps.permits(&RuntimeCapability::ProcSpawn) {
                     return Err(Error::CapabilityDenied {
@@ -734,6 +735,26 @@ impl JobEngine {
             }
         };
 
+        // On Windows every arm above returns: process jobs start through
+        // `start_windows_process_job`.
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.spawn_host_job(req, cmd, policy, workspace, cwd, effective_caps)
+                .await
+        }
+    }
+
+    /// Steps 5 to 9 of [`Self::start`] for a host process job on Unix.
+    #[cfg(not(target_os = "windows"))]
+    async fn spawn_host_job(
+        &self,
+        req: &JobStartRequest,
+        cmd: tokio::process::Command,
+        policy: SandboxPolicy,
+        workspace: Option<Workspace>,
+        cwd: Option<PathBuf>,
+        effective_caps: CapabilitySet,
+    ) -> Result<JobId> {
         // 5. Configure env/stdio/process-group, apply sandbox, and spawn.
         //    Only after a successful spawn do we create a Job.
         let egress_policy = self
@@ -1434,6 +1455,7 @@ impl JobEngine {
     /// no buffered output is lost.  If the replay log overflows, the job is killed
     /// and marked `Failed`.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(target_os = "windows"))]
     async fn run_to_completion(
         &self,
         task: JobTask,

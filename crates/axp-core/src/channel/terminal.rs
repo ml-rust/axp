@@ -594,7 +594,7 @@ pub(crate) fn spawn_terminal_pty(
 #[cfg(windows)]
 pub(crate) async fn run_terminal_pump(
     channel: Arc<Channel>,
-    mut pty_handle: axp_sandbox::windows::WindowsPtyHandle,
+    pty_handle: axp_sandbox::windows::WindowsPtyHandle,
     mut shutdown_rx: watch::Receiver<Option<ChannelCloseReason>>,
     profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle>,
 ) {
