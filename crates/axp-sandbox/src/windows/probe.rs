@@ -198,7 +198,6 @@ pub struct CheckerSuiteOutput {
     pub check_5_ok: bool,
     pub dns_resolved: bool,
     pub check_8_ok: bool,
-    pub check_9_ok: bool,
     pub check_11_write_denied: bool,
     pub check_16_ok: bool,
     pub failures: Vec<String>,
@@ -226,12 +225,11 @@ pub fn run_helper_if_requested() {
 #[cfg(target_os = "windows")]
 mod win {
     use std::collections::BTreeSet;
-    use std::ffi::{OsString, c_void};
+    use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     use std::io::{self, BufRead, BufReader, Write};
     use std::mem::size_of;
     use std::net::{TcpListener, TcpStream, UdpSocket};
-    use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::Arc;
@@ -241,7 +239,8 @@ mod win {
     use axp_proto::TerminalSignal;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::Foundation::{
-        HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WAIT_FAILED, WPARAM,
+        ERROR_ACCESS_DENIED, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+        WAIT_FAILED, WPARAM,
     };
     use windows_sys::Win32::Networking::WinSock::{WSACleanup, WSADATA, WSAStartup};
     use windows_sys::Win32::Security::{
@@ -264,7 +263,8 @@ mod win {
     };
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
     use windows_sys::Win32::System::StationsAndDesktops::{
-        GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+        CloseDesktop, DESKTOP_SWITCHDESKTOP, GetProcessWindowStation, GetUserObjectInformationW,
+        OpenInputDesktop, UOI_FLAGS, USEROBJECTFLAGS,
     };
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -273,13 +273,13 @@ mod win {
     };
     use windows_sys::Win32::UI::Shell::{
         FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile,
-        FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+        FOLDERID_RoamingAppData,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
         PeekMessageW, RegisterClassW, SendMessageW, TranslateMessage, WM_USER, WNDCLASSW,
     };
-    use windows_sys::core::{PCWSTR, PWSTR};
+    use windows_sys::core::PCWSTR;
 
     use super::{
         CHECKER_HANDSHAKE_TIMEOUT, CHECKER_HELPER_ARG, CheckerSuiteInput, CheckerSuiteOutput,
@@ -300,14 +300,10 @@ mod win {
         OwnedHandle, OwnedSid, delete_tree_safe, ensure_private_helper_exe, path_to_wide_nul,
         set_owner_system_restricted_rx_dacl, to_wide_nul, verify_private_helper_exe,
     };
+    use crate::windows::win_util::known_folder_path;
     use crate::windows::{
         WindowsAppContainerMode, WindowsProbeMode, WindowsProfileId, WindowsSandboxError,
     };
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoTaskMemFree(pv: *const c_void);
-    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -352,17 +348,6 @@ mod win {
         | 0x1000_0000 // GENERIC_ALL
         | 0x4000_0000; // GENERIC_WRITE
 
-    struct CoTaskMemGuard(*mut c_void);
-
-    impl Drop for CoTaskMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: pointer returned by `SHGetKnownFolderPath`.
-                unsafe { CoTaskMemFree(self.0) };
-            }
-        }
-    }
-
     struct FreeSidGuard(PSID);
 
     impl Drop for FreeSidGuard {
@@ -384,27 +369,38 @@ mod win {
         }
     }
 
-    fn known_folder_path(folder_id: &windows_sys::core::GUID) -> Option<PathBuf> {
-        let mut raw: PWSTR = ptr::null_mut();
-        // SAFETY: `folder_id` is a valid KNOWNFOLDERID GUID.
-        let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, ptr::null_mut(), &mut raw) };
-        if hr < 0 || raw.is_null() {
-            return None;
-        }
-        let _guard = CoTaskMemGuard(raw.cast::<c_void>());
-        // SAFETY: `SHGetKnownFolderPath` returns a NUL-terminated UTF-16 string.
-        let len = unsafe {
-            let mut n = 0usize;
-            while *raw.add(n) != 0 {
-                n += 1;
-            }
-            n
+    /// Remove `.axp-probe-*.tmp` files that a crashed probe left in the user
+    /// profile directory. A file younger than ten minutes stays, because another
+    /// runtime can be mid-probe.
+    fn sweep_probe_leftovers() {
+        const MIN_AGE: Duration = Duration::from_secs(600);
+        let Some(profile_dir) = known_folder_path(&FOLDERID_Profile) else {
+            return;
         };
-        // SAFETY: `raw` is valid for `len` `u16`s.
-        let slice = unsafe { std::slice::from_raw_parts(raw, len) };
-        Some(strip_verbatim_drive_prefix(Path::new(
-            &OsString::from_wide(slice),
-        )))
+        let Ok(entries) = std::fs::read_dir(&profile_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !(name.starts_with(".axp-probe-") && name.ends_with(".tmp")) {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= MIN_AGE);
+            if old_enough && let Err(err) = std::fs::remove_file(entry.path()) {
+                crate::windows::log_line(&format!(
+                    "cannot remove probe leftover `{}`: {err}",
+                    entry.path().display()
+                ));
+            }
+        }
     }
 
     fn all_application_packages_sid() -> Result<OwnedSid, WindowsSandboxError> {
@@ -634,6 +630,9 @@ mod win {
         }
     }
 
+    const CHECK_15_NO_INPUT_DESKTOP: &str =
+        "check 15 skipped: the input desktop is not accessible (locked screen)";
+
     fn is_interactive_desktop() -> bool {
         // SAFETY: queries current process window station flags (`WSF_VISIBLE`).
         let hwinsta = unsafe { GetProcessWindowStation() };
@@ -652,7 +651,21 @@ mod win {
                 &mut needed,
             )
         };
-        ok != 0 && (flags.dwFlags & WSF_VISIBLE) != 0
+        if ok == 0 || (flags.dwFlags & WSF_VISIBLE) == 0 {
+            return false;
+        }
+        // A locked workstation shows the logon desktop. The process cannot
+        // open it, and `SendInput` fails with `ERROR_ACCESS_DENIED`.
+        // SAFETY: opens and closes the input desktop with a switch-only right.
+        let input_desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP) };
+        if input_desktop.is_null() {
+            return false;
+        }
+        // SAFETY: `input_desktop` came from `OpenInputDesktop` and is closed once.
+        unsafe {
+            CloseDesktop(input_desktop);
+        }
+        true
     }
 
     fn dacl_contains_sid(path: &Path, sid: &OwnedSid) -> Result<bool, String> {
@@ -1689,8 +1702,14 @@ mod win {
             )
         };
         if sent == 0 {
+            let err = io::Error::last_os_error();
             let _ = job.terminate_and_drain_async(Duration::from_secs(2)).await;
-            return Err(format!("SendInput failed: {}", io::Error::last_os_error()));
+            // The screen locked after the desktop check. Nothing can leak
+            // through an input desktop that the runtime cannot reach.
+            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                return Err(CHECK_15_NO_INPUT_DESKTOP.to_owned());
+            }
+            return Err(format!("SendInput failed: {err}"));
         }
 
         if let Some(w) = &mut stdin {
@@ -1867,7 +1886,7 @@ mod win {
             skip_reserved_checks: true,
         };
 
-        let profile_handle = match WindowsProfileHandle::create_and_apply(
+        let mut profile_handle = match WindowsProfileHandle::create_and_apply(
             Arc::clone(journal),
             host_id,
             &format!("probe-{rand_hex}"),
@@ -1995,8 +2014,7 @@ mod win {
         let interactive = is_interactive_desktop();
         if !interactive {
             report.check_15_skipped = true;
-            let note =
-                "check 15 skipped: no interactive desktop (service, session 0, or SSH logon)";
+            let note = "check 15 skipped: no interactive desktop (service, session 0, SSH logon, or locked screen)";
             eprintln!("axp-sandbox: {note}");
             if !report.notes.iter().any(|n| n == note) {
                 report.notes.push(note.to_string());
@@ -2026,14 +2044,17 @@ mod win {
         };
         let target_hwnd = wnd_guard.as_ref().map_or(0, ProbeWindowGuard::hwnd_usize);
 
-        let sa_inherit = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: ptr::null_mut(),
-            bInheritHandle: 1,
+        // The attributes live in their own block, so the raw pointer inside
+        // them never sits across an `.await` and the future stays `Send`.
+        let canary_handle = {
+            let sa_inherit = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: ptr::null_mut(),
+                bInheritHandle: 1,
+            };
+            // SAFETY: creates an inheritable event handle NOT listed in `HANDLE_LIST`.
+            OwnedHandle::new(unsafe { CreateEventW(&sa_inherit, 1, 0, ptr::null()) })
         };
-        // SAFETY: creates an inheritable event handle NOT listed in `HANDLE_LIST`.
-        let canary_handle =
-            OwnedHandle::new(unsafe { CreateEventW(&sa_inherit, 1, 0, ptr::null()) });
         let leaked_handle_value = canary_handle.as_ref().map_or(0, |h| h.as_raw() as usize);
 
         let input = CheckerSuiteInput {
@@ -2107,9 +2128,6 @@ mod win {
                     }
                     if !out.check_8_ok {
                         failed.push(format!("check 8 ({pass_label}) failed"));
-                    }
-                    if !out.check_9_ok {
-                        failed.push(format!("check 9 ({pass_label}) failed"));
                     }
                     if !out.check_11_write_denied {
                         if lpac {
@@ -2218,7 +2236,15 @@ mod win {
                     run_check_15_send_input(via_cmd, &cmd_exe, &checker_exe, &temp_dir, &ac_launch)
                         .await
             {
-                failed.push(format!("({pass_label}) {e}"));
+                if e == CHECK_15_NO_INPUT_DESKTOP {
+                    report.check_15_skipped = true;
+                    eprintln!("axp-sandbox: {e}");
+                    if !report.notes.contains(&e) {
+                        report.notes.push(e);
+                    }
+                } else {
+                    failed.push(format!("({pass_label}) {e}"));
+                }
             }
         }
 
@@ -2284,6 +2310,7 @@ mod win {
         restored_session_ids: &BTreeSet<String>,
     ) -> WindowsProbeReport {
         let mut report = WindowsProbeReport::unavailable(mode);
+        sweep_probe_leftovers();
 
         // Checks 13 & 17 (`dev-none`) run independently so we know whether `dev-none` works.
         let (dev_none_ok, dev_notes) = run_dev_none_checks().await;
@@ -2636,14 +2663,9 @@ mod win {
             ));
         }
 
-        // Check 9 runs in its own isolated sub-invocation (`run_check_9_no_handle_leak`)
-        // because AppContainer enables `ProcessStrictHandleCheckPolicy`, which raises
-        // `STATUS_INVALID_HANDLE` (`0xC0000008`) when probing an uninherited handle.
-        let check_9_ok = true;
-        if !check_9_ok {
-            failures
-                .push("check 9 failed: un-listed inheritable handle leaked into child".to_string());
-        }
+        // Check 9 runs as its own helper invocation, not in this suite.
+        // AppContainer enables `ProcessStrictHandleCheckPolicy`, which raises
+        // `STATUS_INVALID_HANDLE` when a process probes an uninherited handle.
 
         checker_step("check 11");
         // Check 11: write attempt into each known folder fails.
@@ -2671,7 +2693,6 @@ mod win {
             check_5_ok,
             dns_resolved,
             check_8_ok,
-            check_9_ok,
             check_11_write_denied,
             check_16_ok,
             failures,
@@ -2941,7 +2962,6 @@ mod tests {
             check_5_ok: true,
             dns_resolved: false,
             check_8_ok: true,
-            check_9_ok: true,
             check_11_write_denied: true,
             check_16_ok: true,
             failures: Vec::new(),

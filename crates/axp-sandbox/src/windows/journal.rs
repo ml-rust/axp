@@ -214,6 +214,11 @@ pub struct JournalReplay {
     pub had_torn_tail: bool,
     /// Count of valid records replayed.
     pub entry_count: usize,
+    /// Identities already stored in `objects`, so a replay dedupes in O(1) per record.
+    object_seen:
+        std::collections::HashMap<WindowsProfileId, std::collections::HashSet<FileIdentity>>,
+    /// Raw volume strings seen in object records, mapped to one shared canonical value.
+    volume_interner: std::collections::HashMap<String, std::sync::Arc<str>>,
 }
 
 impl JournalReplay {
@@ -238,16 +243,32 @@ impl JournalReplay {
                 }
             }
             JournalEntry::Object(obj) => {
-                let list = self.objects.entry(obj.profile_name.clone()).or_default();
-                let id = obj.to_file_identity();
-                if !list.iter().any(|cur| cur.same_identity(&id)) {
-                    list.push(id);
+                let volume = match self.volume_interner.get(&obj.volume_guid) {
+                    Some(shared) => std::sync::Arc::clone(shared),
+                    None => {
+                        let shared = FileIdentity::new(&obj.volume_guid, 0).volume_guid;
+                        self.volume_interner
+                            .insert(obj.volume_guid.clone(), std::sync::Arc::clone(&shared));
+                        shared
+                    }
+                };
+                let id = FileIdentity::in_volume(&volume, obj.file_id);
+                let seen = self
+                    .object_seen
+                    .entry(obj.profile_name.clone())
+                    .or_default();
+                if seen.insert(id.clone()) {
+                    self.objects
+                        .entry(obj.profile_name.clone())
+                        .or_default()
+                        .push(id);
                 }
             }
             JournalEntry::RetireProfile { profile_name } => {
                 self.profiles.remove(&profile_name);
                 self.grants.remove(&profile_name);
                 self.objects.remove(&profile_name);
+                self.object_seen.remove(&profile_name);
             }
         }
     }
@@ -267,7 +288,7 @@ impl JournalReplay {
                 for id in objs {
                     out.push(JournalEntry::Object(ObjectJournalRecord {
                         profile_name: name.clone(),
-                        volume_guid: id.volume_guid.clone(),
+                        volume_guid: id.volume_guid.to_string(),
                         file_id: id.file_id,
                     }));
                 }
@@ -381,6 +402,62 @@ pub fn replay_journal_bytes(bytes: &[u8]) -> Result<JournalReplay, WindowsSandbo
     Ok(replay)
 }
 
+/// Number of trailing bytes that an append reads to check the last journal line.
+pub const JOURNAL_TAIL_WINDOW: usize = 64 * 1024;
+
+/// Outcome of checking only the last line of a journal before an append.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailCheck {
+    /// The journal is empty or ends with a complete, valid line.
+    Clean,
+    /// The last line is torn. Truncate the file to this byte length.
+    TruncateTo(u64),
+    /// The tail window holds no line start. Replay the whole file instead.
+    NeedsFullReplay,
+}
+
+/// Check the last line of a journal without replaying every record.
+///
+/// `window` holds the last bytes of the file, which starts at byte
+/// `window_start` of a file `total_len` bytes long. The result follows the
+/// torn-tail rule of [`replay_journal_bytes`].
+pub fn check_journal_tail(
+    window: &[u8],
+    window_start: u64,
+    total_len: u64,
+) -> Result<TailCheck, WindowsSandboxError> {
+    if total_len == 0 || window.is_empty() {
+        return Ok(TailCheck::Clean);
+    }
+    let ends_with_newline = window.last() == Some(&b'\n');
+    let body = if ends_with_newline {
+        &window[..window.len() - 1]
+    } else {
+        window
+    };
+    let prev_newline = body.iter().rposition(|&b| b == b'\n');
+    let line_start = match prev_newline {
+        Some(pos) => pos + 1,
+        None if window_start == 0 => 0,
+        None => return Ok(TailCheck::NeedsFullReplay),
+    };
+    let abs_line_start = window_start + line_start as u64;
+    if !ends_with_newline {
+        return Ok(TailCheck::TruncateTo(abs_line_start));
+    }
+    let Ok(line) = std::str::from_utf8(&window[line_start..]) else {
+        return Ok(TailCheck::TruncateTo(abs_line_start));
+    };
+    match decode_line_classified(line) {
+        Ok(_) => Ok(TailCheck::Clean),
+        Err(LineDecodeError::SyntaxOrCrc(_)) => Ok(TailCheck::TruncateTo(abs_line_start)),
+        Err(LineDecodeError::SchemaOrForged(msg)) => Err(WindowsSandboxError::Unavailable {
+            tier: EnforcementTier::ProcessToken,
+            reason: format!("invalid ACL journal record at end of file: {msg}"),
+        }),
+    }
+}
+
 /// Decision made by startup sweep for a single [`ProfileJournalRecord`]
 /// (RFC 0007 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,15 +541,14 @@ pub fn volume_lock_filename(volume_guid: &str) -> String {
 #[cfg(target_os = "windows")]
 mod win {
     use std::collections::{BTreeSet, HashSet};
-    use std::ffi::{OsString, c_void};
+    use std::ffi::c_void;
     use std::fs::File;
     use std::io::{self, Read, Seek, SeekFrom, Write};
     use std::mem::{offset_of, size_of};
-    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use tokio::sync::watch;
@@ -504,43 +580,28 @@ mod win {
         CreateEventW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
         PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
-    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
     use windows_sys::core::PWSTR;
 
     use super::{
-        JOURNAL_LOCK_TIMEOUT, JournalEntry, JournalReplay, ObjectJournalRecord,
-        ProfileJournalRecord, SweepAction, classify_profile_for_sweep, encode_journal_line,
-        parse_scratch_dir_owner, parse_tmp_dir_owner, replay_journal_bytes, volume_lock_filename,
+        JOURNAL_LOCK_TIMEOUT, JOURNAL_TAIL_WINDOW, JournalEntry, JournalReplay,
+        ObjectJournalRecord, ProfileJournalRecord, SweepAction, TailCheck, check_journal_tail,
+        classify_profile_for_sweep, encode_journal_line, parse_scratch_dir_owner,
+        parse_tmp_dir_owner, replay_journal_bytes, volume_lock_filename,
     };
     use crate::EnforcementTier;
     use crate::windows::acl::{
         FileIdentity, GrantAccess, PinnedGrantRoot, remove_profile_acls, reopen_and_pin_root,
     };
-    use crate::windows::process::strip_verbatim_drive_prefix;
     use crate::windows::profile::{
         OwnedHandle, OwnedSid, delete_profile_by_name, delete_tree_safe, path_to_wide_nul,
     };
+    use crate::windows::win_util::known_folder_path;
     use crate::windows::{WindowsGrantCause, WindowsProfileId, WindowsSandboxError};
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoTaskMemFree(pv: *const c_void);
-    }
 
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-
-    struct CoTaskMemGuard(*mut c_void);
-
-    impl Drop for CoTaskMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: pointer returned by `SHGetKnownFolderPath`.
-                unsafe { CoTaskMemFree(self.0) };
-            }
-        }
-    }
 
     struct LocalMemGuard(*mut c_void);
 
@@ -558,29 +619,14 @@ mod win {
     /// Return default `(axp_root, journal_dir, state_root)` paths under
     /// `%LOCALAPPDATA%\axp` (RFC 0007 §5).
     pub fn default_axp_dirs() -> Result<(PathBuf, PathBuf, PathBuf), WindowsSandboxError> {
-        let mut raw: PWSTR = ptr::null_mut();
-        // SAFETY: `FOLDERID_LocalAppData` is a valid KNOWNFOLDERID GUID.
-        let hr =
-            unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut raw) };
-        let local_app_data = if hr >= 0 && !raw.is_null() {
-            let _guard = CoTaskMemGuard(raw.cast::<c_void>());
-            // SAFETY: NUL-terminated UTF-16 string from `SHGetKnownFolderPath`.
-            let len = unsafe {
-                let mut n = 0usize;
-                while *raw.add(n) != 0 {
-                    n += 1;
-                }
-                n
-            };
-            // SAFETY: valid slice for `len` `u16`s.
-            let slice = unsafe { std::slice::from_raw_parts(raw, len) };
-            strip_verbatim_drive_prefix(Path::new(&OsString::from_wide(slice)))
+        let local_app_data = if let Some(path) = known_folder_path(&FOLDERID_LocalAppData) {
+            path
         } else {
             std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .ok_or_else(|| WindowsSandboxError::Unavailable {
                     tier: EnforcementTier::ProcessToken,
-                    reason: format!("unable to locate LOCALAPPDATA (hr=0x{:08x})", hr as u32),
+                    reason: "unable to locate LOCALAPPDATA".to_string(),
                 })?
         };
         let axp_root = local_app_data.join("axp");
@@ -870,6 +916,16 @@ mod win {
         Ok(())
     }
 
+    /// Owner+SYSTEM security descriptor for new journal files, built once.
+    struct SharedProtectedSecurity(Option<ProtectedSecurity>);
+
+    // SAFETY: the descriptor holds raw pointers to memory it owns. Every use
+    // happens under the mutex that wraps it, so no two threads touch it at once.
+    unsafe impl Send for SharedProtectedSecurity {}
+
+    static FILE_SECURITY: Mutex<SharedProtectedSecurity> =
+        Mutex::new(SharedProtectedSecurity(None));
+
     fn open_protected_file(
         path: &Path,
         desired_access: u32,
@@ -877,7 +933,15 @@ mod win {
         flags_and_attrs: u32,
         cause_on_fail: WindowsGrantCause,
     ) -> Result<OwnedHandle, WindowsSandboxError> {
-        let mut sec = ProtectedSecurity::new(false)?;
+        let mut shared = FILE_SECURITY.lock().unwrap_or_else(|p| p.into_inner());
+        if shared.0.is_none() {
+            shared.0 = Some(ProtectedSecurity::new(false)?);
+        }
+        let Some(sec) = shared.0.as_mut() else {
+            return Err(WindowsSandboxError::Apply {
+                reason: "journal security descriptor missing".to_string(),
+            });
+        };
         let sa = sec.security_attributes();
         let w = path_to_wide_nul(path);
         // SAFETY: `w` is NUL-terminated UTF-16 and `sa` owns valid SD + ACL for this call.
@@ -919,11 +983,6 @@ mod win {
             }
         }
     }
-
-    #[derive(Clone, Copy)]
-    struct SendEventHandle(HANDLE);
-    // SAFETY: Win32 event handles can be signaled across threads via `SetEvent`.
-    unsafe impl Send for SendEventHandle {}
 
     fn acquire_overlapped_lock(
         lock_path: &Path,
@@ -980,7 +1039,7 @@ mod win {
         }
 
         // Optional instant cancellation bridge when inside a Tokio runtime.
-        let mut cancel_event_opt: Option<OwnedHandle> = None;
+        let mut cancel_event_opt: Option<Arc<OwnedHandle>> = None;
         let mut cancel_task_opt: Option<tokio::task::JoinHandle<()>> = None;
         if let Some(rx) = cancel
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -990,14 +1049,17 @@ mod win {
             })
         {
             let mut rx_clone = rx.clone();
-            let ev_raw = SendEventHandle(ev.as_raw());
+            // The task owns one reference to the event. The event closes only
+            // after both this function and the task drop it, so an aborted task
+            // can never signal a closed handle.
+            let ev = Arc::new(ev);
+            let task_ev = Arc::clone(&ev);
             let jh = rt.spawn(async move {
-                let ev = ev_raw;
                 loop {
                     if *rx_clone.borrow() {
-                        // SAFETY: `ev.0` outlives `cancel_task_opt` abort/drop below.
+                        // SAFETY: `task_ev` keeps the event handle open for this call.
                         unsafe {
-                            let _ = SetEvent(ev.0);
+                            let _ = SetEvent(task_ev.as_raw());
                         }
                         break;
                     }
@@ -1299,6 +1361,45 @@ mod win {
         Ok(Some(buf))
     }
 
+    /// Truncate a torn last line and position `file` at its end for an append.
+    ///
+    /// Reads only the last [`JOURNAL_TAIL_WINDOW`] bytes. It replays the whole
+    /// file only when the last line is longer than the window.
+    fn prepare_append(file: &mut File, path: &Path) -> Result<(), WindowsSandboxError> {
+        let io_err = |what: &str, e: io::Error| WindowsSandboxError::GrantUnenforced {
+            cause: WindowsGrantCause::AclJournal,
+            path: Some(path.to_path_buf()),
+            message: Some(format!("{what} failed on `{}`: {e}", path.display())),
+        };
+        let total_len = file.metadata().map_err(|e| io_err("stat", e))?.len();
+        let window_len = total_len.min(JOURNAL_TAIL_WINDOW as u64);
+        let window_start = total_len - window_len;
+        file.seek(SeekFrom::Start(window_start))
+            .map_err(|e| io_err("seek", e))?;
+        let mut window = vec![0u8; window_len as usize];
+        file.read_exact(&mut window)
+            .map_err(|e| io_err("read", e))?;
+        let new_len = match check_journal_tail(&window, window_start, total_len)? {
+            TailCheck::Clean => total_len,
+            TailCheck::TruncateTo(len) => len,
+            TailCheck::NeedsFullReplay => {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| io_err("seek", e))?;
+                let mut existing = Vec::new();
+                file.read_to_end(&mut existing)
+                    .map_err(|e| io_err("read", e))?;
+                replay_journal_bytes(&existing)?.valid_prefix_len as u64
+            }
+        };
+        if new_len != total_len {
+            file.set_len(new_len)
+                .map_err(|e| io_err("truncate of torn tail", e))?;
+        }
+        file.seek(SeekFrom::Start(new_len))
+            .map_err(|e| io_err("seek", e))?;
+        Ok(())
+    }
+
     /// Durable session profile inspected during [`AclJournal::startup_sweep`].
     #[derive(Debug)]
     pub struct RestoredSessionProfile {
@@ -1336,7 +1437,11 @@ mod win {
         journal_dir: PathBuf,
         state_root: PathBuf,
         validated_object_files: Mutex<HashSet<WindowsProfileId>>,
+        retired_since_compact: std::sync::atomic::AtomicUsize,
     }
+
+    /// Compact the journal after this many retirements by one runtime.
+    const COMPACT_AFTER_RETIREMENTS: usize = 256;
 
     impl AclJournal {
         /// Open or create the default per-user journal and state directories
@@ -1348,6 +1453,7 @@ mod win {
                 journal_dir,
                 state_root,
                 validated_object_files: Mutex::new(HashSet::new()),
+                retired_since_compact: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
@@ -1367,6 +1473,7 @@ mod win {
                 journal_dir,
                 state_root,
                 validated_object_files: Mutex::new(HashSet::new()),
+                retired_since_compact: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
@@ -1423,32 +1530,7 @@ mod win {
             let _lock = acquire_journal_lock(&self.journal_dir, Some(JOURNAL_LOCK_TIMEOUT), None)?;
             let path = self.main_journal_path();
             let mut file = open_shared_file_std(&path, true)?;
-            let mut existing = Vec::new();
-            file.read_to_end(&mut existing)
-                .map_err(|e| WindowsSandboxError::GrantUnenforced {
-                    cause: WindowsGrantCause::AclJournal,
-                    path: Some(path.clone()),
-                    message: Some(format!("failed to read `{}`: {e}", path.display())),
-                })?;
-            let replay = replay_journal_bytes(&existing)?;
-            if replay.had_torn_tail || existing.len() != replay.valid_prefix_len {
-                file.set_len(replay.valid_prefix_len as u64).map_err(|e| {
-                    WindowsSandboxError::GrantUnenforced {
-                        cause: WindowsGrantCause::AclJournal,
-                        path: Some(path.clone()),
-                        message: Some(format!(
-                            "failed to truncate torn tail on `{}`: {e}",
-                            path.display()
-                        )),
-                    }
-                })?;
-            }
-            file.seek(SeekFrom::Start(replay.valid_prefix_len as u64))
-                .map_err(|e| WindowsSandboxError::GrantUnenforced {
-                    cause: WindowsGrantCause::AclJournal,
-                    path: Some(path.clone()),
-                    message: Some(format!("seek failed on `{}`: {e}", path.display())),
-                })?;
+            prepare_append(&mut file, &path)?;
             file.write_all(encoded.as_bytes()).map_err(|e| {
                 WindowsSandboxError::GrantUnenforced {
                     cause: WindowsGrantCause::AclJournal,
@@ -1481,7 +1563,7 @@ mod win {
             for id in objects {
                 let entry = JournalEntry::Object(ObjectJournalRecord {
                     profile_name: profile_name.clone(),
-                    volume_guid: id.volume_guid.clone(),
+                    volume_guid: id.volume_guid.to_string(),
                     file_id: id.file_id,
                 });
                 encoded.push_str(&encode_journal_line(&entry)?);
@@ -1497,33 +1579,7 @@ mod win {
 
             let mut file = open_shared_file_std(&path, true)?;
             if !already_validated {
-                let mut existing = Vec::new();
-                file.read_to_end(&mut existing).map_err(|e| {
-                    WindowsSandboxError::GrantUnenforced {
-                        cause: WindowsGrantCause::AclJournal,
-                        path: Some(path.clone()),
-                        message: Some(format!("failed to read `{}`: {e}", path.display())),
-                    }
-                })?;
-                let replay = replay_journal_bytes(&existing)?;
-                if replay.had_torn_tail || existing.len() != replay.valid_prefix_len {
-                    file.set_len(replay.valid_prefix_len as u64).map_err(|e| {
-                        WindowsSandboxError::GrantUnenforced {
-                            cause: WindowsGrantCause::AclJournal,
-                            path: Some(path.clone()),
-                            message: Some(format!(
-                                "failed to truncate torn tail on `{}`: {e}",
-                                path.display()
-                            )),
-                        }
-                    })?;
-                }
-                file.seek(SeekFrom::Start(replay.valid_prefix_len as u64))
-                    .map_err(|e| WindowsSandboxError::GrantUnenforced {
-                        cause: WindowsGrantCause::AclJournal,
-                        path: Some(path.clone()),
-                        message: Some(format!("seek failed on `{}`: {e}", path.display())),
-                    })?;
+                prepare_append(&mut file, &path)?;
                 if let Ok(mut set) = self.validated_object_files.lock() {
                     set.insert(profile_name.clone());
                 }
@@ -1583,8 +1639,9 @@ mod win {
             if let Some(main_bytes) = read_file_if_exists(&self.main_journal_path())? {
                 let main_replay = replay_journal_bytes(&main_bytes)?;
                 if let Some(list) = main_replay.objects.get(profile_name) {
+                    let mut seen: HashSet<FileIdentity> = out.iter().cloned().collect();
                     for id in list {
-                        if !out.iter().any(|existing| existing.same_identity(id)) {
+                        if seen.insert(id.clone()) {
                             out.push(id.clone());
                         }
                     }
@@ -1608,6 +1665,15 @@ mod win {
             }
             let obj_path = self.object_file_path(profile_name);
             let _ = std::fs::remove_file(obj_path);
+            let retired = self
+                .retired_since_compact
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if retired >= COMPACT_AFTER_RETIREMENTS {
+                self.retired_since_compact
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                self.compact()?;
+            }
             Ok(())
         }
 
@@ -2222,5 +2288,81 @@ mod tests {
             volume_lock_filename(r"\\?\Volume{AABBCCDD-1122-3344-5566-778899AABBCC}\"),
             "vol-aabbccdd-1122-3344-5566-778899aabbcc.lock"
         );
+    }
+    fn object_line(profile: &WindowsProfileId, vol: &str, file_id: u128) -> String {
+        encode_journal_line(&JournalEntry::Object(ObjectJournalRecord {
+            profile_name: profile.clone(),
+            volume_guid: vol.to_owned(),
+            file_id,
+        }))
+        .expect("encode object line")
+    }
+
+    #[test]
+    fn replay_dedupes_objects_across_volume_spellings_in_linear_time() {
+        let p = sample_profile("host-dedupe", "sess-d", false);
+        let vol_upper = r"\\?\Volume{AAAAAAAA-1111-1111-1111-111111111111}\";
+        let vol_lower = r"\\?\volume{aaaaaaaa-1111-1111-1111-111111111111}\";
+        let mut bytes = Vec::new();
+        for id in 0..20_000u128 {
+            bytes.extend_from_slice(object_line(&p.profile_name, vol_upper, id).as_bytes());
+        }
+        // Every identity again, spelled with a different case: all duplicates.
+        for id in 0..20_000u128 {
+            bytes.extend_from_slice(object_line(&p.profile_name, vol_lower, id).as_bytes());
+        }
+        let replay = replay_journal_bytes(&bytes).expect("replay");
+        let objs = replay.objects.get(&p.profile_name).expect("objects");
+        assert_eq!(objs.len(), 20_000);
+        assert!(
+            std::sync::Arc::ptr_eq(&objs[0].volume_guid, &objs[19_999].volume_guid),
+            "one volume string must be shared by every identity"
+        );
+    }
+
+    #[test]
+    fn tail_check_matches_replay_torn_tail_rules() {
+        let p = sample_profile("host-tail", "sess-t", false);
+        let good = object_line(
+            &p.profile_name,
+            r"\\?\Volume{AAAAAAAA-1111-1111-1111-111111111111}\",
+            1,
+        );
+        let two = format!("{good}{good}");
+        let two_b = two.as_bytes();
+
+        assert_eq!(
+            check_journal_tail(two_b, 0, two_b.len() as u64).unwrap(),
+            TailCheck::Clean
+        );
+        assert_eq!(check_journal_tail(&[], 0, 0).unwrap(), TailCheck::Clean);
+
+        // A partial third line without its newline is dropped.
+        let mut torn = two.clone().into_bytes();
+        torn.extend_from_slice(b"{\"kind\":\"obj");
+        assert_eq!(
+            check_journal_tail(&torn, 0, torn.len() as u64).unwrap(),
+            TailCheck::TruncateTo(two_b.len() as u64)
+        );
+
+        // A last line with a bad CRC is dropped too.
+        let mut bad_crc = two.clone().into_bytes();
+        let n = bad_crc.len();
+        bad_crc[n - 2] = if bad_crc[n - 2] == b'0' { b'1' } else { b'0' };
+        assert_eq!(
+            check_journal_tail(&bad_crc, 0, bad_crc.len() as u64).unwrap(),
+            TailCheck::TruncateTo(good.len() as u64)
+        );
+
+        // A window that starts inside a line cannot tell where the line starts.
+        let tail = &two_b[two_b.len() - 10..];
+        assert_eq!(
+            check_journal_tail(tail, (two_b.len() - 10) as u64, two_b.len() as u64).unwrap(),
+            TailCheck::NeedsFullReplay
+        );
+
+        // The result agrees with a full replay of the same bytes.
+        let replay = replay_journal_bytes(&torn).unwrap();
+        assert_eq!(replay.valid_prefix_len, two_b.len());
     }
 }

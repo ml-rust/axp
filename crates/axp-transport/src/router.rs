@@ -61,6 +61,7 @@ where
     L::Addr: std::fmt::Debug,
     F: Future<Output = ()> + Send + 'static,
 {
+    state.init_windows_sandbox_if_needed().await;
     if state.runtime.environments().has_environments_or_templates() {
         let _ = state
             .runtime

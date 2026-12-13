@@ -267,6 +267,23 @@ fn build_serve_state(
     policy: axp_transport::ServerPolicy,
 ) -> std::io::Result<axp_transport::AppState> {
     policy.validate_startup().map_err(invalid_input)?;
+    // The directory of each config or token file is reserved: a grant that
+    // covers it is refused (RFC 0007 §4).
+    let reserved_dirs: Vec<std::path::PathBuf> = [
+        args.bootstrap_token_file.as_deref(),
+        args.env_config.as_deref(),
+        args.mcp_config.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|file| {
+        let abs = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        abs.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(abs)
+    })
+    .collect();
+    axp_core::set_windows_reserved_extra_dirs(reserved_dirs);
     let state = match mcp_mount(args)? {
         Some(ServeMcpMount::Tool(mount)) => axp_transport::AppState::with_mcp_tool(
             mount.provider_id,

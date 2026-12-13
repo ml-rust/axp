@@ -51,18 +51,20 @@ pub enum WindowsJobExit {
 
 #[cfg(target_os = "windows")]
 mod win {
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io;
     use std::mem::size_of;
     use std::ptr;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread::JoinHandle;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
+
+    use tokio::sync::watch;
 
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::IO::{
-        CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED, PostQueuedCompletionStatus,
+        CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
     };
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -86,26 +88,172 @@ mod win {
     use crate::windows::WindowsSandboxError;
     use crate::windows::profile::OwnedHandle;
 
-    /// Notification code posted by Windows when `JOB_OBJECT_POST_AT_END_OF_JOB` fires.
+    /// Job notification codes posted to the shared completion port.
     const JOB_OBJECT_MSG_END_OF_JOB_TIME: u32 = 1;
-    const JOB_COMPLETION_KEY: usize = 1;
-    const SHUTDOWN_COMPLETION_KEY: usize = 2;
+    const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+    const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
+    const JOB_OBJECT_MSG_JOB_MEMORY_LIMIT: u32 = 10;
     const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Upper bound on the wait between `ActiveProcesses` checks. The
+    /// `ACTIVE_PROCESS_ZERO` message wakes a drain earlier.
+    const DRAIN_RECHECK: Duration = Duration::from_secs(5);
+    /// Memory events kept per job. Later events are counted but not stored.
+    const MAX_MEMORY_EVENTS: usize = 16;
 
-    #[derive(Clone, Copy)]
-    struct SendRawHandle(HANDLE);
+    /// State shared between a [`WindowsJobObject`] and the completion thread.
+    #[derive(Debug)]
+    struct JobShared {
+        /// Raw job handle. Valid while the job is registered with the port.
+        job_handle: usize,
+        cpu_limit_hit: AtomicBool,
+        memory_events: Mutex<Vec<String>>,
+        zero_generation: Mutex<u64>,
+        zero_cv: Condvar,
+        zero_tx: watch::Sender<u64>,
+    }
 
-    // SAFETY: Windows kernel handles (Job Object, IOCP) are process-global and
-    // safe to reference across threads until closed in `WindowsJobObject::drop`
-    // after joining the watcher thread.
-    unsafe impl Send for SendRawHandle {}
+    impl JobShared {
+        fn record_memory_event(&self, text: String) {
+            crate::windows::log_line(&text);
+            let mut events = self.memory_events.lock().unwrap_or_else(|e| e.into_inner());
+            if events.len() < MAX_MEMORY_EVENTS {
+                events.push(text);
+            }
+        }
 
-    /// RAII wrapper around a Win32 Job Object and its CPU-limit IOCP watcher.
+        fn signal_zero(&self) {
+            let mut generation = self
+                .zero_generation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *generation += 1;
+            let value = *generation;
+            self.zero_cv.notify_all();
+            drop(generation);
+            self.zero_tx.send_replace(value);
+        }
+    }
+
+    /// The one completion port shared by every Job Object in the process.
+    #[derive(Debug)]
+    struct SharedPort {
+        port: OwnedHandle,
+        jobs: Mutex<HashMap<usize, Arc<JobShared>>>,
+        next_key: AtomicUsize,
+    }
+
+    // SAFETY: the port handle is a process-wide kernel handle. It closes only
+    // when the last `Arc<SharedPort>` drops, and the completion thread holds one.
+    unsafe impl Send for SharedPort {}
+    // SAFETY: see `Send`; all mutable state sits behind a `Mutex` or an atomic.
+    unsafe impl Sync for SharedPort {}
+
+    static SHARED_PORT: Mutex<Option<Arc<SharedPort>>> = Mutex::new(None);
+
+    /// Return the shared port, creating it and its thread on first use.
+    fn shared_port() -> Result<Arc<SharedPort>, WindowsSandboxError> {
+        let mut slot = SHARED_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(port) = slot.as_ref() {
+            return Ok(Arc::clone(port));
+        }
+        // SAFETY: `INVALID_HANDLE_VALUE` creates an unbound I/O completion port.
+        let raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
+        let port = OwnedHandle::new(raw).ok_or_else(|| WindowsSandboxError::Apply {
+            reason: format!(
+                "CreateIoCompletionPort failed: {}",
+                io::Error::last_os_error()
+            ),
+        })?;
+        let shared = Arc::new(SharedPort {
+            port,
+            jobs: Mutex::new(HashMap::new()),
+            next_key: AtomicUsize::new(1),
+        });
+        let thread_port = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("axp-win-job-iocp".to_string())
+            .spawn(move || completion_loop(thread_port))
+            .map_err(|e| WindowsSandboxError::Apply {
+                reason: format!("failed to spawn the job completion thread: {e}"),
+            })?;
+        *slot = Some(Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    /// Handle job notifications until the port fails.
+    ///
+    /// A port error ends limit detection for every job on it, so the thread
+    /// logs the error, terminates every registered job, and drops the port.
+    /// The next job creates a new port.
+    fn completion_loop(port: Arc<SharedPort>) {
+        loop {
+            let mut message: u32 = 0;
+            let mut key: usize = 0;
+            let mut overlapped: *mut OVERLAPPED = ptr::null_mut();
+            // SAFETY: the port handle stays open while `port` is alive.
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    port.port.as_raw(),
+                    &mut message,
+                    &mut key,
+                    &mut overlapped,
+                    INFINITE,
+                )
+            };
+            if ok == 0 && overlapped.is_null() {
+                let err = io::Error::last_os_error();
+                crate::windows::log_line(&format!(
+                    "job completion port failed: {err}. Terminating every job on it."
+                ));
+                {
+                    let mut slot = SHARED_PORT.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &port)) {
+                        *slot = None;
+                    }
+                }
+                let jobs = port.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                for shared in jobs.values() {
+                    // SAFETY: a job stays in the map until its owner removes it,
+                    // and the owner closes the handle only after removal. The
+                    // map lock is held here.
+                    unsafe {
+                        let _ = TerminateJobObject(shared.job_handle as HANDLE, 1);
+                    }
+                }
+                return;
+            }
+            let pid = overlapped as usize;
+            let jobs = port.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(shared) = jobs.get(&key) else {
+                continue;
+            };
+            match message {
+                JOB_OBJECT_MSG_END_OF_JOB_TIME => {
+                    // Record the cause BEFORE terminating so exit observers see CpuTimeLimit.
+                    shared.cpu_limit_hit.store(true, Ordering::SeqCst);
+                    // SAFETY: the map lock is held, so the job handle is still open.
+                    unsafe {
+                        let _ = TerminateJobObject(shared.job_handle as HANDLE, 1);
+                    }
+                }
+                JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO => shared.signal_zero(),
+                JOB_OBJECT_MSG_JOB_MEMORY_LIMIT => shared.record_memory_event(format!(
+                    "job memory limit reached (process {pid} could not allocate more)"
+                )),
+                JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT => shared
+                    .record_memory_event(format!("process memory limit reached (process {pid})")),
+                _ => {}
+            }
+        }
+    }
+
+    /// RAII wrapper around a Win32 Job Object registered with the shared
+    /// completion port.
     #[derive(Debug)]
     pub struct WindowsJobObject {
-        watcher: Option<JoinHandle<()>>,
-        cpu_limit_hit: Arc<AtomicBool>,
-        iocp_handle: OwnedHandle,
+        shared: Arc<JobShared>,
+        key: usize,
+        port: Arc<SharedPort>,
         job_handle: OwnedHandle,
     }
 
@@ -209,23 +357,28 @@ mod win {
                 });
             }
 
-            // Create IOCP and associate with the job object.
-            // SAFETY: `INVALID_HANDLE_VALUE` creates an unbound I/O completion port.
-            let raw_iocp =
-                unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
-            let iocp_handle =
-                OwnedHandle::new(raw_iocp).ok_or_else(|| WindowsSandboxError::Apply {
-                    reason: format!(
-                        "CreateIoCompletionPort failed: {}",
-                        io::Error::last_os_error()
-                    ),
-                })?;
-
+            // Associate the job with the shared completion port.
+            let port = shared_port()?;
+            let key = port.next_key.fetch_add(1, Ordering::Relaxed);
+            let (zero_tx, _) = watch::channel(0u64);
+            let shared = Arc::new(JobShared {
+                job_handle: job_handle.as_raw() as usize,
+                cpu_limit_hit: AtomicBool::new(false),
+                memory_events: Mutex::new(Vec::new()),
+                zero_generation: Mutex::new(0),
+                zero_cv: Condvar::new(),
+                zero_tx,
+            });
+            // Register before the association so no message finds an unknown key.
+            port.jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, Arc::clone(&shared));
             let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-                CompletionKey: JOB_COMPLETION_KEY as *mut c_void,
-                CompletionPort: iocp_handle.as_raw(),
+                CompletionKey: key as *mut c_void,
+                CompletionPort: port.port.as_raw(),
             };
-            // SAFETY: `job_handle` and `iocp_handle` are valid open handles.
+            // SAFETY: `job_handle` and the port handle are valid open handles.
             let ok = unsafe {
                 SetInformationJobObject(
                     job_handle.as_raw(),
@@ -235,65 +388,22 @@ mod win {
                 )
             };
             if ok == 0 {
+                let err = io::Error::last_os_error();
+                port.jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
                 return Err(WindowsSandboxError::Apply {
                     reason: format!(
-                        "SetInformationJobObject(AssociateCompletionPort) failed: {}",
-                        io::Error::last_os_error()
+                        "SetInformationJobObject(AssociateCompletionPort) failed: {err}"
                     ),
                 });
             }
 
-            let cpu_limit_hit = Arc::new(AtomicBool::new(false));
-            let watcher_flag = Arc::clone(&cpu_limit_hit);
-            let iocp_raw = SendRawHandle(iocp_handle.as_raw());
-            let job_raw = SendRawHandle(job_handle.as_raw());
-
-            let watcher = std::thread::Builder::new()
-                .name("axp-win-job-iocp".to_string())
-                .spawn(move || {
-                    let iocp = iocp_raw;
-                    let job = job_raw;
-                    loop {
-                        let mut bytes_transferred: u32 = 0;
-                        let mut completion_key: usize = 0;
-                        let mut overlapped: *mut OVERLAPPED = ptr::null_mut();
-                        // SAFETY: `iocp.0` remains open until `Drop` posts `SHUTDOWN_COMPLETION_KEY`
-                        // and joins this thread.
-                        let ok = unsafe {
-                            GetQueuedCompletionStatus(
-                                iocp.0,
-                                &mut bytes_transferred,
-                                &mut completion_key,
-                                &mut overlapped,
-                                INFINITE,
-                            )
-                        };
-                        if ok == 0 && overlapped.is_null() {
-                            break;
-                        }
-                        if completion_key == SHUTDOWN_COMPLETION_KEY {
-                            break;
-                        }
-                        if completion_key == JOB_COMPLETION_KEY
-                            && bytes_transferred == JOB_OBJECT_MSG_END_OF_JOB_TIME
-                        {
-                            // Record the cause BEFORE terminating so exit observers see CpuTimeLimit.
-                            watcher_flag.store(true, Ordering::SeqCst);
-                            // SAFETY: `job.0` remains open until this thread exits and is joined.
-                            unsafe {
-                                let _ = TerminateJobObject(job.0, 1);
-                            }
-                        }
-                    }
-                })
-                .map_err(|e| WindowsSandboxError::Apply {
-                    reason: format!("failed to spawn job IOCP watcher thread: {e}"),
-                })?;
-
             Ok(Self {
-                watcher: Some(watcher),
-                cpu_limit_hit,
-                iocp_handle,
+                shared,
+                key,
+                port,
                 job_handle,
             })
         }
@@ -303,9 +413,21 @@ mod win {
             self.job_handle.as_raw()
         }
 
-        /// Returns `true` if the IOCP watcher observed `JOB_OBJECT_MSG_END_OF_JOB_TIME`.
+        /// Returns `true` if the completion thread observed `JOB_OBJECT_MSG_END_OF_JOB_TIME`.
         pub fn cpu_limit_hit(&self) -> bool {
-            self.cpu_limit_hit.load(Ordering::SeqCst)
+            self.shared.cpu_limit_hit.load(Ordering::SeqCst)
+        }
+
+        /// Memory-limit events recorded for this job, oldest first.
+        ///
+        /// Covers `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` and
+        /// `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT`. At most 16 are kept.
+        pub fn memory_events(&self) -> Vec<String> {
+            self.shared
+                .memory_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
 
         /// Query the number of active processes currently inside this Job Object.
@@ -351,64 +473,72 @@ mod win {
             self.terminate_and_drain_with_timeout(DEFAULT_DRAIN_TIMEOUT)
         }
 
-        /// Call `TerminateJobObject` and poll `ActiveProcesses` until zero or
-        /// `timeout` elapses.
+        /// Call `TerminateJobObject` and wait until `ActiveProcesses` is zero or
+        /// `timeout` elapses. `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` wakes the wait.
         pub fn terminate_and_drain_with_timeout(
             &self,
             timeout: Duration,
         ) -> Result<bool, WindowsSandboxError> {
             self.terminate(1)?;
-            let start = Instant::now();
-            let mut backoff = Duration::from_millis(5);
+            let deadline = Instant::now() + timeout;
             loop {
+                let seen = *self
+                    .shared
+                    .zero_generation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if self.active_process_count()? == 0 {
                     return Ok(true);
                 }
-                if start.elapsed() >= timeout {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Ok(false);
                 }
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_millis(50));
+                let guard = self
+                    .shared
+                    .zero_generation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard == seen {
+                    let _ = self
+                        .shared
+                        .zero_cv
+                        .wait_timeout(guard, remaining.min(DRAIN_RECHECK));
+                }
             }
         }
 
-        /// Async version of [`Self::terminate_and_drain_with_timeout`] that yields
-        /// to the Tokio runtime between `QueryInformationJobObject` polls.
+        /// Async version of [`Self::terminate_and_drain_with_timeout`].
         pub async fn terminate_and_drain_async(
             &self,
             timeout: Duration,
         ) -> Result<bool, WindowsSandboxError> {
             self.terminate(1)?;
-            let start = Instant::now();
-            let mut backoff = Duration::from_millis(5);
+            let deadline = Instant::now() + timeout;
+            // Subscribe before the first check so a zero message cannot slip by.
+            let mut rx = self.shared.zero_tx.subscribe();
             loop {
                 if self.active_process_count()? == 0 {
                     return Ok(true);
                 }
-                if start.elapsed() >= timeout {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Ok(false);
                 }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_millis(50));
+                let _ = tokio::time::timeout(remaining.min(DRAIN_RECHECK), rx.changed()).await;
             }
         }
     }
 
     impl Drop for WindowsJobObject {
         fn drop(&mut self) {
-            if let Some(handle) = self.watcher.take() {
-                // SAFETY: `iocp_handle` is still open; posting `SHUTDOWN_COMPLETION_KEY`
-                // wakes the blocking `GetQueuedCompletionStatus` call so `join()` returns.
-                unsafe {
-                    let _ = PostQueuedCompletionStatus(
-                        self.iocp_handle.as_raw(),
-                        0,
-                        SHUTDOWN_COMPLETION_KEY,
-                        ptr::null(),
-                    );
-                }
-                let _ = handle.join();
-            }
+            // Deregister before the job handle closes so the completion thread
+            // never acts on a closed handle.
+            self.port
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
         }
     }
 }

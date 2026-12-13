@@ -838,6 +838,8 @@ pub struct AppState {
     /// Ephemeral per-session workspace directories created under `DefaultWorkspace::PerSessionSubdir`,
     /// removed when the owning session closes.
     pub(crate) ephemeral_workspaces: Arc<Mutex<HashMap<SessionId, PathBuf>>>,
+    /// Runs the Windows startup probe and sweep once for this state.
+    windows_sandbox_init: Arc<tokio::sync::OnceCell<()>>,
 
     /// Active MCP auto-opened session bindings keyed by CSPRNG `mcp_<64 hex>` IDs.
     pub(crate) mcp_sessions: Arc<RwLock<HashMap<String, McpSessionBinding>>>,
@@ -888,6 +890,7 @@ impl AppState {
             session_counter,
             policy: ServerPolicy::default(),
             ephemeral_workspaces: Arc::new(Mutex::new(HashMap::new())),
+            windows_sandbox_init: Arc::new(tokio::sync::OnceCell::new()),
             mcp_sessions: Arc::new(RwLock::new(HashMap::new())),
             attach_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -903,17 +906,27 @@ impl AppState {
             .set_policy(policy.environment_policy());
         self.runtime
             .set_max_grant_walk_objects(policy.max_grant_walk_objects);
+        axp_core::configure_windows_host(&policy.host_id, false);
         self.policy = policy;
         self
     }
 
     /// Initialize the Windows sandbox startup probe and orphan sweep if needed.
     ///
+    /// The probe runs once per state, so every serve entry point can call this
+    /// function. `serve`, `serve_with_shutdown` and `serve_unix` call it. An
+    /// embedder that mounts `build_router` on its own server must call it
+    /// before the first request. The result is logged.
+    ///
     /// No-op on non-Windows hosts.
     pub async fn init_windows_sandbox_if_needed(&self) {
-        let restored = std::collections::BTreeSet::new();
-        self.runtime
-            .init_windows_sandbox(self.policy.windows_appcontainer_mode, false, &restored)
+        self.windows_sandbox_init
+            .get_or_init(|| async {
+                let restored = std::collections::BTreeSet::new();
+                self.runtime
+                    .init_windows_sandbox(self.policy.windows_appcontainer_mode, false, &restored)
+                    .await;
+            })
             .await;
     }
 

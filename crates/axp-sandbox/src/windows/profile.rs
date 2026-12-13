@@ -166,13 +166,13 @@ mod win {
     use std::io::{self, Seek, SeekFrom};
     use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use std::os::windows::io::FromRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_PATH_NOT_FOUND, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PATH_NOT_FOUND, HANDLE,
+        HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW,
@@ -212,6 +212,7 @@ mod win {
     use super::{WindowsProfileId, hash_reader_sha256_hex, private_helper_exe_path};
     use crate::EnforcementTier;
     use crate::windows::process::strip_verbatim_drive_prefix;
+    use crate::windows::win_util::{CoTaskMemGuard, to_verbatim_path};
     use crate::windows::{WindowsGrantCause, WindowsSandboxError};
 
     #[link(name = "user32")]
@@ -224,11 +225,6 @@ mod win {
             dwdesiredaccess: u32,
             lpsa: *const SECURITY_ATTRIBUTES,
         ) -> HDESK;
-    }
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoTaskMemFree(pv: *const c_void);
     }
 
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -298,6 +294,13 @@ mod win {
         pub fn as_raw(&self) -> HANDLE {
             self.0
         }
+
+        /// Release ownership without closing the handle.
+        pub fn into_raw(self) -> HANDLE {
+            let raw = self.0;
+            std::mem::forget(self);
+            raw
+        }
     }
 
     impl Drop for OwnedHandle {
@@ -358,19 +361,6 @@ mod win {
                 // SAFETY: `self.0` was returned by `AllocateAndInitializeSid` or `CreateAppContainerProfile`/`DeriveAppContainerSidFromAppContainerName`.
                 unsafe {
                     let _ = FreeSid(self.0);
-                }
-            }
-        }
-    }
-
-    struct CoTaskMemGuard(*mut c_void);
-
-    impl Drop for CoTaskMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `GetAppContainerFolderPath` (`CoTaskMemAlloc`).
-                unsafe {
-                    CoTaskMemFree(self.0);
                 }
             }
         }
@@ -722,7 +712,7 @@ mod win {
         storage_dir: PathBuf,
         temp_dir: PathBuf,
         desktop_name: String,
-        _desktop: OwnedDesktop,
+        _desktop: Option<OwnedDesktop>,
     }
 
     impl WindowsAppContainerProfile {
@@ -794,7 +784,7 @@ mod win {
                 storage_dir,
                 temp_dir,
                 desktop_name,
-                _desktop: desktop,
+                _desktop: Some(desktop),
             })
         }
 
@@ -836,11 +826,17 @@ mod win {
 
         /// Delete this profile, its storage folder (reparse-safe), its private
         /// desktop, and its registry key (RFC 0007 §§2, 5).
-        pub fn delete(self) -> Result<(), WindowsSandboxError> {
+        pub fn delete(mut self) -> Result<(), WindowsSandboxError> {
+            self.delete_in_place()
+        }
+
+        /// Delete the profile without consuming it, so a caller can retry after
+        /// an error. Deleting a profile that is already gone succeeds.
+        pub fn delete_in_place(&mut self) -> Result<(), WindowsSandboxError> {
             let name = self.profile_name.0.clone();
             let storage = self.storage_dir.clone();
             let sid_str = self.sid.to_string_sid().ok();
-            drop(self._desktop);
+            drop(self._desktop.take());
             delete_profile_impl(&name, Some(&storage), sid_str.as_deref())
         }
     }
@@ -910,18 +906,6 @@ mod win {
         storage_dir: Option<&Path>,
     ) -> Result<(), WindowsSandboxError> {
         delete_profile_impl(profile_name, storage_dir, None)
-    }
-
-    fn to_verbatim_path(path: &Path) -> Result<PathBuf, WindowsSandboxError> {
-        let raw = path.to_str().ok_or_else(|| WindowsSandboxError::Apply {
-            reason: format!("path is not valid UTF-8: {}", path.display()),
-        })?;
-        if raw.starts_with(r"\\?\") {
-            return Ok(PathBuf::from(raw.replace('/', "\\")));
-        }
-        let normalized = raw.replace('/', "\\");
-        let trimmed = normalized.trim_end_matches('\\');
-        Ok(PathBuf::from(format!(r"\\?\{trimmed}")))
     }
 
     fn clear_readonly_on_handle(
@@ -1058,23 +1042,9 @@ mod win {
         }
     }
 
-    fn delete_tree_verbatim(verbatim: &Path) -> Result<(), WindowsSandboxError> {
-        let Some(handle) = open_reparse_safe(verbatim, true)? else {
-            return Ok(());
-        };
-        let info = query_basic_info(handle.as_raw(), verbatim)?;
-        clear_readonly_on_handle(handle.as_raw(), info.FileAttributes, verbatim)?;
-        drop(handle);
-
-        let is_dir = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        let is_reparse = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-
-        if is_reparse || !is_dir {
-            // Unlink reparse point (junction / symlink) or regular file directly without recursing.
-            return delete_verbatim_entry(verbatim, is_dir);
-        }
-
-        let pattern = verbatim.join("*");
+    /// List the child names of `dir` (a `\\?\` path), skipping `.` and `..`.
+    fn list_dir_names(dir: &Path) -> Result<Vec<std::ffi::OsString>, WindowsSandboxError> {
+        let pattern = dir.join("*");
         let pattern_w = path_to_wide_nul(&pattern);
         let mut find_data = WIN32_FIND_DATAW::default();
         // SAFETY: `pattern_w` is NUL-terminated UTF-16 `\\?\...\*`.
@@ -1082,34 +1052,86 @@ mod win {
         if find_handle == INVALID_HANDLE_VALUE {
             let err = io::Error::last_os_error();
             let code = err.raw_os_error().unwrap_or(0) as u32;
-            if code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND {
-                return Err(WindowsSandboxError::Apply {
-                    reason: format!("FindFirstFileW(`{}`) failed: {err}", pattern.display()),
-                });
+            if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+                return Ok(Vec::new());
             }
-        } else {
-            let _find_guard = FindHandleGuard(find_handle);
-            loop {
-                let name_len = find_data
-                    .cFileName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(find_data.cFileName.len());
-                let name = std::ffi::OsString::from_wide(&find_data.cFileName[..name_len]);
-                if name != "." && name != ".." {
-                    let child = verbatim.join(&name);
-                    delete_tree_verbatim(&child)?;
-                }
+            return Err(WindowsSandboxError::Apply {
+                reason: format!("FindFirstFileW(`{}`) failed: {err}", pattern.display()),
+            });
+        }
+        let _find_guard = FindHandleGuard(find_handle);
+        let mut names = Vec::new();
+        loop {
+            let name_len = find_data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(find_data.cFileName.len());
+            let name = std::ffi::OsString::from_wide(&find_data.cFileName[..name_len]);
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+            // SAFETY: `find_handle` is a valid search handle from `FindFirstFileW`.
+            let has_next = unsafe { FindNextFileW(find_handle, &mut find_data) };
+            if has_next == 0 {
+                break;
+            }
+        }
+        Ok(names)
+    }
 
-                // SAFETY: `find_handle` is a valid search handle from `FindFirstFileW`.
-                let has_next = unsafe { FindNextFileW(find_handle, &mut find_data) };
-                if has_next == 0 {
-                    break;
+    /// Delete `verbatim` with an explicit work stack, so a tree nested tens of
+    /// thousands of levels deep cannot overflow the thread stack (RFC 0007 §2).
+    ///
+    /// Every entry is opened with `FILE_FLAG_OPEN_REPARSE_POINT`. A reparse
+    /// point is removed itself and never entered. `FILE_ATTRIBUTE_READONLY`
+    /// is cleared before each delete. The function removes every entry it can
+    /// and returns the first error after the pass ends.
+    fn delete_tree_verbatim(verbatim: &Path) -> Result<(), WindowsSandboxError> {
+        // `(path, children_done)`: a directory is pushed twice. The second
+        // visit removes the now-empty directory.
+        let mut stack: Vec<(PathBuf, bool)> = vec![(verbatim.to_path_buf(), false)];
+        let mut first_error: Option<WindowsSandboxError> = None;
+        while let Some((path, children_done)) = stack.pop() {
+            if children_done {
+                if let Err(err) = delete_verbatim_entry(&path, true) {
+                    first_error.get_or_insert(err);
+                }
+                continue;
+            }
+            let step = (|| -> Result<Option<Vec<std::ffi::OsString>>, WindowsSandboxError> {
+                let Some(handle) = open_reparse_safe(&path, true)? else {
+                    return Ok(None);
+                };
+                let info = query_basic_info(handle.as_raw(), &path)?;
+                clear_readonly_on_handle(handle.as_raw(), info.FileAttributes, &path)?;
+                drop(handle);
+                let is_dir = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                let is_reparse = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                if is_reparse || !is_dir {
+                    // Unlink a junction, symlink or regular file without recursing.
+                    delete_verbatim_entry(&path, is_dir)?;
+                    return Ok(None);
+                }
+                Ok(Some(list_dir_names(&path)?))
+            })();
+            match step {
+                Ok(None) => {}
+                Ok(Some(names)) => {
+                    stack.push((path.clone(), true));
+                    for name in names {
+                        stack.push((path.join(name), false));
+                    }
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
                 }
             }
         }
-
-        delete_verbatim_entry(verbatim, true)
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Recursively delete a tree-writable directory safely (RFC 0007 §2):
@@ -1127,6 +1149,24 @@ mod win {
         handle: &OwnedHandle,
         inherit_children: bool,
     ) -> Result<(), WindowsSandboxError> {
+        set_protected_dacl(handle, inherit_children, true)
+    }
+
+    /// Set a protected DACL admitting only the current AXP user (full) and
+    /// `SYSTEM` (full). The private helper copy and its directory use it
+    /// (RFC 0007 §7: owner-only).
+    pub fn set_owner_system_dacl(
+        handle: &OwnedHandle,
+        inherit_children: bool,
+    ) -> Result<(), WindowsSandboxError> {
+        set_protected_dacl(handle, inherit_children, false)
+    }
+
+    fn set_protected_dacl(
+        handle: &OwnedHandle,
+        inherit_children: bool,
+        include_restricted_rx: bool,
+    ) -> Result<(), WindowsSandboxError> {
         let handle = handle.as_raw();
         let user_sid = OwnedSid::current_process_user()?;
         let system_sid = OwnedSid::local_system()?;
@@ -1137,7 +1177,7 @@ mod win {
             NO_INHERITANCE
         };
 
-        let entries = [
+        let mut entries = vec![
             build_explicit_access(
                 &user_sid,
                 FILE_ALL_ACCESS_MASK,
@@ -1150,13 +1190,15 @@ mod win {
                 inheritance,
                 TRUSTEE_IS_WELL_KNOWN_GROUP,
             ),
-            build_explicit_access(
+        ];
+        if include_restricted_rx {
+            entries.push(build_explicit_access(
                 &restricted_sid,
                 FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
                 inheritance,
                 TRUSTEE_IS_WELL_KNOWN_GROUP,
-            ),
-        ];
+            ));
+        }
 
         let mut new_acl: *mut ACL = ptr::null_mut();
         // SAFETY: `entries` holds valid `SID` pointers owned for this call.
@@ -1216,7 +1258,7 @@ mod win {
                 io::Error::last_os_error()
             ),
         })?;
-        set_owner_system_restricted_rx_dacl(&handle, inherit_children)
+        set_owner_system_dacl(&handle, inherit_children)
     }
 
     fn verify_file_matches_hash(
@@ -1231,13 +1273,58 @@ mod win {
         Ok(actual.eq_ignore_ascii_case(expected_hex))
     }
 
+    static HELPER_EXE_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static PRIVATE_HELPER_CACHE: std::sync::Mutex<Option<(PathBuf, PathBuf)>> =
+        std::sync::Mutex::new(None);
+
+    /// Name the executable that the private helper copy is made from.
+    ///
+    /// Only a test harness whose own binary lacks the helper modes calls this.
+    /// The first call wins and later calls return `false`. No environment
+    /// variable selects the binary that runs outside the sandbox (RFC 0007 §7).
+    #[doc(hidden)]
+    pub fn set_helper_exe_for_tests(path: PathBuf) -> bool {
+        HELPER_EXE_OVERRIDE.set(path).is_ok()
+    }
+
+    /// Return the private helper copy for `state_root`.
+    ///
+    /// The startup probe creates the copy. Later callers reuse that path and
+    /// skip the hash of the source executable. Each launch still hashes the
+    /// copy through [`verify_private_helper_exe`].
+    pub fn private_helper_exe(state_root: &Path) -> Result<PathBuf, WindowsSandboxError> {
+        {
+            let guard = PRIVATE_HELPER_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((root, exe)) = guard.as_ref()
+                && root == state_root
+                && exe.exists()
+            {
+                return Ok(exe.clone());
+            }
+        }
+        ensure_private_helper_exe(state_root)
+    }
+
     /// Copy the running executable to `<state_root>\bin\axp-<sha256>.exe` with a
-    /// protected owner+SYSTEM+`ALL RESTRICTED APPLICATION PACKAGES` RX DACL and
-    /// atomic `MoveFileExW` replacement (RFC 0007 §7).
+    /// protected owner+SYSTEM DACL and atomic `MoveFileExW` replacement
+    /// (RFC 0007 §7).
     pub fn ensure_private_helper_exe(state_root: &Path) -> Result<PathBuf, WindowsSandboxError> {
-        let current_exe = match std::env::var_os("AXP_HELPER_EXE") {
-            Some(p) if !p.is_empty() => PathBuf::from(p),
-            _ => std::env::current_exe().map_err(|e| WindowsSandboxError::Apply {
+        let dest = ensure_private_helper_exe_uncached(state_root)?;
+        let mut guard = PRIVATE_HELPER_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some((state_root.to_path_buf(), dest.clone()));
+        Ok(dest)
+    }
+
+    fn ensure_private_helper_exe_uncached(
+        state_root: &Path,
+    ) -> Result<PathBuf, WindowsSandboxError> {
+        let current_exe = match HELPER_EXE_OVERRIDE.get() {
+            Some(p) => p.clone(),
+            None => std::env::current_exe().map_err(|e| WindowsSandboxError::Apply {
                 reason: format!("std::env::current_exe failed: {e}"),
             })?,
         };
@@ -1316,12 +1403,14 @@ mod win {
             };
             if ok == 0 {
                 let err = io::Error::last_os_error();
-                // Another runtime of the same user may have raced to install the identical
-                // content-addressed binary; if dest now exists and hashes cleanly, accept it.
-                if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32)
-                    && let Ok(mut existing) = File::open(&dest)
+                // Another runtime of the same user can race to install the identical
+                // content-addressed binary. It may hold the destination open, so
+                // the move fails with a sharing or access error. On any move
+                // error, hash the destination again and accept a clean copy.
+                if let Ok(mut existing) = File::open(&dest)
                     && verify_file_matches_hash(&mut existing, &exe_hash).unwrap_or(false)
                 {
+                    let _ = std::fs::remove_file(&tmp_path);
                     return Ok(());
                 }
                 return Err(WindowsSandboxError::Apply {
@@ -1412,19 +1501,13 @@ mod win {
         })?;
         Ok(file)
     }
-
-    // Silence unused-import warning if helper not directly used externally; re-exported via `win`.
-    #[allow(dead_code)]
-    fn _unused_handle_check(f: File) -> OwnedHandle {
-        OwnedHandle(f.into_raw_handle() as HANDLE)
-    }
 }
 
 #[cfg(target_os = "windows")]
 pub use win::{
     OwnedDesktop, OwnedHandle, OwnedSid, WindowsAppContainerProfile, delete_profile_by_name,
-    delete_tree_safe, ensure_private_helper_exe, set_owner_system_restricted_rx_dacl,
-    verify_private_helper_exe,
+    delete_tree_safe, ensure_private_helper_exe, private_helper_exe, set_helper_exe_for_tests,
+    set_owner_system_dacl, set_owner_system_restricted_rx_dacl, verify_private_helper_exe,
 };
 #[cfg(target_os = "windows")]
 pub(crate) use win::{path_to_wide_nul, to_wide_nul};

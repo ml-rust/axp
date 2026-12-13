@@ -8,6 +8,8 @@ use std::time::Duration;
 #[cfg(any(unix, windows))]
 use axp_proto::EnforcementTier;
 use axp_proto::{ChannelCloseReason, TerminalOpenParams, TerminalSignal};
+#[cfg(windows)]
+use axp_proto::{ChannelId, SessionId};
 #[cfg(unix)]
 use axp_sandbox::{PtyExitStatus, PtyHandle, PtyIo, SandboxError};
 use bytes::Bytes;
@@ -448,12 +450,17 @@ pub(crate) fn spawn_terminal_unsupported() -> Error {
 #[cfg(windows)]
 pub(crate) struct TerminalSource {
     io: Arc<axp_sandbox::windows::WindowsPtyIo>,
+    /// The `HUP`, `TERM` or `KILL` signal that a client frame sent, if any.
+    ended_by: Arc<std::sync::Mutex<Option<TerminalSignal>>>,
 }
 
 #[cfg(windows)]
 impl TerminalSource {
-    pub(crate) fn new(io: Arc<axp_sandbox::windows::WindowsPtyIo>) -> Self {
-        Self { io }
+    pub(crate) fn new(
+        io: Arc<axp_sandbox::windows::WindowsPtyIo>,
+        ended_by: Arc<std::sync::Mutex<Option<TerminalSignal>>>,
+    ) -> Self {
+        Self { io, ended_by }
     }
 }
 
@@ -467,16 +474,40 @@ impl ChannelSource for TerminalSource {
         Box::pin(async move {
             match ctrl {
                 TerminalControl::Resize { cols, rows } => self.io.resize(cols, rows),
-                TerminalControl::Signal(sig) => self.io.signal(sig).await,
+                TerminalControl::Signal(sig) => {
+                    if matches!(
+                        sig,
+                        TerminalSignal::Hup | TerminalSignal::Term | TerminalSignal::Kill
+                    ) {
+                        *self.ended_by.lock().unwrap_or_else(|p| p.into_inner()) = Some(sig);
+                    }
+                    self.io
+                        .signal_with_grace(sig, axp_sandbox::windows::DEFAULT_CONPTY_SHUTDOWN_GRACE)
+                        .await
+                }
             }
         })
     }
 
-    fn send_hup(&self) {}
+    fn send_hup(&self) {
+        // The channel closes without a client frame, so the pump shuts the
+        // tree down. A pseudoconsole close here would race with that.
+    }
+}
+
+/// The sandbox objects that one Windows terminal tree holds until it ends.
+#[cfg(windows)]
+pub(crate) struct TerminalSandbox {
+    pub(crate) profile: Option<Arc<crate::job::SharedProfile>>,
+    pub(crate) tmp: Option<Arc<crate::job::DevNoneTmp>>,
 }
 
 #[cfg(windows)]
-pub(crate) fn spawn_terminal_pty(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_terminal_pty(
+    session_id: &SessionId,
+    channel_id: &ChannelId,
+    sandboxes: &crate::job::SessionSandboxes,
     workspace: &Workspace,
     tier: EnforcementTier,
     capabilities: &CapabilitySet,
@@ -487,8 +518,10 @@ pub(crate) fn spawn_terminal_pty(
 ) -> Result<(
     Arc<dyn ChannelSource>,
     axp_sandbox::windows::WindowsPtyHandle,
-    Option<axp_sandbox::windows::acl::WindowsProfileHandle>,
+    TerminalSandbox,
+    Arc<std::sync::Mutex<Option<TerminalSignal>>>,
 )> {
+    const GRANT: &str = "channel.open(terminal)";
     let implicit_workspace_read = !is_v0_2;
     let resolved_cwd = validated.cwd.clone();
     let policy = crate::job::build_sandbox_policy(
@@ -507,88 +540,119 @@ pub(crate) fn spawn_terminal_pty(
     let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
     let job_obj = Arc::new(
         axp_sandbox::windows::WindowsJobObject::create(&limits)
-            .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?,
+            .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))?,
     );
-    let (_axp_root, journal_dir, state_root) = axp_sandbox::windows::journal::default_axp_dirs()
-        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
-    let private_helper_exe = axp_sandbox::windows::profile::ensure_private_helper_exe(&state_root)
-        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
-
-    let mut profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle> = None;
-    if tier == EnforcementTier::ProcessToken {
-        let journal = Arc::new(
-            axp_sandbox::windows::journal::AclJournal::open(
-                journal_dir.clone(),
-                state_root.clone(),
-            )
-            .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?,
-        );
-        let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
-        let mut grants = Vec::new();
-        for p in &policy.fs_read {
-            grants.push(axp_sandbox::windows::acl::GrantSpec {
-                path: p.clone(),
-                access: axp_sandbox::windows::acl::GrantAccess::Read,
-            });
-        }
-        for p in &policy.fs_write {
-            grants.push(axp_sandbox::windows::acl::GrantSpec {
-                path: p.clone(),
-                access: axp_sandbox::windows::acl::GrantAccess::Write,
-            });
-        }
-        let reserved = axp_sandbox::windows::acl::ReservedPathsConfig {
-            state_root: state_root.clone(),
-            journal_dir: journal_dir.clone(),
-            extra_dirs: Vec::new(),
-            skip_reserved_checks: false,
-        };
-        let handle = axp_sandbox::windows::acl::WindowsProfileHandle::create_and_apply(
-            journal, &host_id, "terminal", None, false, None, &grants, &reserved, 1_000_000, None,
-        )
-        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
-        profile = Some(handle);
-    }
-    let command_line =
-        axp_sandbox::windows::conpty::WindowsPtySpawnSpec::format_shell_command_line(
-            &application_name,
-            argv_opt,
-        )
-        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
-    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let host_path = std::env::var("PATH").ok();
-    let system_path = axp_sandbox::windows::process::build_windows_system_path(
-        &system_root,
-        host_path.as_deref(),
-    );
-    let temp_dir = profile
-        .as_ref()
-        .map(|p| p.profile().temp_dir().to_string_lossy().into_owned())
-        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
-    let env_block = axp_sandbox::windows::process::build_windows_env_block(
-        &validated.env,
-        &system_root,
-        &temp_dir,
-        &system_path,
-    );
-    let lpac = axp_sandbox::windows_probe_mode() == axp_sandbox::WindowsProbeMode::Lpac;
-    let app_container = profile.as_ref().map(|p| {
-        axp_sandbox::windows::process::WindowsAppContainerLaunch::from_profile(p.profile(), lpac)
-    });
-    let spec = axp_sandbox::windows::conpty::WindowsPtySpawnSpec {
-        application_name,
-        command_line,
-        current_dir: Some(resolved_cwd),
-        env_block,
-        cols: validated.cols,
-        rows: validated.rows,
-        allow_proc_spawn: limits.allow_proc_spawn,
-        private_helper_exe,
+    let (_axp_root, _journal_dir, state_root) =
+        axp_sandbox::windows::journal::default_axp_dirs()
+            .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))?;
+    let private_helper_exe = {
+        let root = state_root.clone();
+        tokio::task::spawn_blocking(move || {
+            axp_sandbox::windows::profile::private_helper_exe(&root)
+        })
+        .await
+        .map_err(|e| Error::JobSpawn {
+            reason: format!("helper copy task error: {e}"),
+        })?
+        .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))?
     };
-    let handle = axp_sandbox::windows::WindowsPtyHandle::spawn(spec, job_obj, app_container)
-        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
-    let source: Arc<dyn ChannelSource> = Arc::new(TerminalSource::new(handle.io()));
-    Ok((source, handle, profile))
+
+    let held = sandboxes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .map(|s| (s.profile.clone(), s.tmp.clone()));
+    let lpac = axp_sandbox::windows_probe_mode() == axp_sandbox::WindowsProbeMode::Lpac;
+    let (session_profile, tmp) = held.unwrap_or((None, None));
+    let mut profile: Option<Arc<crate::job::SharedProfile>> = None;
+    if tier == EnforcementTier::ProcessToken {
+        let key = crate::job::FsKey::new(&policy.fs_read, &policy.fs_write);
+        match session_profile {
+            Some(p) if p.fs_key == key => profile = Some(p),
+            other => {
+                profile = Some(
+                    crate::job::create_profile(
+                        &policy.fs_read,
+                        &policy.fs_write,
+                        session_id.as_str(),
+                        Some(&format!("terminal-{}", channel_id.as_str())),
+                        None,
+                        other,
+                        lpac,
+                    )
+                    .await?,
+                );
+            }
+        }
+    }
+    let sandbox = TerminalSandbox {
+        profile: profile.clone(),
+        tmp: tmp.clone(),
+    };
+
+    let launched = (|| {
+        let command_line =
+            axp_sandbox::windows::conpty::WindowsPtySpawnSpec::format_shell_command_line(
+                &application_name,
+                argv_opt,
+            )
+            .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))?;
+        let system_root = axp_sandbox::windows::process::windows_system_root()
+            .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))?;
+        let system_path = axp_sandbox::windows::process::build_windows_system_path(
+            &system_root,
+            std::env::var("PATH").ok().as_deref(),
+        );
+        let temp_dir = match (&profile, &tmp) {
+            (Some(p), _) => p.temp_dir.clone(),
+            (None, Some(t)) => t.path().to_string_lossy().into_owned(),
+            (None, None) => std::env::temp_dir().to_string_lossy().into_owned(),
+        };
+        let home = axp_sandbox::windows::process::strip_verbatim_drive_prefix(workspace.root())
+            .to_string_lossy()
+            .into_owned();
+        let env = axp_sandbox::windows::process::with_windows_tree_defaults(
+            validated.env.clone(),
+            Some(&home),
+            &axp_sandbox::windows::process::host_windows_env_values(),
+            &validated.term,
+        );
+        let env_block = axp_sandbox::windows::process::build_windows_env_block(
+            &env,
+            &system_root,
+            &temp_dir,
+            &system_path,
+        );
+        let spec = axp_sandbox::windows::conpty::WindowsPtySpawnSpec {
+            application_name,
+            command_line,
+            current_dir: Some(resolved_cwd),
+            env_block,
+            cols: validated.cols,
+            rows: validated.rows,
+            allow_proc_spawn: limits.allow_proc_spawn,
+            private_helper_exe,
+        };
+        axp_sandbox::windows::WindowsPtyHandle::spawn(
+            spec,
+            job_obj,
+            profile.as_ref().map(|p| p.launch.clone()),
+        )
+        .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))
+    })();
+    let handle = match launched {
+        Ok(handle) => handle,
+        Err(err) => {
+            if let Some(p) = sandbox.profile {
+                p.release().await;
+            }
+            return Err(err);
+        }
+    };
+    let ended_by = Arc::new(std::sync::Mutex::new(None));
+    let source: Arc<dyn ChannelSource> =
+        Arc::new(TerminalSource::new(handle.io(), Arc::clone(&ended_by)));
+    Ok((source, handle, sandbox, ended_by))
 }
 
 #[cfg(windows)]
@@ -596,49 +660,113 @@ pub(crate) async fn run_terminal_pump(
     channel: Arc<Channel>,
     pty_handle: axp_sandbox::windows::WindowsPtyHandle,
     mut shutdown_rx: watch::Receiver<Option<ChannelCloseReason>>,
-    profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle>,
+    sandbox: TerminalSandbox,
+    ended_by: Arc<std::sync::Mutex<Option<TerminalSignal>>>,
 ) {
     let pty_io = pty_handle.io();
     let chunk_cap = usize::try_from(channel.limits().max_frame_bytes)
         .unwrap_or(65_536)
         .clamp(1, 4 * 1024 * 1024);
     let mut buf = vec![0u8; chunk_cap];
+    let mut read_error: Option<String> = None;
+    // ConPTY does not always close its output pipe when the shell exits, so the
+    // pump also waits on the shell. After the shell exits, the pump reads until
+    // end of output or a short quiet period, then shuts the tree down.
+    const POST_EXIT_QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+    {
+        let shell_wait = pty_handle.wait();
+        tokio::pin!(shell_wait);
+        let mut shell_exited = false;
 
-    loop {
-        if shutdown_rx.borrow().is_some() {
-            break;
-        }
-        tokio::select! {
-            read_res = pty_io.read(&mut buf) => {
-                match read_res {
-                    Ok(0) => {
-                        channel.transition_closed(ChannelCloseReason::SourceEnded, None);
-                        break;
-                    }
-                    Ok(n) => {
-                        channel.push_down_chunk(Bytes::copy_from_slice(&buf[..n]));
-                    }
-                    Err(_) => {
-                        channel.transition_closed(ChannelCloseReason::SourceEnded, None);
-                        break;
+        loop {
+            if shutdown_rx.borrow().is_some() {
+                break;
+            }
+            let read = async {
+                if shell_exited {
+                    tokio::time::timeout(POST_EXIT_QUIET, pty_io.read(&mut buf))
+                        .await
+                        .ok()
+                } else {
+                    Some(pty_io.read(&mut buf).await)
+                }
+            };
+            tokio::select! {
+                read_res = read => {
+                    match read_res {
+                        None | Some(Ok(0)) => break,
+                        Some(Ok(n)) => {
+                            channel.push_down_chunk(Bytes::copy_from_slice(&buf[..n]));
+                        }
+                        Some(Err(err)) => {
+                            read_error = Some(err.to_string());
+                            break;
+                        }
                     }
                 }
-            }
-            _ = shutdown_rx.changed() => {
-                break;
+                _ = &mut shell_wait, if !shell_exited => {
+                    shell_exited = true;
+                }
+                _ = shutdown_rx.changed() => {
+                    break;
+                }
             }
         }
     }
+
+    // End the tree and read the shell's status. Shutdown closes the
+    // pseudoconsole, waits the grace period, then kills what remains.
+    let exit = pty_handle
+        .shutdown(axp_sandbox::windows::DEFAULT_CONPTY_SHUTDOWN_GRACE)
+        .await;
 
     if let Some(reason) = *shutdown_rx.borrow() {
         channel.transition_closed(reason, None);
+    } else if let Some(message) = read_error {
+        channel.transition_closed(
+            ChannelCloseReason::Error,
+            Some(serde_json::json!({ "error": message })),
+        );
+    } else {
+        let signal = *ended_by.lock().unwrap_or_else(|p| p.into_inner());
+        let detail = match (signal, &exit) {
+            (Some(sig), _) => Some(serde_json::json!({ "signal": sig })),
+            (None, Ok(axp_sandbox::windows::WindowsJobExit::Exited(code))) => {
+                Some(serde_json::json!({ "exit_code": code }))
+            }
+            (None, Ok(axp_sandbox::windows::WindowsJobExit::CpuTimeLimit)) => {
+                Some(serde_json::json!({ "exit_code": 1 }))
+            }
+            (None, Err(_)) => None,
+        };
+        channel.transition_closed(ChannelCloseReason::SourceEnded, detail);
     }
-    let _ = pty_handle
-        .shutdown(axp_sandbox::windows::DEFAULT_CONPTY_SHUTDOWN_GRACE)
-        .await;
-    if let Some(p) = profile {
-        let _ = tokio::task::spawn_blocking(move || p.teardown()).await;
+
+    // The tree holds no process now, or `shutdown` logged why it still does.
+    // Keep killing a stuck tree before the profile goes (RFC 0007 §3).
+    let job = Arc::clone(pty_io.job());
+    drop(pty_io);
+    drop(pty_handle);
+    let mut stuck = job.active_process_count().unwrap_or(0) > 0;
+    while stuck {
+        match job
+            .terminate_and_drain_async(std::time::Duration::from_secs(30))
+            .await
+        {
+            Ok(true) => stuck = false,
+            Ok(false) => axp_sandbox::windows::log_line(
+                "terminal: processes remain after a kill, the runtime kills again",
+            ),
+            Err(err) => {
+                axp_sandbox::windows::log_line(&format!("terminal: cannot kill the tree: {err}"));
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        }
     }
+    if let Some(p) = sandbox.profile {
+        p.release().await;
+    }
+    drop(sandbox.tmp);
     channel.mark_source_finished();
 }
 

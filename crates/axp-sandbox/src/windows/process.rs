@@ -270,14 +270,59 @@ pub fn build_windows_env_block(
     block
 }
 
+/// Add the RFC 0007 §3 default variables to `env` and return the result.
+///
+/// - `USERPROFILE` and `HOME` are the workspace root when `workspace_root` is set.
+/// - `OS`, `PROCESSOR_ARCHITECTURE` and `NUMBER_OF_PROCESSORS` come from
+///   `host_values`.
+/// - `TERM` is `term` (`dumb` for non-terminal trees).
+///
+/// A variable that `env` already holds, compared without case, is kept. The
+/// protected keys are still ignored later by [`build_windows_env_block`].
+pub fn with_windows_tree_defaults(
+    mut env: Vec<(String, String)>,
+    workspace_root: Option<&str>,
+    host_values: &[(String, String)],
+    term: &str,
+) -> Vec<(String, String)> {
+    let mut defaults: Vec<(String, String)> = Vec::new();
+    if let Some(root) = workspace_root {
+        defaults.push(("USERPROFILE".to_owned(), root.to_owned()));
+        defaults.push(("HOME".to_owned(), root.to_owned()));
+    }
+    for (key, value) in host_values {
+        defaults.push((key.clone(), value.clone()));
+    }
+    defaults.push(("TERM".to_owned(), term.to_owned()));
+    for (key, value) in defaults {
+        if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+            env.push((key, value));
+        }
+    }
+    env
+}
+
+/// Read `OS`, `PROCESSOR_ARCHITECTURE` and `NUMBER_OF_PROCESSORS` from the
+/// runtime's own environment, skipping any that is unset.
+pub fn host_windows_env_values() -> Vec<(String, String)> {
+    ["OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"]
+        .iter()
+        .filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| ((*key).to_owned(), v))
+        })
+        .collect()
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use std::ffi::{OsString, c_void};
-    use std::fs::File;
-    use std::io::{self, Read, Write};
+    use std::io;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::os::windows::io::{AsRawHandle, RawHandle};
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::ptr;
@@ -285,27 +330,24 @@ mod win {
     use std::task::{Context, Poll};
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::net::windows::named_pipe::NamedPipeServer;
     use tokio::sync::oneshot;
-    use tokio::task::JoinHandle;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-        SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
+    use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
         GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, VOLUME_NAME_DOS,
     };
     use windows_sys::Win32::System::Console::HPCON;
-    use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemDirectoryW, GetWindowsDirectoryW,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
         PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
@@ -323,6 +365,9 @@ mod win {
     use crate::windows::job::{WindowsJobExit, WindowsJobObject};
     use crate::windows::profile::{
         OwnedHandle, OwnedSid, WindowsAppContainerProfile, path_to_wide_nul, to_wide_nul,
+    };
+    use crate::windows::win_util::{
+        AttrListGuard, LAUNCH_LOCK, ParentAccess, create_async_pipe, set_inheritable,
     };
 
     const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
@@ -608,146 +653,31 @@ mod win {
         pub pseudoconsole: Option<HPCON>,
     }
 
-    struct AttrListGuard {
-        storage: Vec<usize>,
-        initialized: bool,
-    }
-
-    impl AttrListGuard {
-        fn new(count: u32) -> Result<Self, WindowsSandboxError> {
-            let mut byte_size: usize = 0;
-            // SAFETY: query required attribute list byte size.
-            unsafe {
-                let _ =
-                    InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut byte_size);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || byte_size == 0 {
-                return Err(WindowsSandboxError::Apply {
-                    reason: format!("InitializeProcThreadAttributeList size query failed: {err}"),
-                });
-            }
-            let words = byte_size.div_ceil(size_of::<usize>());
-            let mut storage = vec![0usize; words];
-            // SAFETY: `storage` is pointer-aligned and holds at least `byte_size` bytes.
-            let ok = unsafe {
-                InitializeProcThreadAttributeList(
-                    storage.as_mut_ptr().cast::<c_void>(),
-                    count,
-                    0,
-                    &mut byte_size,
-                )
-            };
-            if ok == 0 {
-                return Err(WindowsSandboxError::Apply {
-                    reason: format!(
-                        "InitializeProcThreadAttributeList failed: {}",
-                        io::Error::last_os_error()
-                    ),
-                });
-            }
-            Ok(Self {
-                storage,
-                initialized: true,
-            })
-        }
-
-        fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-            self.storage.as_mut_ptr().cast::<c_void>()
-        }
-    }
-
-    impl Drop for AttrListGuard {
-        fn drop(&mut self) {
-            if self.initialized {
-                // SAFETY: `self.storage` was initialized by `InitializeProcThreadAttributeList`.
-                unsafe {
-                    DeleteProcThreadAttributeList(self.as_ptr());
-                }
-            }
-        }
-    }
-
-    fn create_stdio_pipe(
-        child_is_read: bool,
-    ) -> Result<(OwnedHandle, OwnedHandle), WindowsSandboxError> {
-        let mut read_raw: HANDLE = ptr::null_mut();
-        let mut write_raw: HANDLE = ptr::null_mut();
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: ptr::null_mut(),
-            bInheritHandle: 1,
-        };
-        // SAFETY: `read_raw`, `write_raw`, and `sa` are valid stack pointers.
-        let ok = unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) };
-        if ok == 0 {
-            return Err(WindowsSandboxError::Apply {
-                reason: format!("CreatePipe failed: {}", io::Error::last_os_error()),
-            });
-        }
-        let read_h = OwnedHandle::new(read_raw).ok_or_else(|| WindowsSandboxError::Apply {
-            reason: "CreatePipe returned invalid read handle".to_string(),
-        })?;
-        let write_h = OwnedHandle::new(write_raw).ok_or_else(|| WindowsSandboxError::Apply {
-            reason: "CreatePipe returned invalid write handle".to_string(),
-        })?;
-
-        let parent_raw = if child_is_read {
-            write_h.as_raw()
-        } else {
-            read_h.as_raw()
-        };
-        // SAFETY: clear `HANDLE_FLAG_INHERIT` on the parent end so child never inherits it.
-        let ok = unsafe { SetHandleInformation(parent_raw, HANDLE_FLAG_INHERIT, 0) };
-        if ok == 0 {
-            return Err(WindowsSandboxError::Apply {
-                reason: format!(
-                    "SetHandleInformation(clear inherit) failed: {}",
-                    io::Error::last_os_error()
-                ),
-            });
-        }
-        Ok((read_h, write_h))
-    }
-
-    fn owned_handle_into_std_file(handle: OwnedHandle) -> File {
-        let raw = handle.as_raw();
-        std::mem::forget(handle);
-        // SAFETY: ownership of the valid open Win32 handle transfers exclusively to `File`.
-        unsafe { File::from_raw_handle(raw as RawHandle) }
-    }
-
-    enum PipeReadState {
-        Idle,
-        Reading(JoinHandle<(Vec<u8>, io::Result<usize>)>),
-    }
-
-    /// Async reader wrapping a synchronous Windows anonymous pipe handle.
+    /// Async reader over the overlapped parent end of a stdio pipe.
+    ///
+    /// Reads are cancel-safe: tokio owns the in-flight read, so dropping a read
+    /// future never loses bytes.
     pub struct WindowsPipeReader {
-        file: Arc<File>,
-        state: PipeReadState,
+        inner: NamedPipeServer,
     }
 
     impl std::fmt::Debug for WindowsPipeReader {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("WindowsPipeReader")
-                .field("raw_handle", &self.file.as_raw_handle())
+                .field("raw_handle", &self.inner.as_raw_handle())
                 .finish()
         }
     }
 
     impl WindowsPipeReader {
-        fn new(file: File) -> Self {
-            Self {
-                file: Arc::new(file),
-                state: PipeReadState::Idle,
-            }
+        fn new(inner: NamedPipeServer) -> Self {
+            Self { inner }
         }
     }
 
     impl AsRawHandle for WindowsPipeReader {
         fn as_raw_handle(&self) -> RawHandle {
-            self.file.as_raw_handle()
+            self.inner.as_raw_handle()
         }
     }
 
@@ -757,71 +687,44 @@ mod win {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            loop {
-                match &mut self.state {
-                    PipeReadState::Idle => {
-                        let max = buf.remaining().min(64 * 1024);
-                        let file = Arc::clone(&self.file);
-                        let handle = tokio::task::spawn_blocking(move || {
-                            let mut tmp = vec![0u8; max];
-                            let res = (&*file).read(&mut tmp);
-                            (tmp, res)
-                        });
-                        self.state = PipeReadState::Reading(handle);
-                    }
-                    PipeReadState::Reading(handle) => match Pin::new(handle).poll(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(join_res) => {
-                            self.state = PipeReadState::Idle;
-                            let (tmp, io_res) = join_res.map_err(|e| {
-                                io::Error::other(format!("pipe read task failed: {e}"))
-                            })?;
-                            let n = io_res?;
-                            buf.put_slice(&tmp[..n]);
-                            return Poll::Ready(Ok(()));
-                        }
-                    },
-                }
+            match Pin::new(&mut self.inner).poll_read(cx, buf) {
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => Poll::Ready(Ok(())),
+                other => other,
             }
         }
     }
 
-    enum PipeWriteState {
-        Idle,
-        Writing(JoinHandle<io::Result<usize>>),
-        Flushing(JoinHandle<io::Result<()>>),
-    }
-
-    /// Async writer wrapping a synchronous Windows anonymous pipe handle.
+    /// Async writer over the overlapped parent end of a stdio pipe.
+    ///
+    /// `poll_shutdown` closes the pipe, so the child sees end of input.
     pub struct WindowsPipeWriter {
-        file: Arc<File>,
-        state: PipeWriteState,
+        inner: Option<NamedPipeServer>,
     }
 
     impl std::fmt::Debug for WindowsPipeWriter {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("WindowsPipeWriter")
-                .field("raw_handle", &self.file.as_raw_handle())
+                .field("raw_handle", &self.as_raw_handle())
                 .finish()
         }
     }
 
     impl WindowsPipeWriter {
-        fn new(file: File) -> Self {
-            Self {
-                file: Arc::new(file),
-                state: PipeWriteState::Idle,
-            }
+        fn new(inner: NamedPipeServer) -> Self {
+            Self { inner: Some(inner) }
         }
     }
 
     impl AsRawHandle for WindowsPipeWriter {
         fn as_raw_handle(&self) -> RawHandle {
-            self.file.as_raw_handle()
+            self.inner
+                .as_ref()
+                .map_or(ptr::null_mut(), |p| p.as_raw_handle())
         }
+    }
+
+    fn pipe_closed() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, "stdin pipe is closed")
     }
 
     impl AsyncWrite for WindowsPipeWriter {
@@ -830,65 +733,22 @@ mod win {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            loop {
-                match &mut self.state {
-                    PipeWriteState::Idle => {
-                        let chunk = buf[..buf.len().min(64 * 1024)].to_vec();
-                        let file = Arc::clone(&self.file);
-                        let handle = tokio::task::spawn_blocking(move || (&*file).write(&chunk));
-                        self.state = PipeWriteState::Writing(handle);
-                    }
-                    PipeWriteState::Writing(handle) => match Pin::new(handle).poll(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(join_res) => {
-                            self.state = PipeWriteState::Idle;
-                            let n = join_res.map_err(|e| {
-                                io::Error::other(format!("pipe write task failed: {e}"))
-                            })??;
-                            return Poll::Ready(Ok(n));
-                        }
-                    },
-                    PipeWriteState::Flushing(_) => {
-                        return Poll::Ready(Err(io::Error::other(
-                            "poll_write called while flush is pending",
-                        )));
-                    }
-                }
+            match self.inner.as_mut() {
+                Some(pipe) => Pin::new(pipe).poll_write(cx, buf),
+                None => Poll::Ready(Err(pipe_closed())),
             }
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            loop {
-                match &mut self.state {
-                    PipeWriteState::Idle => {
-                        let file = Arc::clone(&self.file);
-                        let handle = tokio::task::spawn_blocking(move || (&*file).flush());
-                        self.state = PipeWriteState::Flushing(handle);
-                    }
-                    PipeWriteState::Flushing(handle) => match Pin::new(handle).poll(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(join_res) => {
-                            self.state = PipeWriteState::Idle;
-                            join_res.map_err(|e| {
-                                io::Error::other(format!("pipe flush task failed: {e}"))
-                            })??;
-                            return Poll::Ready(Ok(()));
-                        }
-                    },
-                    PipeWriteState::Writing(_) => {
-                        return Poll::Ready(Err(io::Error::other(
-                            "poll_flush called while write is pending",
-                        )));
-                    }
-                }
+            match self.inner.as_mut() {
+                Some(pipe) => Pin::new(pipe).poll_flush(cx),
+                None => Poll::Ready(Ok(())),
             }
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.poll_flush(cx)
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.inner = None;
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -1048,6 +908,52 @@ mod win {
         }
     }
 
+    /// Check that an `.exe` file starts with a PE header for x86, x64 or ARM64.
+    ///
+    /// `CreateProcessW` can block for good on a file with the `.exe` name that
+    /// is not an executable, when the child attaches to a pseudoconsole. The
+    /// check turns that case into an error before the launch.
+    fn check_executable_image(path: &Path) -> Result<(), WindowsSandboxError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let is_exe = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Ok(());
+        }
+        let invalid = |why: &str| WindowsSandboxError::Apply {
+            reason: format!(
+                "`{}` is not a valid Windows executable ({why})",
+                path.display()
+            ),
+        };
+        let mut file = std::fs::File::open(path).map_err(|e| WindowsSandboxError::Apply {
+            reason: format!("cannot read `{}`: {e}", path.display()),
+        })?;
+        let mut dos = [0u8; 64];
+        file.read_exact(&mut dos)
+            .map_err(|_| invalid("file is too short"))?;
+        if &dos[..2] != b"MZ" {
+            return Err(invalid("missing the MZ header"));
+        }
+        let pe_offset = u64::from(u32::from_le_bytes([
+            dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f],
+        ]));
+        file.seek(SeekFrom::Start(pe_offset))
+            .map_err(|_| invalid("bad PE offset"))?;
+        let mut pe = [0u8; 6];
+        file.read_exact(&mut pe)
+            .map_err(|_| invalid("missing the PE header"))?;
+        if &pe[..4] != b"PE\0\0" {
+            return Err(invalid("missing the PE signature"));
+        }
+        match u16::from_le_bytes([pe[4], pe[5]]) {
+            0x014c | 0x8664 | 0xaa64 => Ok(()),
+            _ => Err(invalid("unsupported machine type")),
+        }
+    }
+
     /// Spawn a Windows process inside `spec.job` (and optional AppContainer)
     /// using `CreateProcessW` and `STARTUPINFOEXW` (RFC 0007 §§3, 7).
     pub fn spawn_windows_process(
@@ -1095,17 +1001,20 @@ mod win {
             });
         }
 
-        // 2. Stdio pipes + HANDLE_LIST (omitted for ConPTY terminals).
+        // 2. Stdio pipes + HANDLE_LIST (omitted for ConPTY terminals). Every end
+        // starts non-inheritable; the child ends become inheritable just before
+        // `CreateProcessW`.
         let (pipes, mut child_handles) = if spec.inherit_stdio_pipes && spec.pseudoconsole.is_none()
         {
-            let (stdin_r, stdin_w) = create_stdio_pipe(true)?;
-            let (stdout_r, stdout_w) = create_stdio_pipe(false)?;
-            let (stderr_r, stderr_w) = create_stdio_pipe(false)?;
-            let handles = [stdin_r.as_raw(), stdout_w.as_raw(), stderr_w.as_raw()];
-            (
-                Some((stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w)),
-                handles,
-            )
+            let stdin = create_async_pipe(ParentAccess::Write)?;
+            let stdout = create_async_pipe(ParentAccess::Read)?;
+            let stderr = create_async_pipe(ParentAccess::Read)?;
+            let handles = [
+                stdin.child.as_raw(),
+                stdout.child.as_raw(),
+                stderr.child.as_raw(),
+            ];
+            (Some((stdin, stdout, stderr)), handles)
         } else {
             (None, [ptr::null_mut(); 3])
         };
@@ -1227,10 +1136,8 @@ mod win {
                 }
             }
 
-            if spec.pseudoconsole.is_none() && !spec.allow_proc_spawn {
-                let desktop = desktop_w.insert(to_wide_nul(&ac.desktop_name));
-                si.StartupInfo.lpDesktop = desktop.as_mut_ptr() as PWSTR;
-            }
+            let desktop = desktop_w.insert(to_wide_nul(&ac.desktop_name));
+            si.StartupInfo.lpDesktop = desktop.as_mut_ptr() as PWSTR;
         }
 
         // 5. Child process restriction when `allow_proc_spawn` is false.
@@ -1259,6 +1166,7 @@ mod win {
         }
 
         let app_name_stripped = strip_verbatim_drive_prefix(&spec.application_name);
+        check_executable_image(&app_name_stripped)?;
         let app_name_w = path_to_wide_nul(&app_name_stripped);
         let mut cmd_line_w = to_wide_nul(&spec.command_line);
         let cwd_w = spec
@@ -1279,15 +1187,25 @@ mod win {
             if spec.allow_proc_spawn {
                 flags |= CREATE_NO_WINDOW;
             } else {
-                // `CREATE_NO_WINDOW` spawns `conhost.exe` as a child, which fails
-                // with `STATUS_DLL_INIT_FAILED` (`0xC0000142`) under
-                // `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`. `DETACHED_PROCESS`
-                // skips console-host creation while keeping redirected stdio pipes.
+                // `CREATE_NO_WINDOW` starts `conhost.exe` as a child of the new
+                // process. Under `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED` or an
+                // `ActiveProcessLimit` of 1, that start fails and the process
+                // never runs (checked on Windows 11 23H2: the dev-none startup
+                // checks time out with no output). `DETACHED_PROCESS` skips the
+                // console host and keeps the redirected stdio pipes.
                 flags |= DETACHED_PROCESS;
             }
         }
 
         let mut pi = PROCESS_INFORMATION::default();
+        // The child ends are inheritable only while this lock is held. The parent
+        // drops them right after the launch, so no other launch can inherit them.
+        let launch_guard = LAUNCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((stdin, stdout, stderr)) = &pipes {
+            set_inheritable(&stdin.child, true)?;
+            set_inheritable(&stdout.child, true)?;
+            set_inheritable(&stderr.child, true)?;
+        }
         // SAFETY: all wide buffers, `si.lpAttributeList`, `sec_caps`, and `env_block` stay alive for `CreateProcessW`.
         let ok = unsafe {
             CreateProcessW(
@@ -1303,6 +1221,7 @@ mod win {
                 &mut pi,
             )
         };
+        drop(launch_guard);
 
         if ok == 0 {
             return Err(WindowsSandboxError::Apply {
@@ -1325,20 +1244,19 @@ mod win {
                 reason: "CreateProcessW returned invalid process handle".to_string(),
             })?;
 
-        let (stdin, stdout, stderr) =
-            if let Some((stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w)) = pipes {
-                // Drop child pipe ends in parent immediately so EOF propagates on exit.
-                drop(stdin_r);
-                drop(stdout_w);
-                drop(stderr_w);
-                (
-                    Some(WindowsPipeWriter::new(owned_handle_into_std_file(stdin_w))),
-                    Some(WindowsPipeReader::new(owned_handle_into_std_file(stdout_r))),
-                    Some(WindowsPipeReader::new(owned_handle_into_std_file(stderr_r))),
-                )
-            } else {
-                (None, None, None)
-            };
+        let (stdin, stdout, stderr) = if let Some((stdin, stdout, stderr)) = pipes {
+            // Drop child pipe ends in parent immediately so EOF propagates on exit.
+            drop(stdin.child);
+            drop(stdout.child);
+            drop(stderr.child);
+            (
+                Some(WindowsPipeWriter::new(stdin.parent)),
+                Some(WindowsPipeReader::new(stdout.parent)),
+                Some(WindowsPipeReader::new(stderr.parent)),
+            )
+        } else {
+            (None, None, None)
+        };
 
         Ok(WindowsChild {
             pid: pi.dwProcessId,
@@ -1552,6 +1470,31 @@ mod tests {
         assert_eq!(
             p,
             r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem;C:\Tools\bin;D:/Apps"
+        );
+    }
+
+    #[test]
+    fn tree_defaults_keep_client_values_and_add_missing_ones() {
+        let env = with_windows_tree_defaults(
+            vec![("home".to_owned(), "X:\\mine".to_owned())],
+            Some("C:\\ws"),
+            &[("OS".to_owned(), "Windows_NT".to_owned())],
+            "dumb",
+        );
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("HOME"), Some("X:\\mine"));
+        assert_eq!(get("USERPROFILE"), Some("C:\\ws"));
+        assert_eq!(get("OS"), Some("Windows_NT"));
+        assert_eq!(get("TERM"), Some("dumb"));
+        assert_eq!(
+            env.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("home"))
+                .count(),
+            1
         );
     }
 

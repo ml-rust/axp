@@ -41,6 +41,7 @@ mod runtime;
 mod schema;
 mod session;
 mod state_store;
+mod windows_host;
 mod workspace;
 
 pub use artifact::{
@@ -51,7 +52,7 @@ pub use auth::CapToken;
 #[cfg(target_os = "windows")]
 pub use axp_sandbox::windows::journal::ensure_protected_owner_system_dacl;
 #[cfg(target_os = "windows")]
-pub use axp_sandbox::windows::profile::delete_tree_safe;
+pub use axp_sandbox::windows::profile::{delete_tree_safe, set_helper_exe_for_tests};
 pub use axp_sandbox::{WindowsAppContainerMode, WindowsProbeMode, windows_probe_mode};
 pub use builtins::builtin_registry;
 pub use capability::{
@@ -127,5 +128,9 @@ pub use session::{
 };
 pub use state_store::{
     DEFAULT_STATE_EVENT_CAPACITY, HostStateStore, StateEventStream, StateProvider, StateUriFilter,
+};
+pub use windows_host::{
+    WindowsHostConfig, configure_windows_host, set_windows_reserved_extra_dirs,
+    update_windows_host_config, windows_host_config,
 };
 pub use workspace::Workspace;
