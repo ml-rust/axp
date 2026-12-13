@@ -41,7 +41,7 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 | WebAssembly code | `code` jobs run WebAssembly components through `wasmtime`. |
 | Remote hosts | `axp serve --addr` listens on TCP with a bootstrap token. The server speaks plain HTTP, so put a TLS proxy in front of it. `axp-client` connects over HTTPS. |
 | Containers | `axp.environment` `0.1` manages OCI containers through `axp-env-oci` (rootless Podman) and `axp-env-agent` (Linux PID-1 guest agent). |
-| Virtual machines | No provider yet. |
+| Virtual machines | `axp.environment` `0.1` manages lightweight Linux VMs via `vz` (macOS Virtualization.framework) and `hcs` (Windows HCS), advertising `env.kernel_isolation` and managed via `axp env image add` / `axp env kit add`. |
 
 ## Install
 
@@ -67,7 +67,7 @@ cargo add axp-client               # client
 | `axp-transport` | `codemode` | `sonic`, `env-oci` |
 | `axp-env-oci` | None | Rootless Podman environment provider |
 | `axp-env-agent` | None | Static Linux PID-1 guest agent |
-| `axp-cli` | `tls` | `env-oci` (enables `--env-config` on `axp serve`) |
+| `axp-cli` | `tls` | `env-oci`, `env-vz`, `env-hcs` (enable `--env-config` on `axp serve`) |
 | `axp-client` | None | `tls` (`reqwest/rustls`) |
 
 ## Quick start

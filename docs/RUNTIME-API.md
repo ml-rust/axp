@@ -84,7 +84,7 @@ An unknown session, expired or closing session, and wrong token return the same 
 | `lease.release` | `session_id`, `cap_token` (optional), `lease_id`, `restore` (optional bool) | `ok`, `control_epoch` |
 | `environment.create` | `session_id`, `cap_token`, `template`, `capabilities`, `required_guarantees` (optional), `idempotency_key` (optional) | `EnvironmentReport` (`environment_id`, `generation`, `template`, `state`, optional `owner_session_id`, `host_managed`, `tier`, `grants`, `guarantees`, `runs_inside`, `limits`, `created_at_millis`, optional `error`) |
 | `environment.status` | `session_id`, `cap_token`, `environment_id`, `wait_ms` (optional, `<= 60000`) | `EnvironmentReport` |
-| `environment.list` | `session_id`, `cap_token` | `environments` (array of `EnvironmentReport`), `templates` |
+| `environment.list` | `session_id`, `cap_token` | `environments` (array of `EnvironmentReport`), `templates` (with `survives_restart`, `shares_supported`, and `guarantees`) |
 | `environment.remove` | `session_id`, `cap_token`, `environment_id` | `EnvironmentReport` |
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
@@ -105,7 +105,8 @@ When `axp.lease` `0.1` (depends on `axp.channel`) is negotiated or a channel kin
 When `axp.environment` `0.1` (optional member `create`) is negotiated, sessions can manage and bind execution environments:
 - **Resource kind:** `environment` (`{"kind":"environment","id":"<environment_id>"}`) binds a session to an existing environment.
 - **Grants:** `environment.create(<template>)`, `environment.observe(<id>)`, `environment.bind(<id>)`, and `environment.remove(<id>)` (exact targets; no `*` wildcards).
-- **Guarantees:** `env.process_isolation`, `env.host_fs_scope`, `env.host_ipc_none`, and `env.network_none` (alongside `proc.tree_teardown` on `proc.spawn` and terminal grants in bound sessions).
+- **Guarantees:** `env.process_isolation`, `env.host_fs_scope`, `env.host_ipc_none`, `env.network_none`, and `env.kernel_isolation` on VM providers (`vz`, `hcs`), alongside `proc.tree_teardown` on `proc.spawn` and terminal grants in bound sessions.
+- **VM policy & failure causes:** `ServerPolicy` adds `max_environments_creating` (default `4`) and `vm_kit_override_sha256`; environment errors may include `details.cause` values `path_form`, `too_many`, `mount_below`, `filesystem_unsupported`, and `share_identity_unsupported`.
 - **State:** `state://environment/<id>` exposes environment status via `state.read` when authorized by `environment.observe(<id>)` (or `bind`, `remove`, or owner).
 - **Bound-session exceptions:** A session bound to an `environment` resource may run `command` jobs and `terminal` channels without a `workspace` resource, evaluates grants against the `container` tier, and enforces `environment_grant_mismatch` on channel control attach, `lease.acquire`, and takeover if the caller's environment grants do not match.
 - **Error reasons (`details.reason`):** `environment_template_unknown`, `environment_grant_class`, `environment_path_reserved`, `environment_share_invalid`, `environment_write_without_read`, `environment_cwd_invalid`, `environment_tier_mismatch`, `environment_required`, `environment_job_unsupported`, `environment_grant_mismatch`, `environment_policy_denied`, `environment_host_managed`, `environment_backend_unavailable`, and `environment_not_ready`.
