@@ -42,11 +42,14 @@ pub const PROFILE_TERMINAL: &str = "axp.terminal";
 /// Control-lease profile identifier (v0.1+).
 pub const PROFILE_LEASE: &str = "axp.lease";
 
+/// Environment profile identifier (v0.1+).
+pub const PROFILE_ENVIRONMENT: &str = "axp.environment";
+
 /// Returns the negotiated profile version string for a known profile identifier.
 pub fn profile_version(profile: &str) -> Option<&'static str> {
     match profile {
         PROFILE_CORE | PROFILE_EXECUTION | PROFILE_STATE | PROFILE_ARTIFACT => Some("0.2"),
-        PROFILE_CHANNEL | PROFILE_TERMINAL | PROFILE_LEASE => Some("0.1"),
+        PROFILE_CHANNEL | PROFILE_TERMINAL | PROFILE_LEASE | PROFILE_ENVIRONMENT => Some("0.1"),
         _ => None,
     }
 }
@@ -60,6 +63,7 @@ pub const SUPPORTED_PROFILES: &[&str] = &[
     PROFILE_CHANNEL,
     PROFILE_TERMINAL,
     PROFILE_LEASE,
+    PROFILE_ENVIRONMENT,
 ];
 
 #[cfg(test)]
@@ -85,6 +89,7 @@ mod tests {
                 "axp.channel",
                 "axp.terminal",
                 "axp.lease",
+                "axp.environment",
             ]
         );
     }
@@ -115,6 +120,7 @@ mod tests {
         assert_eq!(profile_version(PROFILE_CHANNEL), Some("0.1"));
         assert_eq!(profile_version(PROFILE_TERMINAL), Some("0.1"));
         assert_eq!(profile_version(PROFILE_LEASE), Some("0.1"));
+        assert_eq!(profile_version(PROFILE_ENVIRONMENT), Some("0.1"));
         assert_eq!(profile_version("axp.unknown"), None);
     }
 }
