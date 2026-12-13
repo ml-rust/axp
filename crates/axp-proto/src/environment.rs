@@ -3,6 +3,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Capability, EnforcementTier, EnvironmentId, ErrorDetail, GrantReport, SessionId};
 
+/// Environment guarantee: processes in the environment cannot see, signal, or
+/// trace host processes or processes of other environments.
+pub const GUARANTEE_ENV_PROCESS_ISOLATION: &str = "env.process_isolation";
+/// Environment guarantee: filesystem access to the host is confined to the
+/// granted shares.
+pub const GUARANTEE_ENV_HOST_FS_SCOPE: &str = "env.host_fs_scope";
+/// Environment guarantee: processes in the environment cannot reach host IPC
+/// endpoints.
+pub const GUARANTEE_ENV_HOST_IPC_NONE: &str = "env.host_ipc_none";
+/// Environment guarantee: processes in the environment have no direct host
+/// network access.
+pub const GUARANTEE_ENV_NETWORK_NONE: &str = "env.network_none";
+/// Environment guarantee: the environment runs on a kernel separate from the
+/// host kernel.
+pub const GUARANTEE_ENV_KERNEL_ISOLATION: &str = "env.kernel_isolation";
+
+fn default_true() -> bool {
+    true
+}
+
 /// Lifecycle state of an environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -99,6 +119,12 @@ pub struct EnvironmentTemplateInfo {
     /// Maximum capabilities allowed for environments created from this template.
     #[serde(default)]
     pub max_capabilities: Vec<Capability>,
+    /// Whether host-managed environments from this template survive runtime restart.
+    #[serde(default = "default_true")]
+    pub survives_restart: bool,
+    /// Whether host directory shares are supported for this template.
+    #[serde(default = "default_true")]
+    pub shares_supported: bool,
 }
 
 /// Status report for an environment.

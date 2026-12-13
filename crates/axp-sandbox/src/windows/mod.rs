@@ -64,6 +64,8 @@ pub use process::{
 #[cfg(target_os = "windows")]
 pub use profile::WindowsAppContainerProfile;
 pub use profile::WindowsProfileId;
+#[cfg(target_os = "windows")]
+pub use win_util::file_object_id;
 
 type LogSink = Box<dyn Fn(&str) + Send + Sync>;
 

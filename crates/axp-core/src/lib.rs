@@ -94,15 +94,16 @@ pub use egress::{
 };
 pub use environment::{
     BoundEnvironmentInfo, BoxFuture, ENVIRONMENT_STATE_URI_PREFIX, EnvironmentChannelsHook,
-    EnvironmentExec, EnvironmentHandle, EnvironmentHostLogHook, EnvironmentJobStopMode,
-    EnvironmentJobsHook, EnvironmentLoss, EnvironmentPolicy, EnvironmentProcess,
-    EnvironmentProvider, EnvironmentRecord, EnvironmentRegistry, EnvironmentSpec,
-    EnvironmentStateProvider, EnvironmentTemplate, EnvironmentTemplateConfig, ExitStatus,
-    HostEnvironmentConfig, ImagePullPolicy, InstanceValidation, PinnedShares, ProbeReport,
-    ProcessOutput, ProcessSignal, ResolvedEnvGrant, RootfsMode, ShareSpec, ShareVerification,
-    TerminalSize, check_grants_cover_environment, compute_config_hash, environment_uri,
-    parse_environment_uri, resolve_and_pin_shares, resolve_environment_cwd, validate_create_grants,
-    validate_environment_share_path,
+    EnvironmentConfigFile, EnvironmentExec, EnvironmentHandle, EnvironmentHostLogHook,
+    EnvironmentJobStopMode, EnvironmentJobsHook, EnvironmentLoss, EnvironmentPolicy,
+    EnvironmentProcess, EnvironmentProvider, EnvironmentRecord, EnvironmentRegistry,
+    EnvironmentSpec, EnvironmentStateProvider, EnvironmentTemplate, EnvironmentTemplateConfig,
+    ExitStatus, HostEnvironmentConfig, ImagePullPolicy, InstanceValidation, PinnedShares,
+    ProbeReport, ProcessOutput, ProcessSignal, ResolvedEnvGrant, RootfsMode, ShareSpec,
+    ShareVerification, TerminalSize, check_grants_cover_environment,
+    check_reserved_path_by_identity, compute_config_hash, environment_uri, parse_environment_uri,
+    resolve_and_pin_shares, resolve_and_pin_shares_with_policy, resolve_environment_cwd,
+    validate_create_grants, validate_environment_share_path,
 };
 pub use error::{EnvironmentFailureCause, Error, Result};
 pub use job::{

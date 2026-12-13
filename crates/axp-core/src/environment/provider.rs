@@ -82,6 +82,10 @@ pub struct ProbeReport {
     pub runs_inside: Vec<String>,
     /// Human-readable reason when `available == false`.
     pub reason: Option<String>,
+    /// Whether host-managed environments from this template survive runtime restart.
+    pub survives_restart: bool,
+    /// Whether host directory shares are supported for this template.
+    pub shares_supported: bool,
 }
 
 impl ProbeReport {
@@ -93,6 +97,8 @@ impl ProbeReport {
             guarantees,
             runs_inside,
             reason: None,
+            survives_restart: true,
+            shares_supported: true,
         }
     }
 
@@ -104,7 +110,23 @@ impl ProbeReport {
             guarantees: Vec::new(),
             runs_inside: Vec::new(),
             reason: Some(reason.into()),
+            survives_restart: false,
+            shares_supported: false,
         }
+    }
+
+    /// Set whether host-managed environments from this template survive runtime restart.
+    #[must_use]
+    pub fn with_survives_restart(mut self, survives_restart: bool) -> Self {
+        self.survives_restart = survives_restart;
+        self
+    }
+
+    /// Set whether host directory shares are supported for this template.
+    #[must_use]
+    pub fn with_shares_supported(mut self, shares_supported: bool) -> Self {
+        self.shares_supported = shares_supported;
+        self
     }
 }
 
@@ -292,6 +314,18 @@ pub trait EnvironmentProvider: Send + Sync + 'static {
             let handle = self.adopt(record).await?;
             handle.remove().await
         })
+    }
+
+    /// Whether host-managed environments created by this provider survive runtime
+    /// restart and can be adopted.
+    fn survives_restart(&self) -> bool {
+        true
+    }
+
+    /// Per-environment host memory overhead in bytes counted against
+    /// `max_environment_memory_bytes_total` (256 MiB for VM providers).
+    fn memory_overhead_bytes(&self) -> u64 {
+        0
     }
 }
 

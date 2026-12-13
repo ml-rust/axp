@@ -9,7 +9,9 @@ use axp_sandbox::resolve_share_dir;
 
 use crate::{CapabilitySet, Error, NetConnectTarget, Result, RuntimeCapability, Workspace};
 
-use super::config::validate_environment_share_path;
+use super::config::{
+    EnvironmentPolicy, check_reserved_path_by_identity, validate_environment_share_path,
+};
 use super::provider::ShareSpec;
 
 /// Resolved host-side grant fixed on an environment at creation time.
@@ -79,14 +81,39 @@ pub fn resolve_and_pin_shares(
     creator_workspace: Option<&Workspace>,
     creator_opaque_workspace: bool,
 ) -> Result<PinnedShares> {
+    resolve_and_pin_shares_with_policy(
+        capabilities,
+        creator_workspace,
+        creator_opaque_workspace,
+        "",
+        &EnvironmentPolicy::default(),
+    )
+}
+
+/// Resolve `$workspace` grants against `creator_workspace`, validate reserved paths
+/// (both syntactically and by object identity against `policy`), ensure every `fs.write`
+/// has a covering `fs.read`, and pin directory identities without following symlinks.
+pub fn resolve_and_pin_shares_with_policy(
+    capabilities: &[RuntimeCapability],
+    creator_workspace: Option<&Workspace>,
+    creator_opaque_workspace: bool,
+    provider: &str,
+    policy: &EnvironmentPolicy,
+) -> Result<PinnedShares> {
     let mut resolved_grants = Vec::with_capacity(capabilities.len());
     let mut fs_entries: Vec<(PathBuf, PathBuf, PathBuf, bool)> = Vec::new();
 
     for cap in capabilities {
         match cap {
             RuntimeCapability::FsRead(path) => {
-                let (host_path, container_path, wire_grant, err_path) =
-                    resolve_abs_share(path, false, creator_workspace, creator_opaque_workspace)?;
+                let (host_path, container_path, wire_grant, err_path) = resolve_abs_share(
+                    path,
+                    false,
+                    creator_workspace,
+                    creator_opaque_workspace,
+                    provider,
+                    policy,
+                )?;
                 fs_entries.push((host_path.clone(), container_path.clone(), err_path, false));
                 resolved_grants.push(ResolvedEnvGrant::FsRead {
                     host_path,
@@ -95,8 +122,14 @@ pub fn resolve_and_pin_shares(
                 });
             }
             RuntimeCapability::FsReadWorkspace(rel) => {
-                let (host_path, container_path, wire_grant, err_path) =
-                    resolve_ws_share(rel, false, creator_workspace, creator_opaque_workspace)?;
+                let (host_path, container_path, wire_grant, err_path) = resolve_ws_share(
+                    rel,
+                    false,
+                    creator_workspace,
+                    creator_opaque_workspace,
+                    provider,
+                    policy,
+                )?;
                 fs_entries.push((host_path.clone(), container_path.clone(), err_path, false));
                 resolved_grants.push(ResolvedEnvGrant::FsRead {
                     host_path,
@@ -105,8 +138,14 @@ pub fn resolve_and_pin_shares(
                 });
             }
             RuntimeCapability::FsWrite(path) => {
-                let (host_path, container_path, wire_grant, err_path) =
-                    resolve_abs_share(path, true, creator_workspace, creator_opaque_workspace)?;
+                let (host_path, container_path, wire_grant, err_path) = resolve_abs_share(
+                    path,
+                    true,
+                    creator_workspace,
+                    creator_opaque_workspace,
+                    provider,
+                    policy,
+                )?;
                 fs_entries.push((host_path.clone(), container_path.clone(), err_path, true));
                 resolved_grants.push(ResolvedEnvGrant::FsWrite {
                     host_path,
@@ -115,8 +154,14 @@ pub fn resolve_and_pin_shares(
                 });
             }
             RuntimeCapability::FsWriteWorkspace(rel) => {
-                let (host_path, container_path, wire_grant, err_path) =
-                    resolve_ws_share(rel, true, creator_workspace, creator_opaque_workspace)?;
+                let (host_path, container_path, wire_grant, err_path) = resolve_ws_share(
+                    rel,
+                    true,
+                    creator_workspace,
+                    creator_opaque_workspace,
+                    provider,
+                    policy,
+                )?;
                 fs_entries.push((host_path.clone(), container_path.clone(), err_path, true));
                 resolved_grants.push(ResolvedEnvGrant::FsWrite {
                     host_path,
@@ -212,9 +257,12 @@ fn resolve_abs_share(
     is_write: bool,
     creator_workspace: Option<&Workspace>,
     creator_opaque_workspace: bool,
+    provider: &str,
+    policy: &EnvironmentPolicy,
 ) -> Result<(PathBuf, PathBuf, Capability, PathBuf)> {
     let host_path = path.to_path_buf();
     validate_environment_share_path(&host_path)?;
+    check_reserved_path_by_identity(&host_path, is_write, provider, policy)?;
 
     if creator_opaque_workspace
         && let Some(ws) = creator_workspace
@@ -252,6 +300,8 @@ fn resolve_ws_share(
     is_write: bool,
     creator_workspace: Option<&Workspace>,
     creator_opaque_workspace: bool,
+    provider: &str,
+    policy: &EnvironmentPolicy,
 ) -> Result<(PathBuf, PathBuf, Capability, PathBuf)> {
     let ws = creator_workspace.ok_or(Error::WorkspaceRequired)?;
     let host_path = if rel.as_os_str().is_empty() {
@@ -260,6 +310,7 @@ fn resolve_ws_share(
         ws.root().join(rel)
     };
     if let Err(Error::EnvironmentPathReserved { .. }) = validate_environment_share_path(&host_path)
+        .and_then(|()| check_reserved_path_by_identity(&host_path, is_write, provider, policy))
     {
         let err_path = if creator_opaque_workspace {
             if rel.as_os_str().is_empty() {

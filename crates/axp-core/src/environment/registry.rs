@@ -18,7 +18,7 @@ use axp_proto::{
     EnvironmentState, EnvironmentTemplateInfo, ErrorDetail, ErrorKind, GrantReport, SessionId,
     StateEntry, StateSummary,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::artifact::sha256_hex;
@@ -38,7 +38,9 @@ use super::provider::{
     EnvironmentExec, EnvironmentHandle, EnvironmentProvider, EnvironmentSpec, EnvironmentTemplate,
     ProbeReport, ShareSpec,
 };
-use super::shares::{ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares};
+use super::shares::{
+    ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares_with_policy,
+};
 use super::state::{
     ENVIRONMENT_STATE_CONTENT_TYPE, EnvironmentStateProvider, EnvironmentStateSource,
     environment_uri,
@@ -288,6 +290,7 @@ pub(super) struct EnvironmentEntry {
     pub(super) required_guarantees: Vec<String>,
     pub(super) runs_inside: Vec<String>,
     pub(super) limits: EnvironmentLimits,
+    pub(super) memory_overhead_bytes: u64,
     pub(super) created_at_millis: u64,
     pub(super) error: Option<ErrorDetail>,
     pub(super) provider_released: bool,
@@ -343,6 +346,7 @@ pub(super) struct EnvironmentRegistryInner {
     pub(super) providers: RwLock<HashMap<String, Arc<dyn EnvironmentProvider>>>,
     pub(super) probe_cache: RwLock<HashMap<String, CachedProbe>>,
     pub(super) environments: RwLock<HashMap<String, EnvironmentEntry>>,
+    pub(super) create_semaphore: RwLock<Arc<Semaphore>>,
     pub(super) last_host_generations: Mutex<HashMap<String, u64>>,
     pub(super) idempotency: Mutex<HashMap<(SessionId, String), EnvIdempotencyEntry>>,
     pub(super) rate_limiters: Mutex<HashMap<SessionId, RateTokenBucket>>,
@@ -447,6 +451,7 @@ impl EnvironmentRegistry {
         let socket_dir = temp_dir
             .as_ref()
             .map_or_else(std::env::temp_dir, |d| d.0.clone());
+        let creating_permits = policy.max_environments_creating.max(1);
 
         Self {
             inner: Arc::new(EnvironmentRegistryInner {
@@ -455,6 +460,7 @@ impl EnvironmentRegistry {
                 providers: RwLock::new(HashMap::new()),
                 probe_cache: RwLock::new(HashMap::new()),
                 environments: RwLock::new(HashMap::new()),
+                create_semaphore: RwLock::new(Arc::new(Semaphore::new(creating_permits))),
                 last_host_generations: Mutex::new(HashMap::new()),
                 idempotency: Mutex::new(HashMap::new()),
                 rate_limiters: Mutex::new(HashMap::new()),
@@ -623,9 +629,25 @@ impl EnvironmentRegistry {
         !policy.environment_templates.is_empty()
     }
 
+    pub(super) fn create_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(
+            &self
+                .inner
+                .create_semaphore
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
     /// Replace the active [`EnvironmentPolicy`], invalidating any stale probe cache entries.
     pub fn set_policy(&self, policy: EnvironmentPolicy) {
+        let creating_permits = policy.max_environments_creating.max(1);
         *self.inner.policy.write().unwrap_or_else(|p| p.into_inner()) = policy;
+        *self
+            .inner
+            .create_semaphore
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(Semaphore::new(creating_permits));
         self.inner
             .probe_cache
             .write()
@@ -880,7 +902,10 @@ impl EnvironmentRegistry {
                 None,
                 "environment_backend_unavailable",
             );
-            return Err(Error::EnvironmentBackendUnavailable { reason });
+            return Err(Error::EnvironmentBackendUnavailable {
+                reason,
+                cause: None,
+            });
         }
 
         let Some(provider) = self.get_provider(&tpl_cfg.provider) else {
@@ -894,6 +919,7 @@ impl EnvironmentRegistry {
             );
             return Err(Error::EnvironmentBackendUnavailable {
                 reason: format!("provider `{}` unavailable", tpl_cfg.provider),
+                cause: None,
             });
         };
 
@@ -913,21 +939,49 @@ impl EnvironmentRegistry {
             }
         };
 
-        let pinned =
-            match resolve_and_pin_shares(&parsed_caps, session_ws.as_ref(), session_opaque_ws) {
-                Ok(p) => p,
-                Err(err) => {
-                    record_denied_audit(
-                        &self.inner.sessions,
-                        session_id,
-                        EnvironmentOperation::Create,
-                        Some(template_name.to_owned()),
-                        None,
-                        error_audit_reason(&err),
-                    );
-                    return Err(err);
-                }
-            };
+        let policy_snapshot = self
+            .inner
+            .policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let pinned = match resolve_and_pin_shares_with_policy(
+            &parsed_caps,
+            session_ws.as_ref(),
+            session_opaque_ws,
+            &tpl_cfg.provider,
+            &policy_snapshot,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                record_denied_audit(
+                    &self.inner.sessions,
+                    session_id,
+                    EnvironmentOperation::Create,
+                    Some(template_name.to_owned()),
+                    None,
+                    error_audit_reason(&err),
+                );
+                return Err(err);
+            }
+        };
+
+        if !probe.shares_supported && !pinned.shares.is_empty() {
+            record_denied_audit(
+                &self.inner.sessions,
+                session_id,
+                EnvironmentOperation::Create,
+                Some(template_name.to_owned()),
+                None,
+                "environment_backend_unavailable",
+            );
+            return Err(Error::EnvironmentBackendUnavailable {
+                reason: format!(
+                    "template `{template_name}` does not support host directory shares"
+                ),
+                cause: Some("share_identity_unsupported".to_owned()),
+            });
+        }
 
         // Rule 4: session's own grants cover each requested grant (permits).
         let uncovered_session = check_grants_cover_environment(
@@ -1033,7 +1087,8 @@ impl EnvironmentRegistry {
         };
         let created_at_millis = now_millis();
 
-        let (state_uri, cancel_create, report) = {
+        let memory_overhead_bytes = provider.memory_overhead_bytes();
+        let (state_uri, cancel_create, report, create_permit) = {
             let policy = self.inner.policy.read().unwrap_or_else(|p| p.into_inner());
             let mut envs = self
                 .inner
@@ -1041,8 +1096,15 @@ impl EnvironmentRegistry {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
 
-            if let Err(err) = check_quotas(&envs, &policy, &template, Some(&root_sid), false, None)
-            {
+            if let Err(err) = check_quotas(
+                &envs,
+                &policy,
+                &template,
+                memory_overhead_bytes,
+                Some(&root_sid),
+                false,
+                None,
+            ) {
                 drop(envs);
                 let limit_name = match &err {
                     Error::ResourceLimit { limit, .. } => limit.as_str(),
@@ -1058,6 +1120,29 @@ impl EnvironmentRegistry {
                 );
                 return Err(err);
             }
+
+            let create_permit: OwnedSemaphorePermit =
+                match self.create_semaphore().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        drop(envs);
+                        record_denied_audit(
+                            &self.inner.sessions,
+                            session_id,
+                            EnvironmentOperation::Create,
+                            Some(template_name.to_owned()),
+                            None,
+                            "max_environments_creating",
+                        );
+                        return Err(Error::resource_limit(
+                            "max_environments_creating",
+                            format!(
+                                "max_environments_creating ({}) exceeded",
+                                policy.max_environments_creating
+                            ),
+                        ));
+                    }
+                };
 
             // Rate limiter check (only charged when quotas also have room).
             {
@@ -1108,6 +1193,7 @@ impl EnvironmentRegistry {
                 required_guarantees: req_guarantees.to_vec(),
                 runs_inside: probe.runs_inside.clone(),
                 limits,
+                memory_overhead_bytes,
                 created_at_millis,
                 error: None,
                 provider_released: false,
@@ -1127,7 +1213,12 @@ impl EnvironmentRegistry {
             };
             let report = entry.to_report();
             envs.insert(env_id.clone(), entry);
-            (environment_uri(&env_id), cancel_create, report)
+            (
+                environment_uri(&env_id),
+                cancel_create,
+                report,
+                create_permit,
+            )
         };
 
         // Mark idempotency entry Ready before spawning async creation.
@@ -1171,7 +1262,7 @@ impl EnvironmentRegistry {
         let registry = self.clone();
         tokio::spawn(async move {
             registry
-                .run_creation_task(provider, spec, 1, cancel_create)
+                .run_creation_task(provider, spec, 1, cancel_create, Some(create_permit))
                 .await;
         });
 
@@ -1313,6 +1404,8 @@ impl EnvironmentRegistry {
                         tier: probe.tier,
                         guarantees: probe.guarantees,
                         max_capabilities: tpl_cfg.max_capabilities,
+                        survives_restart: probe.survives_restart,
+                        shares_supported: probe.shares_supported,
                     });
                 }
             }
@@ -1881,6 +1974,7 @@ pub(super) fn check_quotas(
     envs: &HashMap<String, EnvironmentEntry>,
     policy: &EnvironmentPolicy,
     template: &EnvironmentTemplate,
+    new_memory_overhead_bytes: u64,
     root_sid: Option<&SessionId>,
     host_managed: bool,
     exclude_env_id: Option<&str>,
@@ -1904,7 +1998,9 @@ pub(super) fn check_quotas(
             }
         }
         cpus_total = cpus_total.saturating_add(u64::from(entry.limits.cpus));
-        mem_total = mem_total.saturating_add(entry.limits.memory_bytes);
+        mem_total = mem_total
+            .saturating_add(entry.limits.memory_bytes)
+            .saturating_add(entry.memory_overhead_bytes);
         if let Some(d) = entry.limits.disk_bytes {
             disk_total = disk_total.saturating_add(d);
         }
@@ -1938,7 +2034,11 @@ pub(super) fn check_quotas(
         ));
     }
 
-    if mem_total.saturating_add(template.memory_bytes) > policy.max_environment_memory_bytes_total {
+    if mem_total
+        .saturating_add(template.memory_bytes)
+        .saturating_add(new_memory_overhead_bytes)
+        > policy.max_environment_memory_bytes_total
+    {
         return Err(Error::resource_limit(
             "max_environment_memory_bytes_total",
             format!(
@@ -2335,8 +2435,9 @@ pub(super) mod tests {
     use super::super::provider::{BoxFuture, EnvironmentLoss, EnvironmentRecord};
     use super::*;
     use crate::auth::CapToken;
-    use crate::environment::config::validate_environment_share_path;
+    use crate::environment::config::{HostEnvironmentConfig, validate_environment_share_path};
     use crate::environment::provider::{EnvironmentProcess, InstanceValidation, ShareVerification};
+    use crate::environment::shares::resolve_and_pin_shares;
     use crate::session::SessionOptions;
 
     struct MockHandle {
@@ -2538,6 +2639,8 @@ pub(super) mod tests {
             image: "ghcr.io/example/dev@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
             allow_mutable_image: false,
             pull: super::super::provider::ImagePullPolicy::Never,
+            allow_mutable_image_set: false,
+            pull_set: false,
             user: "1000:1000".to_owned(),
             workdir: "/".to_owned(),
             rootfs: super::super::provider::RootfsMode::Writable,
@@ -2885,6 +2988,489 @@ pub(super) mod tests {
         assert_eq!(
             stopped_jobs.lock().unwrap().as_slice(),
             &[(r1.environment_id.0, 1, EnvironmentJobStopMode::Killed)]
+        );
+    }
+
+    #[test]
+    fn vm_template_and_config_file_validation() {
+        use super::super::config::EnvironmentConfigFile;
+
+        let valid_hash = "a".repeat(64);
+        let valid_json = format!(
+            r#"{{
+                "name": "vm-dev",
+                "provider": "vz",
+                "image": "sha256:{valid_hash}",
+                "cpus": 1,
+                "memory_bytes": 536870912,
+                "rootfs": "writable",
+                "disk_bytes": 1073741824
+            }}"#
+        );
+        let valid: EnvironmentTemplateConfig = serde_json::from_str(&valid_json).unwrap();
+        valid.validate().unwrap();
+
+        let valid_ro_json = format!(
+            r#"{{
+                "name": "vm-ro",
+                "provider": "hcs",
+                "image": "sha256:{valid_hash}",
+                "cpus": 1,
+                "memory_bytes": 536870912,
+                "rootfs": "read-only"
+            }}"#
+        );
+        let valid_ro: EnvironmentTemplateConfig = serde_json::from_str(&valid_ro_json).unwrap();
+        valid_ro.validate().unwrap();
+
+        // Bad image
+        let bad_img: EnvironmentTemplateConfig = serde_json::from_str(
+            &valid_json.replace(&format!("sha256:{valid_hash}"), "alpine:3.21"),
+        )
+        .unwrap();
+        assert!(bad_img.validate().is_err());
+
+        // allow_mutable_image: false still rejected when explicitly present
+        let mut_false =
+            valid_json.replace(r#""cpus": 1"#, r#""allow_mutable_image": false, "cpus": 1"#);
+        let mut_tpl: EnvironmentTemplateConfig = serde_json::from_str(&mut_false).unwrap();
+        assert!(mut_tpl.validate().is_err());
+
+        // pull: "never" still rejected when explicitly present
+        let pull_never = valid_json.replace(r#""cpus": 1"#, r#""pull": "never", "cpus": 1"#);
+        let pull_tpl: EnvironmentTemplateConfig = serde_json::from_str(&pull_never).unwrap();
+        assert!(pull_tpl.validate().is_err());
+
+        // Bad cpus (0 or > logical_cpus)
+        let zero_cpus: EnvironmentTemplateConfig =
+            serde_json::from_str(&valid_json.replace(r#""cpus": 1"#, r#""cpus": 0"#)).unwrap();
+        assert!(zero_cpus.validate().is_err());
+        let too_many_cpus: EnvironmentTemplateConfig =
+            serde_json::from_str(&valid_json.replace(r#""cpus": 1"#, r#""cpus": 999999"#)).unwrap();
+        assert!(too_many_cpus.validate().is_err());
+
+        // Bad memory_bytes (< 512 MiB or not multiple of 1 MiB)
+        let small_mem: EnvironmentTemplateConfig =
+            serde_json::from_str(&valid_json.replace("536870912", "268435456")).unwrap();
+        assert!(small_mem.validate().is_err());
+        let unaligned_mem: EnvironmentTemplateConfig =
+            serde_json::from_str(&valid_json.replace("536870912", "536870913")).unwrap();
+        assert!(unaligned_mem.validate().is_err());
+
+        // writable without disk_bytes
+        let writable_no_disk: EnvironmentTemplateConfig =
+            serde_json::from_str(&valid_json.replace(
+                r#",
+                "disk_bytes": 1073741824"#,
+                "",
+            ))
+            .unwrap();
+        assert!(writable_no_disk.validate().is_err());
+
+        // read-only with disk_bytes
+        let ro_with_disk: EnvironmentTemplateConfig = serde_json::from_str(
+            &valid_ro_json.replace(r#""read-only""#, r#""read-only", "disk_bytes": 1024"#),
+        )
+        .unwrap();
+        assert!(ro_with_disk.validate().is_err());
+
+        // vm_kit_override_sha256 validation
+        let good_cfg = EnvironmentConfigFile {
+            vm_kit_override_sha256: Some(valid_hash),
+            ..EnvironmentConfigFile::default()
+        };
+        good_cfg.validate().unwrap();
+        let bad_cfg = EnvironmentConfigFile {
+            vm_kit_override_sha256: Some("not-hex".to_owned()),
+            ..EnvironmentConfigFile::default()
+        };
+        assert!(bad_cfg.validate().is_err());
+    }
+
+    #[derive(Clone)]
+    struct SlowVmProvider {
+        id: String,
+        active_creating: Arc<std::sync::atomic::AtomicUsize>,
+        max_creating_seen: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<Notify>,
+        shares_supported: bool,
+        survives_restart: bool,
+        overhead_bytes: u64,
+        existing_records: Arc<Mutex<Vec<EnvironmentRecord>>>,
+        remove_lock_held: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SlowVmProvider {
+        fn new(id: &str) -> Self {
+            Self {
+                id: id.to_owned(),
+                active_creating: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_creating_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                gate: Arc::new(Notify::new()),
+                shares_supported: true,
+                survives_restart: true,
+                overhead_bytes: super::super::config::VM_MEMORY_OVERHEAD_BYTES,
+                existing_records: Arc::new(Mutex::new(Vec::new())),
+                remove_lock_held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl EnvironmentProvider for SlowVmProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn survives_restart(&self) -> bool {
+            self.survives_restart
+        }
+
+        fn memory_overhead_bytes(&self) -> u64 {
+            self.overhead_bytes
+        }
+
+        fn probe<'a>(&'a self, _template: &'a EnvironmentTemplate) -> BoxFuture<'a, ProbeReport> {
+            let survives = self.survives_restart;
+            let shares = self.shares_supported;
+            Box::pin(async move {
+                ProbeReport::ok(
+                    EnforcementTier::Container,
+                    vec![
+                        "env.process_isolation".to_owned(),
+                        "env.host_fs_scope".to_owned(),
+                        "env.host_ipc_none".to_owned(),
+                        "env.network_none".to_owned(),
+                    ],
+                    vec!["command".to_owned(), "terminal".to_owned()],
+                )
+                .with_survives_restart(survives)
+                .with_shares_supported(shares)
+            })
+        }
+
+        fn create(
+            &self,
+            spec: EnvironmentSpec,
+        ) -> BoxFuture<'_, Result<Box<dyn EnvironmentHandle>>> {
+            let active = Arc::clone(&self.active_creating);
+            let max_seen = Arc::clone(&self.max_creating_seen);
+            let gate = Arc::clone(&self.gate);
+            Box::pin(async move {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(cur, Ordering::SeqCst);
+                gate.notified().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                let shares_verified = spec
+                    .shares
+                    .iter()
+                    .map(|s| ShareVerification {
+                        host_path: s.host_path.clone(),
+                        container_path: s.container_path.clone(),
+                        verified: true,
+                    })
+                    .collect();
+                Ok(Box::new(MockHandle {
+                    validation: InstanceValidation {
+                        checks_run: Vec::new(),
+                        shares_verified,
+                        guarantees: vec![
+                            "env.process_isolation".to_owned(),
+                            "env.host_fs_scope".to_owned(),
+                            "env.host_ipc_none".to_owned(),
+                            "env.network_none".to_owned(),
+                        ],
+                    },
+                    remove_calls: Arc::new(AtomicU64::new(0)),
+                    fail_remove_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    lost_notify: Arc::new(Notify::new()),
+                }) as Box<dyn EnvironmentHandle>)
+            })
+        }
+
+        fn existing<'a>(
+            &'a self,
+            _host_id: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<EnvironmentRecord>>> {
+            let recs = Arc::clone(&self.existing_records);
+            Box::pin(async move { Ok(recs.lock().unwrap().clone()) })
+        }
+
+        fn adopt<'a>(
+            &'a self,
+            _record: &'a EnvironmentRecord,
+        ) -> BoxFuture<'a, Result<Box<dyn EnvironmentHandle>>> {
+            Box::pin(async {
+                Err(Error::ExecutionFailed {
+                    reason: "adopt not supported".to_owned(),
+                })
+            })
+        }
+
+        fn remove_unadopted<'a>(
+            &'a self,
+            record: &'a EnvironmentRecord,
+        ) -> BoxFuture<'a, Result<()>> {
+            let recs = Arc::clone(&self.existing_records);
+            let lock_held = Arc::clone(&self.remove_lock_held);
+            let id = record.environment_id.clone();
+            Box::pin(async move {
+                if lock_held.load(Ordering::SeqCst) {
+                    return Err(Error::ExecutionFailed {
+                        reason: "environment_adopt_failed: lock held".to_owned(),
+                    });
+                }
+                recs.lock().unwrap().retain(|r| r.environment_id != id);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn max_environments_creating_caps_session_and_queues_host_managed() {
+        let sessions = SessionStore::new();
+        let sid = SessionId("s_1".into());
+        sessions
+            .open(
+                sid.clone(),
+                None,
+                EnforcementTier::KernelLsm,
+                CapabilitySet::from_wire(&[Capability("environment.create(dev)".into())]).unwrap(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+
+        let policy = EnvironmentPolicy {
+            environment_templates: vec![base_template("dev", vec![])],
+            max_environments: 16,
+            max_environments_per_root_session: 16,
+            max_environments_creating: 4,
+            max_environment_cpus_total: 64,
+            max_environment_memory_bytes_total: 64 * 1024 * 1024 * 1024,
+            environment_create_rate_per_minute: 100,
+            ..EnvironmentPolicy::default()
+        };
+        let registry = EnvironmentRegistry::new(sessions.clone(), policy);
+        let provider = Arc::new(SlowVmProvider::new("mock"));
+        registry.register_provider(provider.clone()).unwrap();
+
+        for _ in 0..4 {
+            let r = registry
+                .create_environment(&sid, "dev", &[], None, None)
+                .await
+                .unwrap();
+            assert_eq!(r.state, EnvironmentState::Creating);
+        }
+        // 5th session create fails with max_environments_creating
+        let err = registry
+            .create_environment(&sid, "dev", &[], None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::ResourceLimit { limit, .. } if limit == "max_environments_creating"),
+            "unexpected err: {err:?}"
+        );
+
+        // Release the 4 session creates
+        tokio::task::yield_now().await;
+        provider.gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 6 host-managed envs all start with at most 4 concurrent
+        provider.max_creating_seen.store(0, Ordering::SeqCst);
+        let host_envs: Vec<HostEnvironmentConfig> = (0..6)
+            .map(|i| HostEnvironmentConfig {
+                id: format!("host-{i}"),
+                template: "dev".to_owned(),
+                capabilities: Vec::new(),
+            })
+            .collect();
+        registry.set_policy(EnvironmentPolicy {
+            environment_templates: vec![base_template("dev", vec![])],
+            host_environments: host_envs,
+            max_environments: 16,
+            max_environments_per_root_session: 16,
+            max_environments_creating: 4,
+            max_environment_cpus_total: 64,
+            max_environment_memory_bytes_total: 64 * 1024 * 1024 * 1024,
+            environment_create_rate_per_minute: 100,
+            ..EnvironmentPolicy::default()
+        });
+        registry
+            .startup_reconcile("h1", false, &HashSet::new())
+            .await
+            .expect("startup_reconcile");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(provider.max_creating_seen.load(Ordering::SeqCst) <= 4);
+
+        // Unblock batches until all 6 finish
+        for _ in 0..4 {
+            provider.gate.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let obs_sid = SessionId("s_obs".into());
+        let obs_caps: Vec<Capability> = (0..6)
+            .map(|i| Capability(format!("environment.observe(host-{i})")))
+            .collect();
+        sessions
+            .open(
+                obs_sid.clone(),
+                None,
+                EnforcementTier::KernelLsm,
+                CapabilitySet::from_wire(&obs_caps).unwrap(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+        for i in 0..6 {
+            let rep = registry
+                .status(&obs_sid, &format!("host-{i}"), None)
+                .await
+                .unwrap();
+            assert_eq!(rep.state, EnvironmentState::Running);
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_memory_overhead_counted_against_total_memory_quota() {
+        let sessions = SessionStore::new();
+        let sid = SessionId("s_mem".into());
+        sessions
+            .open(
+                sid.clone(),
+                None,
+                EnforcementTier::KernelLsm,
+                CapabilitySet::from_wire(&[Capability("environment.create(vm)".into())]).unwrap(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+
+        let mut tpl = base_template("vm", vec![]);
+        tpl.memory_bytes = 512 * 1024 * 1024;
+        // Total = 1 GiB + 256 MiB: fits 1 VM (512 + 256 = 768 MiB), rejects 2nd (1536 MiB > 1280 MiB).
+        let policy = EnvironmentPolicy {
+            environment_templates: vec![tpl],
+            max_environment_memory_bytes_total: 1024 * 1024 * 1024 + 256 * 1024 * 1024,
+            ..EnvironmentPolicy::default()
+        };
+        let registry = EnvironmentRegistry::new(sessions, policy);
+        let provider = Arc::new(SlowVmProvider::new("mock"));
+        registry.register_provider(provider.clone()).unwrap();
+
+        let _r1 = registry
+            .create_environment(&sid, "vm", &[], None, None)
+            .await
+            .unwrap();
+        let err = registry
+            .create_environment(&sid, "vm", &[], None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::ResourceLimit { limit, .. } if limit == "max_environment_memory_bytes_total"),
+            "unexpected err: {err:?}"
+        );
+        provider.gate.notify_waiters();
+    }
+
+    #[test]
+    fn reserved_path_by_identity_enforces_state_config_exe_and_parents() {
+        use super::super::config::check_reserved_path_by_identity;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent_dir = tmp.path().join("axp-home");
+        let state_root = parent_dir.join("state");
+        let state_sub = state_root.join("images");
+        let config_dir = tmp.path().join("cfg");
+        let exe_dir = tmp.path().join("bin");
+        let ok_dir = tmp.path().join("work");
+        for d in [&state_sub, &config_dir, &exe_dir, &ok_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let policy = EnvironmentPolicy {
+            reserved_state_root: Some(state_root.clone()),
+            reserved_config_dirs: vec![config_dir.clone()],
+            reserved_executable_dir: Some(exe_dir.clone()),
+            ..EnvironmentPolicy::default()
+        };
+
+        // State root & subdirs & parent denied for read and write
+        assert!(matches!(
+            check_reserved_path_by_identity(&state_root, false, "oci", &policy),
+            Err(Error::EnvironmentPathReserved { .. })
+        ));
+        assert!(matches!(
+            check_reserved_path_by_identity(&state_sub, false, "oci", &policy),
+            Err(Error::EnvironmentPathReserved { .. })
+        ));
+        assert!(matches!(
+            check_reserved_path_by_identity(&parent_dir, false, "oci", &policy),
+            Err(Error::EnvironmentPathReserved { .. })
+        ));
+
+        // Config dir denied for read and write
+        assert!(matches!(
+            check_reserved_path_by_identity(&config_dir, false, "oci", &policy),
+            Err(Error::EnvironmentPathReserved { .. })
+        ));
+
+        // Executable dir: read allowed, write denied
+        check_reserved_path_by_identity(&exe_dir, false, "oci", &policy).unwrap();
+        assert!(matches!(
+            check_reserved_path_by_identity(&exe_dir, true, "oci", &policy),
+            Err(Error::EnvironmentPathReserved { .. })
+        ));
+
+        // Unrelated dir allowed
+        check_reserved_path_by_identity(&ok_dir, true, "oci", &policy).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shares_unsupported_rejects_fs_read_with_cause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&share_dir).unwrap();
+
+        let sessions = SessionStore::new();
+        let sid = SessionId("s_share".into());
+        let cap = Capability(format!("fs.read({})", share_dir.display()));
+        sessions
+            .open(
+                sid.clone(),
+                None,
+                EnforcementTier::KernelLsm,
+                CapabilitySet::from_wire(&[
+                    Capability("environment.create(vm)".into()),
+                    cap.clone(),
+                ])
+                .unwrap(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+
+        let policy = EnvironmentPolicy {
+            environment_templates: vec![base_template("vm", vec![cap.clone()])],
+            ..EnvironmentPolicy::default()
+        };
+        let registry = EnvironmentRegistry::new(sessions, policy);
+        let mut provider = SlowVmProvider::new("mock");
+        provider.shares_supported = false;
+        let provider = Arc::new(provider);
+        registry.register_provider(provider).unwrap();
+
+        let list = registry.list(&sid).await.unwrap();
+        assert_eq!(list.templates.len(), 1);
+        assert!(!list.templates[0].shares_supported);
+
+        let err = registry
+            .create_environment(&sid, "vm", &[cap], None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::EnvironmentBackendUnavailable { cause: Some(c), .. }
+                    if c == "share_identity_unsupported"
+            ),
+            "unexpected err: {err:?}"
         );
     }
 }

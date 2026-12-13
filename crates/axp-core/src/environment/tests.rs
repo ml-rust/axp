@@ -365,6 +365,8 @@ fn test_template(name: &str, max_caps: Vec<Capability>) -> EnvironmentTemplateCo
             .to_owned(),
         allow_mutable_image: false,
         pull: ImagePullPolicy::Never,
+        allow_mutable_image_set: false,
+        pull_set: false,
         user: "1000:1000".to_owned(),
         workdir: "/work".to_owned(),
         rootfs: RootfsMode::Writable,

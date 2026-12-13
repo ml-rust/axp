@@ -108,6 +108,7 @@ impl EnvironmentProvider for OciEnvironmentProvider {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -124,6 +125,7 @@ impl EnvironmentProvider for OciEnvironmentProvider {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -143,6 +145,7 @@ impl EnvironmentProvider for OciEnvironmentProvider {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -159,6 +162,7 @@ impl EnvironmentProvider for OciEnvironmentProvider {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -196,6 +200,7 @@ impl EnvironmentHandle for OciEnvironmentHandle {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -266,6 +271,7 @@ impl EnvironmentProcess for OciEnvironmentProcess {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -282,6 +288,7 @@ impl EnvironmentProcess for OciEnvironmentProcess {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -308,6 +315,7 @@ impl EnvironmentProcess for OciEnvironmentProcess {
             Box::pin(async {
                 Err(Error::EnvironmentBackendUnavailable {
                     reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
                 })
             })
         }
@@ -837,10 +845,14 @@ mod linux_impl {
                     "axp-env-agent binary not found at `{}`",
                     config.agent_binary.display()
                 ),
+                cause: None,
             });
         }
         if let Err(reason) = super::check_agent_binary_static(&config.agent_binary) {
-            return Err(Error::EnvironmentBackendUnavailable { reason });
+            return Err(Error::EnvironmentBackendUnavailable {
+                reason,
+                cause: None,
+            });
         }
         let (uid, gid) = parse_template_user(&spec.template.user)
             .map_err(|reason| Error::ExecutionFailed { reason })?;
@@ -1067,7 +1079,12 @@ mod linux_impl {
     ) -> Result<Vec<EnvironmentRecord>> {
         let ps_out = match run_podman(&config.podman_bin, &build_ps_args(host_id)).await {
             Ok(out) => out,
-            Err(reason) => return Err(Error::EnvironmentBackendUnavailable { reason }),
+            Err(reason) => {
+                return Err(Error::EnvironmentBackendUnavailable {
+                    reason,
+                    cause: None,
+                });
+            }
         };
         let containers =
             parse_ps_json(&ps_out).map_err(|reason| Error::ExecutionFailed { reason })?;

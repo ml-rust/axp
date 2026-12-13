@@ -505,6 +505,8 @@ pub enum Error {
     EnvironmentBackendUnavailable {
         /// Human-readable unavailability reason.
         reason: String,
+        /// Optional machine-readable cause (e.g. `"share_identity_unsupported"`).
+        cause: Option<String>,
     },
 
     /// The environment is not ready.

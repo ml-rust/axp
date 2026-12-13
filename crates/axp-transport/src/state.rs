@@ -182,6 +182,8 @@ pub struct ServerPolicy {
     pub max_environments: usize,
     /// Maximum concurrent environments per root session.
     pub max_environments_per_root_session: usize,
+    /// Maximum environments in `creating` concurrently across the host.
+    pub max_environments_creating: usize,
     /// Maximum aggregate CPU quota across all active environments.
     pub max_environment_cpus_total: u64,
     /// Maximum aggregate memory quota in bytes across all active environments.
@@ -192,6 +194,10 @@ pub struct ServerPolicy {
     pub environment_create_rate_per_minute: u32,
     /// Whether `environment.create` (and `environment.remove`) are enabled on this host.
     pub environment_allow_create: bool,
+    /// Runtime state root reserved against all environment shares.
+    pub reserved_state_root: Option<std::path::PathBuf>,
+    /// Config/token directories reserved against all environment shares.
+    pub reserved_config_dirs: Vec<std::path::PathBuf>,
 }
 
 impl Default for ServerPolicy {
@@ -248,6 +254,7 @@ impl Default for ServerPolicy {
             max_environments: axp_core::environment::DEFAULT_MAX_ENVIRONMENTS,
             max_environments_per_root_session:
                 axp_core::environment::DEFAULT_MAX_ENVIRONMENTS_PER_ROOT_SESSION,
+            max_environments_creating: axp_core::environment::DEFAULT_MAX_ENVIRONMENTS_CREATING,
             max_environment_cpus_total: axp_core::environment::DEFAULT_MAX_ENVIRONMENT_CPUS_TOTAL,
             max_environment_memory_bytes_total:
                 axp_core::environment::DEFAULT_MAX_ENVIRONMENT_MEMORY_BYTES_TOTAL,
@@ -255,6 +262,8 @@ impl Default for ServerPolicy {
             environment_create_rate_per_minute:
                 axp_core::environment::DEFAULT_ENVIRONMENT_CREATE_RATE_PER_MINUTE,
             environment_allow_create: true,
+            reserved_state_root: None,
+            reserved_config_dirs: Vec::new(),
         }
     }
 }
@@ -667,6 +676,24 @@ impl ServerPolicy {
         self
     }
 
+    /// Configure maximum environments in `creating` concurrently across the host.
+    pub fn with_max_environments_creating(mut self, max: usize) -> Self {
+        self.max_environments_creating = max;
+        self
+    }
+
+    /// Configure the runtime state root reserved against all environment shares.
+    pub fn with_reserved_state_root(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.reserved_state_root = path;
+        self
+    }
+
+    /// Configure config/token directories reserved against all environment shares.
+    pub fn with_reserved_config_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.reserved_config_dirs = dirs;
+        self
+    }
+
     /// Configure maximum aggregate CPU quota across all active environments.
     pub fn with_max_environment_cpus_total(mut self, max: u64) -> Self {
         self.max_environment_cpus_total = max;
@@ -699,15 +726,22 @@ impl ServerPolicy {
 
     /// Build an [`axp_core::environment::EnvironmentPolicy`] snapshot from this server policy.
     pub fn environment_policy(&self) -> axp_core::environment::EnvironmentPolicy {
+        let reserved_executable_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         axp_core::environment::EnvironmentPolicy {
             environment_templates: self.environment_templates.clone(),
             host_environments: self.host_environments.clone(),
             max_environments: self.max_environments,
             max_environments_per_root_session: self.max_environments_per_root_session,
+            max_environments_creating: self.max_environments_creating,
             max_environment_cpus_total: self.max_environment_cpus_total,
             max_environment_memory_bytes_total: self.max_environment_memory_bytes_total,
             max_environment_disk_bytes_total: self.max_environment_disk_bytes_total,
             environment_create_rate_per_minute: self.environment_create_rate_per_minute,
+            reserved_state_root: self.reserved_state_root.clone(),
+            reserved_config_dirs: self.reserved_config_dirs.clone(),
+            reserved_executable_dir,
         }
     }
 
@@ -775,6 +809,9 @@ impl ServerPolicy {
         }
         if self.max_grant_walk_objects == 0 {
             return Err("max_grant_walk_objects must be greater than 0".to_owned());
+        }
+        if self.max_environments_creating == 0 {
+            return Err("max_environments_creating must be greater than 0".to_owned());
         }
         self.environment_policy()
             .validate()
@@ -1630,6 +1667,34 @@ mod tests {
             .validate_startup()
             .expect_err("zero max_grant_walk_objects must be rejected");
         assert!(err.contains("max_grant_walk_objects"), "err={err}");
+    }
+
+    #[test]
+    fn validate_startup_rejects_zero_max_environments_creating() {
+        let err = ServerPolicy::default()
+            .with_max_environments_creating(0)
+            .validate_startup()
+            .expect_err("zero max_environments_creating must be rejected");
+        assert!(err.contains("max_environments_creating"), "err={err}");
+    }
+
+    #[test]
+    fn environment_policy_populates_creating_cap_and_reserved_paths() {
+        let policy = ServerPolicy::default()
+            .with_max_environments_creating(6)
+            .with_reserved_state_root(Some(std::path::PathBuf::from("/var/lib/axp")))
+            .with_reserved_config_dirs(vec![std::path::PathBuf::from("/etc/axp")])
+            .environment_policy();
+        assert_eq!(policy.max_environments_creating, 6);
+        assert_eq!(
+            policy.reserved_state_root,
+            Some(std::path::PathBuf::from("/var/lib/axp"))
+        );
+        assert_eq!(
+            policy.reserved_config_dirs,
+            vec![std::path::PathBuf::from("/etc/axp")]
+        );
+        assert!(policy.reserved_executable_dir.is_some());
     }
 
     #[test]

@@ -24,7 +24,10 @@ use super::registry::{
     notify_state_changed, now_millis, populate_grant_reports, root_session_id,
     validate_instance_result,
 };
-use super::shares::{ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares};
+use super::shares::{
+    ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares,
+    resolve_and_pin_shares_with_policy,
+};
 use super::state::environment_uri;
 
 struct PreparedHostEnv {
@@ -135,13 +138,81 @@ impl EnvironmentRegistry {
         durable: bool,
         restored_sessions: &HashSet<SessionId>,
     ) {
-        let should_keep = durable
+        let owner_restored = durable
             && record
                 .owner_session_id
                 .as_ref()
                 .is_some_and(|sid| restored_sessions.contains(sid));
 
-        if !should_keep {
+        if !provider.survives_restart() {
+            if owner_restored
+                && let Some(tpl_cfg) = policy
+                    .environment_templates
+                    .iter()
+                    .find(|t| t.name == record.template && t.provider == provider.id())
+            {
+                let template = tpl_cfg.to_template();
+                let entry = EnvironmentEntry {
+                    environment_id: record.environment_id.clone(),
+                    generation: record.generation,
+                    template: template.clone(),
+                    host_managed: false,
+                    owner_session_id: record.owner_session_id.clone(),
+                    root_session_id: record
+                        .owner_session_id
+                        .as_ref()
+                        .map(|s| root_session_id(&self.inner.sessions, s)),
+                    state: EnvironmentState::Failed,
+                    tier: axp_proto::EnforcementTier::Container,
+                    resolved_grants: Vec::new(),
+                    shares: Vec::new(),
+                    has_network: false,
+                    grants_reports: Vec::new(),
+                    guarantees: Vec::new(),
+                    expected_guarantees: Vec::new(),
+                    required_guarantees: Vec::new(),
+                    runs_inside: Vec::new(),
+                    limits: EnvironmentLimits {
+                        cpus: template.cpus,
+                        memory_bytes: template.memory_bytes,
+                        pids: template.pids,
+                        disk_bytes: template.disk_bytes,
+                    },
+                    memory_overhead_bytes: provider.memory_overhead_bytes(),
+                    created_at_millis: now_millis(),
+                    error: Some(failure_error_detail(
+                        EnvironmentFailureCause::Lost,
+                        None,
+                        "environment provider does not survive runtime restart",
+                    )),
+                    provider_released: true,
+                    ended_at: Some(Instant::now()),
+                    state_revision: 1,
+                    notify: Arc::new(Notify::new()),
+                    cancel_create: Arc::new(Notify::new()),
+                    handle: None,
+                    proxy: None,
+                    backoff_secs: DEFAULT_RETRY_INTERVAL_SECS,
+                };
+                self.inner
+                    .environments
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(record.environment_id.clone(), entry);
+            }
+            if let Err(err) = provider.remove_unadopted(record).await {
+                log_host(
+                    &self.inner,
+                    &format!(
+                        "skipping non-adopting session environment `{}` during sweep: {err}",
+                        record.environment_id
+                    ),
+                );
+            }
+            return;
+        }
+
+        if !owner_restored {
             if let Err(err) = provider.remove_unadopted(record).await {
                 log_host(
                     &self.inner,
@@ -271,6 +342,7 @@ impl EnvironmentRegistry {
                         pids: template.pids,
                         disk_bytes: template.disk_bytes,
                     },
+                    memory_overhead_bytes: provider.memory_overhead_bytes(),
                     created_at_millis: now_millis(),
                     error: None,
                     provider_released: false,
@@ -367,6 +439,97 @@ impl EnvironmentRegistry {
         let mut adopt_record = record.clone();
         adopt_record.egress_socket_path = sock_path;
 
+        if !provider.survives_restart() {
+            match provider.remove_unadopted(record).await {
+                Ok(()) => {
+                    let next_g = record.generation.saturating_add(1);
+                    min_next_gen
+                        .entry(host_cfg.id.clone())
+                        .and_modify(|g| *g = (*g).max(next_g))
+                        .or_insert(next_g);
+                }
+                Err(err) if is_adopt_lock_error(&err) => {
+                    let initial_backoff = self
+                        .inner
+                        .retry_interval
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_secs()
+                        .max(1);
+                    let entry = EnvironmentEntry {
+                        environment_id: host_cfg.id.clone(),
+                        generation: record.generation,
+                        template: prepared.template.clone(),
+                        host_managed: true,
+                        owner_session_id: None,
+                        root_session_id: None,
+                        state: EnvironmentState::Failed,
+                        tier: prepared.probe.tier,
+                        resolved_grants: prepared.resolved_grants,
+                        shares: prepared.shares,
+                        has_network: prepared.has_network,
+                        grants_reports: Vec::new(),
+                        guarantees: Vec::new(),
+                        expected_guarantees: prepared.expected_guarantees,
+                        required_guarantees: Vec::new(),
+                        runs_inside: prepared.probe.runs_inside,
+                        limits: prepared.limits,
+                        memory_overhead_bytes: provider.memory_overhead_bytes(),
+                        created_at_millis: now_millis(),
+                        error: Some(failure_error_detail(
+                            EnvironmentFailureCause::AdoptFailed,
+                            None,
+                            &err.to_string(),
+                        )),
+                        provider_released: false,
+                        ended_at: Some(Instant::now()),
+                        state_revision: 1,
+                        notify: Arc::new(Notify::new()),
+                        cancel_create: Arc::new(Notify::new()),
+                        handle: None,
+                        proxy: None,
+                        backoff_secs: initial_backoff,
+                    };
+                    self.inner
+                        .environments
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(host_cfg.id.clone(), entry);
+                    log_host(
+                        &self.inner,
+                        &format!(
+                            "host environment `{}` lock held ({}); scheduling retry",
+                            host_cfg.id, err
+                        ),
+                    );
+                    handled_host_envs.insert(host_cfg.id.clone());
+                    let reg = self.clone();
+                    let prov = Arc::clone(provider);
+                    let rec = record.clone();
+                    let cfg = host_cfg.clone();
+                    tokio::spawn(async move {
+                        reg.retry_host_adopt_loop(prov, rec, cfg, initial_backoff)
+                            .await;
+                    });
+                }
+                Err(err) => {
+                    log_host(
+                        &self.inner,
+                        &format!(
+                            "host environment `{}` sweep failed ({err}); recreating",
+                            host_cfg.id
+                        ),
+                    );
+                    let next_g = record.generation.saturating_add(1);
+                    min_next_gen
+                        .entry(host_cfg.id.clone())
+                        .and_modify(|g| *g = (*g).max(next_g))
+                        .or_insert(next_g);
+                }
+            }
+            return;
+        }
+
         // Try adopting matching host-managed container.
         match provider.adopt(&adopt_record).await {
             Ok(handle) => {
@@ -426,6 +589,7 @@ impl EnvironmentRegistry {
                     required_guarantees: Vec::new(),
                     runs_inside: prepared.probe.runs_inside,
                     limits: prepared.limits,
+                    memory_overhead_bytes: provider.memory_overhead_bytes(),
                     created_at_millis: now_millis(),
                     error: None,
                     provider_released: false,
@@ -484,6 +648,7 @@ impl EnvironmentRegistry {
                         required_guarantees: Vec::new(),
                         runs_inside: prepared.probe.runs_inside,
                         limits: prepared.limits,
+                        memory_overhead_bytes: provider.memory_overhead_bytes(),
                         created_at_millis: now_millis(),
                         error: Some(failure_error_detail(
                             EnvironmentFailureCause::AdoptFailed,
@@ -553,10 +718,32 @@ impl EnvironmentRegistry {
                 reason: probe
                     .reason
                     .unwrap_or_else(|| "template probe failed".to_owned()),
+                cause: None,
             });
         }
         let parsed = validate_create_grants(&host_cfg.capabilities)?;
-        let pinned = resolve_and_pin_shares(&parsed, None, false)?;
+        let policy_snapshot = self
+            .inner
+            .policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let pinned = resolve_and_pin_shares_with_policy(
+            &parsed,
+            None,
+            false,
+            &tpl_cfg.provider,
+            &policy_snapshot,
+        )?;
+        if !probe.shares_supported && !pinned.shares.is_empty() {
+            return Err(Error::EnvironmentBackendUnavailable {
+                reason: format!(
+                    "template `{}` does not support host directory shares",
+                    tpl_cfg.name
+                ),
+                cause: Some("share_identity_unsupported".to_owned()),
+            });
+        }
         let max_caps = CapabilitySet::from_wire(&tpl_cfg.max_capabilities)?;
         let uncovered = check_grants_cover_environment(&max_caps, None, &pinned.resolved_grants);
         if !uncovered.is_empty() {
@@ -643,6 +830,52 @@ impl EnvironmentRegistry {
                         host_cfg.id
                     ),
                 );
+                let template = tpl_cfg.to_template();
+                let entry = EnvironmentEntry {
+                    environment_id: host_cfg.id.clone(),
+                    generation,
+                    template: template.clone(),
+                    host_managed: true,
+                    owner_session_id: None,
+                    root_session_id: None,
+                    state: EnvironmentState::Failed,
+                    tier: axp_proto::EnforcementTier::Container,
+                    resolved_grants: Vec::new(),
+                    shares: Vec::new(),
+                    has_network: false,
+                    grants_reports: Vec::new(),
+                    guarantees: Vec::new(),
+                    expected_guarantees: Vec::new(),
+                    required_guarantees: Vec::new(),
+                    runs_inside: Vec::new(),
+                    limits: EnvironmentLimits {
+                        cpus: template.cpus,
+                        memory_bytes: template.memory_bytes,
+                        pids: template.pids,
+                        disk_bytes: template.disk_bytes,
+                    },
+                    memory_overhead_bytes: 0,
+                    created_at_millis: now_millis(),
+                    error: Some(failure_error_detail(
+                        EnvironmentFailureCause::StartFailed,
+                        None,
+                        &err.to_string(),
+                    )),
+                    provider_released: true,
+                    ended_at: Some(Instant::now()),
+                    state_revision: 1,
+                    notify: Arc::new(Notify::new()),
+                    cancel_create: Arc::new(Notify::new()),
+                    handle: None,
+                    proxy: None,
+                    backoff_secs: DEFAULT_RETRY_INTERVAL_SECS,
+                };
+                self.inner
+                    .environments
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(host_cfg.id.clone(), entry);
+                notify_state_changed(&self.inner, environment_uri(&host_cfg.id), 1);
                 return;
             }
         };
@@ -680,6 +913,7 @@ impl EnvironmentRegistry {
                 &envs,
                 &policy,
                 &prepared.template,
+                provider.memory_overhead_bytes(),
                 None,
                 true,
                 Some(&host_cfg.id),
@@ -713,6 +947,7 @@ impl EnvironmentRegistry {
                 required_guarantees: Vec::new(),
                 runs_inside: prepared.probe.runs_inside,
                 limits: prepared.limits,
+                memory_overhead_bytes: provider.memory_overhead_bytes(),
                 created_at_millis: now_millis(),
                 error: None,
                 provider_released: false,
@@ -755,7 +990,7 @@ impl EnvironmentRegistry {
 
         let reg = self.clone();
         tokio::spawn(async move {
-            reg.run_creation_task(provider, spec, generation, cancel_create)
+            reg.run_creation_task(provider, spec, generation, cancel_create, None)
                 .await;
         });
     }
@@ -845,6 +1080,25 @@ impl EnvironmentRegistry {
             };
             if !still_failed_adopt {
                 return;
+            }
+
+            if !provider.survives_restart() {
+                match provider.remove_unadopted(&record).await {
+                    Ok(()) => {
+                        self.start_host_environment(&host_cfg, record.generation.saturating_add(1))
+                            .await;
+                        return;
+                    }
+                    Err(err) if is_adopt_lock_error(&err) => {
+                        backoff = backoff.saturating_mul(2).min(max_backoff);
+                        continue;
+                    }
+                    Err(_) => {
+                        self.start_host_environment(&host_cfg, record.generation.saturating_add(1))
+                            .await;
+                        return;
+                    }
+                }
             }
 
             match provider.adopt(&record).await {

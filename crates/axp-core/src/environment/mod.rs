@@ -16,9 +16,10 @@ pub use config::{
     DEFAULT_ENVIRONMENT_CREATE_TIMEOUT_MS, DEFAULT_ENVIRONMENT_MEMORY_BYTES,
     DEFAULT_ENVIRONMENT_PIDS, DEFAULT_ENVIRONMENT_USER, DEFAULT_ENVIRONMENT_WORKDIR,
     DEFAULT_MAX_ENVIRONMENT_CPUS_TOTAL, DEFAULT_MAX_ENVIRONMENT_MEMORY_BYTES_TOTAL,
-    DEFAULT_MAX_ENVIRONMENTS, DEFAULT_MAX_ENVIRONMENTS_PER_ROOT_SESSION, EnvironmentPolicy,
-    EnvironmentTemplateConfig, HostEnvironmentConfig, validate_create_grants,
-    validate_environment_share_path,
+    DEFAULT_MAX_ENVIRONMENTS, DEFAULT_MAX_ENVIRONMENTS_CREATING,
+    DEFAULT_MAX_ENVIRONMENTS_PER_ROOT_SESSION, EnvironmentConfigFile, EnvironmentPolicy,
+    EnvironmentTemplateConfig, HostEnvironmentConfig, VM_MEMORY_OVERHEAD_BYTES,
+    check_reserved_path_by_identity, validate_create_grants, validate_environment_share_path,
 };
 pub use provider::{
     BoxFuture, EnvironmentExec, EnvironmentHandle, EnvironmentLoss, EnvironmentProcess,
@@ -33,6 +34,7 @@ pub use registry::{
 };
 pub use shares::{
     PinnedShares, ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares,
+    resolve_and_pin_shares_with_policy,
 };
 pub use state::{
     ENVIRONMENT_STATE_URI_PREFIX, EnvironmentStateProvider, environment_uri, parse_environment_uri,
