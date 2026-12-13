@@ -276,7 +276,7 @@ mod win {
         GetSystemDirectoryW, GetWindowsDirectoryW,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
@@ -1240,7 +1240,15 @@ mod win {
 
         let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
         if spec.create_no_window {
-            flags |= CREATE_NO_WINDOW;
+            if spec.allow_proc_spawn {
+                flags |= CREATE_NO_WINDOW;
+            } else {
+                // `CREATE_NO_WINDOW` spawns `conhost.exe` as a child, which fails
+                // with `STATUS_DLL_INIT_FAILED` (`0xC0000142`) under
+                // `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`. `DETACHED_PROCESS`
+                // skips console-host creation while keeping redirected stdio pipes.
+                flags |= DETACHED_PROCESS;
+            }
         }
 
         let mut pi = PROCESS_INFORMATION::default();
