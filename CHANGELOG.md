@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Execution environments (`axp.environment` `0.1`) with `environment.create`, `environment.status`, `environment.list`, and `environment.remove` RPC methods, `environment` resource bindings, and `state://environment/<id>` status views.
+- Rootless Podman container environment provider (`axp-env-oci`) and static Linux PID-1 guest agent (`axp-env-agent`) with 4-stage validation, enabled via `--features env-oci` and `axp serve --env-config`.
+- Environment grants (`environment.create(<template>)`, `environment.observe(<id>)`, `environment.bind(<id>)`, `environment.remove(<id>)`), guarantees (`env.process_isolation`, `env.host_fs_scope`, `env.host_ipc_none`, `env.network_none`), and audit events (`environment_created`, `environment_failed`, `environment_removed`, `environment_denied`).
+
+### Changed
+
+- Unbound `container` tier sessions now return `environment_required` on `command` jobs instead of failing as unimplemented; bind an `environment` resource to run `command` jobs and `terminal` channels without a `workspace`.
+- `RuntimeCapability` gained 4 environment variants (`EnvironmentCreate`, `EnvironmentObserve`, `EnvironmentBind`, `EnvironmentRemove`); update exhaustive matches on `RuntimeCapability` to handle them.
+- `SessionAuditEventKind` gained 4 environment variants (`EnvironmentCreated`, `EnvironmentFailed`, `EnvironmentRemoved`, `EnvironmentDenied`); update exhaustive matches on `SessionAuditEventKind` or match `Unknown`.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

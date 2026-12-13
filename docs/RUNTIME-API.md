@@ -82,6 +82,10 @@ An unknown session, expired or closing session, and wrong token return the same 
 | `lease.acquire` | `session_id`, `cap_token` (optional), `channel_id`, `mode` (`if_free`, `request`, `takeover`), `ttl_ms` (optional), `actor` (optional), `note` (optional) | `lease_id`, `state`, `channel_id`, `control_epoch`, optional `depth`, optional `expires_at_millis` |
 | `lease.renew` | `session_id`, `cap_token` (optional), `lease_id`, `ttl_ms` (optional) | `lease_id`, `expires_at_millis` |
 | `lease.release` | `session_id`, `cap_token` (optional), `lease_id`, `restore` (optional bool) | `ok`, `control_epoch` |
+| `environment.create` | `session_id`, `cap_token`, `template`, `capabilities`, `required_guarantees` (optional), `idempotency_key` (optional) | `EnvironmentReport` (`environment_id`, `generation`, `template`, `state`, optional `owner_session_id`, `host_managed`, `tier`, `grants`, `guarantees`, `runs_inside`, `limits`, `created_at_millis`, optional `error`) |
+| `environment.status` | `session_id`, `cap_token`, `environment_id`, `wait_ms` (optional, `<= 60000`) | `EnvironmentReport` |
+| `environment.list` | `session_id`, `cap_token` | `environments` (array of `EnvironmentReport`), `templates` |
+| `environment.remove` | `session_id`, `cap_token`, `environment_id` | `EnvironmentReport` |
 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
@@ -92,6 +96,14 @@ When `axp.terminal` `0.1` is negotiated on Linux or macOS, `pty.open` expands to
 When `axp.terminal` (`snapshot` optional member) and `axp.state` are negotiated, `state://channel/<channel_id>/screen` exposes the terminal screen snapshot via `state.read`, gated by `channel.observe(terminal)` or `channel.control(terminal)` grants.
 
 When `axp.lease` `0.1` (depends on `axp.channel`) is negotiated or a channel kind is in `lease_managed_kinds` (default `["terminal"]`), control leases govern channel input. `channel.takeover(<kind>[,<channel_id>])` (guarantee `channel.takeover_gate`) authorizes `mode: "takeover"`. WebSocket attachments exchange `role`, `role_ack`, `lease_request`, and `lease_granted` control frames; `state://channel/<channel_id>/lease` exposes `LeaseStateView`. Errors use `details.reason` values `lease_not_held`, `lease_unsupported`, and `control_taken` (also sent before closing displaced non-lease-aware controllers).
+
+When `axp.environment` `0.1` (optional member `create`) is negotiated, sessions can manage and bind execution environments:
+- **Resource kind:** `environment` (`{"kind":"environment","id":"<environment_id>"}`) binds a session to an existing environment.
+- **Grants:** `environment.create(<template>)`, `environment.observe(<id>)`, `environment.bind(<id>)`, and `environment.remove(<id>)` (exact targets; no `*` wildcards).
+- **Guarantees:** `env.process_isolation`, `env.host_fs_scope`, `env.host_ipc_none`, and `env.network_none` (alongside `proc.tree_teardown` on `proc.spawn` and terminal grants in bound sessions).
+- **State:** `state://environment/<id>` exposes environment status via `state.read` when authorized by `environment.observe(<id>)` (or `bind`, `remove`, or owner).
+- **Bound-session exceptions:** A session bound to an `environment` resource may run `command` jobs and `terminal` channels without a `workspace` resource, evaluates grants against the `container` tier, and enforces `environment_grant_mismatch` on channel control attach, `lease.acquire`, and takeover if the caller's environment grants do not match.
+- **Error reasons (`details.reason`):** `environment_required`, `environment_not_found`, `environment_not_ready`, `environment_unhealthy`, `environment_busy`, `environment_quota_exceeded`, `environment_image_denied`, `environment_provider_unavailable`, `environment_create_failed`, `environment_attach_failed`, `environment_remove_failed`, `environment_agent_error`, `environment_grant_mismatch`, and `environment_workspace_unsupported`.
 
 `job.attach` and `state.subscribe` are streaming SSE endpoints, not JSON-RPC methods. Calling them through `POST <base>` returns `INVALID_REQUEST` pointing to `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe`.
 
@@ -207,6 +219,10 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 | `egress_denied` | `job_id` or `channel_id`, `host`, `port`, `reason` |
 | `egress_summary` | `job_id` or `channel_id`, `destinations` (`[{ host, port, allowed, denied, bytes_up, bytes_down }]`), `truncated` |
 | `egress_audit_truncated` | None |
+| `environment_created` | `environment_id`, `generation`, `template` |
+| `environment_failed` | `environment_id`, `generation`, `cause` |
+| `environment_removed` | `environment_id`, `generation`, `reason`, optional `by_session_id` |
+| `environment_denied` | `operation`, optional `template` or `environment_id`, `reason` |
 
 The audit log does not record file writes or file reads.
 

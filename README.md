@@ -40,7 +40,8 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 | External APIs | MCP servers and bridge programs mount as capabilities. See [MCP](#mcp). |
 | WebAssembly code | `code` jobs run WebAssembly components through `wasmtime`. |
 | Remote hosts | `axp serve --addr` listens on TCP with a bootstrap token. The server speaks plain HTTP, so put a TLS proxy in front of it. `axp-client` connects over HTTPS. |
-| Containers and virtual machines | No provider yet. The `container` sandbox tier stops job start with an error. |
+| Containers | `axp.environment` `0.1` manages OCI containers through `axp-env-oci` (rootless Podman) and `axp-env-agent` (Linux PID-1 guest agent). |
+| Virtual machines | No provider yet. |
 
 ## Install
 
@@ -63,7 +64,10 @@ cargo add axp-client               # client
 | ----- | ---------------- | ----------------- |
 | `axp-core` | `codemode` | Disable default features to leave out `wasmtime`. |
 | `axp-proto` | None | `rkyv` |
-| `axp-transport` | `codemode` | `sonic` |
+| `axp-transport` | `codemode` | `sonic`, `env-oci` |
+| `axp-env-oci` | None | Rootless Podman environment provider |
+| `axp-env-agent` | None | Static Linux PID-1 guest agent |
+| `axp-cli` | `tls` | `env-oci` (enables `--env-config` on `axp serve`) |
 | `axp-client` | None | `tls` (`reqwest/rustls`) |
 
 ## Quick start
@@ -171,6 +175,7 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 | `--mcp-desc <text>` | None | Description for one static MCP tool. |
 | `--mcp-bridge <program>` | None | Program that runs the tool. |
 | `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
+| `--env-config <path>` | None | JSON file configuring execution environment providers (requires `--features env-oci`). |
 
 ## Sandbox tiers
 
@@ -181,7 +186,7 @@ Each session declares a sandbox tier. A job stops with an error when the host ca
 | `kernel-lsm` | Landlock limits file access, `rlimit` caps resources, and seccomp-bpf blocks `ptrace`, `process_vm_readv`, `process_vm_writev` and io_uring calls. | Linux with Landlock. Other systems stop job start with an error. |
 | `process-token` | Seatbelt (`sandbox_init`) and `rlimit` (best effort). | macOS. Windows and Linux stop job start with an error. |
 | `dev-none` | None. | All systems. Requires `--allow-dev-none`. |
-| `container` | Not implemented. | Job start stops with an error. |
+| `container` | OCI container isolation via `axp-env-oci` and `axp-env-agent` (when bound to an `environment` resource). | Linux hosts with rootless Podman (`--features env-oci`). Unbound sessions stop with `environment_required`. |
 
 | Grant | Enforced by | Notes |
 | ----- | ----------- | ----- |
@@ -234,7 +239,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 
 - Interactive terminals on Windows (ConPTY); Linux and macOS interactive PTY channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1`. Non-terminal interactive channel profiles are not specified yet.
 
-- Sandboxing on Windows, and the `container` tier.
+- Sandboxing on Windows, and VM environment providers.
 - Sessions that survive a server restart. A restart ends all sessions and jobs.
 - Client libraries in languages other than Rust.
 
