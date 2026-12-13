@@ -1246,7 +1246,12 @@ async fn rfc0006_04_lifecycle_state_and_client_roundtrip() {
         })
         .await
         .expect("environment_status");
-    assert_eq!(status.state, EnvironmentState::Running);
+    assert_eq!(
+        status.state,
+        EnvironmentState::Running,
+        "environment failed: {:?}",
+        status.error
+    );
 
     // Delegate bound child
     let child_res = assert_rpc_ok(
@@ -1554,7 +1559,12 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         })
         .await
         .expect("environment_status");
-    assert_eq!(status.state, EnvironmentState::Running);
+    assert_eq!(
+        status.state,
+        EnvironmentState::Running,
+        "environment failed: {:?}",
+        status.error
+    );
     for g in [
         "env.process_isolation",
         "env.host_fs_scope",
