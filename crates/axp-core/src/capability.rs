@@ -1238,6 +1238,29 @@ fn parse_fs_path(raw: &str, original: &str) -> Result<FsPath> {
     parse_abs_path(raw, original).map(FsPath::Abs)
 }
 
+#[cfg(not(windows))]
+const ABS_PATH_REASON: &str = "path must be absolute (start with `/`)";
+#[cfg(windows)]
+const ABS_PATH_REASON: &str = "path must be absolute (start with a drive letter such as `C:\\`)";
+
+/// Whether `raw` has the shape of an absolute path on this host.
+///
+/// On Windows, drive-letter, rooted, UNC, verbatim and device forms all pass
+/// here. The grant check (`axp_sandbox::windows::validate_grant_path_syntax`)
+/// then refuses every form RFC 0007 §4 does not support, with
+/// `acl_unsupported`.
+fn is_abs_capability_path(raw: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let b = raw.as_bytes();
+        raw.starts_with(['/', '\\']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    }
+    #[cfg(not(windows))]
+    {
+        raw.starts_with('/')
+    }
+}
+
 /// Parse and validate an absolute path component from a capability string.
 fn parse_abs_path(raw: &str, original: &str) -> Result<PathBuf> {
     let err = |reason: &str| Error::CapabilityParse {
@@ -1245,8 +1268,8 @@ fn parse_abs_path(raw: &str, original: &str) -> Result<PathBuf> {
         reason: reason.to_owned(),
     };
 
-    if !raw.starts_with('/') {
-        return Err(err("path must be absolute (start with `/`)"));
+    if !is_abs_capability_path(raw) {
+        return Err(err(ABS_PATH_REASON));
     }
 
     let path = PathBuf::from(raw);
