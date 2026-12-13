@@ -48,7 +48,11 @@ pub use artifact::{
     DiskArtifactBackend, InMemoryArtifactBackend, is_valid_artifact_id, sha256_hex,
 };
 pub use auth::CapToken;
-pub use axp_sandbox::WindowsAppContainerMode;
+#[cfg(target_os = "windows")]
+pub use axp_sandbox::windows::journal::ensure_protected_owner_system_dacl;
+#[cfg(target_os = "windows")]
+pub use axp_sandbox::windows::profile::delete_tree_safe;
+pub use axp_sandbox::{WindowsAppContainerMode, WindowsProbeMode, windows_probe_mode};
 pub use builtins::builtin_registry;
 pub use capability::{
     BoundEnvironmentContext, CapabilitySet, EgressAvailability, NetConnectHost, NetConnectTarget,
