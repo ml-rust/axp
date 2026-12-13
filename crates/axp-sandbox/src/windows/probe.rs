@@ -1467,39 +1467,38 @@ mod win {
             }
         });
 
-        let wait_for_token = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-                              acc: &mut String,
-                              token: &str| {
-            let token = token.to_owned();
-            async move {
-                let deadline = tokio::time::Instant::now() + CHECKER_HANDSHAKE_TIMEOUT;
-                while !acc.contains(&token) {
-                    let now = tokio::time::Instant::now();
-                    if now >= deadline {
+        async fn wait_for_token(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+            acc: &mut String,
+            token: &str,
+        ) -> Result<(), String> {
+            let deadline = tokio::time::Instant::now() + CHECKER_HANDSHAKE_TIMEOUT;
+            while !acc.contains(token) {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "check 10 ConPTY timed out waiting for `{token}` (output={:?})",
+                        acc.trim()
+                    ));
+                }
+                match tokio::time::timeout(deadline - now, rx.recv()).await {
+                    Ok(Some(chunk)) => acc.push_str(&chunk),
+                    Ok(None) => {
+                        return Err(format!(
+                            "check 10 ConPTY output closed before `{token}` (output={:?})",
+                            acc.trim()
+                        ));
+                    }
+                    Err(_) => {
                         return Err(format!(
                             "check 10 ConPTY timed out waiting for `{token}` (output={:?})",
                             acc.trim()
                         ));
                     }
-                    match tokio::time::timeout(deadline - now, rx.recv()).await {
-                        Ok(Some(chunk)) => acc.push_str(&chunk),
-                        Ok(None) => {
-                            return Err(format!(
-                                "check 10 ConPTY output closed before `{token}` (output={:?})",
-                                acc.trim()
-                            ));
-                        }
-                        Err(_) => {
-                            return Err(format!(
-                                "check 10 ConPTY timed out waiting for `{token}` (output={:?})",
-                                acc.trim()
-                            ));
-                        }
-                    }
                 }
-                Ok(())
             }
-        };
+            Ok(())
+        }
 
         let result = (async {
             let checker_cmd = format!(
