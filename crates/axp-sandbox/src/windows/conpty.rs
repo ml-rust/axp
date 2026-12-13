@@ -548,6 +548,12 @@ mod win {
         /// while ensuring the output pipe keeps draining until `ClosePseudoConsole`
         /// returns so it never deadlocks (RFC 0007 §7).
         pub async fn close_pseudoconsole(&self) -> io::Result<()> {
+            // Stop the out-of-sandbox signal helper before calling
+            // `ClosePseudoConsole`: the helper is attached to `hpcon` and
+            // blocks on stdin, so `ClosePseudoConsole` would otherwise wait on
+            // it to exit.
+            self.stop_signal_helper().await;
+
             let hpcon_opt = {
                 let mut guard = self
                     .hpcon
