@@ -5,7 +5,9 @@
 //! block construction compile and are unit-tested on all host platforms.
 //! Win32 FFI implementations live behind `#[cfg(target_os = "windows")]`.
 
+pub mod acl;
 pub mod job;
+pub mod journal;
 pub mod process;
 pub mod profile;
 
@@ -14,9 +16,28 @@ use std::path::{Path, PathBuf};
 
 use crate::{EnforcementTier, SandboxError, SandboxPolicy};
 
+pub use acl::{
+    AppliedGrantSet, FileIdentity, GRANT_BATCH_SIZE, GrantAccess, GrantSpec, PinnedGrantRoot,
+    ReservedPathsConfig, is_reserved_identity_overlap,
+};
+#[cfg(target_os = "windows")]
+pub use acl::{
+    WindowsProfileHandle, apply_grant_set, remove_profile_acls, reopen_and_pin_root,
+    rollback_grant_set,
+};
 #[cfg(target_os = "windows")]
 pub use job::WindowsJobObject;
 pub use job::{WindowsJobExit, WindowsJobLimits};
+#[cfg(target_os = "windows")]
+pub use journal::{
+    AclJournal, FileLockGuard, RestoredSessionProfile, SweepReport, acquire_journal_lock,
+    acquire_volume_lock,
+};
+pub use journal::{
+    GrantJournalRecord, GrantState, JournalEntry, JournalReplay, ObjectJournalRecord,
+    ProfileJournalRecord, ProfileState, SweepAction, classify_profile_for_sweep,
+    decode_journal_line, encode_journal_line, replay_journal_bytes,
+};
 #[cfg(target_os = "windows")]
 pub use process::{
     WindowsAppContainerLaunch, WindowsChild, WindowsCommandSpec, WindowsPipeReader,
