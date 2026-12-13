@@ -3441,13 +3441,13 @@ impl JobEngine {
             );
             let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
             let mut grants = Vec::new();
-            for p in policy.fs_read() {
+            for p in &policy.fs_read {
                 grants.push(axp_sandbox::windows::acl::GrantSpec {
                     path: p.clone(),
                     access: axp_sandbox::windows::acl::GrantAccess::Read,
                 });
             }
-            for p in policy.fs_write() {
+            for p in &policy.fs_write {
                 grants.push(axp_sandbox::windows::acl::GrantSpec {
                     path: p.clone(),
                     access: axp_sandbox::windows::acl::GrantAccess::Write,
@@ -3472,19 +3472,22 @@ impl JobEngine {
                 None,
             )
             .map_err(|e| map_windows_sandbox_error("fs.read", e))?;
-            let partial = handle.partial_counts();
-            if partial.skipped_junctions > 0
-                || partial.skipped_symlinks > 0
-                || partial.skipped_acl_errors > 0
-            {
-                let _ = self.sessions.record_audit_event(
-                    &session_id,
-                    crate::session::AuditEventKind::GrantAclPartial {
-                        skipped_junctions: partial.skipped_junctions,
-                        skipped_symlinks: partial.skipped_symlinks,
-                        skipped_acl_errors: partial.skipped_acl_errors,
-                    },
-                );
+            for partial in handle.partial_counts() {
+                if partial.skipped_hard_links > 0
+                    || partial.skipped_reparse_points > 0
+                    || partial.labelled > 0
+                {
+                    if let Some(sess) = self.sessions.get(&session_id)
+                        && let Ok(mut guard) = sess.write()
+                    {
+                        guard.record_audit(crate::session::AuditEventKind::GrantAclPartial {
+                            grant: partial.grant.clone(),
+                            skipped_hard_links: partial.skipped_hard_links,
+                            skipped_reparse_points: partial.skipped_reparse_points,
+                            labelled: partial.labelled,
+                        });
+                    }
+                }
             }
             profile = Some(handle);
         }
@@ -3526,7 +3529,7 @@ impl JobEngine {
 
         let (task, cancel_rx) = self.register_running_job(req, cwd, None)?;
         let id = task.job_id.clone();
-        let job_handle = task.job;
+        let job_handle = task.handle;
         let engine = self.clone();
         let job_timeout = self.job_timeout;
 

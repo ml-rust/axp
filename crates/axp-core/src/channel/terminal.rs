@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use axp_proto::EnforcementTier;
 use axp_proto::{ChannelCloseReason, TerminalOpenParams, TerminalSignal};
 #[cfg(unix)]
@@ -14,14 +14,10 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::{
-    CapabilitySet, RuntimeCapability,
-    capability::NetConnectTarget,
-    egress::{
-        EgressPolicy, EgressProxyHandle, EgressRuntimeState, FdBudgetGuard,
-        generate_proxy_password, proxy_env_vars,
-    },
+    CapabilitySet,
+    egress::{EgressPolicy, EgressRuntimeState},
 };
 use crate::{
     Error, Result, Workspace,
@@ -30,6 +26,12 @@ use crate::{
         BoundEnvironmentInfo, EnvironmentProcess, ProcessSignal, TerminalSize,
         resolve_environment_cwd,
     },
+};
+#[cfg(unix)]
+use crate::{
+    RuntimeCapability,
+    capability::NetConnectTarget,
+    egress::{EgressProxyHandle, FdBudgetGuard, generate_proxy_password, proxy_env_vars},
 };
 
 use super::{
@@ -488,11 +490,7 @@ pub(crate) fn spawn_terminal_pty(
     Option<axp_sandbox::windows::acl::WindowsProfileHandle>,
 )> {
     let implicit_workspace_read = !is_v0_2;
-    let resolved_cwd = validated
-        .cwd
-        .as_deref()
-        .unwrap_or_else(|| workspace.root())
-        .to_path_buf();
+    let resolved_cwd = validated.cwd.clone();
     let policy = crate::job::build_sandbox_policy(
         tier,
         Some(workspace),
@@ -508,14 +506,13 @@ pub(crate) fn spawn_terminal_pty(
     };
     let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
     let job_obj = Arc::new(
-        axp_sandbox::windows::WindowsJobObject::create(&limits).map_err(|e| {
-            crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e)
-        })?,
+        axp_sandbox::windows::WindowsJobObject::create(&limits)
+            .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?,
     );
     let (_axp_root, journal_dir, state_root) = axp_sandbox::windows::journal::default_axp_dirs()
-        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
     let private_helper_exe = axp_sandbox::windows::profile::ensure_private_helper_exe(&state_root)
-        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
 
     let mut profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle> = None;
     if tier == EnforcementTier::ProcessToken {
@@ -528,13 +525,13 @@ pub(crate) fn spawn_terminal_pty(
         );
         let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
         let mut grants = Vec::new();
-        for p in policy.fs_read() {
+        for p in &policy.fs_read {
             grants.push(axp_sandbox::windows::acl::GrantSpec {
                 path: p.clone(),
                 access: axp_sandbox::windows::acl::GrantAccess::Read,
             });
         }
-        for p in policy.fs_write() {
+        for p in &policy.fs_write {
             grants.push(axp_sandbox::windows::acl::GrantSpec {
                 path: p.clone(),
                 access: axp_sandbox::windows::acl::GrantAccess::Write,
@@ -586,7 +583,7 @@ pub(crate) fn spawn_terminal_pty(
         private_helper_exe,
     };
     let handle = axp_sandbox::windows::WindowsPtyHandle::spawn(spec, job_obj, app_container)
-        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
     let source: Arc<dyn ChannelSource> = Arc::new(TerminalSource::new(handle.io()));
     Ok((source, handle, profile))
 }
@@ -616,7 +613,7 @@ pub(crate) async fn run_terminal_pump(
                         break;
                     }
                     Ok(n) => {
-                        let _ = channel.push_down(buf[..n].to_vec());
+                        channel.push_down_chunk(Bytes::copy_from_slice(&buf[..n]));
                     }
                     Err(_) => {
                         channel.transition_closed(ChannelCloseReason::SourceEnded, None);
