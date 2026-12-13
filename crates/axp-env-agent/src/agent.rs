@@ -1506,14 +1506,22 @@ fn self_check_caps_zero() -> bool {
     let Ok(status) = fs::read_to_string("/proc/self/status") else {
         return false;
     };
+    let mut seen = [false; 5];
+    let prefixes = ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"];
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("CapEff:")
-            && let Ok(val) = u64::from_str_radix(rest.trim(), 16)
-        {
-            return val == 0;
+        for (idx, prefix) in prefixes.iter().enumerate() {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let Ok(val) = u64::from_str_radix(rest.trim(), 16) else {
+                    return false;
+                };
+                if val != 0 {
+                    return false;
+                }
+                seen[idx] = true;
+            }
         }
     }
-    false
+    seen.into_iter().all(|s| s)
 }
 
 fn self_check_no_new_privs() -> bool {
@@ -2246,7 +2254,11 @@ fn run_per_tree_init(
     drop(stderr_write);
 
     // Step 9: Init drops all capabilities except CAP_KILL while staying UID 0 in userns.
-    let _ = retain_only_cap_kill();
+    if retain_only_cap_kill().is_err() {
+        // SAFETY: `child_pid` is a valid child PID in this tree's PID namespace.
+        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        return 1;
+    }
 
     let raw_ctl = init_ctl_fd.as_raw_fd();
     let raw_sig = sigchld_r.as_raw_fd();
@@ -2378,9 +2390,9 @@ fn signal_name(sig: libc::c_int) -> String {
 
 fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
     let root = c"/";
-    // Best-effort private propagation inside the new mount namespace.
+    // Private propagation inside the new mount namespace.
     // SAFETY: static NUL-terminated path and valid mount flags.
-    let _ = unsafe {
+    if unsafe {
         libc::mount(
             std::ptr::null(),
             root.as_ptr(),
@@ -2388,7 +2400,10 @@ fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
             libc::MS_REC | libc::MS_PRIVATE,
             std::ptr::null(),
         )
-    };
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
 
     let src = c"proc";
     let target = c"/proc";
@@ -2521,7 +2536,7 @@ fn setup_tree_devpts() -> io::Result<()> {
 fn retain_only_cap_kill() -> io::Result<()> {
     // Clear ambient capabilities.
     // SAFETY: `PR_CAP_AMBIENT_CLEAR_ALL` takes integer args.
-    let _ = unsafe {
+    if unsafe {
         libc::prctl(
             libc::PR_CAP_AMBIENT,
             libc::PR_CAP_AMBIENT_CLEAR_ALL,
@@ -2529,7 +2544,13 @@ fn retain_only_cap_kill() -> io::Result<()> {
             0,
             0,
         )
-    };
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(err);
+        }
+    }
 
     // Drop every bounding capability except CAP_KILL.
     for cap in 0..=63u32 {
@@ -2538,8 +2559,12 @@ fn retain_only_cap_kill() -> io::Result<()> {
         }
         // SAFETY: `PR_CAPBSET_DROP` drops capability `cap` from bounding set.
         let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) };
-        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-            break;
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                break;
+            }
+            return Err(err);
         }
     }
 
@@ -2553,18 +2578,21 @@ fn retain_only_cap_kill() -> io::Result<()> {
         inheritable: 0,
     }; 2];
     // SAFETY: `hdr` and `data` are valid v3 `capget` structs.
-    if unsafe { libc::syscall(libc::SYS_capget, &raw mut hdr, data.as_mut_ptr()) } == 0 {
-        let mask = 1u32 << CAP_KILL_NUM;
-        data[0].effective &= mask;
-        data[0].permitted &= mask;
-        data[0].inheritable = 0;
-        data[1] = CapUserData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        };
-        // SAFETY: `hdr` and `data` are valid v3 `capset` structs.
-        let _ = unsafe { libc::syscall(libc::SYS_capset, &raw const hdr, data.as_ptr()) };
+    if unsafe { libc::syscall(libc::SYS_capget, &raw mut hdr, data.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mask = 1u32 << CAP_KILL_NUM;
+    data[0].effective &= mask;
+    data[0].permitted &= mask;
+    data[0].inheritable = 0;
+    data[1] = CapUserData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    };
+    // SAFETY: `hdr` and `data` are valid v3 `capset` structs.
+    if unsafe { libc::syscall(libc::SYS_capset, &raw const hdr, data.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -2607,7 +2635,7 @@ fn run_tree_first_process(
     }
 
     // SAFETY: clear ambient caps before dropping bounding caps.
-    let _ = unsafe {
+    if unsafe {
         libc::prctl(
             libc::PR_CAP_AMBIENT,
             libc::PR_CAP_AMBIENT_CLEAR_ALL,
@@ -2615,12 +2643,34 @@ fn run_tree_first_process(
             0,
             0,
         )
-    };
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            send_child_failure(
+                status_fd,
+                "environment_agent_protocol",
+                format!("PR_CAP_AMBIENT_CLEAR_ALL failed: {err}"),
+            );
+            // SAFETY: exit child without unwinding.
+            unsafe { libc::_exit(1) };
+        }
+    }
     for cap in 0..=63u32 {
         // SAFETY: drop bounding cap `cap`.
         let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) };
-        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-            break;
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                break;
+            }
+            send_child_failure(
+                status_fd,
+                "environment_agent_protocol",
+                format!("PR_CAPBSET_DROP({cap}) failed: {err}"),
+            );
+            // SAFETY: exit child without unwinding.
+            unsafe { libc::_exit(1) };
         }
     }
 
@@ -2673,7 +2723,15 @@ fn run_tree_first_process(
         inheritable: 0,
     }; 2];
     // SAFETY: zero effective, permitted, and inheritable capability sets.
-    let _ = unsafe { libc::syscall(libc::SYS_capset, &raw const hdr, data.as_ptr()) };
+    if unsafe { libc::syscall(libc::SYS_capset, &raw const hdr, data.as_ptr()) } != 0 {
+        send_child_failure(
+            status_fd,
+            "environment_agent_protocol",
+            format!("capset failed: {}", io::Error::last_os_error()),
+        );
+        // SAFETY: exit child without unwinding.
+        unsafe { libc::_exit(1) };
+    }
 
     // Step 5: Configure stdio (PTY or pipes).
     let mut pty_master_fd: Option<OwnedFd> = None;

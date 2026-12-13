@@ -696,7 +696,7 @@ Each isolation case runs for every template whose probe passes, on the `oci` pro
 | The same job to a host no grant covers | Denied with the RFC 0005 reason. `egress_denied` in the starting session's audit log. |
 | Job connects directly to `93.184.215.14:443` | `ENETUNREACH` |
 | Job calls `unshare(CLONE_NEWUSER)` and `mount` | Fails |
-| Job reads `/proc/self/status` | `CapEff` zero, `NoNewPrivs: 1` |
+| Job reads `/proc/self/status` | `CapInh`, `CapPrm`, `CapEff`, `CapBnd`, `CapAmb` zero, `NoNewPrivs: 1` |
 | Job forks past `pids` | `EAGAIN` |
 
 **Lifecycle and recovery:**
