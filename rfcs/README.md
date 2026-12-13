@@ -49,3 +49,5 @@ or internal refactors that don't change observable behavior. Send those as a nor
 | [0004](0004-control-leases.md) | Control Leases and Takeover | Accepted |
 | [0005](0005-network-egress.md) | Network Egress Enforcement | Accepted |
 | [0006](0006-environment-profile.md) | Execution Environments | Accepted |
+| [0007](0007-windows-process-token.md) | Windows Process-Token Sandbox | Accepted |
+| [0008](0008-vm-environments.md) | VM Environments on macOS and Windows | Accepted |
