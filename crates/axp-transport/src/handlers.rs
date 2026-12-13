@@ -1211,7 +1211,7 @@ fn create_ephemeral_session_dir(root: &std::path::Path) -> Result<PathBuf, Trans
         std::fs::create_dir(&subdir)
             .map_err(|e| TransportError::Internal(format!("create session workspace: {e}")))?;
         #[cfg(target_os = "windows")]
-        axp_core::ensure_protected_owner_system_dacl(&subdir).map_err(|e| {
+        axp_core::ensure_protected_owner_system_dacl(&subdir, true).map_err(|e| {
             TransportError::Internal(format!("protect session workspace DACL: {e}"))
         })?;
     }
