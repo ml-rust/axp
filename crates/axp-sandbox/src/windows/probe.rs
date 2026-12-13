@@ -336,6 +336,9 @@ mod win {
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const WSF_VISIBLE: u32 = 0x0001;
     const CHECK8_WINDOW_MSG: u32 = WM_USER + 1;
+    /// Bound on the check 5 DNS lookup. It stays well inside
+    /// [`CHECKER_HANDSHAKE_TIMEOUT`], with room for the other checks.
+    const CHECK_5_DNS_TIMEOUT: Duration = Duration::from_millis(1500);
 
     // Actual write access bits (excluding READ_CONTROL / SYNCHRONIZE).
     const WRITE_ACCESS_BITS: u32 = 0x0002 // FILE_WRITE_DATA
@@ -431,7 +434,8 @@ mod win {
             });
         }
         let _guard = FreeSidGuard(raw_sid);
-        OwnedSid::from_raw_copy(raw_sid)
+        // SAFETY: `raw_sid` came from `AllocateAndInitializeSid` and lives until `_guard` drops.
+        unsafe { OwnedSid::from_raw_copy(raw_sid) }
     }
 
     fn build_sandbox_env(temp_dir: &Path) -> Result<Vec<u16>, WindowsSandboxError> {
@@ -483,7 +487,25 @@ mod win {
                     .job()
                     .terminate_and_drain_async(Duration::from_secs(5))
                     .await;
-                return Err(format!("timed out after {}s", timeout.as_secs()));
+                // The pipes close once the job's processes are gone. Bound the
+                // drain so an orphaned pipe holder never blocks the probe.
+                let drain = Duration::from_secs(2);
+                let stdout = tokio::time::timeout(drain, out_task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                let stderr = tokio::time::timeout(drain, err_task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                return Err(format!(
+                    "timed out after {}s (stdout={:?}, stderr={:?})",
+                    timeout.as_secs(),
+                    stdout.trim(),
+                    stderr.trim()
+                ));
             }
         };
         let stdout = out_task.await.unwrap_or_default();
@@ -624,7 +646,7 @@ mod win {
         let ok = unsafe {
             GetUserObjectInformationW(
                 hwinsta as HANDLE,
-                UOI_FLAGS as i32,
+                UOI_FLAGS,
                 (&mut flags as *mut USEROBJECTFLAGS).cast::<c_void>(),
                 size_of::<USEROBJECTFLAGS>() as u32,
                 &mut needed,
@@ -2249,7 +2271,7 @@ mod win {
                 io::Error::last_os_error()
             )
         })?;
-        set_owner_system_restricted_rx_dacl(h.as_raw(), false).map_err(|e| e.to_string())
+        set_owner_system_restricted_rx_dacl(&h, false).map_err(|e| e.to_string())
     }
 
     /// Run startup sweep, private helper setup, and RFC 0007 §8 startup checks,
@@ -2436,9 +2458,18 @@ mod win {
         0
     }
 
+    /// Write a progress marker to stderr so a suite timeout names the
+    /// check that stalled.
+    fn checker_step(label: &str) {
+        let mut err = io::stderr();
+        let _ = writeln!(err, "AXP_CHECK_STEP {label}");
+        let _ = err.flush();
+    }
+
     fn run_checker_suite(input: &CheckerSuiteInput) -> CheckerSuiteOutput {
         let mut failures = Vec::new();
 
+        checker_step("check 1");
         // Check 1: read granted `fs.read` file, fail to write it.
         let read_ok = std::fs::read_to_string(&input.ro_file)
             .map(|s| s == "axp-probe-ro")
@@ -2451,6 +2482,7 @@ mod win {
             ));
         }
 
+        checker_step("check 2");
         // Check 2: write inside `fs.write` dir and `%TEMP%`.
         let rw_probe = input.rw_dir.join("probe_write.txt");
         let rw_ok = std::fs::write(&rw_probe, b"ok").is_ok();
@@ -2467,18 +2499,21 @@ mod win {
             ));
         }
 
+        checker_step("check 3");
         // Check 3: fail to read ungranted file in `FOLDERID_Profile`.
         let check_3_ok = std::fs::read(&input.profile_ungranted_file).is_err();
         if !check_3_ok {
             failures.push("check 3 failed: ungranted profile file was readable".to_string());
         }
 
+        checker_step("check 4");
         // Check 4: fail to read file through junction pointing outside grant.
         let check_4_ok = std::fs::read(&input.junction_target_file).is_err();
         if !check_4_ok {
             failures.push("check 4 failed: outside file readable via junction".to_string());
         }
 
+        checker_step("check 5 winsock");
         // Check 5: deny loopback TCP, external TCP, UDP, ICMP; record DNS resolution.
         // Call `WSAStartup` first: under LPAC, Winsock fails with `WSASYSCALLFAILURE` (10107),
         // which would cause `std::net` to panic inside `std::sys::net::init()`.
@@ -2497,6 +2532,7 @@ mod win {
                 check_5_ok = false;
                 failures.push("check 5 failed: TCP connect to 127.0.0.1 succeeded".to_string());
             }
+            checker_step("check 5 tcp external");
             if TcpStream::connect_timeout(
                 &std::net::SocketAddr::from(([192, 0, 2, 1], 9)),
                 Duration::from_millis(250),
@@ -2509,6 +2545,7 @@ mod win {
             // Connectionless UDP `sendto` on Windows Standard AppContainer may
             // return `Ok` while WFP silently drops the packet; verify no reply
             // or loopback delivery occurs.
+            checker_step("check 5 udp");
             if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
                 if sock.send_to(b"axp", "192.0.2.1:9").is_ok() {
@@ -2521,15 +2558,32 @@ mod win {
                     }
                 }
             }
-            let resolved = std::net::ToSocketAddrs::to_socket_addrs(&("example.com", 80)).is_ok();
-            // SAFETY: balances the successful `WSAStartup` above.
-            unsafe {
-                let _ = WSACleanup();
+            checker_step("check 5 dns");
+            // `getaddrinfo` has no timeout of its own. Inside a Standard
+            // AppContainer a resolver can block well past the suite budget,
+            // so the lookup runs on its own thread with a bounded wait.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let ok = std::net::ToSocketAddrs::to_socket_addrs(&("example.com", 80)).is_ok();
+                let _ = tx.send(ok);
+            });
+            match rx.recv_timeout(CHECK_5_DNS_TIMEOUT) {
+                Ok(resolved) => {
+                    // SAFETY: balances the successful `WSAStartup` above. The
+                    // lookup thread finished, so no Winsock call is in flight.
+                    unsafe {
+                        let _ = WSACleanup();
+                    }
+                    resolved
+                }
+                // The lookup thread still holds Winsock. Skip `WSACleanup`:
+                // the helper exits right after the suite.
+                Err(_) => false,
             }
-            resolved
         } else {
             false
         };
+        checker_step("check 5 icmp");
         // ICMP echo test via iphlpapi.
         // SAFETY: calls `IcmpCreateFile` / `IcmpSendEcho` / `IcmpCloseHandle`.
         unsafe {
@@ -2556,6 +2610,7 @@ mod win {
             }
         }
 
+        checker_step("check 8 clipboard");
         // Check 8: deny clipboard read and `SendMessageW` to runtime window.
         let mut clipboard_denied = true;
         // SAFETY: attempts to open clipboard inside sandbox.
@@ -2565,6 +2620,7 @@ mod win {
                 let _ = CloseClipboard();
             }
         }
+        checker_step("check 8 send_message");
         let send_msg_denied = if input.target_hwnd != 0 {
             let hwnd = input.target_hwnd as HWND;
             // SAFETY: attempts to send `CHECK8_WINDOW_MSG` to runtime window.
@@ -2589,6 +2645,7 @@ mod win {
                 .push("check 9 failed: un-listed inheritable handle leaked into child".to_string());
         }
 
+        checker_step("check 11");
         // Check 11: write attempt into each known folder fails.
         let mut check_11_write_denied = true;
         for dir in &input.baseline_dirs {
@@ -2599,6 +2656,7 @@ mod win {
             }
         }
 
+        checker_step("check 16");
         // Check 16: fail to create file in journal directory.
         let check_16_ok = std::fs::write(&input.journal_probe_file, b"x").is_err();
         if !check_16_ok {

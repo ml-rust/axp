@@ -166,7 +166,7 @@ mod win {
     use std::io::{self, Seek, SeekFrom};
     use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
     use std::path::{Path, PathBuf};
     use std::ptr;
 
@@ -190,14 +190,14 @@ mod win {
         SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, DELETE, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        CreateFileW, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-        FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FindClose,
-        FindFirstFileW, FindNextFileW, GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING,
+        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FindClose, FindFirstFileW,
+        FindNextFileW, GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING,
         MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, RemoveDirectoryW,
-        SYNCHRONIZE, SetFileInformationByHandle, WIN32_FIND_DATAW, WRITE_DAC,
+        SetFileInformationByHandle, WIN32_FIND_DATAW, WRITE_DAC,
     };
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
     use windows_sys::Win32::System::StationsAndDesktops::{
@@ -384,8 +384,13 @@ mod win {
 
     impl OwnedSid {
         /// Copy a raw Win32 `PSID` into an owned buffer.
-        pub fn from_raw_copy(psid: PSID) -> Result<Self, WindowsSandboxError> {
-            // SAFETY: caller provides a valid Win32 `PSID`; `IsValidSid` validates structure.
+        ///
+        /// # Safety
+        ///
+        /// `psid` must be null or point to memory readable for the SID it
+        /// holds. A null or malformed SID returns an error.
+        pub unsafe fn from_raw_copy(psid: PSID) -> Result<Self, WindowsSandboxError> {
+            // SAFETY: the caller upholds the contract above; `IsValidSid` checks the structure.
             let valid = unsafe { !psid.is_null() && IsValidSid(psid) != 0 };
             if !valid {
                 return Err(WindowsSandboxError::Apply {
@@ -456,7 +461,8 @@ mod win {
                 });
             }
             let _guard = FreeSidGuard(raw_sid);
-            Self::from_raw_copy(raw_sid)
+            // SAFETY: `raw_sid` came from a successful call above and lives until `_guard` drops.
+            unsafe { Self::from_raw_copy(raw_sid) }
         }
 
         /// Return the SID of the user running the current AXP process.
@@ -509,7 +515,8 @@ mod win {
             }
             // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` at `buf`.
             let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-            Self::from_raw_copy(token_user.User.Sid)
+            // SAFETY: `User.Sid` points into `buf`, which outlives this call.
+            unsafe { Self::from_raw_copy(token_user.User.Sid) }
         }
 
         /// Well-known `NT AUTHORITY\SYSTEM` SID (`S-1-5-18`).
@@ -533,7 +540,8 @@ mod win {
                     ),
                 });
             }
-            Self::from_raw_copy(words.as_ptr() as PSID)
+            // SAFETY: `words` holds the SID written above and outlives this call.
+            unsafe { Self::from_raw_copy(words.as_ptr() as PSID) }
         }
 
         /// Well-known `ALL RESTRICTED APPLICATION PACKAGES` SID (`S-1-15-2-2`).
@@ -564,7 +572,8 @@ mod win {
                 });
             }
             let _guard = FreeSidGuard(raw_sid);
-            Self::from_raw_copy(raw_sid)
+            // SAFETY: `raw_sid` came from a successful call above and lives until `_guard` drops.
+            unsafe { Self::from_raw_copy(raw_sid) }
         }
     }
 
@@ -745,7 +754,8 @@ mod win {
             }
             let sid = {
                 let _guard = FreeSidGuard(raw_sid);
-                OwnedSid::from_raw_copy(raw_sid)?
+                // SAFETY: `raw_sid` came from a successful call above and lives until `_guard` drops.
+                unsafe { OwnedSid::from_raw_copy(raw_sid) }?
             };
 
             let sid_str = sid.to_string_sid()?;
@@ -1114,9 +1124,10 @@ mod win {
     /// Set a protected DACL admitting only the current AXP user (full),
     /// `SYSTEM` (full), and `ALL RESTRICTED APPLICATION PACKAGES` (`RX`).
     pub fn set_owner_system_restricted_rx_dacl(
-        handle: HANDLE,
+        handle: &OwnedHandle,
         inherit_children: bool,
     ) -> Result<(), WindowsSandboxError> {
+        let handle = handle.as_raw();
         let user_sid = OwnedSid::current_process_user()?;
         let system_sid = OwnedSid::local_system()?;
         let restricted_sid = OwnedSid::all_restricted_app_packages()?;
@@ -1205,7 +1216,7 @@ mod win {
                 io::Error::last_os_error()
             ),
         })?;
-        set_owner_system_restricted_rx_dacl(handle.as_raw(), inherit_children)
+        set_owner_system_restricted_rx_dacl(&handle, inherit_children)
     }
 
     fn verify_file_matches_hash(
