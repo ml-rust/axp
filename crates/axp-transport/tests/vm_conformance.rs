@@ -246,6 +246,16 @@ impl EnvironmentProvider for MockVmProvider {
         }
     }
 
+    fn validate_shares(&self, shares: &[ShareSpec]) -> axp_core::Result<()> {
+        validate_vm_share_count(shares)?;
+        let vm_paths: Vec<axp_env_vm::shares::VmSharePath> = shares
+            .iter()
+            .map(|s| axp_env_vm::shares::VmSharePath::from_unix_path(&s.host_path))
+            .collect::<axp_core::Result<_>>()?;
+        axp_env_vm::shares::check_vm_share_overlaps(&vm_paths, true, true)?;
+        Ok(())
+    }
+
     fn probe<'a>(&'a self, _template: &'a EnvironmentTemplate) -> BoxFuture<'a, ProbeReport> {
         let guarantees = self.guarantees();
         let survives = self.survives_restart;
@@ -621,6 +631,66 @@ async fn rfc0008_03_shares_reserved_paths_and_limits() {
         err,
         Error::EnvironmentShareInvalid { ref cause, .. } if cause == "too_many"
     ));
+
+    let many_root = tempfile::tempdir().unwrap();
+    let many_caps: Vec<String> = (0..17)
+        .map(|i| {
+            let p = many_root.path().join(format!("share-{i}"));
+            std::fs::create_dir_all(&p).unwrap();
+            format!("fs.read({})", p.display())
+        })
+        .collect();
+    let mut many_tpl = vm_template("vm-vz-many", "vz");
+    many_tpl.max_capabilities = many_caps
+        .iter()
+        .map(|c| axp_proto::Capability(c.clone()))
+        .collect();
+    let many_policy = ServerPolicy {
+        allow_dev_none: true,
+        environment_templates: vec![many_tpl],
+        ..ServerPolicy::default()
+    };
+    let many_rt = AxpRuntime::new();
+    many_rt
+        .environments()
+        .register_provider(Arc::new(MockVmProvider::new("vz", false, true)))
+        .unwrap();
+    let many_server = TestServer::start(many_rt, many_policy).await;
+    let mut open_caps = vec!["environment.create(vm-vz-many)".to_owned()];
+    open_caps.extend(many_caps.iter().cloned());
+    let open_many = many_server
+        .rpc(
+            "session.open",
+            json!({
+                "client": { "name": "vm-conformance", "version": "0.1" },
+                "protocol_version": "0.2.0",
+                "resources": [],
+                "sandbox_tier": "dev-none",
+                "capabilities": open_caps,
+            }),
+        )
+        .await;
+    let sid_many = open_many["result"]["session_id"].as_str().unwrap();
+    let tok_many = open_many["result"]["cap_token"].as_str().unwrap();
+    let create_many_err = many_server
+        .rpc(
+            "environment.create",
+            json!({
+                "session_id": sid_many,
+                "cap_token": tok_many,
+                "template": "vm-vz-many",
+                "capabilities": many_caps,
+            }),
+        )
+        .await;
+    assert_eq!(
+        create_many_err["error"]["data"]["details"]["reason"],
+        "environment_share_invalid"
+    );
+    assert_eq!(
+        create_many_err["error"]["data"]["details"]["cause"],
+        "too_many"
+    );
 
     // Windows UNC, \\?\, volume root, and case-mismatched overlapping paths.
     for bad in [r"\\server\share", r"\\?\C:\work", r"C:\"] {

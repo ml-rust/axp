@@ -217,6 +217,12 @@ impl VmStateManager {
     /// Allocate the next monotonic generation counter for `environment_id` (starting at `1`),
     /// flushing `generations.json` to stable storage before releasing the lock (RFC 0008 §5).
     pub fn next_generation(&self, environment_id: &str) -> Result<u64> {
+        self.next_generation_at_least(environment_id, 1)
+    }
+
+    /// Allocate the next monotonic generation counter for `env_id` that is at least `min_gen`,
+    /// flushing `generations.json` to stable storage before releasing the lock (RFC 0008 §5).
+    pub fn next_generation_at_least(&self, env_id: &str, min_gen: u64) -> Result<u64> {
         let path = self.generations_path();
         let file = open_owner_only_rw(&path, false).map_err(|e| Error::ExecutionFailed {
             reason: format!("failed to open `{}`: {e}", path.display()),
@@ -241,15 +247,9 @@ impl VmStateManager {
             })?
         };
 
-        let next = map
-            .get(environment_id)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| Error::ExecutionFailed {
-                reason: format!("generation overflow for `{environment_id}`"),
-            })?;
-        map.insert(environment_id.to_owned(), next);
+        let prev = map.get(env_id).copied().unwrap_or(0);
+        let next = prev.saturating_add(1).max(min_gen);
+        map.insert(env_id.to_owned(), next);
 
         let updated = serde_json::to_vec_pretty(&map).map_err(|e| Error::ExecutionFailed {
             reason: format!("failed to serialize generations map: {e}"),
@@ -342,6 +342,43 @@ impl VmStateManager {
 
         drop(sweep_lock);
         Ok(report)
+    }
+
+    /// List host-managed environment records for `host_id` whose `lock` file is currently
+    /// held by another live runtime (`WouldBlock` on non-blocking exclusive lock).
+    pub fn list_locked_host_managed(&self, host_id: &str) -> Vec<EnvOwnerRecord> {
+        let Ok(entries) = std::fs::read_dir(self.envs_dir()) else {
+            return Vec::new();
+        };
+        let mut locked = Vec::new();
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let lock_path = dir.join("lock");
+            match FileLock::try_lock(&lock_path, LockMode::Exclusive) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let owner_path = dir.join("owner.json");
+                    if let Some(rec) = std::fs::read(&owner_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<EnvOwnerRecord>(&bytes).ok())
+                        && rec.host_id == host_id
+                        && rec.owner == EnvOwnerKind::Host
+                    {
+                        locked.push(rec);
+                    }
+                }
+                _ => {}
+            }
+        }
+        locked
+    }
+
+    /// Attempt a non-blocking exclusive lock on `host-managed/<sha256(id)>.lock`.
+    pub fn try_lock_host_managed(&self, environment_id: &str) -> io::Result<FileLock> {
+        let lock_path = self.host_managed_lock_path(environment_id);
+        FileLock::try_lock(&lock_path, LockMode::Exclusive)
     }
 }
 

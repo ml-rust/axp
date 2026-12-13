@@ -833,6 +833,17 @@ fn handle_request(
             };
             send_control_message(ctrl_fd, &msg, &[])
         }
+        AgentRequestOp::ProbeRoDisk { device } => {
+            let (refused, detail) = probe_ro_disk_impl(&device);
+            let msg = AgentMessage::Response {
+                id,
+                ok: true,
+                payload: Some(AgentResponsePayload::ProbeRoDisk { refused, detail }),
+                error_reason: None,
+                error_message: None,
+            };
+            send_control_message(ctrl_fd, &msg, &[])
+        }
         AgentRequestOp::Spawn {
             tree_id,
             argv,
@@ -1788,6 +1799,11 @@ pub fn run_self_check(mode: &str, share_socket_path: Option<&str>) -> i32 {
 }
 
 fn self_check_ro_disk(device: &str) -> i32 {
+    let (refused, _) = probe_ro_disk_impl(device);
+    if refused { 0 } else { 1 }
+}
+
+fn probe_ro_disk_impl(device: &str) -> (bool, String) {
     use std::ffi::CString;
 
     const BLKROSET: libc::c_ulong = 0x125d;
@@ -1821,20 +1837,19 @@ fn self_check_ro_disk(device: &str) -> i32 {
     }
 
     let Ok(c_dev) = CString::new(device) else {
-        return 1;
+        return (false, format!("invalid device path {device:?}"));
     };
 
     // SAFETY: `c_dev` is a valid NUL-terminated path.
     let mut fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
     if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES)) {
-            return 0;
-        }
+        // Root with CAP_SYS_RAWIO can issue BLKROSET and SG_IO on O_RDONLY;
+        // never short-circuit on O_RDWR EROFS/EACCES.
         // SAFETY: `c_dev` is a valid NUL-terminated path.
         fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
         if fd < 0 {
-            return 1;
+            let err = std::io::Error::last_os_error();
+            return (false, format!("open({device}) failed: {err}"));
         }
     }
 
@@ -1872,14 +1887,33 @@ fn self_check_ro_disk(device: &str) -> i32 {
 
     // SAFETY: `fd` is an open block device fd and `hdr` points to valid stack buffers.
     let rc = unsafe { libc::ioctl(fd, SG_IO as _, &mut hdr) };
+    let ioctl_err = if rc < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
     // SAFETY: `fd` is valid and owned here.
     unsafe { libc::close(fd) };
 
-    if rc < 0 || hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
-        0
-    } else {
-        1
+    if let Some(err) = ioctl_err {
+        return (
+            true,
+            format!("SG_IO WRITE(10) ioctl refused on {device}: {err}"),
+        );
     }
+    if hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
+        return (
+            true,
+            format!(
+                "SG_IO WRITE(10) refused on {device}: status={} host_status={} driver_status={}",
+                hdr.status, hdr.host_status, hdr.driver_status
+            ),
+        );
+    }
+    (
+        false,
+        format!("SG_IO WRITE(10) succeeded unexpectedly on {device}"),
+    )
 }
 
 fn self_check_caps_zero() -> bool {

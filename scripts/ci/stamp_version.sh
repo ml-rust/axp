@@ -17,7 +17,7 @@ set -euo pipefail
 VERSION="${1:?usage: stamp_version.sh <version>}"
 
 METADATA=$(cargo metadata --no-deps --format-version=1)
-CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-transport axp-studio axp-client axp-cli axp-env-agent axp-env-oci)
+CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-transport axp-studio axp-client axp-env-agent axp-env-vm axp-env-vz axp-env-hcs axp-cli axp-env-oci)
 
 ALL_MATCH=true
 CURRENT_VERSION=""

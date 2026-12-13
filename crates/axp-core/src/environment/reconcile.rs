@@ -354,7 +354,7 @@ impl EnvironmentRegistry {
                     notify: Arc::new(Notify::new()),
                     cancel_create: Arc::new(Notify::new()),
                     handle: Some(Arc::clone(&handle_arc)),
-                    proxy: None,
+                    proxy,
                     backoff_secs: DEFAULT_RETRY_INTERVAL_SECS,
                 };
                 envs.insert(record.environment_id.clone(), entry);
@@ -419,29 +419,6 @@ impl EnvironmentRegistry {
                 .or_insert(next_g);
             return;
         }
-
-        let proxy_res = self.setup_proxy_if_needed(
-            &host_cfg.id,
-            prepared.has_network,
-            &prepared.resolved_grants,
-            provider.uses_in_process_egress(),
-        );
-        let (proxy, sock_path) = match proxy_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                log_host(
-                    &self.inner,
-                    &format!(
-                        "failed to start proxy for adopted host environment `{}`: {err}",
-                        host_cfg.id
-                    ),
-                );
-                let _ = provider.remove_unadopted(record).await;
-                return;
-            }
-        };
-        let mut adopt_record = record.clone();
-        adopt_record.egress_socket_path = sock_path;
 
         if !provider.survives_restart() {
             match provider.remove_unadopted(record).await {
@@ -533,6 +510,29 @@ impl EnvironmentRegistry {
             }
             return;
         }
+
+        let proxy_res = self.setup_proxy_if_needed(
+            &host_cfg.id,
+            prepared.has_network,
+            &prepared.resolved_grants,
+            provider.uses_in_process_egress(),
+        );
+        let (proxy, sock_path) = match proxy_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                log_host(
+                    &self.inner,
+                    &format!(
+                        "failed to start proxy for adopted host environment `{}`: {err}",
+                        host_cfg.id
+                    ),
+                );
+                let _ = provider.remove_unadopted(record).await;
+                return;
+            }
+        };
+        let mut adopt_record = record.clone();
+        adopt_record.egress_socket_path = sock_path;
 
         // Try adopting matching host-managed container.
         match provider.adopt(&adopt_record).await {

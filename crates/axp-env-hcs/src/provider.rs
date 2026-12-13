@@ -186,6 +186,27 @@ impl EnvironmentProvider for HcsEnvironmentProvider {
         })
     }
 
+    fn validate_shares(&self, shares: &[axp_core::environment::ShareSpec]) -> Result<()> {
+        axp_env_vm::shares::validate_vm_share_count(shares)?;
+        let mut vm_paths = Vec::with_capacity(shares.len());
+        for share in shares {
+            let mapped = axp_env_vm::shares::normalize_windows_share_path(
+                &share.host_path.to_string_lossy(),
+            )?;
+            vm_paths.push(axp_env_vm::shares::VmSharePath {
+                raw_path: mapped.host_path,
+                guest_components: mapped.guest_components,
+            });
+        }
+        axp_env_vm::shares::check_vm_share_overlaps(&vm_paths, true, false)?;
+        #[cfg(target_os = "windows")]
+        {
+            let _ =
+                win_impl::validate_and_pin_hcs_shares(shares, self.config.max_grant_walk_objects)?;
+        }
+        Ok(())
+    }
+
     fn remove_unadopted<'a>(&'a self, record: &'a EnvironmentRecord) -> BoxFuture<'a, Result<()>> {
         #[cfg(target_os = "windows")]
         {
@@ -766,27 +787,10 @@ mod win_impl {
             Ok(hasher.finalize().into())
         };
         let vhd_hash_before = hash_file(root_vhd_path)?;
-        let ro_disk_exec = EnvironmentExec {
-            argv: vec![
-                "/proc/self/exe".to_owned(),
-                "--self-check".to_owned(),
-                "ro-disk".to_owned(),
-                "/dev/sda".to_owned(),
-            ],
-            env: Vec::new(),
-            cwd: PathBuf::from("/"),
-            tty: false,
-            terminal_size: None,
-            stdin: false,
-            proxy_password: None,
-        };
-        let ro_disk_ok = match probe_handle.spawn(ro_disk_exec).await {
-            Ok(mut proc) => matches!(
-                proc.wait().await,
-                Ok(status) if status.code == Some(0)
-            ),
-            Err(_) => false,
-        };
+        let ro_disk_ok = probe_handle
+            .probe_ro_disk("/dev/sda")
+            .await
+            .unwrap_or(false);
         let vhd_hash_after = hash_file(root_vhd_path)?;
         if !ro_disk_ok || vhd_hash_before != vhd_hash_after {
             listeners.stop();
@@ -878,9 +882,7 @@ mod win_impl {
             validate_and_pin_hcs_shares(&spec.shares, config.max_grant_walk_objects)?;
 
         let generation = if spec.host_managed {
-            state_mgr
-                .next_generation(&spec.environment_id)?
-                .max(spec.generation)
+            state_mgr.next_generation_at_least(&spec.environment_id, spec.generation)?
         } else {
             spec.generation.max(1)
         };
@@ -1275,6 +1277,18 @@ mod win_impl {
                 });
             }
         }
+
+        for rec in state_mgr.list_locked_host_managed(host_id) {
+            leftovers.push(EnvironmentRecord {
+                environment_id: rec.environment_id,
+                generation: rec.generation,
+                template: String::new(),
+                config_hash: String::new(),
+                host_managed: true,
+                owner_session_id: None,
+                egress_socket_path: None,
+            });
+        }
         Ok(leftovers)
     }
 
@@ -1284,6 +1298,19 @@ mod win_impl {
     ) -> Result<()> {
         let api = HcsApi::load()?;
         let state_mgr = VmStateManager::open(&config.state_root)?;
+
+        match state_mgr.try_lock_host_managed(&record.environment_id) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(Error::ExecutionFailed {
+                    reason: format!(
+                        "lock held by another runtime for `{}`",
+                        record.environment_id
+                    ),
+                });
+            }
+            Ok(lock) => drop(lock),
+            Err(_) => {}
+        }
 
         if let Ok(sys) = HcsComputeSystem::open(&record.environment_id) {
             let _ = sys.terminate();

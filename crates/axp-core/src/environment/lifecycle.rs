@@ -426,6 +426,9 @@ impl EnvironmentRegistry {
                         has_shares,
                         &effective_guarantees,
                     );
+                    if let Some(actual_gen) = handle_arc.generation() {
+                        entry.generation = actual_gen;
+                    }
                     entry.handle = Some(Arc::clone(&handle_arc));
                     entry.state_revision = entry.state_revision.saturating_add(1);
                     entry.backoff_secs = self

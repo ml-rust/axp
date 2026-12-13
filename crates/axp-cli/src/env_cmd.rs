@@ -50,7 +50,7 @@ pub enum EnvKitCommand {
 /// Arguments for `axp env kit add`.
 #[derive(Debug, clap::Args)]
 pub struct EnvKitAddArgs {
-    /// Path to the guest-kit `.tar.gz` (or `.tar`) archive to import.
+    /// Path to the guest-kit `.tar` archive to import.
     pub file: PathBuf,
     /// Path to `--env-config` JSON file (used to read `vm_kit_override_sha256`).
     #[arg(long = "env-config", value_name = "PATH")]
