@@ -374,6 +374,149 @@ pub enum Error {
         /// The unknown lease id.
         lease_id: axp_proto::LeaseId,
     },
+
+    /// The requested environment template is unknown.
+    #[error("unknown environment template: `{template}`")]
+    EnvironmentTemplateUnknown {
+        /// The unknown template name.
+        template: String,
+    },
+
+    /// A grant class is not permitted in an environment specification.
+    #[error("environment grant class not permitted: `{grant}`")]
+    EnvironmentGrantClass {
+        /// The rejected grant.
+        grant: String,
+    },
+
+    /// A requested environment path is reserved.
+    #[error("reserved environment path: `{}`", path.display())]
+    EnvironmentPathReserved {
+        /// The reserved path.
+        path: std::path::PathBuf,
+    },
+
+    /// A shared environment path is invalid.
+    #[error("invalid environment share `{}`: {cause}", path.display())]
+    EnvironmentShareInvalid {
+        /// The invalid share path.
+        path: std::path::PathBuf,
+        /// Machine-readable cause.
+        cause: String,
+    },
+
+    /// Write access was requested without corresponding read access.
+    #[error("environment write without read: `{}`", path.display())]
+    EnvironmentWriteWithoutRead {
+        /// The path missing read access.
+        path: std::path::PathBuf,
+    },
+
+    /// The requested environment working directory is invalid.
+    #[error("invalid environment cwd: `{cwd}`")]
+    EnvironmentCwdInvalid {
+        /// The invalid working directory.
+        cwd: String,
+    },
+
+    /// The requested enforcement tier does not match the bound environment.
+    #[error("environment tier mismatch: requested {requested:?}, environment {environment:?}")]
+    EnvironmentTierMismatch {
+        /// The requested enforcement tier.
+        requested: axp_proto::EnforcementTier,
+        /// The environment's enforcement tier.
+        environment: axp_proto::EnforcementTier,
+    },
+
+    /// An environment is required for this operation.
+    #[error("environment required")]
+    EnvironmentRequired,
+
+    /// The job kind is not supported in this environment.
+    #[error("environment job unsupported: `{kind}`")]
+    EnvironmentJobUnsupported {
+        /// The unsupported job kind.
+        kind: String,
+    },
+
+    /// Session grants are not covered by the bound environment.
+    #[error("environment grant mismatch")]
+    EnvironmentGrantMismatch {
+        /// Uncovered grants, if known.
+        uncovered: Option<Vec<String>>,
+    },
+
+    /// The operation was denied by environment policy.
+    #[error("environment policy denied: {reason}")]
+    EnvironmentPolicyDenied {
+        /// Human-readable denial reason.
+        reason: String,
+    },
+
+    /// The environment is host-managed and cannot be modified or removed.
+    #[error("environment `{environment_id}` is host-managed")]
+    EnvironmentHostManaged {
+        /// The host-managed environment id.
+        environment_id: String,
+    },
+
+    /// The environment backend is unavailable.
+    #[error("environment backend unavailable: {reason}")]
+    EnvironmentBackendUnavailable {
+        /// Human-readable unavailability reason.
+        reason: String,
+    },
+
+    /// The environment is not ready.
+    #[error("environment `{environment_id}` is not ready")]
+    EnvironmentNotReady {
+        /// The environment id.
+        environment_id: String,
+    },
+
+    /// The referenced environment does not exist.
+    #[error("environment `{environment_id}` not found")]
+    EnvironmentNotFound {
+        /// The unknown environment id.
+        environment_id: String,
+    },
+}
+
+/// Machine-readable cause for an environment failure audit event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentFailureCause {
+    /// Environment failed to start.
+    StartFailed,
+    /// Environment creation timed out.
+    CreateTimeout,
+    /// Environment validation failed.
+    ValidationFailed,
+    /// Environment agent protocol error.
+    AgentProtocol,
+    /// Environment was lost unexpectedly.
+    Lost,
+    /// Environment adoption failed.
+    AdoptFailed,
+}
+
+impl EnvironmentFailureCause {
+    /// Return the wire/audit string representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::StartFailed => "start_failed",
+            Self::CreateTimeout => "create_timeout",
+            Self::ValidationFailed => "validation_failed",
+            Self::AgentProtocol => "agent_protocol",
+            Self::Lost => "lost",
+            Self::AdoptFailed => "adopt_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for EnvironmentFailureCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl Error {
