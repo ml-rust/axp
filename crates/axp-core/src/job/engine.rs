@@ -3472,16 +3472,27 @@ impl JobEngine {
                 None,
             )
             .map_err(|e| map_windows_sandbox_error("fs.read", e))?;
-            for partial in handle.partial_counts() {
+            for (idx, partial) in handle.partial_counts().iter().enumerate() {
                 if partial.skipped_hard_links > 0
                     || partial.skipped_reparse_points > 0
                     || partial.labelled > 0
                 {
+                    let grant_label = grants
+                        .get(idx)
+                        .map(|g| match g.access {
+                            axp_sandbox::windows::acl::GrantAccess::Read => {
+                                format!("fs.read({})", g.path.display())
+                            }
+                            axp_sandbox::windows::acl::GrantAccess::Write => {
+                                format!("fs.write({})", g.path.display())
+                            }
+                        })
+                        .unwrap_or_else(|| "fs.read".to_owned());
                     if let Some(sess) = self.sessions.get(&session_id)
                         && let Ok(mut guard) = sess.write()
                     {
                         guard.record_audit(crate::session::AuditEventKind::GrantAclPartial {
-                            grant: partial.grant.clone(),
+                            grant: grant_label,
                             skipped_hard_links: partial.skipped_hard_links,
                             skipped_reparse_points: partial.skipped_reparse_points,
                             labelled: partial.labelled,

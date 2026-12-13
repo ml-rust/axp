@@ -974,39 +974,44 @@ mod win {
                 return Ok(status);
             }
 
-            let (tx, rx) = oneshot::channel();
-            let cell = Arc::new(Mutex::new(Some(tx)));
-            let raw_ptr = Arc::into_raw(cell);
-            let mut wait_object: HANDLE = ptr::null_mut();
+            let (rx, _guard) = {
+                let (tx, rx) = oneshot::channel();
+                let cell = Arc::new(Mutex::new(Some(tx)));
+                let raw_ptr = Arc::into_raw(cell);
+                let mut wait_object: HANDLE = ptr::null_mut();
 
-            // SAFETY: `process_handle` outlives `WaitRegistrationGuard`, which unregisters with
-            // `INVALID_HANDLE_VALUE` before releasing `raw_ptr`.
-            let ok = unsafe {
-                RegisterWaitForSingleObject(
-                    &mut wait_object,
-                    self.process_handle.as_raw(),
-                    Some(process_exit_wait_cb),
-                    raw_ptr.cast::<c_void>(),
-                    INFINITE,
-                    WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
-                )
-            };
-            if ok == 0 {
-                // SAFETY: registration failed, so no callback can run; reclaim `raw_ptr`.
-                unsafe {
-                    drop(Arc::from_raw(raw_ptr));
+                // SAFETY: `process_handle` outlives `WaitRegistrationGuard`, which unregisters with
+                // `INVALID_HANDLE_VALUE` before releasing `raw_ptr`.
+                let ok = unsafe {
+                    RegisterWaitForSingleObject(
+                        &mut wait_object,
+                        self.process_handle.as_raw(),
+                        Some(process_exit_wait_cb),
+                        raw_ptr.cast::<c_void>(),
+                        INFINITE,
+                        WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
+                    )
+                };
+                if ok == 0 {
+                    // SAFETY: registration failed, so no callback can run; reclaim `raw_ptr`.
+                    unsafe {
+                        drop(Arc::from_raw(raw_ptr));
+                    }
+                    return Err(WindowsSandboxError::Apply {
+                        reason: format!(
+                            "RegisterWaitForSingleObject failed: {}",
+                            io::Error::last_os_error()
+                        ),
+                    });
                 }
-                return Err(WindowsSandboxError::Apply {
-                    reason: format!(
-                        "RegisterWaitForSingleObject failed: {}",
-                        io::Error::last_os_error()
-                    ),
-                });
-            }
 
-            let _guard = WaitRegistrationGuard {
-                wait_object,
-                tx_arc_ptr: raw_ptr,
+                (
+                    rx,
+                    WaitRegistrationGuard {
+                        wait_object,
+                        tx_arc_ptr: raw_ptr,
+                    },
+                )
             };
 
             let _ = rx.await;
