@@ -124,10 +124,10 @@ mod windows_live {
                 }))
                 .send()
                 .await
-                .expect("send RPC request")
+                .unwrap_or_else(|e| panic!("send RPC request ({method}): {e}"))
                 .json::<Value>()
                 .await
-                .expect("decode RPC response")
+                .unwrap_or_else(|e| panic!("decode RPC response ({method}): {e}"))
         }
     }
 

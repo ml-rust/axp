@@ -630,12 +630,16 @@ pub(crate) async fn run_terminal_pump(
         }
     }
 
+    if let Some(reason) = *shutdown_rx.borrow() {
+        channel.transition_closed(reason, None);
+    }
     let _ = pty_handle
         .shutdown(axp_sandbox::windows::DEFAULT_CONPTY_SHUTDOWN_GRACE)
         .await;
     if let Some(p) = profile {
         let _ = tokio::task::spawn_blocking(move || p.teardown()).await;
     }
+    channel.mark_source_finished();
 }
 
 /// Background reader and lifecycle task for a Unix PTY terminal channel.
