@@ -241,8 +241,9 @@ mod win {
     use axp_proto::TerminalSignal;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::Foundation::{
-        GetHandleInformation, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
+        HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WAIT_FAILED, WPARAM,
     };
+    use windows_sys::Win32::Networking::WinSock::{WSACleanup, WSADATA, WSAStartup};
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
         AclSizeInformation, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE,
@@ -265,7 +266,7 @@ mod win {
     use windows_sys::Win32::System::StationsAndDesktops::{
         GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
     };
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VK_F24,
@@ -1707,7 +1708,7 @@ mod win {
         let pin_parent = scratch_dir.join("pin_parent");
         let pin_dir = pin_parent.join("pinned");
         let inherit_dir = scratch_dir.join("inherit_test");
-        let checker_exe = scratch_dir.join("checker.exe");
+        let checker_exe = ro_dir.join("checker.exe");
 
         for d in [&ro_dir, &rw_dir, &outside_dir, &pin_dir, &inherit_dir] {
             if let Err(e) = std::fs::create_dir_all(d) {
@@ -2394,32 +2395,47 @@ mod win {
         }
 
         // Check 5: deny loopback TCP, external TCP, UDP, ICMP; record DNS resolution.
+        // Call `WSAStartup` first: under LPAC, Winsock fails with `WSASYSCALLFAILURE` (10107),
+        // which would cause `std::net` to panic inside `std::sys::net::init()`.
         let mut check_5_ok = true;
-        if input.loopback_port != 0
-            && TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], input.loopback_port)),
-                Duration::from_millis(300),
+        let mut wsa: WSADATA = unsafe { std::mem::zeroed() };
+        // SAFETY: `wsa` is a valid writable `WSADATA` buffer.
+        let winsock_ok = unsafe { WSAStartup(0x0202, &mut wsa) == 0 };
+        let dns_resolved = if winsock_ok {
+            if input.loopback_port != 0
+                && TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], input.loopback_port)),
+                    Duration::from_millis(300),
+                )
+                .is_ok()
+            {
+                check_5_ok = false;
+                failures.push("check 5 failed: TCP connect to 127.0.0.1 succeeded".to_string());
+            }
+            if TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([192, 0, 2, 1], 9)),
+                Duration::from_millis(250),
             )
             .is_ok()
-        {
-            check_5_ok = false;
-            failures.push("check 5 failed: TCP connect to 127.0.0.1 succeeded".to_string());
-        }
-        if TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([192, 0, 2, 1], 9)),
-            Duration::from_millis(250),
-        )
-        .is_ok()
-        {
-            check_5_ok = false;
-            failures.push("check 5 failed: TCP connect to 192.0.2.1:9 succeeded".to_string());
-        }
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-            && sock.send_to(b"axp", "192.0.2.1:9").is_ok()
-        {
-            check_5_ok = false;
-            failures.push("check 5 failed: UDP send to 192.0.2.1:9 succeeded".to_string());
-        }
+            {
+                check_5_ok = false;
+                failures.push("check 5 failed: TCP connect to 192.0.2.1:9 succeeded".to_string());
+            }
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+                && sock.send_to(b"axp", "192.0.2.1:9").is_ok()
+            {
+                check_5_ok = false;
+                failures.push("check 5 failed: UDP send to 192.0.2.1:9 succeeded".to_string());
+            }
+            let resolved = std::net::ToSocketAddrs::to_socket_addrs(&("example.com", 80)).is_ok();
+            // SAFETY: balances the successful `WSAStartup` above.
+            unsafe {
+                let _ = WSACleanup();
+            }
+            resolved
+        } else {
+            false
+        };
         // ICMP echo test via iphlpapi.
         // SAFETY: calls `IcmpCreateFile` / `IcmpSendEcho` / `IcmpCloseHandle`.
         unsafe {
@@ -2445,7 +2461,6 @@ mod win {
                 }
             }
         }
-        let dns_resolved = std::net::ToSocketAddrs::to_socket_addrs(&("example.com", 80)).is_ok();
 
         // Check 8: deny clipboard read and `SendMessageW` to runtime window.
         let mut clipboard_denied = true;
@@ -2472,11 +2487,13 @@ mod win {
         }
 
         // Check 9: runtime's inheritable canary handle is not inherited.
+        // Use `WaitForSingleObject(raw, 0)` rather than `GetHandleInformation`:
+        // AppContainer enables strict handle checks, which raise `STATUS_INVALID_HANDLE`
+        // (`0xC0000008`) on `GetHandleInformation` for uninherited handle values.
         let check_9_ok = if input.leaked_handle_value != 0 {
-            let mut flags: u32 = 0;
             let raw = input.leaked_handle_value as HANDLE;
-            // SAFETY: probes whether `raw` exists in this process's handle table.
-            unsafe { GetHandleInformation(raw, &mut flags) == 0 }
+            // SAFETY: probes whether `raw` is a valid event handle in this process.
+            unsafe { WaitForSingleObject(raw, 0) == WAIT_FAILED }
         } else {
             true
         };
