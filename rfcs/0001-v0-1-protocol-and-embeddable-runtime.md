@@ -2,10 +2,10 @@
 
 |                    |                     |
 | ------------------ | ------------------- |
-| **Status**         | Draft               |
+| **Status**         | Accepted            |
 | **Author(s)**      | AXP Maintainers     |
 | **Created**        | 2026-12-06          |
-| **Tracking issue** | —                   |
+| **Tracking issue** | https://github.com/ml-rust/axp/issues/13 |
 | **Supersedes**     | —                   |
 
 ## Summary
@@ -50,9 +50,9 @@ This table reconciles the RFC with the code shipped in releases `0.2.0` and `0.3
 | `allow_in_process_trusted` on `session.open` | No such field. Delegation can only narrow `allow_in_process_providers`. | Amended: the host sets it, and delegation narrows it. |
 | `state.list`, `state.read`, `state.subscribe` | Implemented, plus `state.read_batch`. | Shipped. |
 | `artifact.read` grant on artifact routes | Enforced only with `ServerPolicy::with_enforce_artifact_read_grant(true)`. Default `false`. | Shipped (0.3): enforced by default (`enforce_artifact_read_grant: true`). |
-| Linux cgroup memory and PID caps | `rlimit` only. | Dropped from this RFC. A later sandbox RFC owns it. |
-| macOS `Container` via `Virtualization.framework` | `container` tier fails job start. | Dropped from this RFC. A later sandbox RFC owns it. |
-| Windows Job Objects and AppContainer | `process-token` fails closed on Windows. | Dropped from this RFC. A later sandbox RFC owns it. |
+| Linux cgroup memory and PID caps | `rlimit` only. | Dropped from this RFC. No RFC owns it yet. RFC 0006 environments apply CPU, memory and PID caps inside the environment only. |
+| macOS `Container` via `Virtualization.framework` | `container` tier fails job start. | Dropped from this RFC. RFC 0006 delivers the `container` tier through environments. No macOS provider exists yet. |
+| Windows Job Objects and AppContainer | `process-token` fails closed on Windows. | Dropped from this RFC. No RFC owns it yet. |
 
 ### Attach tickets
 
