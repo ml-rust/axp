@@ -229,6 +229,17 @@ pub fn build_windows_env_block(
         map.insert(sort_key, (key.to_owned(), value.to_owned()));
     }
 
+    // `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+    // (`BasepAppContainerEnvironmentExtension`) requires `LOCALAPPDATA` and
+    // `USERPROFILE` to be present in `lpEnvironment` (otherwise it fails with
+    // `ERROR_ENVVAR_NOT_FOUND` / os error 203); Windows rewrites them for the
+    // AppContainer token.
+    for key in ["LOCALAPPDATA", "USERPROFILE"] {
+        let sort_key: Vec<u16> = key.encode_utf16().collect();
+        map.entry(sort_key)
+            .or_insert_with(|| (key.to_owned(), temp_dir.to_owned()));
+    }
+
     let mut block = Vec::with_capacity(map.len() * 32 + 2);
     for (_, (key, value)) in map {
         block.extend(key.encode_utf16());
