@@ -422,7 +422,11 @@ fn parse_connect_authority(target: &str) -> Result<(String, u16), HttpParseError
 }
 
 fn parse_forward_uri(target: &str) -> Result<(String, u16, String), HttpParseError> {
-    if target.len() < 7 || !target[..7].eq_ignore_ascii_case("http://") {
+    if target
+        .as_bytes()
+        .get(..7)
+        .is_none_or(|prefix| !prefix.eq_ignore_ascii_case(b"http://"))
+    {
         return Err(HttpParseError::InvalidTarget);
     }
     let rest = &target[7..];
@@ -786,5 +790,12 @@ User-Agent: axp-test/1.0\r\n\
         assert!(!verify_basic_auth("Bearer token", pw));
         let wrong_user = general_purpose::STANDARD.encode(format!("bob:{pw}"));
         assert!(!verify_basic_auth(&format!("Basic {wrong_user}"), pw));
+    }
+
+    #[test]
+    fn forward_proxy_rejects_non_ascii_across_scheme_boundary_without_panic() {
+        let raw = b"' HT/1P.\xd9\xab'# HTTP/1.0\r\n\r\n";
+        let err = parse_http_head(raw).unwrap_err();
+        assert_eq!(err, HttpParseError::InvalidTarget);
     }
 }
