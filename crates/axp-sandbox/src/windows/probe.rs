@@ -1246,7 +1246,7 @@ mod win {
         let child = spawn_windows_process(WindowsCommandSpec {
             application_name: app_name,
             command_line: cmd_line,
-            current_dir: None,
+            current_dir: Some(temp_dir.to_path_buf()),
             env_block,
             job: Arc::clone(&job),
             app_container: Some(ac_launch.clone()),
@@ -1304,7 +1304,7 @@ mod win {
         let child = spawn_windows_process(WindowsCommandSpec {
             application_name: checker_stripped,
             command_line: cmd_line,
-            current_dir: None,
+            current_dir: Some(temp_dir.to_path_buf()),
             env_block,
             job: Arc::clone(&job),
             app_container: Some(ac_launch.clone()),
@@ -1363,7 +1363,7 @@ mod win {
         let mut child = spawn_windows_process(WindowsCommandSpec {
             application_name: app_name,
             command_line: cmd_line,
-            current_dir: None,
+            current_dir: Some(temp_dir.to_path_buf()),
             env_block,
             job: Arc::clone(&job),
             app_container: Some(ac_launch.clone()),
@@ -1448,7 +1448,7 @@ mod win {
             WindowsPtySpawnSpec {
                 application_name: cmd_stripped,
                 command_line: cmd_line,
-                current_dir: None,
+                current_dir: Some(temp_dir.to_path_buf()),
                 env_block,
                 cols: 80,
                 rows: 24,
@@ -1571,7 +1571,7 @@ mod win {
         let mut child = spawn_windows_process(WindowsCommandSpec {
             application_name: app_name,
             command_line: cmd_line,
-            current_dir: None,
+            current_dir: Some(temp_dir.to_path_buf()),
             env_block,
             job: Arc::clone(&job),
             app_container: Some(ac_launch.clone()),
@@ -2101,6 +2101,71 @@ mod win {
                 {
                     failed.push(e);
                 }
+                // Check 9 runs in an isolated process so AppContainer's
+                // `ProcessStrictHandleCheckPolicy` (`0xC0000008` on uninherited handle)
+                // cleanly proves the canary handle was not inherited.
+                if leaked_handle_value != 0 {
+                    let limits = WindowsJobLimits {
+                        allow_proc_spawn: true,
+                        data_bytes: None,
+                        cpu_secs: None,
+                    };
+                    match WindowsJobObject::create(&limits) {
+                        Ok(job) => {
+                            let job = Arc::new(job);
+                            if let Ok(env_block) = build_sandbox_env(&temp_dir) {
+                                let checker_stripped = strip_verbatim_drive_prefix(&checker_exe);
+                                let cmd_line = build_windows_argv_line(
+                                    &checker_stripped.to_string_lossy(),
+                                    &[
+                                        CHECKER_HELPER_ARG.to_owned(),
+                                        "check-handle".to_owned(),
+                                        leaked_handle_value.to_string(),
+                                    ],
+                                );
+                                match spawn_windows_process(WindowsCommandSpec {
+                                    application_name: checker_stripped,
+                                    command_line: cmd_line,
+                                    current_dir: Some(temp_dir.to_path_buf()),
+                                    env_block,
+                                    job: Arc::clone(&job),
+                                    app_container: Some(ac_launch.clone()),
+                                    allow_proc_spawn: false,
+                                    create_no_window: true,
+                                    inherit_stdio_pipes: true,
+                                    pseudoconsole: None,
+                                }) {
+                                    Ok(child) => {
+                                        let res = run_child_to_completion(
+                                            child,
+                                            CHECKER_HANDSHAKE_TIMEOUT,
+                                        )
+                                        .await;
+                                        let _ = job
+                                            .terminate_and_drain_async(Duration::from_secs(2))
+                                            .await;
+                                        match res {
+                                            Ok((WindowsJobExit::Exited(0), stdout, _))
+                                                if stdout.contains("HANDLE_NOT_INHERITED") => {}
+                                            Ok((WindowsJobExit::Exited(-1073741816), _, _)) => {
+                                                // `STATUS_INVALID_HANDLE` (`0xC0000008`) from
+                                                // strict handle check proves handle is not present.
+                                            }
+                                            Ok((exit, stdout, stderr)) => failed.push(format!(
+                                                "check 9 failed: exit={exit:?}, stdout={:?}, stderr={:?}",
+                                                stdout.trim(),
+                                                stderr.trim()
+                                            )),
+                                            Err(e) => failed.push(format!("check 9 failed: {e}")),
+                                        }
+                                    }
+                                    Err(e) => failed.push(format!("check 9 spawn failed: {e}")),
+                                }
+                            }
+                        }
+                        Err(e) => failed.push(format!("check 9 job failed: {e}")),
+                    }
+                }
             }
 
             if let Err(e) =
@@ -2486,17 +2551,10 @@ mod win {
             ));
         }
 
-        // Check 9: runtime's inheritable canary handle is not inherited.
-        // Use `WaitForSingleObject(raw, 0)` rather than `GetHandleInformation`:
-        // AppContainer enables strict handle checks, which raise `STATUS_INVALID_HANDLE`
-        // (`0xC0000008`) on `GetHandleInformation` for uninherited handle values.
-        let check_9_ok = if input.leaked_handle_value != 0 {
-            let raw = input.leaked_handle_value as HANDLE;
-            // SAFETY: probes whether `raw` is a valid event handle in this process.
-            unsafe { WaitForSingleObject(raw, 0) == WAIT_FAILED }
-        } else {
-            true
-        };
+        // Check 9 runs in its own isolated sub-invocation (`run_check_9_no_handle_leak`)
+        // because AppContainer enables `ProcessStrictHandleCheckPolicy`, which raises
+        // `STATUS_INVALID_HANDLE` (`0xC0000008`) when probing an uninherited handle.
+        let check_9_ok = true;
         if !check_9_ok {
             failures
                 .push("check 9 failed: un-listed inheritable handle leaked into child".to_string());
@@ -2544,6 +2602,27 @@ mod win {
                 0
             }
             "noop" => 0,
+            "check-handle" => {
+                let Some(val_str) = args.get(3) else {
+                    return 2;
+                };
+                let Ok(val) = val_str.parse::<usize>() else {
+                    return 2;
+                };
+                let raw = val as HANDLE;
+                // SAFETY: probes whether `raw` exists in this process's handle table.
+                // Under AppContainer strict handle checks, an uninherited handle raises
+                // `STATUS_INVALID_HANDLE` (`0xC0000008`), which the caller treats as pass.
+                if unsafe { WaitForSingleObject(raw, 0) == WAIT_FAILED } {
+                    println!("HANDLE_NOT_INHERITED");
+                    let _ = io::stdout().flush();
+                    0
+                } else {
+                    println!("HANDLE_LEAKED");
+                    let _ = io::stdout().flush();
+                    1
+                }
+            }
             "sleep" => {
                 std::thread::sleep(Duration::from_secs(30));
                 0
