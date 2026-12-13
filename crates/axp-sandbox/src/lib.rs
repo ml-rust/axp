@@ -62,12 +62,16 @@ pub mod windows;
 pub use egress_linux::LINUX_PROXY_PORT;
 pub use error::{Result, SandboxError};
 #[cfg(target_os = "linux")]
-pub use linux::landlock_abi_v9_available;
+pub use linux::{
+    ResolveUnixRuleset, ResolveUnixSupport, build_resolve_unix_ruleset, landlock_abi_v9_available,
+};
 pub use macos::{MACOS_MACH_LOOKUP_ALLOWLIST, build_sbpl_profile};
 pub use policy::{EgressHandoff, ResourceLimits, SandboxPolicy, raise_nofile_soft_limit};
 pub use probe::{SandboxCapabilities, landlock_available, probe_capabilities, probe_egress};
 pub use process::kill_process_group;
 #[cfg(unix)]
 pub use pty::{PtyExitStatus, PtyHandle, PtyIo};
+#[cfg(target_os = "linux")]
+pub use seccomp::{EnvTreeSeccompFilter, build_env_tree_seccomp};
 pub use share::{ShareIdentity, ShareResolveError, resolve_share_dir};
 pub use windows::{WindowsJobLimits, WindowsSandboxPlan};

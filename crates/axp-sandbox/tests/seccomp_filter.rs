@@ -525,3 +525,108 @@ async fn dev_none_has_no_seccomp_filter() {
         run_seccomp_probe(&SandboxPolicy::dev_none(), "none", "SECCOMP_PROBE_NONE_OK").await;
     }
 }
+
+#[cfg(target_os = "linux")]
+fn run_env_tree_seccomp_in_fork(allow_unix: bool) {
+    let filter = axp_sandbox::build_env_tree_seccomp(allow_unix)
+        .expect("build_env_tree_seccomp must succeed");
+
+    // SAFETY: single-threaded test child immediately applies seccomp, runs
+    // raw libc syscalls, and exits via `_exit` without touching stdio/allocators
+    // on failure paths other than panic-free status codes.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        if filter.apply().is_err() {
+            unsafe { libc::_exit(2) };
+        }
+
+        unsafe {
+            // AF_INET allowed.
+            let inet_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            if inet_fd < 0 {
+                libc::_exit(3);
+            }
+            libc::close(inet_fd);
+
+            // AF_VSOCK, AF_PACKET, NETLINK_AUDIT -> EPERM.
+            for (domain, ty, proto, code) in [
+                (libc::AF_VSOCK, libc::SOCK_STREAM, 0, 4),
+                (libc::AF_PACKET, libc::SOCK_RAW, 0, 5),
+                (libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_AUDIT, 6),
+            ] {
+                let rc = libc::socket(domain, ty, proto);
+                if rc != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    libc::_exit(code);
+                }
+            }
+
+            // AF_UNIX socket & socketpair per `allow_unix`.
+            let unix_fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            let mut sv = [-1i32; 2];
+            let sp_rc = libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr());
+            if allow_unix {
+                if unix_fd < 0 {
+                    libc::_exit(7);
+                }
+                libc::close(unix_fd);
+                if sp_rc != 0 {
+                    libc::_exit(8);
+                }
+                libc::close(sv[0]);
+                libc::close(sv[1]);
+            } else {
+                if unix_fd != -1
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                {
+                    libc::_exit(9);
+                }
+                if sp_rc != -1
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                {
+                    libc::_exit(10);
+                }
+            }
+
+            // unshare(CLONE_NEWUSER) -> EPERM.
+            let unshare_rc = libc::unshare(libc::CLONE_NEWUSER);
+            if unshare_rc != -1
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                libc::_exit(11);
+            }
+
+            // clone3 -> ENOSYS.
+            let clone3_rc =
+                libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize);
+            if clone3_rc != -1
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+            {
+                libc::_exit(12);
+            }
+
+            libc::_exit(0);
+        }
+    }
+
+    let mut status: libc::c_int = 0;
+    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(waited, pid, "waitpid failed");
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "env_tree_seccomp child failed with status {status:#x} (exit code {})",
+        libc::WEXITSTATUS(status)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn env_tree_seccomp_enforces_rules_with_unix_allowed() {
+    run_env_tree_seccomp_in_fork(true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn env_tree_seccomp_enforces_rules_with_unix_denied() {
+    run_env_tree_seccomp_in_fork(false);
+}
