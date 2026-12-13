@@ -38,9 +38,12 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 rkyv = { version = "0.8", features = ["bytecheck"] }
 sonic-rs = "0.5"
 vt100 = "0.15"
+sha2 = "0.10"
+hmac = "0.12"
 
 # Internal
 axp-proto = { path = "crates/axp-proto", version = "0.6.0" }
+axp-env-agent = { path = "crates/axp-env-agent", version = "0.6.0" }
 axp-core = { path = "crates/axp-core", version = "0.6.0" }
 axp-sandbox = { path = "crates/axp-sandbox", version = "0.6.0" }
 axp-transport = { path = "crates/axp-transport", version = "0.6.0" }
