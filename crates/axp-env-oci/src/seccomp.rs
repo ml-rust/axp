@@ -469,17 +469,45 @@ pub fn build_container_seccomp_profile() -> SeccompProfile {
     SeccompProfile {
         default_action: "SCMP_ACT_ERRNO".to_owned(),
         default_errno_ret: Some(ERRNO_EPERM),
-        architectures: vec![
+        architectures: host_seccomp_architectures(),
+        syscalls,
+    }
+}
+
+fn host_seccomp_architectures() -> Vec<String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        vec![
             "SCMP_ARCH_X86_64".to_owned(),
             "SCMP_ARCH_X86".to_owned(),
             "SCMP_ARCH_X32".to_owned(),
-            "SCMP_ARCH_AARCH64".to_owned(),
-            "SCMP_ARCH_ARM".to_owned(),
-            "SCMP_ARCH_RISCV64".to_owned(),
-            "SCMP_ARCH_S390X".to_owned(),
-            "SCMP_ARCH_PPC64LE".to_owned(),
-        ],
-        syscalls,
+        ]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        vec!["SCMP_ARCH_AARCH64".to_owned(), "SCMP_ARCH_ARM".to_owned()]
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        vec!["SCMP_ARCH_RISCV64".to_owned()]
+    }
+    #[cfg(target_arch = "s390x")]
+    {
+        vec!["SCMP_ARCH_S390X".to_owned(), "SCMP_ARCH_S390".to_owned()]
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+    {
+        vec!["SCMP_ARCH_PPC64LE".to_owned()]
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        all(target_arch = "powerpc64", target_endian = "little"),
+    )))]
+    {
+        Vec::new()
     }
 }
 
