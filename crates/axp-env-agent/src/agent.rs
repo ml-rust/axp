@@ -15,17 +15,22 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axp_env_agent::protocol::{
-    AgentAuthResponse, AgentHello, AgentMessage, AgentRequest, AgentRequestOp,
-    AgentResponsePayload, AgentSignal, CONTROL_PROTOCOL_VERSION, HEARTBEAT_INTERVAL_SECS,
-    ObservedShare, RuntimeAuthMessage, ShareCheckSpec, ValidationReport, compute_agent_mac,
-    decode_frame, encode_payload, hex_decode_32, hex_encode, read_frame, recv_frame_with_fds,
-    send_frame_with_fds, verify_runtime_mac, write_frame,
+    AGENT_BINARY_VERSION, AgentAuthResponse, AgentHello, AgentMessage, AgentRequest,
+    AgentRequestOp, AgentResponsePayload, AgentSignal, CONTROL_PROTOCOL_VERSION,
+    HEARTBEAT_INTERVAL_SECS, MAX_UNAUTH_FRAME_BYTES, ObservedShare, RuntimeAuthMessage,
+    ShareCheckSpec, ValidationReport, VmBusKind, compute_agent_mac, decode_frame, encode_payload,
+    hex_decode_32, hex_encode, read_frame_capped, recv_frame_with_fds, send_frame_with_fds,
+    verify_runtime_mac, write_frame,
 };
 use axp_sandbox::{
     EnvTreeSeccompFilter, LINUX_PROXY_PORT, ResolveUnixSupport, build_env_tree_seccomp,
     build_resolve_unix_ruleset, landlock_abi_v9_available,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::vm_init::{
+    VmBootState, spawn_vm_stream_relays, sync_and_poweroff, sync_clock_if_drifted,
+};
 
 const DEFAULT_CONTROL_SOCK: &str = "/axp/control.sock";
 const DEFAULT_EGRESS_SOCK: &str = "/axp/egress.sock";
@@ -136,18 +141,27 @@ struct SelfCheckProbeOutput {
     fds_clean: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct SelfCheckVmViewOutput {
+    dev_entries: Vec<String>,
+    sys_empty: bool,
+    proc_cmdline_empty: bool,
+}
+
 struct ActiveTree {
     init_pid: libc::pid_t,
     init_ctl_fd: OwnedFd,
     pty_master: Option<OwnedFd>,
 }
 
-struct AgentConfig {
-    environment_id: String,
-    generation: u64,
-    control_sock: String,
-    egress_sock: String,
-    self_exe: String,
+pub(crate) struct AgentConfig {
+    pub(crate) environment_id: String,
+    pub(crate) generation: u64,
+    pub(crate) control_sock: String,
+    pub(crate) egress_sock: String,
+    pub(crate) self_exe: String,
+    pub(crate) vm_mode: bool,
+    pub(crate) vm_bus: Option<VmBusKind>,
 }
 
 /// Entrypoint for the Linux PID-1 environment agent.
@@ -185,8 +199,9 @@ pub fn run() -> io::Result<()> {
         match authenticate_connection(stream, &config, &mut agent_key) {
             Ok(authed_stream) => {
                 run_control_loop(
-                    authed_stream,
+                    authed_stream.as_raw_fd(),
                     &config,
+                    None,
                     spawner_fd.as_raw_fd(),
                     spawner_pid,
                     sigchld_r.as_raw_fd(),
@@ -250,10 +265,12 @@ fn load_agent_config() -> AgentConfig {
         control_sock,
         egress_sock,
         self_exe,
+        vm_mode: false,
+        vm_bus: None,
     }
 }
 
-fn install_sigchld_pipe() -> io::Result<OwnedFd> {
+pub(crate) fn install_sigchld_pipe() -> io::Result<OwnedFd> {
     let mut fds = [-1i32; 2];
     // SAFETY: `fds` is a valid 2-element array for `pipe2`.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
@@ -275,7 +292,7 @@ fn install_sigchld_pipe() -> io::Result<OwnedFd> {
     Ok(read_fd)
 }
 
-fn drain_pipe(fd: RawFd) {
+pub(crate) fn drain_pipe(fd: RawFd) {
     let mut buf = [0u8; 64];
     loop {
         // SAFETY: `fd` is an open non-blocking pipe read end.
@@ -286,7 +303,7 @@ fn drain_pipe(fd: RawFd) {
     }
 }
 
-fn reap_zombies(spawner_pid: libc::pid_t) {
+pub(crate) fn reap_zombies(spawner_pid: libc::pid_t) {
     loop {
         let mut status: libc::c_int = 0;
         // SAFETY: `waitpid(-1, ..., WNOHANG)` reaps any exited child without blocking.
@@ -301,7 +318,7 @@ fn reap_zombies(spawner_pid: libc::pid_t) {
     }
 }
 
-fn mark_non_stdio_cloexec() -> io::Result<()> {
+pub(crate) fn mark_non_stdio_cloexec() -> io::Result<()> {
     // SAFETY: `close_range(2)` only updates fd flags and is safe on Linux 5.11+.
     let rc = unsafe {
         libc::syscall(
@@ -328,23 +345,67 @@ fn mark_non_stdio_cloexec() -> io::Result<()> {
     Ok(())
 }
 
-fn close_range_above_stdio() {
-    // SAFETY: `close_range(2)` closes descriptors `3..=u32::MAX`.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_uint,
-            libc::c_uint::MAX,
-            0,
-        )
-    };
-    if rc == 0 {
-        return;
-    }
-    let scan_end = scan_fd_bound();
-    for fd in 3..scan_end {
-        // SAFETY: closing an unopened fd returns `EBADF`, which is ignored.
-        unsafe { libc::close(fd) };
+fn close_range_above_stdio_except(keep_fd: Option<RawFd>) {
+    match keep_fd {
+        None => {
+            // SAFETY: `close_range(2)` closes descriptors `3..=u32::MAX`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    0,
+                )
+            };
+            if rc == 0 {
+                return;
+            }
+            let scan_end = scan_fd_bound();
+            for fd in 3..scan_end {
+                // SAFETY: closing an unopened fd returns `EBADF`, which is ignored.
+                unsafe { libc::close(fd) };
+            }
+        }
+        Some(keep) => {
+            let _ = set_cloexec(keep);
+            let mut ok = true;
+            if keep > 3 {
+                // SAFETY: `close_range(2)` closes `[3, keep - 1]`.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_close_range,
+                        3 as libc::c_uint,
+                        (keep - 1) as libc::c_uint,
+                        0,
+                    )
+                };
+                if rc != 0 {
+                    ok = false;
+                }
+            }
+            // SAFETY: `close_range(2)` closes `[keep + 1, u32::MAX]`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    (keep + 1) as libc::c_uint,
+                    libc::c_uint::MAX,
+                    0,
+                )
+            };
+            if rc != 0 {
+                ok = false;
+            }
+            if ok {
+                return;
+            }
+            let scan_end = scan_fd_bound();
+            for fd in 3..scan_end {
+                if fd != keep {
+                    // SAFETY: closing an unopened fd returns `EBADF`, which is ignored.
+                    unsafe { libc::close(fd) };
+                }
+            }
+        }
     }
 }
 
@@ -399,10 +460,12 @@ fn authenticate_connection(
         version: CONTROL_PROTOCOL_VERSION,
         environment_id: config.environment_id.clone(),
         generation: config.generation,
+        boot_id_hex: None,
+        agent_version: Some(AGENT_BINARY_VERSION.to_string()),
     };
     write_frame(&mut stream, &hello)?;
 
-    let auth_msg: RuntimeAuthMessage = read_frame(&mut stream)?;
+    let auth_msg: RuntimeAuthMessage = read_frame_capped(&mut stream, MAX_UNAUTH_FRAME_BYTES)?;
     match (agent_key.as_ref(), auth_msg) {
         (None, RuntimeAuthMessage::ProvisionKey { key_hex }) => {
             let key = hex_decode_32(&key_hex)
@@ -430,9 +493,10 @@ fn authenticate_connection(
             };
             write_frame(&mut stream, &resp)?;
 
-            let ok_msg: RuntimeAuthMessage = read_frame(&mut stream)?;
+            let ok_msg: RuntimeAuthMessage =
+                read_frame_capped(&mut stream, MAX_UNAUTH_FRAME_BYTES)?;
             match ok_msg {
-                RuntimeAuthMessage::AuthOk { mac_hex } => {
+                RuntimeAuthMessage::AuthOk { mac_hex, .. } => {
                     let runtime_mac = hex_decode_32(&mac_hex)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     if verify_runtime_mac(
@@ -547,14 +611,14 @@ fn relay_tcp_to_unix(mut tcp_in: TcpStream, egress_sock_path: &str) {
     let _ = t1.join();
 }
 
-fn run_control_loop(
-    stream: UnixStream,
+pub(crate) fn run_control_loop(
+    ctrl_fd: RawFd,
     config: &AgentConfig,
+    vm_state: Option<&VmBootState>,
     spawner_fd: RawFd,
     spawner_pid: libc::pid_t,
     sigchld_r_fd: RawFd,
 ) {
-    let ctrl_fd = stream.as_raw_fd();
     let mut active_trees: HashMap<String, ActiveTree> = HashMap::new();
     let hb_interval = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
     let mut next_heartbeat = Instant::now() + hb_interval;
@@ -676,6 +740,7 @@ fn run_control_loop(
                 spawner_fd,
                 spawner_pid,
                 config,
+                vm_state,
                 &mut active_trees,
                 req,
             )
@@ -724,6 +789,7 @@ fn handle_request(
     spawner_fd: RawFd,
     spawner_pid: libc::pid_t,
     config: &AgentConfig,
+    vm_state: Option<&VmBootState>,
     active_trees: &mut HashMap<String, ActiveTree>,
     req: AgentRequest,
 ) -> io::Result<()> {
@@ -807,28 +873,82 @@ fn handle_request(
                     } else {
                         None
                     };
-                    let fd_count = runtime_fds.len();
-                    let raw_fds: Vec<RawFd> = runtime_fds.iter().map(AsRawFd::as_raw_fd).collect();
-                    let msg = AgentMessage::Response {
-                        id,
-                        ok: true,
-                        payload: Some(AgentResponsePayload::Spawned {
-                            tree_id: tree_id.clone(),
-                            init_pid,
-                            fd_count,
-                        }),
-                        error_reason: None,
-                        error_message: None,
-                    };
-                    active_trees.insert(
-                        tree_id,
-                        ActiveTree {
-                            init_pid,
-                            init_ctl_fd,
-                            pty_master,
-                        },
-                    );
-                    send_control_message(ctrl_fd, &msg, &raw_fds)
+                    if config.vm_mode {
+                        let Some(state) = vm_state else {
+                            if init_pid > 1 {
+                                // SAFETY: `init_pid` is a validated child init PID.
+                                unsafe { libc::kill(init_pid, libc::SIGKILL) };
+                            }
+                            return send_error_response(
+                                ctrl_fd,
+                                id,
+                                "environment_agent_protocol",
+                                "missing VM boot state",
+                            );
+                        };
+                        let streams =
+                            match spawn_vm_stream_relays(state, &tree_id, tty, runtime_fds) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    if init_pid > 1 {
+                                        // SAFETY: `init_pid` is a validated child init PID.
+                                        unsafe { libc::kill(init_pid, libc::SIGKILL) };
+                                    }
+                                    return send_error_response(
+                                        ctrl_fd,
+                                        id,
+                                        "environment_agent_protocol",
+                                        format!("failed to start stream relays: {err}"),
+                                    );
+                                }
+                            };
+                        let msg = AgentMessage::Response {
+                            id,
+                            ok: true,
+                            payload: Some(AgentResponsePayload::Spawned {
+                                tree_id: tree_id.clone(),
+                                init_pid,
+                                fd_count: 0,
+                                streams,
+                            }),
+                            error_reason: None,
+                            error_message: None,
+                        };
+                        active_trees.insert(
+                            tree_id,
+                            ActiveTree {
+                                init_pid,
+                                init_ctl_fd,
+                                pty_master,
+                            },
+                        );
+                        send_control_message(ctrl_fd, &msg, &[])
+                    } else {
+                        let fd_count = runtime_fds.len();
+                        let raw_fds: Vec<RawFd> =
+                            runtime_fds.iter().map(AsRawFd::as_raw_fd).collect();
+                        let msg = AgentMessage::Response {
+                            id,
+                            ok: true,
+                            payload: Some(AgentResponsePayload::Spawned {
+                                tree_id: tree_id.clone(),
+                                init_pid,
+                                fd_count,
+                                streams: Vec::new(),
+                            }),
+                            error_reason: None,
+                            error_message: None,
+                        };
+                        active_trees.insert(
+                            tree_id,
+                            ActiveTree {
+                                init_pid,
+                                init_ctl_fd,
+                                pty_master,
+                            },
+                        );
+                        send_control_message(ctrl_fd, &msg, &raw_fds)
+                    }
                 }
                 Err((reason, message)) => send_error_response(ctrl_fd, id, &reason, message),
             }
@@ -927,6 +1047,22 @@ fn handle_request(
             };
             send_control_message(ctrl_fd, &msg, &[])
         }
+        AgentRequestOp::HeartbeatAck { utc_millis } => {
+            sync_clock_if_drifted(utc_millis);
+            Ok(())
+        }
+        AgentRequestOp::Shutdown => {
+            kill_all_active_trees(active_trees);
+            let msg = AgentMessage::Response {
+                id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            };
+            let _ = send_control_message(ctrl_fd, &msg, &[]);
+            sync_and_poweroff();
+        }
     }
 }
 
@@ -1021,13 +1157,13 @@ fn run_validation(
         failed_check = Some("network_none".to_string());
     }
 
-    // Check 4: PID 1 & PID namespace.
-    if failed_check.is_none() && (!pid1_ok || pid_ns_inode.is_none()) {
+    // Check 4: PID 1 & PID namespace (V3 in VM mode).
+    if failed_check.is_none() && (!pid1_ok || (!config.vm_mode && pid_ns_inode.is_none())) {
         failed_check = Some("pid_namespace".to_string());
     }
 
-    // Check 5: host marker absent.
-    if failed_check.is_none() && !marker_absent {
+    // Check 5: host marker absent (dropped in VM mode).
+    if failed_check.is_none() && !config.vm_mode && !marker_absent {
         failed_check = Some("host_marker_absent".to_string());
     }
 
@@ -1058,6 +1194,45 @@ fn run_validation(
         failed_check = Some("tree_fds_clean".to_string());
     }
 
+    let (
+        devices,
+        kernel_version,
+        proc_modules_present,
+        agent_is_pid1,
+        tree_dev_entries,
+        tree_sys_empty,
+        tree_proc_cmdline_empty,
+    ) = if config.vm_mode {
+        let devices = list_vm_bus_devices(config.vm_bus);
+        let kernel_version = fs::read_to_string("/proc/version")
+            .ok()
+            .map(|s| s.trim().to_string());
+        let proc_modules_present = Path::new("/proc/modules").exists();
+        let vm_view = run_self_check_vm_view(spawner_fd, config, uid, gid, has_shares);
+
+        if failed_check.is_none() && proc_modules_present {
+            failed_check = Some("vm_kernel_modules".to_string());
+        }
+        if failed_check.is_none() && !vm_view.sys_empty {
+            failed_check = Some("vm_tree_sys".to_string());
+        }
+        if failed_check.is_none() && !vm_view.proc_cmdline_empty {
+            failed_check = Some("vm_tree_proc_cmdline".to_string());
+        }
+
+        (
+            Some(devices),
+            kernel_version,
+            Some(proc_modules_present),
+            Some(pid1_ok),
+            Some(vm_view.dev_entries),
+            Some(vm_view.sys_empty),
+            Some(vm_view.proc_cmdline_empty),
+        )
+    } else {
+        (None, None, None, None, None, None, None)
+    };
+
     ValidationReport {
         pid1_ok,
         pid_ns_inode,
@@ -1075,7 +1250,74 @@ fn run_validation(
         tree_fds_clean: probe.fds_clean,
         landlock_active,
         failed_check,
+        devices,
+        kernel_version,
+        proc_modules_present,
+        agent_is_pid1,
+        tree_dev_entries,
+        tree_sys_empty,
+        tree_proc_cmdline_empty,
     }
+}
+
+fn list_vm_bus_devices(bus: Option<VmBusKind>) -> Vec<String> {
+    let dir = match bus {
+        Some(VmBusKind::Vmbus) => "/sys/bus/vmbus/devices",
+        Some(VmBusKind::Virtio) | None => "/sys/bus/virtio/devices",
+    };
+    let mut devices = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                devices.push(name.to_string());
+            }
+        }
+    }
+    devices.sort();
+    devices
+}
+
+fn run_self_check_vm_view(
+    spawner_fd: RawFd,
+    config: &AgentConfig,
+    uid: u32,
+    gid: u32,
+    has_shares: bool,
+) -> SelfCheckVmViewOutput {
+    let default_fail = SelfCheckVmViewOutput {
+        dev_entries: Vec::new(),
+        sys_empty: false,
+        proc_cmdline_empty: false,
+    };
+
+    let spec = SpawnJobSpec {
+        argv: vec![
+            config.self_exe.clone(),
+            "--self-check".to_string(),
+            "vm-view".to_string(),
+        ],
+        env: Vec::new(),
+        cwd: "/".to_string(),
+        tty: false,
+        terminal_size: None,
+        stdin: false,
+        uid,
+        gid,
+        has_shares,
+    };
+
+    let Ok((_init_pid, init_ctl_fd, fds)) = request_spawn_from_spawner(spawner_fd, &spec) else {
+        return default_fail;
+    };
+    let Some(stdout_fd) = fds.into_iter().next() else {
+        return default_fail;
+    };
+    let mut stdout_file = fs::File::from(stdout_fd);
+    let mut output = String::new();
+    let _ = stdout_file.read_to_string(&mut output);
+    let _ = recv_frame_with_fds(init_ctl_fd.as_raw_fd(), 0);
+
+    serde_json::from_str::<SelfCheckVmViewOutput>(output.trim()).unwrap_or(default_fail)
 }
 
 struct MountInfoEntry {
@@ -1498,6 +1740,41 @@ pub fn run_self_check(mode: &str, share_socket_path: Option<&str>) -> i32 {
                 std::thread::sleep(Duration::from_secs(60));
             }
         }
+        "vm-view" => {
+            let mut dev_entries = Vec::new();
+            if let Ok(entries) = fs::read_dir("/dev") {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        dev_entries.push(name.to_string());
+                    }
+                }
+            }
+            dev_entries.sort();
+
+            let sys_empty = match fs::read_dir("/sys") {
+                Ok(mut rd) => rd.next().is_none(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+
+            let proc_cmdline_empty = match fs::read("/proc/cmdline") {
+                Ok(bytes) => bytes.is_empty(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+
+            let view = SelfCheckVmViewOutput {
+                dev_entries,
+                sys_empty,
+                proc_cmdline_empty,
+            };
+            if let Ok(json) = serde_json::to_string(&view) {
+                println!("{json}");
+                0
+            } else {
+                1
+            }
+        }
         _ => 2,
     }
 }
@@ -1688,6 +1965,13 @@ fn self_check_fds_clean() -> bool {
 // ---------------------------------------------------------------------------
 
 fn start_spawner_process() -> io::Result<(OwnedFd, libc::pid_t)> {
+    start_spawner_process_with_mode(false, 0)
+}
+
+pub(crate) fn start_spawner_process_with_mode(
+    vm_mode: bool,
+    vm_memory_bytes: u64,
+) -> io::Result<(OwnedFd, libc::pid_t)> {
     let mut pair = [-1i32; 2];
     // SAFETY: `pair` points to writable 2-element stack storage.
     if unsafe {
@@ -1712,7 +1996,7 @@ fn start_spawner_process() -> io::Result<(OwnedFd, libc::pid_t)> {
     }
     if pid == 0 {
         drop(agent_fd);
-        let code = run_spawner_process(spawner_fd);
+        let code = run_spawner_process(spawner_fd, vm_mode, vm_memory_bytes);
         // SAFETY: child process exits without unwinding into parent handlers.
         unsafe { libc::_exit(code) };
     }
@@ -1734,7 +2018,7 @@ fn start_spawner_process() -> io::Result<(OwnedFd, libc::pid_t)> {
     Ok((agent_fd, pid))
 }
 
-fn run_spawner_process(cmd_fd: OwnedFd) -> i32 {
+fn run_spawner_process(cmd_fd: OwnedFd, vm_mode: bool, vm_memory_bytes: u64) -> i32 {
     let Ok(sigchld_r) = install_sigchld_pipe() else {
         return 1;
     };
@@ -1815,7 +2099,14 @@ fn run_spawner_process(cmd_fd: OwnedFd) -> i32 {
                     } else {
                         &seccomp_deny_unix
                     };
-                    spawn_tree_from_spawner(raw_cmd_fd, &spec, seccomp, empty_dir.as_deref());
+                    spawn_tree_from_spawner(
+                        raw_cmd_fd,
+                        &spec,
+                        seccomp,
+                        empty_dir.as_deref(),
+                        vm_mode,
+                        vm_memory_bytes,
+                    );
                 }
             }
         }
@@ -1894,6 +2185,8 @@ fn spawn_tree_from_spawner(
     spec: &SpawnJobSpec,
     seccomp: &EnvTreeSeccompFilter,
     empty_dir: Option<&CStr>,
+    vm_mode: bool,
+    vm_memory_bytes: u64,
 ) {
     if spec.argv.is_empty() {
         send_spawner_error(cmd_fd, "invalid_params", "argv must not be empty");
@@ -2075,6 +2368,8 @@ fn spawn_tree_from_spawner(
             &cwd_c,
             seccomp,
             empty_dir,
+            vm_mode,
+            vm_memory_bytes,
             stdin_read,
             stdout_write,
             stderr_write,
@@ -2185,12 +2480,20 @@ fn run_per_tree_init(
     cwd_c: &CStr,
     seccomp: &EnvTreeSeccompFilter,
     empty_dir: Option<&CStr>,
+    vm_mode: bool,
+    vm_memory_bytes: u64,
     stdin_read: Option<OwnedFd>,
     stdout_write: Option<OwnedFd>,
     stderr_write: Option<OwnedFd>,
 ) -> i32 {
+    if vm_mode {
+        // Place tree in `axp-trees` cgroup and reset `oom_score_adj` to 0 before forking.
+        let _ = fs::write("/sys/fs/cgroup/axp-trees/cgroup.procs", b"0");
+        let _ = fs::write("/proc/self/oom_score_adj", b"0");
+    }
+
     // Step 1: Mount fresh /proc and mask sensitive /proc paths.
-    if let Err(err) = setup_tree_proc(empty_dir) {
+    if let Err(err) = setup_tree_proc(empty_dir, vm_mode) {
         send_child_failure(
             child_status_fd.as_raw_fd(),
             "environment_agent_protocol",
@@ -2199,12 +2502,32 @@ fn run_per_tree_init(
         return 1;
     }
 
+    if vm_mode {
+        if let Err(err) = setup_vm_tree_dev(vm_memory_bytes) {
+            send_child_failure(
+                child_status_fd.as_raw_fd(),
+                "environment_agent_protocol",
+                format!("setup_vm_tree_dev failed: {err}"),
+            );
+            return 1;
+        }
+    }
+
     // Step 2: Mount private devpts on /dev/pts and bind /dev/pts/ptmx over /dev/ptmx.
     if let Err(err) = setup_tree_devpts() {
         send_child_failure(
             child_status_fd.as_raw_fd(),
             "environment_agent_protocol",
             format!("setup_tree_devpts failed: {err}"),
+        );
+        return 1;
+    }
+
+    if vm_mode && let Err(err) = unmount_vm_tree_sys() {
+        send_child_failure(
+            child_status_fd.as_raw_fd(),
+            "environment_agent_protocol",
+            format!("unmount_vm_tree_sys failed: {err}"),
         );
         return 1;
     }
@@ -2388,7 +2711,7 @@ fn signal_name(sig: libc::c_int) -> String {
     }
 }
 
-fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
+fn setup_tree_proc(empty_dir: Option<&CStr>, vm_mode: bool) -> io::Result<()> {
     let root = c"/";
     // Private propagation inside the new mount namespace.
     // SAFETY: static NUL-terminated path and valid mount flags.
@@ -2425,7 +2748,8 @@ fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
     let dir = empty_dir
         .ok_or_else(|| io::Error::other("missing empty read-only directory for /proc masking"))?;
     let dev_null = c"/dev/null";
-    for path in MASKED_PROC_PATHS {
+    let extra_vm: &[&str] = if vm_mode { &["/proc/cmdline"] } else { &[] };
+    for path in MASKED_PROC_PATHS.iter().chain(extra_vm.iter()) {
         let Ok(cpath) = CString::new(*path) else {
             continue;
         };
@@ -2477,6 +2801,85 @@ fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
             {
                 return Err(io::Error::last_os_error());
             }
+        }
+    }
+    Ok(())
+}
+
+fn setup_vm_tree_dev(memory_bytes: u64) -> io::Result<()> {
+    let dev_src = c"tmpfs";
+    let dev_tgt = c"/dev";
+    let dev_opts = c"mode=0755";
+    // SAFETY: static NUL-terminated strings for mounting fresh `/dev` tmpfs.
+    if unsafe {
+        libc::mount(
+            dev_src.as_ptr(),
+            dev_tgt.as_ptr(),
+            dev_src.as_ptr(),
+            libc::MS_NOSUID,
+            dev_opts.as_ptr().cast::<libc::c_void>(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    let nodes: &[(&CStr, u32, u32)] = &[
+        (c"/dev/null", 1, 3),
+        (c"/dev/zero", 1, 5),
+        (c"/dev/full", 1, 7),
+        (c"/dev/random", 1, 8),
+        (c"/dev/urandom", 1, 9),
+        (c"/dev/tty", 5, 0),
+    ];
+    for (path, major, minor) in nodes {
+        let dev = libc::makedev(*major, *minor);
+        // SAFETY: creating standard character device node with mode `0666`.
+        if unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o666, dev) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `chmod` ensures `0666` regardless of process umask.
+        if unsafe { libc::chmod(path.as_ptr(), 0o666) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    fs::create_dir_all("/dev/pts")?;
+    std::os::unix::fs::symlink("pts/ptmx", "/dev/ptmx")?;
+    std::os::unix::fs::symlink("/proc/self/fd", "/dev/fd")?;
+    std::os::unix::fs::symlink("/proc/self/fd/0", "/dev/stdin")?;
+    std::os::unix::fs::symlink("/proc/self/fd/1", "/dev/stdout")?;
+    std::os::unix::fs::symlink("/proc/self/fd/2", "/dev/stderr")?;
+
+    fs::create_dir_all("/dev/shm")?;
+    let shm_bytes = (memory_bytes / 10).max(1024 * 1024);
+    let shm_opts = CString::new(format!("size={shm_bytes}"))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let shm_tgt = c"/dev/shm";
+    // SAFETY: static/validated NUL-terminated paths for `/dev/shm` tmpfs.
+    if unsafe {
+        libc::mount(
+            dev_src.as_ptr(),
+            shm_tgt.as_ptr(),
+            dev_src.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            shm_opts.as_ptr().cast::<libc::c_void>(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+fn unmount_vm_tree_sys() -> io::Result<()> {
+    let sys_tgt = c"/sys";
+    // SAFETY: detaching `/sys` in the per-tree mount namespace.
+    if unsafe { libc::umount2(sys_tgt.as_ptr(), libc::MNT_DETACH) } != 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOENT | libc::EINVAL)) {
+            return Err(err);
         }
     }
     Ok(())
@@ -2851,8 +3254,14 @@ fn run_tree_first_process(
     drop_non_stdio(stderr_write);
     drop(child_status_fd);
 
-    // Step 7: close every descriptor >= 3.
-    close_range_above_stdio();
+    // Step 7: close every descriptor >= 3 (except an open `/proc/self/fd/<N>` self-exec fd,
+    // which has `FD_CLOEXEC` set and is closed atomically by `execve`).
+    let keep_exec_fd = exe_candidates
+        .first()
+        .and_then(|c| c.to_str().ok())
+        .and_then(|s| s.strip_prefix("/proc/self/fd/"))
+        .and_then(|n| n.parse::<RawFd>().ok());
+    close_range_above_stdio_except(keep_exec_fd);
 
     // Step 8: PR_SET_NO_NEW_PRIVS, reset signals, seccomp, execve.
     // SAFETY: `PR_SET_NO_NEW_PRIVS` with arg 1 prevents privilege gain across exec.

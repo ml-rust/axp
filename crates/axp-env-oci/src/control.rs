@@ -17,10 +17,10 @@ use axp_core::environment::{EnvironmentLoss, ExitStatus, ShareSpec, ShareVerific
 use axp_core::{EnvironmentFailureCause, Error, Result};
 use axp_env_agent::protocol::{
     AgentAuthResponse, AgentHello, AgentMessage, AgentRequest, AgentRequestOp,
-    AgentResponsePayload, CONTROL_PROTOCOL_VERSION, HEARTBEAT_INTERVAL_SECS, ObservedShare,
-    RuntimeAuthMessage, ShareCheckSpec, compute_runtime_mac, decode_frame, encode_payload,
-    hex_decode_32, hex_encode, read_frame, recv_frame_with_fds, send_frame_with_fds,
-    verify_agent_mac, write_frame,
+    AgentResponsePayload, CONTROL_PROTOCOL_VERSION, HEARTBEAT_INTERVAL_SECS,
+    MAX_UNAUTH_FRAME_BYTES, ObservedShare, RuntimeAuthMessage, ShareCheckSpec, compute_runtime_mac,
+    decode_frame, encode_payload, hex_decode_32, hex_encode, read_frame_capped,
+    recv_frame_with_fds, send_frame_with_fds, verify_agent_mac, write_frame,
 };
 use tokio::net::UnixListener;
 use tokio::sync::{oneshot, watch};
@@ -658,7 +658,7 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
     }
 
     let deadline = Instant::now() + auth_timeout;
-    let hello: AgentHello = match read_frame(&mut stream) {
+    let hello: AgentHello = match read_frame_capped(&mut stream, MAX_UNAUTH_FRAME_BYTES) {
         Ok(h) => h,
         Err(_) => return,
     };
@@ -726,10 +726,11 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
             if write_frame(&mut stream, &challenge).is_err() {
                 return;
             }
-            let resp: AgentAuthResponse = match read_frame(&mut stream) {
-                Ok(r) => r,
-                Err(_) => return,
-            };
+            let resp: AgentAuthResponse =
+                match read_frame_capped(&mut stream, MAX_UNAUTH_FRAME_BYTES) {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
             let Ok(nonce_a) = hex_decode_32(&resp.nonce_a_hex) else {
                 return;
             };
@@ -755,6 +756,7 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
             );
             let ok_msg = RuntimeAuthMessage::AuthOk {
                 mac_hex: hex_encode(&runtime_mac),
+                utc_millis: None,
             };
             write_frame(&mut stream, &ok_msg).is_ok()
         }
@@ -1017,6 +1019,7 @@ fn validate_response(
                 tree_id,
                 init_pid,
                 fd_count,
+                ..
             }),
         ) => {
             let expected_fds = if tty {
@@ -1352,6 +1355,7 @@ fn persist_agent_key(path: &Path, key: &[u8; 32]) -> io::Result<()> {
 mod tests {
     use super::*;
     use axp_env_agent::protocol::compute_agent_mac;
+    use axp_env_agent::protocol::read_frame;
     use std::os::fd::FromRawFd;
     use tokio::io::AsyncReadExt;
 
@@ -1388,6 +1392,8 @@ mod tests {
                 version: CONTROL_PROTOCOL_VERSION,
                 environment_id: "env_test".to_owned(),
                 generation: 1,
+                boot_id_hex: None,
+                agent_version: None,
             },
         )
         .expect("write hello");
@@ -1416,6 +1422,8 @@ mod tests {
                 version: CONTROL_PROTOCOL_VERSION,
                 environment_id: "env_test".to_owned(),
                 generation: 1,
+                boot_id_hex: None,
+                agent_version: None,
             },
         )
         .expect("write hello");
@@ -1464,6 +1472,8 @@ mod tests {
                 version: CONTROL_PROTOCOL_VERSION,
                 environment_id: "env_test".to_owned(),
                 generation: 1,
+                boot_id_hex: None,
+                agent_version: None,
             },
         )
         .expect("write hello");
@@ -1544,6 +1554,8 @@ mod tests {
                 version: CONTROL_PROTOCOL_VERSION,
                 environment_id: "env_drop".to_owned(),
                 generation: 1,
+                boot_id_hex: None,
+                agent_version: None,
             },
         )
         .expect("write hello");
