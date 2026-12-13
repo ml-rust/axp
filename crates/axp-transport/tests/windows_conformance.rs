@@ -199,16 +199,16 @@ mod windows_live {
         let requested_mode = configured_mode();
         let runtime = AxpRuntime::new();
         runtime.init_windows_sandbox(requested_mode, false, &std::collections::BTreeSet::new());
-        let mode = axp_sandbox::windows_probe_mode();
+        let mode = axp_core::windows_probe_mode();
+        let is_unavailable = matches!(mode, axp_core::WindowsProbeMode::Unavailable { .. });
         if std::env::var("AXP_WINDOWS_SANDBOX_REQUIRED").as_deref() == Ok("1") {
-            assert_ne!(
-                mode,
-                axp_sandbox::WindowsProbeMode::Unavailable,
-                "AXP_WINDOWS_SANDBOX_REQUIRED=1 but Windows sandbox probe returned Unavailable"
+            assert!(
+                !is_unavailable,
+                "AXP_WINDOWS_SANDBOX_REQUIRED=1 but Windows sandbox probe returned {mode:?}"
             );
         }
-        if mode == axp_sandbox::WindowsProbeMode::Unavailable {
-            eprintln!("SKIPPED live Windows process-token test: sandbox mode Unavailable");
+        if is_unavailable {
+            eprintln!("SKIPPED live Windows process-token test: sandbox mode {mode:?}");
             return;
         }
         println!("LIVE_WINDOWS_OK mode={mode:?}");

@@ -950,7 +950,7 @@ impl AppState {
         if let Some(dir) = path {
             #[cfg(target_os = "windows")]
             {
-                let _ = axp_sandbox::windows::profile::delete_tree_safe(&dir);
+                let _ = axp_core::delete_tree_safe(&dir);
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -970,7 +970,7 @@ impl AppState {
         for dir in dirs {
             #[cfg(target_os = "windows")]
             {
-                let _ = axp_sandbox::windows::profile::delete_tree_safe(&dir);
+                let _ = axp_core::delete_tree_safe(&dir);
             }
             #[cfg(not(target_os = "windows"))]
             {
