@@ -2006,9 +2006,13 @@ fn attenuate_delegated_capabilities(
                         | RuntimeCapability::ChannelControl { .. }
                         | RuntimeCapability::ChannelObserve { .. }
                         | RuntimeCapability::ChannelTakeover { .. }
+                        | RuntimeCapability::EnvironmentCreate(_)
+                        | RuntimeCapability::EnvironmentObserve(_)
+                        | RuntimeCapability::EnvironmentBind(_)
+                        | RuntimeCapability::EnvironmentRemove(_)
                 ) {
                     return Err(Error::DelegationWidens {
-                        reason: format!("channel capability `{cap}` exceeds parent session grants"),
+                        reason: format!("capability `{cap}` exceeds parent session grants"),
                     });
                 }
                 return Err(Error::CapabilityDenied {

@@ -31,9 +31,31 @@ jobs:
           cargo clippy -p axp-transport --no-default-features --all-targets -- -D warnings
           cargo clippy -p axp-transport --no-default-features --features sonic --all-targets -- -D warnings
           cargo clippy -p axp-transport --features sonic --all-targets -- -D warnings
+          cargo clippy -p axp-cli --features env-oci --all-targets -- -D warnings
           cargo clippy --workspace --all-features --all-targets -- -D warnings
       - name: Allow unprivileged userns for Linux egress tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Set up rootless Podman & axp-env-agent for OCI tests
+        run: |
+          set -euo pipefail
+          if ! command -v podman >/dev/null 2>&1 || ! command -v newuidmap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq podman uidmap
+          fi
+          cargo build -p axp-env-agent
+          echo "AXP_ENV_AGENT_BIN=${GITHUB_WORKSPACE}/target/debug/axp-env-agent" >> "$GITHUB_ENV"
+          if podman pull docker.io/library/alpine:3.21; then
+            DIGEST=$(podman inspect --format '{{.Digest}}' docker.io/library/alpine:3.21 2>/dev/null || true)
+            if [ -n "$DIGEST" ]; then
+              echo "AXP_OCI_TEST_IMAGE=docker.io/library/alpine@${DIGEST}" >> "$GITHUB_ENV"
+              echo "Podman OCI test image ready: docker.io/library/alpine@${DIGEST}"
+            else
+              echo "AXP_OCI_TEST_IMAGE=docker.io/library/alpine:3.21" >> "$GITHUB_ENV"
+              echo "Podman OCI test image ready (tag fallback): docker.io/library/alpine:3.21"
+            fi
+          else
+            echo "Podman pull failed (runner kernel/subuid may block rootless podman); OCI live test will skip"
+          fi
       - name: Run tests
         run: cargo nextest run --workspace
       - name: Run tests (feature matrix)

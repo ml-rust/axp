@@ -30,12 +30,16 @@ codemode = ["axp-core/codemode"]
 sonic = ["dep:sonic-rs"]
 
 [dev-dependencies]
+axp-client = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true }
 wat = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+axp-env-oci = { workspace = true }
 
 [lints]
 workspace = true
