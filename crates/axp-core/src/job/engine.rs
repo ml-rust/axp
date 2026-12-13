@@ -3509,7 +3509,10 @@ impl JobEngine {
             &system_root,
             host_path.as_deref(),
         );
-        let temp_dir = state_root.join("tmp").to_string_lossy().into_owned();
+        let temp_dir = profile
+            .as_ref()
+            .map(|p| p.profile().temp_dir().to_string_lossy().into_owned())
+            .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
         let env_block = axp_sandbox::windows::process::build_windows_env_block(
             &[],
             &system_root,

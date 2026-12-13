@@ -418,8 +418,15 @@ mod windows_live {
 
     #[tokio::test]
     async fn rfc0007_03_windows_dev_none_job_object_and_reserved_paths() {
-        let policy = ServerPolicy::default().with_allow_dev_none(true);
-        let srv = TestServer::start(AxpRuntime::new(), policy).await;
+        let requested_mode = configured_mode();
+        let runtime = AxpRuntime::new();
+        runtime
+            .init_windows_sandbox(requested_mode, false, &std::collections::BTreeSet::new())
+            .await;
+        let policy = ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_windows_appcontainer_mode(requested_mode);
+        let srv = TestServer::start(runtime, policy).await;
         let ws = srv.workspace_path();
 
         let open = srv
