@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-13
+
 ### Added
 
 - Execution environments (`axp.environment` `0.1`) with `environment.create`, `environment.status`, `environment.list`, and `environment.remove` RPC methods, `environment` resource bindings, and `state://environment/<id>` status views.
