@@ -817,7 +817,7 @@ mod win {
                 input: Arc::new(owned_handle_into_std_file(conpty_in_w)),
                 write_gate: tokio::sync::Mutex::new(()),
                 output: Arc::new(owned_handle_into_std_file(conpty_out_r)),
-                output_gate: tokio::sync::Mutex::new(()),
+                output_gate: Arc::new(tokio::sync::Mutex::new(())),
                 job,
                 helper_stdin: Mutex::new(Some(helper_stdin_w)),
                 helper_process: Mutex::new(Some(helper_process)),
@@ -949,7 +949,7 @@ mod win {
             let ok = unsafe {
                 ReadFile(
                     stdin_handle,
-                    byte.as_mut_ptr().cast::<c_void>(),
+                    byte.as_mut_ptr(),
                     1,
                     &mut read_bytes,
                     ptr::null_mut(),
