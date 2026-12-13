@@ -273,8 +273,8 @@ pub enum Error {
         message: Option<String>,
     },
 
-    /// A filesystem path targets a Windows reserved device name.
-    #[error("path targets a reserved device name: `{path}`")]
+    /// A granted path overlaps a reserved directory (Windows system or AXP runtime).
+    #[error("granted path overlaps a reserved directory: `{path}`")]
     PathReserved {
         /// The offending path.
         path: String,

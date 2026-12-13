@@ -53,6 +53,8 @@ use axp_proto::{
 use axp_sandbox::{SandboxError, SandboxPolicy};
 
 use super::log::{AppendLogEvent, DEFAULT_LOG_BYTE_CAP, InMemoryJobReplayLog};
+#[cfg(target_os = "windows")]
+use super::windows_profile;
 use crate::{
     ArtifactStore, Error, Result,
     builtins::validate_read_file_path,
@@ -237,6 +239,9 @@ pub struct JobEngine {
     max_grant_walk_objects: usize,
     /// Additional reserved directories checked during Windows AppContainer ACL grants.
     reserved_extra_dirs: Vec<PathBuf>,
+    /// Windows sandbox of each session: its AppContainer profile or `dev-none` temp directory.
+    #[cfg(target_os = "windows")]
+    sandboxes: super::windows_profile::SessionSandboxes,
 }
 
 impl JobEngine {
@@ -274,6 +279,8 @@ impl JobEngine {
             environments: Arc::new(RwLock::new(None)),
             max_grant_walk_objects: 1_000_000,
             reserved_extra_dirs: Vec::new(),
+            #[cfg(target_os = "windows")]
+            sandboxes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -286,6 +293,7 @@ impl JobEngine {
     /// Set the maximum number of objects walked during a Windows ACL grant.
     pub fn set_max_grant_walk_objects(&mut self, max: usize) {
         self.max_grant_walk_objects = max;
+        crate::windows_host::update_windows_host_config(|cfg| cfg.max_grant_walk_objects = max);
     }
 
     /// Configure additional reserved directories for Windows ACL grants.
@@ -296,6 +304,7 @@ impl JobEngine {
 
     /// Set additional reserved directories for Windows ACL grants.
     pub fn set_reserved_extra_dirs(&mut self, dirs: Vec<PathBuf>) {
+        crate::windows_host::set_windows_reserved_extra_dirs(dirs.clone());
         self.reserved_extra_dirs = dirs;
     }
 
@@ -370,6 +379,10 @@ impl JobEngine {
     pub fn jobs(&self) -> &JobStore {
         &self.jobs
     }
+
+    /// No Windows sandbox exists on this host.
+    #[cfg(not(target_os = "windows"))]
+    pub(crate) fn release_windows_session(&self, _session_id: &SessionId) {}
 
     /// Allocate the next monotonic [`JobId`] (`j_1`, `j_2`, …).
     fn next_job_id(&self) -> JobId {
@@ -573,9 +586,9 @@ impl JobEngine {
                 {
                     axp_sandbox::windows::process::validate_cmd_command_line(command)
                         .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
-                    let system_root =
-                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-                    let cmd_exe = PathBuf::from(&system_root).join("System32").join("cmd.exe");
+                    let cmd_exe = axp_sandbox::windows::process::windows_system_directory()
+                        .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?
+                        .join("cmd.exe");
                     let cmd_line =
                         axp_sandbox::windows::process::format_cmd_command_line(&cmd_exe, command)
                             .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
@@ -593,6 +606,7 @@ impl JobEngine {
                             cmd_line,
                             policy,
                             tier,
+                            Some(ws.root().to_path_buf()),
                         )
                         .await;
                 }
@@ -683,7 +697,11 @@ impl JobEngine {
                         }
                         #[cfg(target_os = "windows")]
                         {
-                            let path_env = std::env::var("PATH").unwrap_or_default();
+                            let path_env = axp_sandbox::windows::process::build_windows_system_path(
+                                &axp_sandbox::windows::process::windows_system_root()
+                                    .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?,
+                                std::env::var("PATH").ok().as_deref(),
+                            );
                             let resolved_prog =
                                 axp_sandbox::windows::process::resolve_windows_program(
                                     &resolved.program,
@@ -703,6 +721,7 @@ impl JobEngine {
                                     cmd_line,
                                     policy,
                                     tier,
+                                    workspace.as_ref().map(|w| w.root().to_path_buf()),
                                 )
                                 .await;
                         }
@@ -824,6 +843,26 @@ impl JobEngine {
 
         // 9. Return the new job id.
         Ok(id)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn register_running_job_with_id(
+        &self,
+        id: JobId,
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<(JobTask, oneshot::Receiver<()>)> {
+        self.register_running_entry_with_id(id, req, cwd, |signal| CancelEntry {
+            signal,
+            #[cfg(feature = "codemode")]
+            code_interrupt: None,
+            #[cfg(feature = "codemode")]
+            host_capability_cancel: None,
+            cancel_token,
+            environment_binding: None,
+            env_stop_mode: None,
+        })
     }
 
     fn register_running_job(
@@ -983,10 +1022,19 @@ impl JobEngine {
         cwd: std::path::PathBuf,
         build_entry: impl FnOnce(oneshot::Sender<()>) -> CancelEntry,
     ) -> Result<(JobTask, oneshot::Receiver<()>)> {
-        // Allocate the job id and register the cancellation channel BEFORE
-        // inserting into `self.jobs` so cancel_for_session never sees a
-        // job without a cancel entry.
         let id = self.next_job_id();
+        self.register_running_entry_with_id(id, req, cwd, build_entry)
+    }
+
+    fn register_running_entry_with_id(
+        &self,
+        id: JobId,
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        build_entry: impl FnOnce(oneshot::Sender<()>) -> CancelEntry,
+    ) -> Result<(JobTask, oneshot::Receiver<()>)> {
+        // Register the cancellation channel BEFORE inserting into
+        // `self.jobs` so cancel_for_session never sees a job without a cancel entry.
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancels().insert(id.clone(), build_entry(cancel_tx));
         let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
@@ -3430,8 +3478,200 @@ pub(crate) fn cpu_time_limit_error_detail() -> axp_proto::ErrorDetail {
     }
 }
 
+/// The profile and temp directory a session holds.
+#[cfg(target_os = "windows")]
+type HeldSandbox = (
+    Option<std::sync::Arc<windows_profile::SharedProfile>>,
+    Option<std::sync::Arc<windows_profile::DevNoneTmp>>,
+);
+
+/// Read from an optional Windows pipe. A missing pipe never completes.
+#[cfg(target_os = "windows")]
+async fn read_windows_pipe(
+    pipe: &mut Option<axp_sandbox::windows::process::WindowsPipeReader>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match pipe {
+        Some(p) => p.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Interval between kill attempts on a tree that does not reach zero processes.
+#[cfg(target_os = "windows")]
+const STUCK_TREE_RETRY: Duration = Duration::from_secs(30);
+
+/// Kill the tree and wait until it holds no process (RFC 0007 §3).
+///
+/// The first drain waits up to 30 s. A tree that still holds a process is
+/// killed again every 30 s, with one log line each time, until it is empty.
+#[cfg(target_os = "windows")]
+async fn drain_job_until_empty(job: &axp_sandbox::windows::WindowsJobObject, what: &str) {
+    loop {
+        match job.terminate_and_drain_async(STUCK_TREE_RETRY).await {
+            Ok(true) => return,
+            Ok(false) => axp_sandbox::windows::log_line(&format!(
+                "{what}: processes remain after a kill, the runtime kills again"
+            )),
+            Err(err) => {
+                axp_sandbox::windows::log_line(&format!("{what}: cannot kill the tree: {err}"));
+                tokio::time::sleep(STUCK_TREE_RETRY).await;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl JobEngine {
+    fn windows_lpac() -> bool {
+        axp_sandbox::windows_probe_mode() == axp_sandbox::WindowsProbeMode::Lpac
+    }
+
+    fn audit_windows_partials(
+        &self,
+        session_id: &SessionId,
+        profile: &windows_profile::SharedProfile,
+    ) {
+        for (idx, partial) in profile.partial_counts.iter().enumerate() {
+            if !(partial.skipped_hard_links > 0
+                || partial.skipped_reparse_points > 0
+                || partial.labelled > 0)
+            {
+                continue;
+            }
+            let grant_label = profile
+                .grants
+                .get(idx)
+                .map(|g| match g.access {
+                    axp_sandbox::windows::acl::GrantAccess::Read => {
+                        format!("fs.read({})", g.path.display())
+                    }
+                    axp_sandbox::windows::acl::GrantAccess::Write => {
+                        format!("fs.write({})", g.path.display())
+                    }
+                })
+                .unwrap_or_else(|| "fs.read".to_owned());
+            self.record_session_audit(
+                session_id,
+                AuditEventKind::GrantAclPartial {
+                    grant: grant_label,
+                    skipped_hard_links: partial.skipped_hard_links,
+                    skipped_reparse_points: partial.skipped_reparse_points,
+                    labelled: partial.labelled,
+                },
+            );
+        }
+    }
+
+    /// Create the sandbox of a session at `session.open` or `session.delegate`
+    /// (RFC 0007 §§2, 5).
+    ///
+    /// A `process-token` session gets its AppContainer profile and ACL grants.
+    /// A `dev-none` session gets its temp directory. Other tiers need nothing.
+    /// `ephemeral_workspace` names a directory that the profile removes at
+    /// teardown step 4. The function returns `true` when the profile took that
+    /// directory. `parent` is the delegating session.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::SessionNotFound`] if the session is unknown or closed.
+    /// - `grant_unenforced`, `path_reserved` or a spawn error from the ACL grant.
+    pub async fn prepare_windows_session(
+        &self,
+        session_id: &SessionId,
+        ephemeral_workspace: Option<PathBuf>,
+        parent: Option<&SessionId>,
+    ) -> Result<bool> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?;
+        let (workspace, caps, tier, is_v0_2) = {
+            let s = session.read().unwrap_or_else(|p| p.into_inner());
+            (
+                s.workspace.clone(),
+                s.capabilities.clone(),
+                s.tier,
+                s.is_v0_2(),
+            )
+        };
+        let mut sandbox = windows_profile::SessionSandbox::default();
+        let mut owns_ephemeral = false;
+        match tier {
+            EnforcementTier::ProcessToken => {
+                let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps, !is_v0_2);
+                let parent_profile = parent.and_then(|p| {
+                    self.sandboxes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(p)
+                        .and_then(|s| s.profile.clone())
+                });
+                owns_ephemeral = ephemeral_workspace.is_some();
+                let profile = windows_profile::create_profile(
+                    &policy.fs_read,
+                    &policy.fs_write,
+                    session_id.as_str(),
+                    None,
+                    ephemeral_workspace,
+                    parent_profile,
+                    Self::windows_lpac(),
+                )
+                .await?;
+                self.audit_windows_partials(session_id, &profile);
+                sandbox.profile = Some(profile);
+            }
+            EnforcementTier::DevNone => {
+                let id = session_id.clone();
+                let tmp =
+                    tokio::task::spawn_blocking(move || windows_profile::DevNoneTmp::create(&id))
+                        .await
+                        .map_err(|e| Error::JobSpawn {
+                            reason: format!("temp directory task error: {e}"),
+                        })??;
+                sandbox.tmp = Some(Arc::new(tmp));
+            }
+            _ => return Ok(false),
+        }
+        if !self.is_session_open(session_id) {
+            if let Some(profile) = sandbox.profile.take() {
+                profile.release().await;
+            }
+            return Err(Error::SessionNotFound(session_id.clone()));
+        }
+        self.sandboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.clone(), sandbox);
+        Ok(owns_ephemeral)
+    }
+
+    /// The per-session sandbox table that terminals share.
+    pub(crate) fn windows_sandboxes(&self) -> super::windows_profile::SessionSandboxes {
+        Arc::clone(&self.sandboxes)
+    }
+
+    /// Drop the sandbox of a closed session. Trees that still run keep the
+    /// profile alive, and the last one to end tears it down.
+    pub fn release_windows_session(&self, session_id: &SessionId) {
+        let removed = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        let Some(sandbox) = removed else {
+            return;
+        };
+        if let Some(profile) = sandbox.profile {
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(profile.release());
+                }
+                Err(_) => drop(profile),
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn start_windows_process_job(
         &self,
@@ -3441,6 +3681,7 @@ impl JobEngine {
         command_line: String,
         policy: SandboxPolicy,
         tier: EnforcementTier,
+        workspace_root: Option<PathBuf>,
     ) -> Result<JobId> {
         let session_id = req.session_id.clone();
         let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
@@ -3448,147 +3689,262 @@ impl JobEngine {
             axp_sandbox::windows::WindowsJobObject::create(&limits)
                 .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?,
         );
-        let (_axp_root, journal_dir, state_root) =
-            axp_sandbox::windows::journal::default_axp_dirs()
-                .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+        let job_id = self.next_job_id();
 
-        let mut profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle> = None;
-        if tier == EnforcementTier::ProcessToken {
-            let journal = std::sync::Arc::new(
-                axp_sandbox::windows::journal::AclJournal::open(
-                    journal_dir.clone(),
-                    state_root.clone(),
-                )
-                .map_err(|e| map_windows_sandbox_error("fs.read", e))?,
-            );
-            let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
-            let mut grants = Vec::new();
-            for p in &policy.fs_read {
-                grants.push(axp_sandbox::windows::acl::GrantSpec {
-                    path: p.clone(),
-                    access: axp_sandbox::windows::acl::GrantAccess::Read,
-                });
-            }
-            for p in &policy.fs_write {
-                grants.push(axp_sandbox::windows::acl::GrantSpec {
-                    path: p.clone(),
-                    access: axp_sandbox::windows::acl::GrantAccess::Write,
-                });
-            }
-            let reserved = axp_sandbox::windows::acl::ReservedPathsConfig {
-                state_root: state_root.clone(),
-                journal_dir: journal_dir.clone(),
-                extra_dirs: self.reserved_extra_dirs.clone(),
-                skip_reserved_checks: false,
-            };
-            let handle = axp_sandbox::windows::acl::WindowsProfileHandle::create_and_apply(
-                journal,
-                &host_id,
-                session_id.as_str(),
-                None,
-                false,
-                None,
-                &grants,
-                &reserved,
-                self.max_grant_walk_objects,
-                None,
+        // The session holds the sandbox. A session opened without
+        // `prepare_windows_session` gets it here.
+        let mut sandbox = self.windows_sandbox_of(&session_id);
+        if sandbox.is_none()
+            && matches!(
+                tier,
+                EnforcementTier::ProcessToken | EnforcementTier::DevNone
             )
-            .map_err(|e| map_windows_sandbox_error("fs.read", e))?;
-            for (idx, partial) in handle.partial_counts().iter().enumerate() {
-                if partial.skipped_hard_links > 0
-                    || partial.skipped_reparse_points > 0
-                    || partial.labelled > 0
-                {
-                    let grant_label = grants
-                        .get(idx)
-                        .map(|g| match g.access {
-                            axp_sandbox::windows::acl::GrantAccess::Read => {
-                                format!("fs.read({})", g.path.display())
-                            }
-                            axp_sandbox::windows::acl::GrantAccess::Write => {
-                                format!("fs.write({})", g.path.display())
-                            }
-                        })
-                        .unwrap_or_else(|| "fs.read".to_owned());
-                    if let Some(sess) = self.sessions.get(&session_id)
-                        && let Ok(mut guard) = sess.write()
-                    {
-                        guard.record_audit(crate::session::AuditEventKind::GrantAclPartial {
-                            grant: grant_label,
-                            skipped_hard_links: partial.skipped_hard_links,
-                            skipped_reparse_points: partial.skipped_reparse_points,
-                            labelled: partial.labelled,
-                        });
-                    }
-                }
+        {
+            self.prepare_windows_session(&session_id, None, None)
+                .await?;
+            sandbox = self.windows_sandbox_of(&session_id);
+        }
+        let (session_profile, dev_none_tmp) = sandbox.unwrap_or((None, None));
+
+        // A job whose fs set differs from the session's gets a profile of its own.
+        let mut profile: Option<std::sync::Arc<windows_profile::SharedProfile>> = None;
+        if tier == EnforcementTier::ProcessToken {
+            let session_profile = session_profile.ok_or_else(|| Error::JobSpawn {
+                reason: "the session has no AppContainer profile".to_owned(),
+            })?;
+            let key = windows_profile::FsKey::new(&policy.fs_read, &policy.fs_write);
+            if key == session_profile.fs_key {
+                profile = Some(session_profile);
+            } else {
+                let job_profile = windows_profile::create_profile(
+                    &policy.fs_read,
+                    &policy.fs_write,
+                    session_id.as_str(),
+                    Some(job_id.0.as_str()),
+                    None,
+                    Some(session_profile),
+                    Self::windows_lpac(),
+                )
+                .await?;
+                self.audit_windows_partials(&session_id, &job_profile);
+                profile = Some(job_profile);
             }
-            profile = Some(handle);
         }
 
-        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-        let host_path = std::env::var("PATH").ok();
+        let system_root = axp_sandbox::windows::process::windows_system_root()
+            .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
         let system_path = axp_sandbox::windows::process::build_windows_system_path(
             &system_root,
-            host_path.as_deref(),
+            std::env::var("PATH").ok().as_deref(),
         );
-        let temp_dir = profile
-            .as_ref()
-            .map(|p| p.profile().temp_dir().to_string_lossy().into_owned())
-            .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+        let temp_dir = match (&profile, &dev_none_tmp) {
+            (Some(p), _) => p.temp_dir.clone(),
+            (None, Some(t)) => t.path().to_string_lossy().into_owned(),
+            (None, None) => std::env::temp_dir().to_string_lossy().into_owned(),
+        };
+        let home = workspace_root.as_deref().map(|root| {
+            axp_sandbox::windows::process::strip_verbatim_drive_prefix(root)
+                .to_string_lossy()
+                .into_owned()
+        });
+        let env = axp_sandbox::windows::process::with_windows_tree_defaults(
+            Vec::new(),
+            home.as_deref(),
+            &axp_sandbox::windows::process::host_windows_env_values(),
+            "dumb",
+        );
         let env_block = axp_sandbox::windows::process::build_windows_env_block(
-            &[],
+            &env,
             &system_root,
             &temp_dir,
             &system_path,
         );
-        let lpac = axp_sandbox::windows_probe_mode() == axp_sandbox::WindowsProbeMode::Lpac;
-        let app_container = profile.as_ref().map(|p| {
-            axp_sandbox::windows::process::WindowsAppContainerLaunch::from_profile(
-                p.profile(),
-                lpac,
-            )
-        });
         let spec = axp_sandbox::windows::process::WindowsCommandSpec {
             application_name: program,
             command_line,
             current_dir: Some(cwd.clone()),
             env_block,
             job: std::sync::Arc::clone(&job_obj),
-            app_container,
+            app_container: profile.as_ref().map(|p| p.launch.clone()),
             allow_proc_spawn: limits.allow_proc_spawn,
             create_no_window: true,
             inherit_stdio_pipes: true,
             pseudoconsole: None,
         };
-        let spawned = axp_sandbox::windows::process::spawn_windows_process(spec)
-            .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+        let mut spawned = match axp_sandbox::windows::process::spawn_windows_process(spec) {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(p) = profile {
+                    p.release().await;
+                }
+                return Err(map_windows_sandbox_error("proc.spawn", err));
+            }
+        };
 
-        let (task, cancel_rx) = self.register_running_job(req, cwd, None)?;
+        let (task, cancel_rx) = match self.register_running_job_with_id(job_id, req, cwd, None) {
+            Ok(registered) => registered,
+            Err(err) => {
+                let _ = job_obj.terminate(1);
+                if let Some(p) = profile {
+                    let job = std::sync::Arc::clone(&job_obj);
+                    tokio::spawn(async move {
+                        drain_job_until_empty(&job, "job that failed to register").await;
+                        p.release().await;
+                    });
+                }
+                return Err(err);
+            }
+        };
         let id = task.job_id.clone();
-        let id_for_task = id.clone();
+        let job_id_for_finish = task.job_id.clone();
         let job_handle = task.handle;
         let engine = self.clone();
         let job_timeout = self.job_timeout;
 
-        let handle_join = tokio::spawn(async move {
+        let stdout = spawned.stdout.take();
+        let stderr = spawned.stderr.take();
+        // The tree reads no input: closing stdin gives it end of file.
+        drop(spawned.stdin.take());
+
+        tokio::spawn(async move {
+            let mut out = stdout;
+            let mut err = stderr;
+            let mut out_done = out.is_none();
+            let mut err_done = err.is_none();
             let mut cancelled = false;
-            let exit_res = tokio::select! {
-                res = spawned.wait() => res,
-                _ = cancel_rx => {
-                    cancelled = true;
-                    let _ = job_obj
-                        .terminate_and_drain_async(std::time::Duration::from_secs(30))
-                        .await;
-                    Ok(axp_sandbox::windows::WindowsJobExit::Exited(-1))
+            let mut timed_out = false;
+            let mut overflowed = false;
+            let mut exit: Option<
+                std::result::Result<
+                    axp_sandbox::windows::WindowsJobExit,
+                    axp_sandbox::WindowsSandboxError,
+                >,
+            > = None;
+            let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+            let mut timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>> =
+                job_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+            let mut cancel_rx = cancel_rx;
+            let mut buf_out = [0u8; DRAIN_BUF_SIZE];
+            let mut buf_err = [0u8; DRAIN_BUF_SIZE];
+            {
+                let wait_fut = spawned.wait();
+                tokio::pin!(wait_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+
+                        _ = (&mut cancel_rx), if !cancelled => {
+                            cancelled = true;
+                            timeout_sleep = None;
+                            let _ = job_obj.terminate(1);
+                            drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                        }
+
+                        _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
+                            timed_out = true;
+                            timeout_sleep = None;
+                            let _ = job_obj.terminate(1);
+                            drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                        }
+
+                        _ = sleep_or_pending(&mut drain_sleep), if drain_sleep.is_some() => {
+                            out_done = true;
+                            err_done = true;
+                            drain_sleep = None;
+                        }
+
+                        res = &mut wait_fut, if exit.is_none() => {
+                            exit = Some(res);
+                            timeout_sleep = None;
+                        }
+
+                        n = read_windows_pipe(&mut out, &mut buf_out), if !out_done => {
+                            match n {
+                                Ok(0) | Err(_) => out_done = true,
+                                Ok(n) => {
+                                    if engine
+                                        .push_log(
+                                            &job_handle,
+                                            LogStream::Stdout,
+                                            Bytes::copy_from_slice(&buf_out[..n]),
+                                        )
+                                        .is_err()
+                                    {
+                                        overflowed = true;
+                                        let _ = job_obj.terminate(1);
+                                        out_done = true;
+                                        err_done = true;
+                                        drain_sleep = None;
+                                        timeout_sleep = None;
+                                    }
+                                }
+                            }
+                        }
+
+                        n = read_windows_pipe(&mut err, &mut buf_err), if !err_done => {
+                            match n {
+                                Ok(0) | Err(_) => err_done = true,
+                                Ok(n) => {
+                                    if engine
+                                        .push_log(
+                                            &job_handle,
+                                            LogStream::Stderr,
+                                            Bytes::copy_from_slice(&buf_err[..n]),
+                                        )
+                                        .is_err()
+                                    {
+                                        overflowed = true;
+                                        let _ = job_obj.terminate(1);
+                                        out_done = true;
+                                        err_done = true;
+                                        drain_sleep = None;
+                                        timeout_sleep = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if out_done && err_done && exit.is_some() {
+                        break;
+                    }
                 }
-            };
-            let _ = job_obj
-                .terminate_and_drain_async(std::time::Duration::from_secs(30))
-                .await;
-            if let Some(p) = profile {
-                let _ = tokio::task::spawn_blocking(move || p.teardown()).await;
             }
-            let final_status = if cancelled {
+            drop(out);
+            drop(err);
+
+            // Record memory-limit events from the Job Object in the job log.
+            for event in job_obj.memory_events() {
+                let _ = engine.push_log(
+                    &job_handle,
+                    LogStream::Stderr,
+                    Bytes::from(format!("axp: {event}\n")),
+                );
+            }
+
+            // Every tree ends with no process left (RFC 0007 §3). A first drain
+            // sets the status. A tree that stays alive is killed again below.
+            let drained = job_obj
+                .terminate_and_drain_async(STUCK_TREE_RETRY)
+                .await
+                .unwrap_or(false);
+
+            let final_status = if overflowed {
+                JobStatus::Failed {
+                    reason: "log buffer overflow".to_owned(),
+                    detail: None,
+                }
+            } else if timed_out {
+                JobStatus::Failed {
+                    reason: "job timed out".to_owned(),
+                    detail: Some(axp_proto::ErrorDetail {
+                        kind: axp_proto::ErrorKind::Timeout,
+                        retryable: true,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: None,
+                    }),
+                }
+            } else if cancelled {
                 JobStatus::Killed
             } else if job_obj.cpu_limit_hit() {
                 JobStatus::Failed {
@@ -3596,15 +3952,17 @@ impl JobEngine {
                     detail: Some(cpu_time_limit_error_detail()),
                 }
             } else {
-                match exit_res {
-                    Ok(axp_sandbox::windows::WindowsJobExit::CpuTimeLimit) => JobStatus::Failed {
-                        reason: "cpu time limit exceeded".to_owned(),
-                        detail: Some(cpu_time_limit_error_detail()),
-                    },
-                    Ok(axp_sandbox::windows::WindowsJobExit::Exited(code)) => {
+                match exit {
+                    Some(Ok(axp_sandbox::windows::WindowsJobExit::CpuTimeLimit)) => {
+                        JobStatus::Failed {
+                            reason: "cpu time limit exceeded".to_owned(),
+                            detail: Some(cpu_time_limit_error_detail()),
+                        }
+                    }
+                    Some(Ok(axp_sandbox::windows::WindowsJobExit::Exited(code))) => {
                         JobStatus::Exited { code }
                     }
-                    Err(err) => JobStatus::Failed {
+                    Some(Err(err)) => JobStatus::Failed {
                         reason: err.to_string(),
                         detail: Some(axp_proto::ErrorDetail {
                             kind: axp_proto::ErrorKind::Internal,
@@ -3614,15 +3972,33 @@ impl JobEngine {
                             details: None,
                         }),
                     },
+                    None => JobStatus::Failed {
+                        reason: "the process status was not available".to_owned(),
+                        detail: None,
+                    },
                 }
             };
-            let _ = job_timeout;
             drop(spawned);
-            engine.finish_job(id_for_task, session_id, job_handle, final_status);
+            engine.finish_job(job_id_for_finish, session_id, job_handle, final_status);
+
+            if !drained {
+                drain_job_until_empty(&job_obj, "job").await;
+            }
+            if let Some(p) = profile {
+                p.release().await;
+            }
+            drop(dev_none_tmp);
         });
-        drop(handle_join);
 
         Ok(id)
+    }
+
+    fn windows_sandbox_of(&self, session_id: &SessionId) -> Option<HeldSandbox> {
+        self.sandboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|s| (s.profile.clone(), s.tmp.clone()))
     }
 }
 

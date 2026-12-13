@@ -719,15 +719,6 @@ pub(crate) async fn open_session_with_policy(
         ));
     }
 
-    struct EphemeralDirGuard(Option<PathBuf>);
-    impl Drop for EphemeralDirGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-    }
-
     let check_workspace_roots = |ws: &Workspace| -> Result<(), TransportError> {
         if !state.policy.allowed_workspace_roots.is_empty()
             && !state
@@ -1085,9 +1076,7 @@ pub(crate) async fn open_session_with_policy(
                     .map(|s| (s.environment_id.clone(), s.generation)),
             },
         )?;
-        if let Some(dir) = ephemeral_guard.0.take() {
-            state.register_ephemeral_workspace(id, dir);
-        }
+        finish_session_sandbox(state, &id, &mut ephemeral_guard).await?;
         return Ok(resp);
     }
 
@@ -1189,10 +1178,48 @@ pub(crate) async fn open_session_with_policy(
             bound_environment: None,
         },
     )?;
-    if let Some(dir) = ephemeral_guard.0.take() {
-        state.register_ephemeral_workspace(id, dir);
-    }
+    finish_session_sandbox(state, &id, &mut ephemeral_guard).await?;
     Ok(resp)
+}
+
+struct EphemeralDirGuard(Option<PathBuf>);
+
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Create the Windows sandbox of a session that just opened (RFC 0007 §§2, 5).
+///
+/// On an error the session closes and the error goes to the client, so
+/// `session.open` fails at open. A Windows AppContainer profile takes over an
+/// ephemeral workspace and removes it at teardown step 4. Otherwise the server
+/// state keeps the directory for the session close.
+async fn finish_session_sandbox(
+    state: &AppState,
+    id: &SessionId,
+    ephemeral_guard: &mut EphemeralDirGuard,
+) -> Result<(), TransportError> {
+    let owned = match state
+        .runtime
+        .prepare_session_sandbox(id, ephemeral_guard.0.clone(), None)
+        .await
+    {
+        Ok(owned) => owned,
+        Err(err) => {
+            let _ = state.runtime.close_session_async(id).await;
+            return Err(err.into());
+        }
+    };
+    if let Some(dir) = ephemeral_guard.0.take()
+        && !owned
+    {
+        state.register_ephemeral_workspace(id.clone(), dir);
+    }
+    Ok(())
 }
 
 fn create_ephemeral_session_dir(root: &std::path::Path) -> Result<PathBuf, TransportError> {
@@ -1236,6 +1263,17 @@ pub(crate) async fn session_delegate(
             state.policy.enforce_artifact_read_grant,
         )
         .map_err(map_session_missing_to_unauthorized)?;
+    if let Err(err) = state
+        .runtime
+        .prepare_session_sandbox(&delegated.session_id, None, Some(&req.session_id))
+        .await
+    {
+        let _ = state
+            .runtime
+            .close_session_async(&delegated.session_id)
+            .await;
+        return Err(err.into());
+    }
     let is_v0_2 = delegated.is_v0_2;
     to_value(&SessionDelegateResponse {
         session_id: delegated.session_id,

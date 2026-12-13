@@ -236,6 +236,8 @@ impl AxpRuntime {
             .with_egress_policy(Arc::clone(&egress_policy))
             .with_egress_state(Arc::clone(&egress_state))
             .with_environments(environments.clone());
+        #[cfg(windows)]
+        channels.set_windows_sandboxes(engine.windows_sandboxes());
 
         {
             let eng = engine.clone();
@@ -281,6 +283,9 @@ impl AxpRuntime {
         .with_egress_policy(Arc::clone(&self.egress_policy))
         .with_egress_state(Arc::clone(&self.egress_state))
         .with_environments(self.environments.clone());
+        #[cfg(windows)]
+        self.channels
+            .set_windows_sandboxes(self.engine.windows_sandboxes());
         self.artifacts = artifacts;
         self
     }
@@ -351,6 +356,13 @@ impl AxpRuntime {
         self
     }
 
+    /// Set the wall-clock limit of one job. `None` removes the limit.
+    #[must_use]
+    pub fn with_job_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.engine = self.engine.clone().with_job_timeout(timeout);
+        self
+    }
+
     /// Configure the maximum number of objects walked during a Windows ACL grant.
     #[must_use]
     pub fn with_max_grant_walk_objects(mut self, max: usize) -> Self {
@@ -389,18 +401,28 @@ impl AxpRuntime {
             let (_axp_root, _journal_dir, state_root) =
                 match axp_sandbox::windows::journal::default_axp_dirs() {
                     Ok(dirs) => dirs,
-                    Err(_) => return,
+                    Err(err) => {
+                        axp_sandbox::windows::log_line(&format!(
+                            "Windows sandbox startup skipped: cannot find the state directory: {err}"
+                        ));
+                        return;
+                    }
                 };
-            let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
-            let dirs = [state_root];
-            let _ = axp_sandbox::windows::init_windows_sandbox(
+            crate::windows_host::update_windows_host_config(|cfg| cfg.durable_host = durable_host);
+            let host = crate::windows_host::windows_host_config();
+            let mut dirs = vec![state_root];
+            dirs.extend(host.reserved_extra_dirs.iter().cloned());
+            let probe_mode = axp_sandbox::windows::init_windows_sandbox(
                 mode,
-                &host_id,
+                &host.host_id,
                 &dirs,
                 durable_host,
                 restored_session_ids,
             )
             .await;
+            axp_sandbox::windows::log_line(&format!(
+                "Windows sandbox startup finished: mode {probe_mode:?}"
+            ));
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -932,6 +954,31 @@ impl AxpRuntime {
         })
     }
 
+    /// Create the Windows sandbox of an opened session (RFC 0007 §§2, 5).
+    ///
+    /// Call it after `open_session` or `delegate_session` and close the session
+    /// when it returns an error. It returns `true` when the AppContainer profile
+    /// took over `ephemeral_workspace` and removes it at teardown. It is a no-op
+    /// on other hosts and for tiers that need no sandbox object.
+    pub async fn prepare_session_sandbox(
+        &self,
+        session_id: &SessionId,
+        ephemeral_workspace: Option<std::path::PathBuf>,
+        parent: Option<&SessionId>,
+    ) -> Result<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            self.engine
+                .prepare_windows_session(session_id, ephemeral_workspace, parent)
+                .await
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (session_id, ephemeral_workspace, parent);
+            Ok(false)
+        }
+    }
+
     /// Close a live session and all delegated child sessions recursively,
     /// cancelling all running jobs and purging idempotency entries.
     ///
@@ -961,6 +1008,7 @@ impl AxpRuntime {
             total_cancelled += self.engine.cancel_for_session(&current_id);
             self.channels.on_session_closed(&current_id);
             let close_res = self.sessions.close(&current_id);
+            self.engine.release_windows_session(&current_id);
             if is_root {
                 close_res?;
             }
@@ -1003,6 +1051,7 @@ impl AxpRuntime {
             total_cancelled += self.engine.cancel_for_session_and_wait(&current_id).await;
             self.channels.on_session_closed_and_wait(&current_id).await;
             let close_res = self.sessions.close(&current_id);
+            self.engine.release_windows_session(&current_id);
             if is_root {
                 close_res?;
             }

@@ -143,33 +143,29 @@ impl WindowsPtySpawnSpec {
 mod win {
     use std::ffi::c_void;
     use std::fs::File;
-    use std::io::{self, Read, Write};
+    use std::io::{self, Write};
     use std::mem::size_of;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use axp_proto::TerminalSignal;
+    use tokio::net::windows::named_pipe::NamedPipeServer;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-        SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
     use windows_sys::Win32::System::Console::{
         COORD, CTRL_BREAK_EVENT, CTRL_C_EVENT, ClosePseudoConsole, CreatePseudoConsole,
         GenerateConsoleCtrlEvent, GetStdHandle, HPCON, ResizePseudoConsole, STD_INPUT_HANDLE,
         SetConsoleCtrlHandler,
     };
-    use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     use super::{
@@ -178,12 +174,17 @@ mod win {
     };
     use crate::windows::WindowsSandboxError;
     use crate::windows::job::{WindowsJobExit, WindowsJobObject};
+    use crate::windows::log_line;
     use crate::windows::process::{
         WindowsAppContainerLaunch, WindowsChild, WindowsCommandSpec, build_windows_argv_line,
-        spawn_windows_process, strip_verbatim_drive_prefix,
+        spawn_windows_process, strip_verbatim_drive_prefix, windows_system_root,
     };
     use crate::windows::profile::{
         OwnedHandle, path_to_wide_nul, to_wide_nul, verify_private_helper_exe,
+    };
+    use crate::windows::win_util::{
+        AsyncPipe, AttrListGuard, LAUNCH_LOCK, ParentAccess, create_anonymous_pipe,
+        create_async_pipe, owned_handle_into_std_file, set_inheritable,
     };
 
     const JOB_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -197,114 +198,22 @@ mod win {
     // SAFETY: See `Send` impl.
     unsafe impl Sync for SendHpcon {}
 
-    struct AttrListGuard {
-        storage: Vec<usize>,
-        initialized: bool,
-    }
-
-    impl AttrListGuard {
-        fn new(count: u32) -> Result<Self, WindowsSandboxError> {
-            let mut byte_size: usize = 0;
-            // SAFETY: query required byte size for `count` attributes.
-            unsafe {
-                let _ =
-                    InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut byte_size);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || byte_size == 0 {
-                return Err(WindowsSandboxError::Apply {
-                    reason: format!("InitializeProcThreadAttributeList size query failed: {err}"),
-                });
-            }
-            let words = byte_size.div_ceil(size_of::<usize>());
-            let mut storage = vec![0usize; words];
-            // SAFETY: `storage` is pointer-aligned with at least `byte_size` bytes.
-            let ok = unsafe {
-                InitializeProcThreadAttributeList(
-                    storage.as_mut_ptr().cast::<c_void>(),
-                    count,
-                    0,
-                    &mut byte_size,
-                )
-            };
-            if ok == 0 {
-                return Err(WindowsSandboxError::Apply {
-                    reason: format!(
-                        "InitializeProcThreadAttributeList failed: {}",
-                        io::Error::last_os_error()
-                    ),
-                });
-            }
-            Ok(Self {
-                storage,
-                initialized: true,
-            })
-        }
-
-        fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-            self.storage.as_mut_ptr().cast::<c_void>()
-        }
-    }
-
-    impl Drop for AttrListGuard {
-        fn drop(&mut self) {
-            if self.initialized {
-                // SAFETY: `self.storage` was initialized by `InitializeProcThreadAttributeList`.
+    /// Close a pseudoconsole that no client uses on a separate thread, so a
+    /// slow `ClosePseudoConsole` never blocks the caller.
+    fn close_pseudoconsole_detached(hpcon: SendHpcon) {
+        let spawned = std::thread::Builder::new()
+            .name("axp-conpty-close".to_string())
+            .spawn(move || {
+                // SAFETY: the caller hands over the only copy of `hpcon`.
                 unsafe {
-                    DeleteProcThreadAttributeList(self.as_ptr());
+                    ClosePseudoConsole(hpcon.0);
                 }
-            }
-        }
-    }
-
-    fn create_pipe_pair(
-        inheritable: bool,
-        child_is_read: bool,
-    ) -> Result<(OwnedHandle, OwnedHandle), WindowsSandboxError> {
-        let mut read_raw: HANDLE = ptr::null_mut();
-        let mut write_raw: HANDLE = ptr::null_mut();
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: ptr::null_mut(),
-            bInheritHandle: i32::from(inheritable),
-        };
-        // SAFETY: `read_raw`, `write_raw`, and `sa` are valid stack pointers.
-        if unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) } == 0 {
-            return Err(WindowsSandboxError::Apply {
-                reason: format!("CreatePipe failed: {}", io::Error::last_os_error()),
             });
+        if let Err(err) = spawned {
+            log_line(&format!(
+                "cannot start the pseudoconsole close thread: {err}"
+            ));
         }
-        let read_h = OwnedHandle::new(read_raw).ok_or_else(|| WindowsSandboxError::Apply {
-            reason: "CreatePipe returned invalid read handle".to_string(),
-        })?;
-        let write_h = OwnedHandle::new(write_raw).ok_or_else(|| WindowsSandboxError::Apply {
-            reason: "CreatePipe returned invalid write handle".to_string(),
-        })?;
-
-        if inheritable {
-            let parent_raw = if child_is_read {
-                write_h.as_raw()
-            } else {
-                read_h.as_raw()
-            };
-            // SAFETY: clear `HANDLE_FLAG_INHERIT` on the parent end so the child never inherits it.
-            if unsafe { SetHandleInformation(parent_raw, HANDLE_FLAG_INHERIT, 0) } == 0 {
-                return Err(WindowsSandboxError::Apply {
-                    reason: format!(
-                        "SetHandleInformation(clear inherit) failed: {}",
-                        io::Error::last_os_error()
-                    ),
-                });
-            }
-        }
-        Ok((read_h, write_h))
-    }
-
-    fn owned_handle_into_std_file(handle: OwnedHandle) -> File {
-        let raw = handle.as_raw();
-        std::mem::forget(handle);
-        // SAFETY: exclusive ownership of the open Win32 handle transfers to `File`.
-        unsafe { File::from_raw_handle(raw as RawHandle) }
     }
 
     fn clamp_coord(cols: u16, rows: u16) -> COORD {
@@ -314,16 +223,30 @@ mod win {
         }
     }
 
+    /// Fixed environment block for the signal helper: `SystemRoot` and `windir`
+    /// only. The helper runs outside the sandbox, so it never sees the client's
+    /// environment.
+    fn signal_helper_env_block() -> Result<Vec<u16>, WindowsSandboxError> {
+        let root = windows_system_root()?;
+        let root = root.trim_end_matches(['\\', '/']);
+        let mut block = Vec::new();
+        for (key, value) in [("SystemRoot", root), ("windir", root)] {
+            block.extend(format!("{key}={value}").encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        Ok(block)
+    }
+
     fn spawn_signal_helper(
         private_helper_exe: &std::path::Path,
         hpcon: HPCON,
-        env_block: &[u16],
     ) -> Result<(File, OwnedHandle), WindowsSandboxError> {
         // Hold FILE_SHARE_READ-only verified handle across `CreateProcessW` so the
         // private helper copy cannot be swapped between hash verification and launch.
         let _verified_file = verify_private_helper_exe(private_helper_exe)?;
 
-        let (helper_stdin_r, helper_stdin_w) = create_pipe_pair(true, true)?;
+        let (helper_stdin_r, helper_stdin_w) = create_anonymous_pipe()?;
 
         let mut attr_list = AttrListGuard::new(2)?;
         // SAFETY: `hpcon` is an open pseudoconsole handle valid across `CreateProcessW`.
@@ -385,14 +308,7 @@ mod win {
         );
         let mut cmd_line_w = to_wide_nul(&cmd_line);
 
-        let mut env_buf: Vec<u16> = if env_block.is_empty() {
-            vec![0, 0]
-        } else {
-            env_block.to_vec()
-        };
-        if env_buf.len() == 1 {
-            env_buf.push(0);
-        }
+        let env_buf = signal_helper_env_block()?;
 
         let mut pi = PROCESS_INFORMATION::default();
         // Outside AppContainer and outside the tree's Job Object (RFC 0007 §7).
@@ -400,6 +316,9 @@ mod win {
         // a separate hidden console, preventing `GenerateConsoleCtrlEvent` from
         // reaching processes attached to the ConPTY.
         let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+        // The read end is inheritable only while this lock is held.
+        let launch_guard = LAUNCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_inheritable(&helper_stdin_r, true)?;
         // SAFETY: all wide buffers, `si.lpAttributeList`, `inherited`, and `env_buf` stay valid
         // across `CreateProcessW`.
         let ok = unsafe {
@@ -416,6 +335,7 @@ mod win {
                 &mut pi,
             )
         };
+        drop(launch_guard);
         if ok == 0 {
             return Err(WindowsSandboxError::Apply {
                 reason: format!(
@@ -449,9 +369,9 @@ mod win {
     pub struct WindowsPtyIo {
         hpcon: Mutex<Option<SendHpcon>>,
         closed: AtomicBool,
-        input: Arc<File>,
+        input: Arc<NamedPipeServer>,
         write_gate: tokio::sync::Mutex<()>,
-        output: Arc<File>,
+        output: Arc<NamedPipeServer>,
         output_gate: Arc<tokio::sync::Mutex<()>>,
         job: Arc<WindowsJobObject>,
         helper_stdin: Mutex<Option<File>>,
@@ -467,23 +387,14 @@ mod win {
                 return Ok(0);
             }
             let _guard = self.output_gate.lock().await;
-            let output = Arc::clone(&self.output);
-            let max = buf.len().min(64 * 1024);
-            let (tmp, res) = tokio::task::spawn_blocking(move || {
-                let mut tmp = vec![0u8; max];
-                let res = (&*output).read(&mut tmp);
-                (tmp, res)
-            })
-            .await
-            .map_err(|e| io::Error::other(format!("ConPTY read task failed: {e}")))?;
-
-            match res {
-                Ok(n) => {
-                    buf[..n].copy_from_slice(&tmp[..n]);
-                    Ok(n)
+            loop {
+                self.output.readable().await?;
+                match self.output.try_read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(0),
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
-                Err(e) => Err(e),
             }
         }
 
@@ -493,11 +404,14 @@ mod win {
                 return Ok(0);
             }
             let _guard = self.write_gate.lock().await;
-            let input = Arc::clone(&self.input);
-            let chunk = buf[..buf.len().min(64 * 1024)].to_vec();
-            tokio::task::spawn_blocking(move || (&*input).write(&chunk))
-                .await
-                .map_err(|e| io::Error::other(format!("ConPTY write task failed: {e}")))?
+            loop {
+                self.input.writable().await?;
+                match self.input.try_write(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
 
         /// Write all of `buf` to the ConPTY input pipe.
@@ -579,15 +493,15 @@ mod win {
                     }
                     _ = async {
                         if let Ok(_gate) = self.output_gate.try_lock() {
-                            let output = Arc::clone(&self.output);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let mut sink = [0u8; 8192];
-                                (&*output).read(&mut sink)
-                            }).await;
-                        } else {
-                            // External `io.read()` is actively draining the output pipe.
-                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let mut sink = [0u8; 8192];
+                            if self.output.readable().await.is_ok()
+                                && matches!(self.output.try_read(&mut sink), Ok(n) if n > 0)
+                            {
+                                return;
+                            }
                         }
+                        // Another reader is draining, or the pipe is at end of output.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     } => {}
                 }
             }
@@ -710,24 +624,15 @@ mod win {
             if let Ok(mut guard) = self.hpcon.lock()
                 && let Some(hpcon) = guard.take()
             {
-                let output = Arc::clone(&self.output);
+                // `ClosePseudoConsole` can wait for the output pipe to drain. The
+                // output end closes with this struct, which unblocks it.
                 let _ = std::thread::Builder::new()
                     .name("axp-conpty-drop-close".to_string())
                     .spawn(move || {
-                        let drain_output = Arc::clone(&output);
-                        let drainer = std::thread::spawn(move || {
-                            let mut buf = [0u8; 4096];
-                            while let Ok(n) = (&*drain_output).read(&mut buf) {
-                                if n == 0 {
-                                    break;
-                                }
-                            }
-                        });
                         // SAFETY: `hpcon.0` was taken exclusively from `self.hpcon`.
                         unsafe {
                             ClosePseudoConsole(hpcon.0);
                         }
-                        let _ = drainer.join();
                     });
             }
         }
@@ -753,8 +658,14 @@ mod win {
         ) -> Result<Self, WindowsSandboxError> {
             spec.validate()?;
 
-            let (conpty_in_r, conpty_in_w) = create_pipe_pair(false, true)?;
-            let (conpty_out_r, conpty_out_w) = create_pipe_pair(false, false)?;
+            let AsyncPipe {
+                parent: conpty_in_parent,
+                child: conpty_in_r,
+            } = create_async_pipe(ParentAccess::Write)?;
+            let AsyncPipe {
+                parent: conpty_out_parent,
+                child: conpty_out_w,
+            } = create_async_pipe(ParentAccess::Read)?;
 
             let mut hpcon: HPCON = 0 as HPCON;
             let coord = clamp_coord(spec.cols, spec.rows);
@@ -780,13 +691,14 @@ mod win {
             }
 
             let (helper_stdin_w, helper_process) =
-                match spawn_signal_helper(&spec.private_helper_exe, hpcon, &spec.env_block) {
+                match spawn_signal_helper(&spec.private_helper_exe, hpcon) {
                     Ok(pair) => pair,
                     Err(err) => {
-                        // SAFETY: shell was not started; close freshly created `hpcon`.
-                        unsafe {
-                            ClosePseudoConsole(hpcon);
-                        }
+                        // `ClosePseudoConsole` waits for the output pipe to drain.
+                        // Nobody reads it, so close our ends first.
+                        drop(conpty_out_parent);
+                        drop(conpty_in_parent);
+                        close_pseudoconsole_detached(SendHpcon(hpcon));
                         return Err(err);
                     }
                 };
@@ -808,13 +720,17 @@ mod win {
                 Ok(child) => child,
                 Err(err) => {
                     drop(helper_stdin_w);
-                    // SAFETY: clean up signal helper and `hpcon` after shell spawn failure.
+                    // `ClosePseudoConsole` waits for the output pipe to drain.
+                    // Nobody reads it, so close our ends first.
+                    drop(conpty_out_parent);
+                    drop(conpty_in_parent);
+                    // SAFETY: clean up the signal helper after shell spawn failure.
                     unsafe {
                         if WaitForSingleObject(helper_process.as_raw(), 200) != WAIT_OBJECT_0 {
                             let _ = TerminateProcess(helper_process.as_raw(), 0);
                         }
-                        ClosePseudoConsole(hpcon);
                     }
+                    close_pseudoconsole_detached(SendHpcon(hpcon));
                     return Err(err);
                 }
             };
@@ -822,9 +738,9 @@ mod win {
             let io = Arc::new(WindowsPtyIo {
                 hpcon: Mutex::new(Some(SendHpcon(hpcon))),
                 closed: AtomicBool::new(false),
-                input: Arc::new(owned_handle_into_std_file(conpty_in_w)),
+                input: Arc::new(conpty_in_parent),
                 write_gate: tokio::sync::Mutex::new(()),
-                output: Arc::new(owned_handle_into_std_file(conpty_out_r)),
+                output: Arc::new(conpty_out_parent),
                 output_gate: Arc::new(tokio::sync::Mutex::new(())),
                 job,
                 helper_stdin: Mutex::new(Some(helper_stdin_w)),
@@ -892,10 +808,10 @@ mod win {
                         .terminate_and_drain_async(JOB_DRAIN_TIMEOUT)
                         .await?;
                     if !drained {
-                        eprintln!(
-                            "axp-sandbox: ConPTY job object still has active processes after {}s TerminateJobObject drain",
+                        log_line(&format!(
+                            "ConPTY job object still has active processes after {}s TerminateJobObject drain",
                             JOB_DRAIN_TIMEOUT.as_secs()
-                        );
+                        ));
                     }
                     self.child.try_wait()?.unwrap_or(WindowsJobExit::Exited(1))
                 }
@@ -909,9 +825,7 @@ mod win {
                     .terminate_and_drain_async(JOB_DRAIN_TIMEOUT)
                     .await?;
                 if !drained {
-                    eprintln!(
-                        "axp-sandbox: ConPTY job object still has active processes after shell exit drain"
-                    );
+                    log_line("ConPTY job object still has active processes after shell exit drain");
                 }
             }
 

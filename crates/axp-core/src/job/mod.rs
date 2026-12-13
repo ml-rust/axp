@@ -4,6 +4,12 @@ mod engine;
 mod log;
 mod status;
 mod store;
+#[cfg(windows)]
+mod windows_profile;
+#[cfg(windows)]
+pub(crate) use windows_profile::{
+    DevNoneTmp, FsKey, SessionSandboxes, SharedProfile, create_profile,
+};
 
 #[cfg(any(unix, windows))]
 pub(crate) use engine::build_sandbox_policy;

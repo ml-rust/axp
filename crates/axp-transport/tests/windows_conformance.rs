@@ -79,11 +79,13 @@ mod windows_live {
         client: Client,
         shutdown_tx: Option<oneshot::Sender<()>>,
         workspace: tempfile::TempDir,
+        jobs: axp_core::JobStore,
     }
 
     impl TestServer {
         async fn start(runtime: AxpRuntime, policy: ServerPolicy) -> Self {
             let workspace = tempfile::tempdir().expect("create temp workspace");
+            let jobs = runtime.engine().jobs().clone();
             let state = AppState::with_runtime(runtime)
                 .try_with_policy(policy)
                 .expect("valid test ServerPolicy");
@@ -105,7 +107,23 @@ mod windows_live {
                 client: Client::new(),
                 shutdown_tx: Some(shutdown_tx),
                 workspace,
+                jobs,
             }
+        }
+
+        /// The stdout and stderr text a job has logged so far.
+        fn job_output(&self, job_id: &str) -> String {
+            let job = self
+                .jobs
+                .get(&axp_proto::JobId(job_id.to_owned()))
+                .expect("job exists");
+            let guard = job.read().unwrap_or_else(|p| p.into_inner());
+            let replay = guard.replay_log.replay_from(0);
+            let mut out = Vec::new();
+            for event in replay.events() {
+                out.extend_from_slice(&event.data);
+            }
+            String::from_utf8_lossy(&out).into_owned()
         }
 
         fn workspace_path(&self) -> String {
@@ -139,7 +157,17 @@ mod windows_live {
         }
     }
 
+    /// Use the helper executable the CI step names. The test binary is not `axp.exe`.
+    fn use_helper_exe_from_env() {
+        if let Ok(path) = std::env::var("AXP_HELPER_EXE")
+            && !path.is_empty()
+        {
+            let _ = axp_core::set_helper_exe_for_tests(std::path::PathBuf::from(path));
+        }
+    }
+
     fn configured_mode() -> WindowsAppContainerMode {
+        use_helper_exe_from_env();
         match std::env::var("AXP_WINDOWS_APPCONTAINER_MODE")
             .unwrap_or_default()
             .to_ascii_lowercase()
@@ -156,6 +184,16 @@ mod windows_live {
         cap_token: &str,
         command: &str,
     ) -> Value {
+        run_job(srv, session_id, cap_token, command).await.0
+    }
+
+    /// Run a command job to its end and return its status and job id.
+    async fn run_job(
+        srv: &TestServer,
+        session_id: &str,
+        cap_token: &str,
+        command: &str,
+    ) -> (Value, String) {
         let start = srv
             .rpc(
                 "job.start",
@@ -187,7 +225,7 @@ mod windows_live {
             assert!(status["error"].is_null(), "job.status failed: {status}");
             let state = status["result"]["status"]["status"].as_str().unwrap_or("");
             if matches!(state, "exited" | "killed" | "failed" | "interrupted") {
-                return status;
+                return (status, job_id);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -307,12 +345,18 @@ mod windows_live {
 
         // Non-granted path denial inside AppContainer.
         let outside_cmd = format!("type \"{}\"", outside_file.display());
-        let deny_status = run_job_and_wait(&srv, &session_id, &cap_token, &outside_cmd).await;
+        let (deny_status, deny_job) = run_job(&srv, &session_id, &cap_token, &outside_cmd).await;
         assert_eq!(deny_status["result"]["status"]["status"], "exited");
         assert_ne!(
             deny_status["result"]["status"]["code"].as_i64(),
             Some(0),
             "reading non-granted path must fail: {deny_status}"
+        );
+        // The refusal comes from the ACL, not from a missing file.
+        let deny_output = srv.job_output(&deny_job);
+        assert!(
+            deny_output.contains("Access is denied"),
+            "outside read must log `Access is denied`, got {deny_output:?}"
         );
 
         // command_multiline rejection.
@@ -489,29 +533,577 @@ mod windows_live {
                 }),
             )
             .await;
-        if !reserved_open["error"].is_null() {
-            assert_eq!(
-                reserved_open["error"]["data"]["details"]["reason"], "path_reserved",
-                "unexpected reserved_open error: {reserved_open}"
-            );
-        } else {
-            let rsid = reserved_open["result"]["session_id"].as_str().unwrap();
-            let rtok = reserved_open["result"]["cap_token"].as_str().unwrap();
-            let reserved_job = srv
+        // The refusal arrives at `session.open`, not at the first job (RFC 0007 §4).
+        assert!(
+            !reserved_open["error"].is_null(),
+            "session.open must refuse a grant on %SystemRoot%: {reserved_open}"
+        );
+        assert_eq!(
+            reserved_open["error"]["data"]["details"]["reason"], "path_reserved",
+            "unexpected reserved_open error: {reserved_open}"
+        );
+    }
+
+    /// A command that runs for minutes with no output, network or console input.
+    const BUSY_LOOP: &str = "for /l %i in (1,1,2000000000) do @rem";
+
+    async fn open_process_token_session(srv: &TestServer, caps: Value) -> (String, String) {
+        let ws = srv.workspace_path();
+        let open = srv
+            .rpc(
+                "session.open",
+                json!({
+                    "protocol_version": "0.2.0",
+                    "resources": [{"kind": "workspace", "id": ws}],
+                    "sandbox_tier": "process-token",
+                    "capabilities": caps
+                }),
+            )
+            .await;
+        assert!(open["error"].is_null(), "session.open failed: {open}");
+        (
+            open["result"]["session_id"].as_str().unwrap().to_string(),
+            open["result"]["cap_token"].as_str().unwrap().to_string(),
+        )
+    }
+
+    async fn start_job(srv: &TestServer, sid: &str, tok: &str, command: &str) -> String {
+        let start = srv
+            .rpc(
+                "job.start",
+                json!({
+                    "session_id": sid,
+                    "cap_token": tok,
+                    "kind": "command",
+                    "command": command,
+                }),
+            )
+            .await;
+        assert!(start["error"].is_null(), "job.start failed: {start}");
+        start["result"]["job_id"].as_str().unwrap().to_string()
+    }
+
+    async fn wait_for_end(srv: &TestServer, sid: &str, tok: &str, job_id: &str) -> Value {
+        for _ in 0..400 {
+            let status = srv
                 .rpc(
-                    "job.start",
+                    "job.status",
+                    json!({"session_id": sid, "cap_token": tok, "job_id": job_id}),
+                )
+                .await;
+            let state = status["result"]["status"]["status"].as_str().unwrap_or("");
+            if matches!(state, "exited" | "killed" | "failed" | "interrupted") {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("job {job_id} did not finish");
+    }
+
+    async fn ready_runtime(runtime: AxpRuntime) -> Option<AxpRuntime> {
+        let requested_mode = configured_mode();
+        runtime
+            .init_windows_sandbox(requested_mode, false, &std::collections::BTreeSet::new())
+            .await;
+        if matches!(
+            axp_core::windows_probe_mode(),
+            axp_core::WindowsProbeMode::Unavailable { .. }
+        ) {
+            assert!(
+                std::env::var("AXP_WINDOWS_SANDBOX_REQUIRED").as_deref() != Ok("1"),
+                "AXP_WINDOWS_SANDBOX_REQUIRED=1 but the sandbox is unavailable"
+            );
+            return None;
+        }
+        Some(runtime)
+    }
+
+    #[tokio::test]
+    async fn rfc0007_04_windows_job_output_environment_and_cancel() {
+        let Some(runtime) = ready_runtime(AxpRuntime::new()).await else {
+            return;
+        };
+        let policy = ServerPolicy::default().with_windows_appcontainer_mode(configured_mode());
+        let srv = TestServer::start(runtime, policy).await;
+        let (sid, tok) = open_process_token_session(
+            &srv,
+            json!(["fs.read($workspace)", "fs.write($workspace)", "proc.spawn"]),
+        )
+        .await;
+
+        // The job log carries stdout (B1).
+        let (st, job) = run_job(&srv, &sid, &tok, "echo hello-from-job").await;
+        assert_eq!(st["result"]["status"]["status"], "exited", "{st}");
+        assert!(
+            srv.job_output(&job).contains("hello-from-job"),
+            "stdout missing from the job log: {:?}",
+            srv.job_output(&job)
+        );
+
+        // `&` runs two commands in one cmd.exe line.
+        let (st, job) = run_job(&srv, &sid, &tok, "echo first&echo second").await;
+        assert_eq!(st["result"]["status"]["code"].as_i64(), Some(0), "{st}");
+        let out = srv.job_output(&job);
+        assert!(out.contains("first") && out.contains("second"), "{out:?}");
+
+        // Environment block (RFC 0007 §3).
+        let (_, job) = run_job(&srv, &sid, &tok, "echo OS=%OS%").await;
+        assert!(srv.job_output(&job).contains("OS=Windows_NT"));
+        let (_, job) = run_job(&srv, &sid, &tok, "echo TERM=%TERM%").await;
+        assert!(srv.job_output(&job).contains("TERM=dumb"));
+        let ws_lower = srv.workspace_path().to_lowercase();
+        let ws_lower = ws_lower.trim_start_matches(r"\\?\").to_owned();
+        for var in ["HOME", "USERPROFILE"] {
+            let (_, job) = run_job(&srv, &sid, &tok, &format!("echo {var}=%{var}%")).await;
+            let out = srv.job_output(&job).to_lowercase();
+            assert!(
+                out.contains(&format!("{}={ws_lower}", var.to_lowercase())),
+                "{var} must be the workspace root, got {out:?}"
+            );
+        }
+        let (_, job) = run_job(&srv, &sid, &tok, "echo TEMP=%TEMP%").await;
+        let out = srv.job_output(&job);
+        assert!(
+            out.to_lowercase().contains("\\packages\\axp."),
+            "TEMP must be in the profile storage folder, got {out:?}"
+        );
+
+        // `job.cancel` ends a running job as `killed`.
+        let long = start_job(&srv, &sid, &tok, BUSY_LOOP).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cancel = srv
+            .rpc(
+                "job.cancel",
+                json!({"session_id": sid, "cap_token": tok, "job_id": long}),
+            )
+            .await;
+        assert!(cancel["error"].is_null(), "job.cancel failed: {cancel}");
+        let st = wait_for_end(&srv, &sid, &tok, &long).await;
+        assert_eq!(st["result"]["status"]["status"], "killed", "{st}");
+
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+    }
+
+    #[tokio::test]
+    async fn rfc0007_05_windows_job_timeout_fails_with_timeout_detail() {
+        let runtime = AxpRuntime::new().with_job_timeout(Some(Duration::from_secs(2)));
+        let Some(runtime) = ready_runtime(runtime).await else {
+            return;
+        };
+        let policy = ServerPolicy::default().with_windows_appcontainer_mode(configured_mode());
+        let srv = TestServer::start(runtime, policy).await;
+        let (sid, tok) = open_process_token_session(
+            &srv,
+            json!(["fs.read($workspace)", "fs.write($workspace)", "proc.spawn"]),
+        )
+        .await;
+        let job = start_job(&srv, &sid, &tok, BUSY_LOOP).await;
+        let st = wait_for_end(&srv, &sid, &tok, &job).await;
+        assert_eq!(st["result"]["status"]["status"], "failed", "{st}");
+        assert_eq!(
+            st["result"]["status"]["detail"]["kind"], "timeout",
+            "a timed out job must carry the timeout detail: {st}"
+        );
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+    }
+
+    #[tokio::test]
+    async fn rfc0007_06_windows_session_profile_is_created_at_open_and_removed_at_close() {
+        let Some(runtime) = ready_runtime(AxpRuntime::new()).await else {
+            return;
+        };
+        let policy = ServerPolicy::default().with_windows_appcontainer_mode(configured_mode());
+        let srv = TestServer::start(runtime, policy).await;
+        let packages = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
+            .join("Packages");
+        let count_profiles = || {
+            std::fs::read_dir(&packages)
+                .map(|dir| {
+                    dir.filter_map(|e| e.ok())
+                        .filter(|e| e.file_name().to_string_lossy().starts_with("axp."))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count_profiles();
+        let (sid, tok) = open_process_token_session(
+            &srv,
+            json!(["fs.read($workspace)", "fs.write($workspace)", "proc.spawn"]),
+        )
+        .await;
+        assert_eq!(
+            count_profiles(),
+            before + 1,
+            "session.open must create the profile"
+        );
+
+        // Two jobs with the same fs set share the session profile.
+        let _ = run_job(&srv, &sid, &tok, "echo one").await;
+        let _ = run_job(&srv, &sid, &tok, "echo two").await;
+        assert_eq!(count_profiles(), before + 1, "jobs must reuse the profile");
+
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+        for _ in 0..100 {
+            if count_profiles() == before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the profile folder must be gone after session.close");
+    }
+
+    /// Run `cmd` with `args` on the host and require success.
+    fn host_cmd(args: &[&str]) {
+        let status = std::process::Command::new("cmd")
+            .args(args)
+            .output()
+            .expect("run cmd on the host");
+        assert!(
+            status.status.success(),
+            "host command {args:?} failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn rfc0007_07_windows_command_bounds() {
+        let Some(runtime) = ready_runtime(AxpRuntime::new()).await else {
+            return;
+        };
+        let policy = ServerPolicy::default().with_windows_appcontainer_mode(configured_mode());
+        let srv = TestServer::start(runtime, policy).await;
+        let (sid, tok) = open_process_token_session(
+            &srv,
+            json!(["fs.read($workspace)", "fs.write($workspace)", "proc.spawn"]),
+        )
+        .await;
+
+        // A NUL byte is refused like a line break.
+        let nul = srv
+            .rpc(
+                "job.start",
+                json!({
+                    "session_id": sid, "cap_token": tok, "kind": "command",
+                    "command": "echo a\u{0}b"
+                }),
+            )
+            .await;
+        assert_eq!(
+            nul["error"]["data"]["details"]["reason"], "command_multiline",
+            "NUL in a command must be refused: {nul}"
+        );
+
+        // The whole line `<cmd.exe> /d /s /c "<command>"` may hold 8191 UTF-16 units.
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let fixed = format!(r#"{root}\System32\cmd.exe /d /s /c """#)
+            .encode_utf16()
+            .count();
+        let fits = "a".repeat(8191 - fixed);
+        let job = start_job(&srv, &sid, &tok, &fits).await;
+        let _ = wait_for_end(&srv, &sid, &tok, &job).await;
+        let over = srv
+            .rpc(
+                "job.start",
+                json!({
+                    "session_id": sid, "cap_token": tok, "kind": "command",
+                    "command": "a".repeat(8192 - fixed)
+                }),
+            )
+            .await;
+        assert_eq!(
+            over["error"]["data"]["details"]["reason"], "command_too_long",
+            "8192 units must be refused: {over}"
+        );
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+    }
+
+    #[tokio::test]
+    async fn rfc0007_08_windows_hard_link_and_junction_grants() {
+        let Some(runtime) = ready_runtime(AxpRuntime::new()).await else {
+            return;
+        };
+        let policy = ServerPolicy::default().with_windows_appcontainer_mode(configured_mode());
+        let srv = TestServer::start(runtime, policy).await;
+        let outside = tempfile::tempdir().expect("outside dir");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"secret").expect("write secret");
+        let ws = srv.workspace.path();
+        std::fs::hard_link(&secret, ws.join("linked.txt")).expect("hard link");
+        host_cmd(&[
+            "/c",
+            "mklink",
+            "/J",
+            &ws.join("jn").to_string_lossy(),
+            &outside.path().to_string_lossy(),
+        ]);
+
+        let (sid, tok) = open_process_token_session(
+            &srv,
+            json!(["fs.read($workspace)", "fs.write($workspace)", "proc.spawn"]),
+        )
+        .await;
+
+        // A plain file in the grant works.
+        let (st, _) = run_job(&srv, &sid, &tok, "echo ok> plain.txt").await;
+        assert_eq!(st["result"]["status"]["code"].as_i64(), Some(0), "{st}");
+
+        // A hard link keeps the ACL of its other name, so the grant skips it.
+        let (st, _) = run_job(&srv, &sid, &tok, "echo x>> linked.txt").await;
+        assert_ne!(st["result"]["status"]["code"].as_i64(), Some(0), "{st}");
+        let (st, _) = run_job(&srv, &sid, &tok, "type linked.txt").await;
+        assert_ne!(st["result"]["status"]["code"].as_i64(), Some(0), "{st}");
+        assert_eq!(std::fs::read(&secret).expect("read secret"), b"secret");
+
+        // A junction in the grant gives no access to its target.
+        let (st, _) = run_job(&srv, &sid, &tok, r"type jn\secret.txt").await;
+        assert_ne!(st["result"]["status"]["code"].as_i64(), Some(0), "{st}");
+        let (st, _) = run_job(&srv, &sid, &tok, r"echo x> jn\new.txt").await;
+        assert_ne!(st["result"]["status"]["code"].as_i64(), Some(0), "{st}");
+        assert!(!outside.path().join("new.txt").exists());
+
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+        // Removal leaves the tree readable: nothing keeps an entry for the profile.
+        assert_eq!(std::fs::read(&secret).expect("read secret"), b"secret");
+    }
+
+    async fn open_terminal_session(srv: &TestServer) -> (String, String) {
+        let ws = srv.workspace_path();
+        let open = srv
+            .rpc(
+                "session.open",
+                json!({
+                    "protocol_version": "0.2.0",
+                    "profiles": {
+                        "axp.core": ["0.2"],
+                        "axp.execution": ["0.2"],
+                        "axp.channel": ["0.1"],
+                        "axp.terminal": ["0.1"]
+                    },
+                    "resources": [{"kind": "workspace", "id": ws}],
+                    "sandbox_tier": "process-token",
+                    "capabilities": [
+                        "fs.read($workspace)",
+                        "fs.write($workspace)",
+                        "proc.spawn",
+                        "channel.open(terminal)",
+                        "channel.control(terminal)",
+                        "channel.observe(terminal)"
+                    ]
+                }),
+            )
+            .await;
+        assert!(open["error"].is_null(), "session.open failed: {open}");
+        (
+            open["result"]["session_id"].as_str().unwrap().to_string(),
+            open["result"]["cap_token"].as_str().unwrap().to_string(),
+        )
+    }
+
+    fn cmd_exe_path() -> String {
+        format!(
+            "{}\\System32\\cmd.exe",
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
+        )
+    }
+
+    async fn wait_channel_closed(srv: &TestServer, sid: &str, tok: &str, cid: &str) -> Value {
+        for _ in 0..200 {
+            let st = srv
+                .rpc(
+                    "channel.status",
+                    json!({"session_id": sid, "cap_token": tok, "channel_id": cid}),
+                )
+                .await;
+            if st["result"]["state"] == "closed" {
+                return st["result"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("channel {cid} did not close");
+    }
+
+    #[tokio::test]
+    async fn rfc0007_09_windows_terminal_exit_code_and_signal_detail() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        let Some(runtime) = ready_runtime(AxpRuntime::new()).await else {
+            return;
+        };
+        let policy = ServerPolicy::default().with_windows_appcontainer_mode(configured_mode());
+        let srv = TestServer::start(runtime, policy).await;
+        let (sid, tok) = open_terminal_session(&srv).await;
+        let cmd = cmd_exe_path();
+
+        // A shell that exits ends the channel with its exit code.
+        let chan = srv
+            .rpc(
+                "channel.open",
+                json!({
+                    "session_id": sid, "cap_token": tok, "kind": "terminal",
+                    "params": {"argv": [cmd, "/d", "/c", "exit 7"], "cols": 80, "rows": 24}
+                }),
+            )
+            .await;
+        assert!(chan["error"].is_null(), "channel.open failed: {chan}");
+        let cid = chan["result"]["channel_id"].as_str().unwrap().to_string();
+        let closed = wait_channel_closed(&srv, &sid, &tok, &cid).await;
+        assert_eq!(closed["close_reason"], "source_ended", "{closed}");
+        assert_eq!(closed["detail"]["exit_code"], 7, "{closed}");
+
+        // A `TERM` signal ends the channel and the detail names it.
+        for signal in ["TERM", "HUP"] {
+            let chan = srv
+                .rpc(
+                    "channel.open",
                     json!({
-                        "session_id": rsid,
-                        "cap_token": rtok,
-                        "kind": "command",
-                        "command": "echo hi"
+                        "session_id": sid, "cap_token": tok, "kind": "terminal",
+                        "params": {"argv": [cmd, "/d"], "cols": 80, "rows": 24}
                     }),
                 )
                 .await;
+            assert!(chan["error"].is_null(), "channel.open failed: {chan}");
+            let cid = chan["result"]["channel_id"].as_str().unwrap().to_string();
+            let url = format!(
+                "{}/channel/attach?channel_id={cid}&role=control&session_id={sid}",
+                srv.base.replacen("http", "ws", 1)
+            );
+            let mut req = url.into_client_request().expect("ws request");
+            req.headers_mut().insert(
+                "authorization",
+                format!("Bearer {tok}").parse().expect("header value"),
+            );
+            let (mut ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .expect("attach the terminal");
+            let hello = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("hello frame");
+            let Some(Ok(Message::Text(hello_text))) = hello else {
+                panic!("expected a hello frame, got {hello:?}");
+            };
+            let hello_json: Value = serde_json::from_str(&hello_text).expect("hello JSON");
+            let next_seq = hello_json["up_next_seq"].as_u64().unwrap_or(1);
+            let frame = json!({"type": "signal", "seq": next_seq, "name": signal});
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .expect("send the signal");
+            // Read whatever the server sends back, for a clear failure message.
+            let mut seen = Vec::new();
+            while let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(1500), ws.next()).await
+            {
+                seen.push(format!("{msg:?}").chars().take(200).collect::<String>());
+                if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
+                    break;
+                }
+            }
+            eprintln!("signal {signal}: frames after the signal: {seen:?}");
+            let closed = wait_channel_closed(&srv, &sid, &tok, &cid).await;
             assert_eq!(
-                reserved_job["error"]["data"]["details"]["reason"], "path_reserved",
-                "unexpected reserved_job response: {reserved_job}"
+                closed["detail"]["signal"].as_str().map(str::to_uppercase),
+                Some(signal.to_string()),
+                "{closed}"
             );
         }
+
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+    }
+
+    #[tokio::test]
+    async fn rfc0007_10_windows_failed_terminal_spawn_leaves_no_profile() {
+        let Some(runtime) = ready_runtime(AxpRuntime::new()).await else {
+            return;
+        };
+        let policy = ServerPolicy::default().with_windows_appcontainer_mode(configured_mode());
+        let srv = TestServer::start(runtime, policy).await;
+        let packages = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
+            .join("Packages");
+        let count_profiles = || {
+            std::fs::read_dir(&packages)
+                .map(|dir| {
+                    dir.filter_map(|e| e.ok())
+                        .filter(|e| e.file_name().to_string_lossy().starts_with("axp."))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count_profiles();
+        let (sid, tok) = open_terminal_session(&srv).await;
+        assert_eq!(count_profiles(), before + 1);
+
+        // A file that is not an executable passes the path checks and fails in
+        // `CreateProcessW`, after the sandbox objects exist.
+        let bad = srv.workspace.path().join("bad.exe");
+        std::fs::write(&bad, b"not an executable").expect("write bad.exe");
+        let chan = srv
+            .rpc(
+                "channel.open",
+                json!({
+                    "session_id": sid, "cap_token": tok, "kind": "terminal",
+                    "params": {"argv": [bad.to_string_lossy(), "/d"], "cols": 80, "rows": 24}
+                }),
+            )
+            .await;
+        assert!(
+            !chan["error"].is_null(),
+            "a bad executable must fail: {chan}"
+        );
+        assert_eq!(
+            count_profiles(),
+            before + 1,
+            "a failed spawn must not leave a second profile"
+        );
+
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+        for _ in 0..100 {
+            if count_profiles() == before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("every profile folder must be gone after session.close");
     }
 }

@@ -77,7 +77,10 @@ impl GrantSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     /// Canonical volume GUID path, e.g. `\\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\`.
-    pub volume_guid: String,
+    ///
+    /// Shared, so a million identities on one volume hold one string.
+    #[serde(with = "serde_arc_str")]
+    pub volume_guid: std::sync::Arc<str>,
     /// 128-bit file identifier (`FILE_ID_128` stored in little-endian `u128`).
     #[serde(with = "serde_u128_hex")]
     pub file_id: u128,
@@ -88,7 +91,15 @@ impl FileIdentity {
     /// a [`FileIdentity`].
     pub fn new(volume_guid: &str, file_id: u128) -> Self {
         Self {
-            volume_guid: canonical_volume_guid(volume_guid),
+            volume_guid: std::sync::Arc::from(canonical_volume_guid(volume_guid)),
+            file_id,
+        }
+    }
+
+    /// Construct an identity that shares an already canonical `volume_guid`.
+    pub fn in_volume(volume_guid: &std::sync::Arc<str>, file_id: u128) -> Self {
+        Self {
+            volume_guid: std::sync::Arc::clone(volume_guid),
             file_id,
         }
     }
@@ -345,6 +356,27 @@ impl AppliedGrantSet {
     }
 }
 
+pub(crate) mod serde_arc_str {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(val: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(val)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<str>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(Arc::from(s))
+    }
+}
+
 pub(crate) mod serde_u128_hex {
     use serde::{Deserializer, Serializer, de};
 
@@ -402,9 +434,10 @@ mod win {
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_ID_BOTH_DIR_INFORMATION, FILE_ID_INFORMATION, FILE_INTERNAL_INFORMATION, FILE_OPEN,
-        FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-        FileIdBothDirectoryInformation, FileIdInformation, FileInternalInformation, NtCreateFile,
-        NtQueryDirectoryFile, NtQueryInformationFile,
+        FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_STAT_INFORMATION,
+        FILE_SYNCHRONOUS_IO_NONALERT, FileIdBothDirectoryInformation, FileIdInformation,
+        FileInternalInformation, FileStatInformation, NtCreateFile, NtQueryDirectoryFile,
+        NtQueryInformationFile,
     };
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_ALLOTTED_SPACE_EXCEEDED, ERROR_FILE_NOT_FOUND,
@@ -437,7 +470,7 @@ mod win {
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     use windows_sys::Win32::UI::Shell::{
         FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-        FOLDERID_ProgramFilesX86, FOLDERID_Windows, SHGetKnownFolderPath,
+        FOLDERID_ProgramFilesX86, FOLDERID_Windows,
     };
 
     use super::{
@@ -456,15 +489,11 @@ mod win {
         OwnedHandle, OwnedSid, WindowsAppContainerProfile, delete_tree_safe, path_to_wide_nul,
         to_wide_nul,
     };
+    use crate::windows::win_util::{known_folder_path, to_verbatim_path};
     use crate::windows::{
         GrantPartialCounts, WindowsGrantCause, WindowsProfileId, WindowsSandboxError,
         validate_grant_path_syntax,
     };
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoTaskMemFree(pv: *const c_void);
-    }
 
     const DRIVE_FIXED: u32 = 3;
     const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
@@ -480,39 +509,6 @@ mod win {
     const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
     const STATUS_SHARING_VIOLATION: i32 = 0xC000_0043u32 as i32;
     const STATUS_DELETE_PENDING: i32 = 0xC000_0056u32 as i32;
-
-    struct CoTaskMemGuard(*mut c_void);
-
-    impl Drop for CoTaskMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: pointer returned by `SHGetKnownFolderPath` (`CoTaskMemAlloc`).
-                unsafe { CoTaskMemFree(self.0) };
-            }
-        }
-    }
-
-    fn known_folder_path(folder_id: &windows_sys::core::GUID) -> Option<PathBuf> {
-        let mut raw: windows_sys::core::PWSTR = ptr::null_mut();
-        // SAFETY: `folder_id` is a valid KNOWNFOLDERID GUID; `raw` is freed via `CoTaskMemFree`.
-        let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, ptr::null_mut(), &mut raw) };
-        if hr < 0 || raw.is_null() {
-            return None;
-        }
-        let _guard = CoTaskMemGuard(raw.cast::<c_void>());
-        // SAFETY: `SHGetKnownFolderPath` returns a NUL-terminated UTF-16 string.
-        let len = unsafe {
-            let mut n = 0usize;
-            while *raw.add(n) != 0 {
-                n += 1;
-            }
-            n
-        };
-        // SAFETY: `raw` is valid for `len` `u16` elements.
-        let slice = unsafe { std::slice::from_raw_parts(raw, len) };
-        let os = OsString::from_wide(slice);
-        Some(strip_verbatim_drive_prefix(Path::new(&os)))
-    }
 
     fn is_cancelled(cancel: Option<&watch::Receiver<bool>>) -> bool {
         cancel.is_some_and(|rx| *rx.borrow())
@@ -553,25 +549,6 @@ mod win {
             || code == ERROR_PATH_NOT_FOUND
             || code == ERROR_INVALID_PARAMETER
             || code == ERROR_NOT_FOUND
-    }
-
-    fn to_verbatim_drive_path(path: &Path) -> Result<PathBuf, WindowsSandboxError> {
-        let raw = path
-            .to_str()
-            .ok_or_else(|| WindowsSandboxError::InvalidPolicy {
-                reason: format!("path is not valid UTF-8: {}", path.display()),
-            })?;
-        let normalized = raw.replace('/', "\\");
-        let base = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
-        let trimmed = base.trim_end_matches('\\');
-        // A bare drive (`C:`) under `\\?\` opens the raw volume device rather than
-        // the root directory (`\\?\C:\`), causing `GetFileInformationByHandleEx`
-        // to fail with `ERROR_INVALID_FUNCTION` (os error 1).
-        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-            Ok(PathBuf::from(format!(r"\\?\{trimmed}\")))
-        } else {
-            Ok(PathBuf::from(format!(r"\\?\{trimmed}")))
-        }
     }
 
     fn query_final_path(handle: HANDLE, flags: u32) -> Result<String, WindowsSandboxError> {
@@ -673,6 +650,61 @@ mod win {
             });
         }
         Ok(info)
+    }
+
+    /// Object facts that one `FileStatInformation` query returns.
+    #[derive(Debug, Clone, Copy)]
+    struct ObjectStat {
+        /// 64-bit file id, as `FileInternalInformation` reports it.
+        file_id: i64,
+        attributes: u32,
+        reparse_tag: u32,
+        links: u32,
+        is_dir: bool,
+    }
+
+    impl ObjectStat {
+        fn is_reparse(&self) -> bool {
+            self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        }
+    }
+
+    /// Read id, attributes, reparse tag and link count in one syscall.
+    ///
+    /// Falls back to three queries when the kernel lacks `FileStatInformation`.
+    fn query_object_stat(handle: HANDLE, path: &Path) -> Result<ObjectStat, WindowsSandboxError> {
+        let mut info = FILE_STAT_INFORMATION::default();
+        let mut iosb = IO_STATUS_BLOCK::default();
+        // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` matches
+        // `FileStatInformation`.
+        let status = unsafe {
+            NtQueryInformationFile(
+                handle,
+                &mut iosb,
+                (&mut info as *mut FILE_STAT_INFORMATION).cast::<c_void>(),
+                size_of::<FILE_STAT_INFORMATION>() as u32,
+                FileStatInformation,
+            )
+        };
+        if status >= 0 {
+            return Ok(ObjectStat {
+                file_id: info.FileId,
+                attributes: info.FileAttributes,
+                reparse_tag: info.ReparseTag,
+                links: info.NumberOfLinks,
+                is_dir: info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            });
+        }
+        let file_id = query_internal_file_id(handle, path)?;
+        let tag = query_file_tag_info(handle, path)?;
+        let std = query_file_standard_info(handle, path)?;
+        Ok(ObjectStat {
+            file_id,
+            attributes: tag.FileAttributes,
+            reparse_tag: tag.ReparseTag,
+            links: std.NumberOfLinks,
+            is_dir: std.Directory,
+        })
     }
 
     fn query_file_id_128(handle: HANDLE, path: &Path) -> Result<u128, WindowsSandboxError> {
@@ -898,7 +930,7 @@ mod win {
         desired_access: u32,
         share_mode: u32,
     ) -> Result<OwnedHandle, WindowsSandboxError> {
-        let verbatim = to_verbatim_drive_path(path)?;
+        let verbatim = to_verbatim_path(path)?;
         let w = path_to_wide_nul(&verbatim);
         // SAFETY: `w` is NUL-terminated UTF-16 `\\?\` path; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following links.
         let raw = unsafe {
@@ -926,9 +958,28 @@ mod win {
     /// Resolve every component of a grant path opening each with
     /// `FILE_FLAG_OPEN_REPARSE_POINT`, validate volume type & persistent ACLs,
     /// and return `(resolved_path, is_dir, chain_leaf_to_root)`.
+    /// Open the leaf of a grant path for pinning: no `FILE_SHARE_DELETE`, with
+    /// `WRITE_DAC`. A directory needs `FILE_LIST_DIRECTORY`. The first try asks
+    /// for it, and a file that refuses it opens without it.
+    ///
+    /// Returns the handle and whether it holds `FILE_LIST_DIRECTORY`.
+    fn open_pin_leaf(path: &Path) -> Result<(OwnedHandle, bool), WindowsSandboxError> {
+        let base = FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        match open_component_reparse_safe(path, base | FILE_LIST_DIRECTORY, share) {
+            Ok(h) => Ok((h, true)),
+            Err(_) => Ok((open_component_reparse_safe(path, base, share)?, false)),
+        }
+    }
+
+    /// Check every component of a grant path and open its leaf as the pin.
+    ///
+    /// Returns `(resolved path, is_dir, identity chain leaf to root, pin handle)`.
+    /// The pin handle is `None` when the leaf refuses the pin access. The caller
+    /// runs the reserved-path check first, then opens the pin and reports the refusal.
     fn validate_components_and_collect_chain(
         raw_path: &Path,
-    ) -> Result<(PathBuf, bool, Vec<FileIdentity>), WindowsSandboxError> {
+    ) -> Result<(PathBuf, bool, Vec<FileIdentity>, Option<OwnedHandle>), WindowsSandboxError> {
         let syntax_path = validate_grant_path_syntax(raw_path)?;
         let raw_str = syntax_path
             .to_str()
@@ -986,13 +1037,25 @@ mod win {
 
         let mut last_final_dos = String::new();
         let mut target_is_dir = false;
+        let mut pin: Option<(OwnedHandle, bool)> = None;
         for (idx, seg) in stack.iter().enumerate() {
             prefix.push(seg);
-            let h = open_component_reparse_safe(
-                &prefix,
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            )?;
+            let is_last = idx + 1 == stack.len();
+            let attrs_only = |p: &Path| {
+                open_component_reparse_safe(
+                    p,
+                    FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                )
+            };
+            let (h, pin_rights) = if is_last {
+                match open_pin_leaf(&prefix) {
+                    Ok((h, has_list)) => (h, Some(has_list)),
+                    Err(_) => (attrs_only(&prefix)?, None),
+                }
+            } else {
+                (attrs_only(&prefix)?, None)
+            };
             let basic = query_file_basic_info(h.as_raw(), &prefix)?;
             if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 return Err(WindowsSandboxError::GrantUnenforced {
@@ -1002,9 +1065,10 @@ mod win {
                 });
             }
             chain_root_to_leaf.push(query_identity_for_handle(h.as_raw(), &prefix)?);
-            if idx + 1 == stack.len() {
+            if is_last {
                 target_is_dir = (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 last_final_dos = query_final_path(h.as_raw(), VOLUME_NAME_DOS)?;
+                pin = pin_rights.map(|has_list| (h, has_list));
             }
         }
 
@@ -1029,8 +1093,15 @@ mod win {
             verify_volume_guid_persistent_acls(&target_id.volume_guid, raw_path)?;
         }
 
+        // A directory pin needs the list right. Without it the pin opens later.
+        let pin_handle = match pin {
+            Some((h, true)) => Some(h),
+            Some((h, false)) if !target_is_dir => Some(h),
+            _ => None,
+        };
+
         chain_root_to_leaf.reverse();
-        Ok((resolved_path, target_is_dir, chain_root_to_leaf))
+        Ok((resolved_path, target_is_dir, chain_root_to_leaf, pin_handle))
     }
 
     fn collect_chain_for_existing_dir(dir: &Path) -> Option<Vec<FileIdentity>> {
@@ -1123,7 +1194,8 @@ mod win {
         reserved_rw: &[Vec<FileIdentity>],
         skip_reserved: bool,
     ) -> Result<(PinnedGrantRoot, bool, u32), WindowsSandboxError> {
-        let (resolved_path, is_dir, chain) = validate_components_and_collect_chain(&spec.path)?;
+        let (resolved_path, is_dir, chain, pin_handle) =
+            validate_components_and_collect_chain(&spec.path)?;
 
         if !skip_reserved {
             let chains = match spec.access {
@@ -1137,39 +1209,49 @@ mod win {
             }
         }
 
-        // Pin without `FILE_SHARE_DELETE` and re-check final path & reparse status.
-        let desired_access = (if is_dir { FILE_LIST_DIRECTORY } else { 0 })
-            | FILE_READ_ATTRIBUTES
-            | READ_CONTROL
-            | WRITE_DAC
-            | SYNCHRONIZE;
-        let pin_handle = open_component_reparse_safe(
-            &resolved_path,
-            desired_access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-        )?;
-        let basic = query_file_basic_info(pin_handle.as_raw(), &resolved_path)?;
-        if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(WindowsSandboxError::GrantUnenforced {
-                cause: WindowsGrantCause::AclReparsePoint,
-                path: Some(spec.path.clone()),
-                message: Some("granted root became a reparse point before pinning".to_string()),
-            });
-        }
-        let pin_final = query_final_path(pin_handle.as_raw(), VOLUME_NAME_DOS)?;
-        let pin_stripped = strip_verbatim_drive_prefix(Path::new(&pin_final));
-        if !paths_equal_case_insensitive(&pin_stripped, &resolved_path) {
-            return Err(WindowsSandboxError::GrantUnenforced {
-                cause: WindowsGrantCause::AclReparsePoint,
-                path: Some(spec.path.clone()),
-                message: Some(format!(
-                    "granted root resolved to `{}` after pinning (expected `{}`)",
-                    pin_stripped.display(),
-                    resolved_path.display()
-                )),
-            });
-        }
-
+        // Normally the leaf handle opened during validation is the pin. It holds
+        // no `FILE_SHARE_DELETE`, and its reparse and final-path checks already
+        // ran. A leaf that refused the pin access opens here, after the reserved
+        // check, so a reserved path reports `path_reserved` and not an ACL error.
+        let pin_handle = match pin_handle {
+            Some(h) => h,
+            None => {
+                let desired_access = (if is_dir { FILE_LIST_DIRECTORY } else { 0 })
+                    | FILE_READ_ATTRIBUTES
+                    | READ_CONTROL
+                    | WRITE_DAC
+                    | SYNCHRONIZE;
+                let h = open_component_reparse_safe(
+                    &resolved_path,
+                    desired_access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                )?;
+                let basic = query_file_basic_info(h.as_raw(), &resolved_path)?;
+                if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(WindowsSandboxError::GrantUnenforced {
+                        cause: WindowsGrantCause::AclReparsePoint,
+                        path: Some(spec.path.clone()),
+                        message: Some(
+                            "granted root became a reparse point before pinning".to_string(),
+                        ),
+                    });
+                }
+                let pin_final = query_final_path(h.as_raw(), VOLUME_NAME_DOS)?;
+                let pin_stripped = strip_verbatim_drive_prefix(Path::new(&pin_final));
+                if !paths_equal_case_insensitive(&pin_stripped, &resolved_path) {
+                    return Err(WindowsSandboxError::GrantUnenforced {
+                        cause: WindowsGrantCause::AclReparsePoint,
+                        path: Some(spec.path.clone()),
+                        message: Some(format!(
+                            "granted root resolved to `{}` after pinning (expected `{}`)",
+                            pin_stripped.display(),
+                            resolved_path.display()
+                        )),
+                    });
+                }
+                h
+            }
+        };
         let pin_std = query_file_standard_info(pin_handle.as_raw(), &resolved_path)?;
         let pin_identity = query_identity_for_handle(pin_handle.as_raw(), &resolved_path)?;
         Ok((
@@ -1179,36 +1261,9 @@ mod win {
         ))
     }
 
-    fn has_explicit_mandatory_label(handle: HANDLE) -> bool {
-        let mut needed: u32 = 0;
-        // SAFETY: probe buffer length for `LABEL_SECURITY_INFORMATION`.
-        unsafe {
-            let _ = GetKernelObjectSecurity(
-                handle,
-                LABEL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                0,
-                &mut needed,
-            );
-        }
-        if needed == 0 {
-            return false;
-        }
-        let mut sd_buf = vec![0u64; (needed as usize).div_ceil(8)];
-        // SAFETY: `sd_buf` is 8-byte aligned with at least `needed` bytes.
-        let ok = unsafe {
-            GetKernelObjectSecurity(
-                handle,
-                LABEL_SECURITY_INFORMATION,
-                sd_buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &mut needed,
-            )
-        };
-        if ok == 0 {
-            return false;
-        }
-        let sd_ptr = sd_buf.as_mut_ptr().cast::<c_void>();
+    /// Check a security descriptor read with `LABEL_SECURITY_INFORMATION` for a
+    /// non-inherited mandatory label at Medium or higher.
+    fn sd_has_explicit_mandatory_label(sd_ptr: PSECURITY_DESCRIPTOR) -> bool {
         let mut sacl_present: i32 = 0;
         let mut sacl_defaulted: i32 = 0;
         let mut sacl: *mut ACL = ptr::null_mut();
@@ -1262,8 +1317,6 @@ mod win {
                         if is_medium_or_higher_mandatory_rid(rid) {
                             return true;
                         }
-                    } else {
-                        return true;
                     }
                 }
             }
@@ -1271,50 +1324,54 @@ mod win {
         false
     }
 
-    fn read_object_dacl_sd(handle: HANDLE, path: &Path) -> Result<Vec<u64>, WindowsSandboxError> {
-        let mut needed: u32 = 0;
-        // SAFETY: query required buffer length for `DACL_SECURITY_INFORMATION`.
-        unsafe {
-            let _ = GetKernelObjectSecurity(
-                handle,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                0,
-                &mut needed,
-            );
+    /// Read the DACL and the mandatory label of an object in one syscall.
+    ///
+    /// `buf` is reused across calls and grows when an object needs more room.
+    fn read_object_sd(
+        handle: HANDLE,
+        path: &Path,
+        buf: &mut Vec<u64>,
+    ) -> Result<(), WindowsSandboxError> {
+        const INITIAL_WORDS: usize = 512;
+        if buf.len() < INITIAL_WORDS {
+            buf.resize(INITIAL_WORDS, 0);
         }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-            return Err(WindowsSandboxError::GrantUnenforced {
-                cause: WindowsGrantCause::AclDenied,
-                path: Some(path.to_path_buf()),
-                message: Some(format!("GetKernelObjectSecurity denied: {err}")),
-            });
+        for _ in 0..2 {
+            let mut needed: u32 = 0;
+            // SAFETY: `buf` is 8-byte aligned and holds `buf.len() * 8` bytes.
+            let ok = unsafe {
+                GetKernelObjectSecurity(
+                    handle,
+                    DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    (buf.len() * 8) as u32,
+                    &mut needed,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error().map(|c| c as u32) {
+                Some(ERROR_INSUFFICIENT_BUFFER) if needed > 0 => {
+                    buf.resize((needed as usize).div_ceil(8), 0);
+                }
+                Some(ERROR_ACCESS_DENIED) => {
+                    return Err(WindowsSandboxError::GrantUnenforced {
+                        cause: WindowsGrantCause::AclDenied,
+                        path: Some(path.to_path_buf()),
+                        message: Some(format!("GetKernelObjectSecurity denied: {err}")),
+                    });
+                }
+                _ => return Err(map_win32_open_error(&err, path)),
+            }
         }
-        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
-            return Err(WindowsSandboxError::Apply {
-                reason: format!(
-                    "GetKernelObjectSecurity size query failed on `{}`: {err}",
-                    path.display()
-                ),
-            });
-        }
-
-        let mut sd_buf = vec![0u64; (needed as usize).div_ceil(8)];
-        // SAFETY: `sd_buf` is 8-byte aligned and sized for `needed` bytes.
-        let ok = unsafe {
-            GetKernelObjectSecurity(
-                handle,
-                DACL_SECURITY_INFORMATION,
-                sd_buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &mut needed,
-            )
-        };
-        if ok == 0 {
-            return Err(map_win32_open_error(&io::Error::last_os_error(), path));
-        }
-        Ok(sd_buf)
+        Err(WindowsSandboxError::Apply {
+            reason: format!(
+                "GetKernelObjectSecurity kept growing on `{}`",
+                path.display()
+            ),
+        })
     }
 
     fn add_sid_to_object_dacl(
@@ -1324,8 +1381,9 @@ mod win {
         access_mask: u32,
         is_root: bool,
         is_dir: bool,
+        sd_buf: &mut [u64],
     ) -> Result<(), WindowsSandboxError> {
-        let mut sd_buf = read_object_dacl_sd(handle, path)?;
+        // `sd_buf` holds the descriptor that `read_object_sd` just read.
         let sd_ptr: PSECURITY_DESCRIPTOR = sd_buf.as_mut_ptr().cast::<c_void>();
 
         let mut old_control: u16 = 0;
@@ -1490,10 +1548,7 @@ mod win {
                 if unsafe { AddAce(new_acl_ptr, acl_rev, u32::MAX, ace_bytes, ace_len) } == 0 {
                     let err = io::Error::last_os_error();
                     let code = err.raw_os_error().unwrap_or(0) as u32;
-                    if code == ERROR_ALLOTTED_SPACE_EXCEEDED
-                        || code == ERROR_INSUFFICIENT_BUFFER
-                        || code == ERROR_INVALID_PARAMETER
-                    {
+                    if code == ERROR_ALLOTTED_SPACE_EXCEEDED || code == ERROR_INSUFFICIENT_BUFFER {
                         return Err(WindowsSandboxError::GrantUnenforced {
                             cause: WindowsGrantCause::AclFull,
                             path: Some(path.to_path_buf()),
@@ -1558,12 +1613,29 @@ mod win {
         apply_rebuilt_dacl(handle, path, new_acl_ptr, old_control, dacl_defaulted)
     }
 
+    thread_local! {
+        /// Reused security-descriptor buffer for the removal walk.
+        static SD_SCRATCH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     fn remove_sid_from_object_dacl(
         handle: HANDLE,
         path: &Path,
         profile_sid: &OwnedSid,
     ) -> Result<(), WindowsSandboxError> {
-        let mut sd_buf = read_object_dacl_sd(handle, path)?;
+        SD_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            remove_sid_with_buffer(handle, path, profile_sid, &mut buf)
+        })
+    }
+
+    fn remove_sid_with_buffer(
+        handle: HANDLE,
+        path: &Path,
+        profile_sid: &OwnedSid,
+        sd_buf: &mut Vec<u64>,
+    ) -> Result<(), WindowsSandboxError> {
+        read_object_sd(handle, path, sd_buf)?;
         let sd_ptr: PSECURITY_DESCRIPTOR = sd_buf.as_mut_ptr().cast::<c_void>();
 
         let mut old_control: u16 = 0;
@@ -1913,6 +1985,23 @@ mod win {
         }
     }
 
+    /// Most directory handles that the walk keeps open while they wait.
+    const MAX_STACK_HANDLES: usize = 256;
+
+    /// A directory that waits for its visit during the removal walk.
+    enum RemoveStackDir {
+        Open(Arc<OwnedHandle>, PathBuf),
+        Lazy { file_id: u128, path: PathBuf },
+    }
+
+    /// A directory that waits for its visit during the grant walk.
+    enum StackDir<'a> {
+        /// Holds an open handle.
+        Open(WalkHandle<'a>, PathBuf),
+        /// Reopens by file id when visited.
+        Lazy { file_id: u128, path: PathBuf },
+    }
+
     struct PendingModify<'a> {
         handle: WalkHandle<'a>,
         identity: FileIdentity,
@@ -1950,22 +2039,28 @@ mod win {
 
         let ids: Vec<FileIdentity> = batch.iter().map(|p| p.identity.clone()).collect();
         journal.append_object_batch(profile_name, &ids)?;
+        let mut sd_buf: Vec<u64> = Vec::new();
 
         for item in batch.iter() {
             if is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
-            if has_explicit_mandatory_label(item.handle.as_raw()) {
-                counts.labelled = counts.labelled.saturating_add(1);
-            }
-            match add_sid_to_object_dacl(
-                item.handle.as_raw(),
-                &item.path,
-                profile_sid,
-                access_mask,
-                item.is_root,
-                item.is_dir,
-            ) {
+            let outcome =
+                read_object_sd(item.handle.as_raw(), &item.path, &mut sd_buf).and_then(|()| {
+                    if sd_has_explicit_mandatory_label(sd_buf.as_mut_ptr().cast::<c_void>()) {
+                        counts.labelled = counts.labelled.saturating_add(1);
+                    }
+                    add_sid_to_object_dacl(
+                        item.handle.as_raw(),
+                        &item.path,
+                        profile_sid,
+                        access_mask,
+                        item.is_root,
+                        item.is_dir,
+                        &mut sd_buf,
+                    )
+                });
+            match outcome {
                 Ok(()) => {
                     applied_objects.push(item.identity.clone());
                 }
@@ -2020,18 +2115,85 @@ mod win {
                 is_dir: root_is_dir,
                 is_non_surrogate_reparse: false,
             });
+            // Apply the root entry before enumeration. A file that a live tree
+            // creates under the root during the walk then inherits it.
+            flush_apply_batch(
+                journal,
+                profile_name,
+                profile_sid,
+                &volume_guid,
+                access_mask,
+                &mut batch,
+                applied_objects,
+                counts,
+                cancel,
+            )?;
         }
 
         if root_is_dir {
-            let mut dir_stack: Vec<(WalkHandle<'_>, PathBuf)> =
-                vec![(WalkHandle::Pinned(&pin.handle), pin.path().to_path_buf())];
+            // Directories that wait for a visit hold an open handle only up to
+            // `MAX_STACK_HANDLES`. Later ones keep their file id and reopen by id
+            // when their turn comes, so a wide tree cannot exhaust handles.
+            let mut dir_stack: Vec<StackDir<'_>> = vec![StackDir::Open(
+                WalkHandle::Pinned(&pin.handle),
+                pin.path().to_path_buf(),
+            )];
+            let mut open_in_stack: usize = 1;
+            let mut volume_hint: Option<OwnedHandle> = None;
 
-            while let Some((dir_handle, dir_path)) = dir_stack.pop() {
+            while let Some(next) = dir_stack.pop() {
                 if is_cancelled(cancel) {
                     return Err(cancelled_error());
                 }
+                let (dir_handle, dir_path) = match next {
+                    StackDir::Open(handle, path) => {
+                        open_in_stack = open_in_stack.saturating_sub(1);
+                        (handle, path)
+                    }
+                    StackDir::Lazy { file_id, path } => {
+                        if volume_hint.is_none() {
+                            volume_hint = Some(open_volume_hint(&volume_guid)?);
+                        }
+                        let hint = volume_hint.as_ref().map_or(ptr::null_mut(), |h| h.as_raw());
+                        let handle = match open_by_file_id(
+                            hint,
+                            file_id,
+                            FILE_LIST_DIRECTORY
+                                | FILE_READ_ATTRIBUTES
+                                | READ_CONTROL
+                                | WRITE_DAC
+                                | SYNCHRONIZE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        )? {
+                            Some(h) => h,
+                            None => {
+                                return Err(WindowsSandboxError::GrantUnenforced {
+                                    cause: WindowsGrantCause::AclTreeChanged,
+                                    path: Some(path),
+                                    message: Some(
+                                        "directory disappeared during directory walk".to_string(),
+                                    ),
+                                });
+                            }
+                        };
+                        let stat = query_object_stat(handle.as_raw(), &path)?;
+                        if !stat.is_dir
+                            || (stat.is_reparse()
+                                && is_reparse_tag_name_surrogate(stat.reparse_tag))
+                        {
+                            return Err(WindowsSandboxError::GrantUnenforced {
+                                cause: WindowsGrantCause::AclTreeChanged,
+                                path: Some(path),
+                                message: Some(
+                                    "directory changed kind during directory walk".to_string(),
+                                ),
+                            });
+                        }
+                        (WalkHandle::Owned(Arc::new(handle)), path)
+                    }
+                };
                 let entries = enumerate_dir_entries(dir_handle.as_raw(), &dir_path)?;
-                let mut child_dirs: Vec<(Arc<OwnedHandle>, PathBuf)> = Vec::new();
+                let mut child_dirs: Vec<(Arc<OwnedHandle>, PathBuf, u128)> = Vec::new();
 
                 for entry in entries {
                     if is_cancelled(cancel) {
@@ -2042,7 +2204,7 @@ mod win {
                     let enum_is_dir = (entry.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     let enum_is_reparse = (entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
-                    let (child_handle, is_non_surrogate_reparse) = if enum_is_reparse {
+                    let (child_handle, is_non_surrogate_reparse, known_stat) = if enum_is_reparse {
                         let attr_h = match nt_open_relative(
                             dir_handle.as_raw(),
                             &entry.name_u16,
@@ -2066,8 +2228,8 @@ mod win {
                                 });
                             }
                         };
-                        let internal_id = query_internal_file_id(attr_h.as_raw(), &child_path)?;
-                        if entry.file_id != -1 && internal_id != entry.file_id {
+                        let attr_stat = query_object_stat(attr_h.as_raw(), &child_path)?;
+                        if entry.file_id != -1 && attr_stat.file_id != entry.file_id {
                             return Err(WindowsSandboxError::GrantUnenforced {
                                 cause: WindowsGrantCause::AclTreeChanged,
                                 path: Some(child_path),
@@ -2077,9 +2239,8 @@ mod win {
                                 ),
                             });
                         }
-                        let tag_info = query_file_tag_info(attr_h.as_raw(), &child_path)?;
-                        if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                            && is_reparse_tag_name_surrogate(tag_info.ReparseTag)
+                        if attr_stat.is_reparse()
+                            && is_reparse_tag_name_surrogate(attr_stat.reparse_tag)
                         {
                             // Symlink / junction / mount point: never descend, no ACE.
                             continue;
@@ -2098,7 +2259,7 @@ mod win {
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             &child_path,
                         ) {
-                            Ok(h) => (h, true),
+                            Ok(h) => (h, true, None),
                             Err(_) => {
                                 counts.skipped_reparse_points =
                                     counts.skipped_reparse_points.saturating_add(1);
@@ -2178,8 +2339,8 @@ mod win {
                                 });
                             }
                         };
-                        let internal_id = query_internal_file_id(h.as_raw(), &child_path)?;
-                        if entry.file_id != -1 && internal_id != entry.file_id {
+                        let stat = query_object_stat(h.as_raw(), &child_path)?;
+                        if entry.file_id != -1 && stat.file_id != entry.file_id {
                             return Err(WindowsSandboxError::GrantUnenforced {
                                 cause: WindowsGrantCause::AclTreeChanged,
                                 path: Some(child_path),
@@ -2189,9 +2350,8 @@ mod win {
                                 ),
                             });
                         }
-                        let tag_info = query_file_tag_info(h.as_raw(), &child_path)?;
-                        if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                            if is_reparse_tag_name_surrogate(tag_info.ReparseTag) {
+                        if stat.is_reparse() {
+                            if is_reparse_tag_name_surrogate(stat.reparse_tag) {
                                 return Err(WindowsSandboxError::GrantUnenforced {
                                     cause: WindowsGrantCause::AclTreeChanged,
                                     path: Some(child_path),
@@ -2201,14 +2361,17 @@ mod win {
                                     ),
                                 });
                             }
-                            (h, true)
+                            (h, true, Some(stat))
                         } else {
-                            (h, false)
+                            (h, false, Some(stat))
                         }
                     };
 
-                    let std_info = query_file_standard_info(child_handle.as_raw(), &child_path)?;
-                    if std_info.Directory != enum_is_dir {
+                    let std_info = match known_stat {
+                        Some(stat) => stat,
+                        None => query_object_stat(child_handle.as_raw(), &child_path)?,
+                    };
+                    if std_info.is_dir != enum_is_dir {
                         return Err(WindowsSandboxError::GrantUnenforced {
                             cause: WindowsGrantCause::AclTreeChanged,
                             path: Some(child_path),
@@ -2230,17 +2393,17 @@ mod win {
                         });
                     }
 
-                    if !std_info.Directory && std_info.NumberOfLinks > 1 {
+                    if !std_info.is_dir && std_info.links > 1 {
                         counts.skipped_hard_links = counts.skipped_hard_links.saturating_add(1);
                         continue;
                     }
 
                     let file_id_128 = query_file_id_128(child_handle.as_raw(), &child_path)?;
-                    let identity = FileIdentity::new(&volume_guid, file_id_128);
+                    let identity = FileIdentity::in_volume(&volume_guid, file_id_128);
                     let arc_handle = Arc::new(child_handle);
 
-                    if std_info.Directory {
-                        child_dirs.push((Arc::clone(&arc_handle), child_path.clone()));
+                    if std_info.is_dir {
+                        child_dirs.push((Arc::clone(&arc_handle), child_path.clone(), file_id_128));
                     }
 
                     batch.push(PendingModify {
@@ -2248,7 +2411,7 @@ mod win {
                         identity,
                         path: child_path,
                         is_root: false,
-                        is_dir: std_info.Directory,
+                        is_dir: std_info.is_dir,
                         is_non_surrogate_reparse,
                     });
 
@@ -2267,8 +2430,13 @@ mod win {
                     }
                 }
 
-                for dir_entry in child_dirs.into_iter().rev() {
-                    dir_stack.push((WalkHandle::Owned(dir_entry.0), dir_entry.1));
+                for (handle, path, file_id) in child_dirs.into_iter().rev() {
+                    if open_in_stack < MAX_STACK_HANDLES {
+                        open_in_stack += 1;
+                        dir_stack.push(StackDir::Open(WalkHandle::Owned(handle), path));
+                    } else {
+                        dir_stack.push(StackDir::Lazy { file_id, path });
+                    }
                 }
             }
         }
@@ -2416,6 +2584,10 @@ mod win {
 
     /// Roll back every entry added by a failed or cancelled `apply_grant_set`
     /// in reverse order (RFC 0007 §4).
+    ///
+    /// A per-object or per-batch error does not stop the rollback. Every
+    /// remaining object is still restored, and the function returns one error
+    /// that lists every failure.
     pub fn rollback_grant_set(
         journal_dir: &Path,
         profile_sid: &OwnedSid,
@@ -2424,6 +2596,7 @@ mod win {
         if applied_objects.is_empty() {
             return Ok(());
         }
+        let mut errors: Vec<String> = Vec::new();
         let mut idx = applied_objects.len();
         let mut vol_cache: std::collections::HashMap<String, OwnedHandle> =
             std::collections::HashMap::new();
@@ -2435,56 +2608,88 @@ mod win {
             let mut batch_start = idx;
             while batch_start > 0 && (batch_end - batch_start) < GRANT_BATCH_SIZE {
                 let candidate = &applied_objects[batch_start - 1];
-                if canonical_volume_guid(&candidate.volume_guid) != vol {
+                if *candidate.volume_guid != *first.volume_guid
+                    && canonical_volume_guid(&candidate.volume_guid) != vol
+                {
                     break;
                 }
                 batch_start -= 1;
             }
+            idx = batch_start;
 
-            let _vol_lock = acquire_volume_lock(journal_dir, &vol, None, None)?;
+            let _vol_lock = match acquire_volume_lock(journal_dir, &vol, None, None) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    errors.push(format!("volume lock for `{vol}`: {err}"));
+                    continue;
+                }
+            };
             if !vol_cache.contains_key(&vol) {
-                vol_cache.insert(vol.clone(), open_volume_hint(&vol)?);
+                match open_volume_hint(&vol) {
+                    Ok(h) => {
+                        vol_cache.insert(vol.clone(), h);
+                    }
+                    Err(err) => {
+                        errors.push(format!("open volume `{vol}`: {err}"));
+                        continue;
+                    }
+                }
             }
             let vol_hint = vol_cache[&vol].as_raw();
 
             for obj in applied_objects[batch_start..batch_end].iter().rev() {
-                if let Some(h) = open_by_file_id(
+                let placeholder = PathBuf::from(format!("{vol}{:032x}", obj.file_id));
+                match open_by_file_id(
                     vol_hint,
                     obj.file_id,
                     FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                )? {
-                    let placeholder = PathBuf::from(format!("{vol}{:032x}", obj.file_id));
-                    remove_sid_from_object_dacl(h.as_raw(), &placeholder, profile_sid)?;
+                ) {
+                    Ok(Some(h)) => {
+                        if let Err(err) =
+                            remove_sid_from_object_dacl(h.as_raw(), &placeholder, profile_sid)
+                        {
+                            errors.push(format!("{}: {err}", placeholder.display()));
+                        }
+                    }
+                    // An object that no longer exists counts as restored.
+                    Ok(None) => {}
+                    Err(err) => errors.push(format!("{}: {err}", placeholder.display())),
                 }
             }
-            idx = batch_start;
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(WindowsSandboxError::Apply {
+                reason: format!(
+                    "rollback left {} object(s) unrestored: {}",
+                    errors.len(),
+                    errors.join("; ")
+                ),
+            })
+        }
     }
 
-    /// Validate, pin, journal, and transactionally apply every grant in `grants`
-    /// for `profile_name` / `profile_sid` (RFC 0007 §§4, 5).
+    /// Grant roots that passed the path checks and are pinned, before any
+    /// journal write or ACL change.
+    #[derive(Debug)]
+    pub struct PreparedGrantSet {
+        pins: Vec<(PinnedGrantRoot, bool, u32)>,
+    }
+
+    /// Check, resolve and pin every grant path (RFC 0007 §4).
     ///
-    /// Rolls back every applied entry and drops pins on any error or
-    /// cancellation before returning the error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_grant_set(
-        journal: &AclJournal,
-        profile_name: &WindowsProfileId,
-        profile_sid: &OwnedSid,
+    /// Nothing is created and no ACL changes. An invalid path therefore costs
+    /// no profile, no journal record and no fsync.
+    pub fn prepare_grant_set(
         grants: &[GrantSpec],
         reserved: &ReservedPathsConfig,
-        max_grant_walk_objects: usize,
         cancel: Option<&watch::Receiver<bool>>,
-    ) -> Result<AppliedGrantSet, WindowsSandboxError> {
-        if grants.is_empty() {
-            return Ok(AppliedGrantSet::empty());
-        }
+    ) -> Result<PreparedGrantSet, WindowsSandboxError> {
         if is_cancelled(cancel) {
             return Err(cancelled_error());
         }
-
         let has_read = grants.iter().any(|g| g.access == GrantAccess::Read);
         let has_write = grants.iter().any(|g| g.access == GrantAccess::Write);
         let reserved_ro = if !reserved.skip_reserved_checks && has_read {
@@ -2498,37 +2703,72 @@ mod win {
             Vec::new()
         };
 
-        let mut pinned_meta: Vec<(PinnedGrantRoot, bool, u32)> = Vec::with_capacity(grants.len());
+        let mut pins: Vec<(PinnedGrantRoot, bool, u32)> = Vec::with_capacity(grants.len());
         for spec in grants {
             if is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
-            pinned_meta.push(validate_and_pin_grant(
+            pins.push(validate_and_pin_grant(
                 spec,
                 &reserved_ro,
                 &reserved_rw,
                 reserved.skip_reserved_checks,
             )?);
         }
+        Ok(PreparedGrantSet { pins })
+    }
 
-        let sid_str = profile_sid.to_string_sid()?;
+    /// Failure of [`apply_prepared_grants`]: the error and every object whose
+    /// ACL the walk already changed. The pins are already released.
+    #[derive(Debug)]
+    pub struct GrantApplyFailure {
+        /// First error of the walk.
+        pub error: WindowsSandboxError,
+        /// Objects that hold an entry for the profile and need a rollback.
+        pub applied_objects: Vec<FileIdentity>,
+    }
+
+    /// Journal and apply every prepared grant. On error the caller must call
+    /// [`rollback_grant_set`] with `applied_objects` and check its result.
+    pub fn apply_prepared_grants(
+        journal: &AclJournal,
+        profile_name: &WindowsProfileId,
+        profile_sid: &OwnedSid,
+        prepared: PreparedGrantSet,
+        max_grant_walk_objects: usize,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<AppliedGrantSet, GrantApplyFailure> {
+        let pinned_meta = prepared.pins;
+        if pinned_meta.is_empty() {
+            return Ok(AppliedGrantSet::empty());
+        }
+        let sid_str = profile_sid
+            .to_string_sid()
+            .map_err(|error| GrantApplyFailure {
+                error,
+                applied_objects: Vec::new(),
+            })?;
         let mut applied_objects: Vec<FileIdentity> = Vec::new();
         let mut partial_counts: Vec<GrantPartialCounts> = Vec::with_capacity(pinned_meta.len());
         let mut touched_objects: usize = 0;
 
         for (pin, is_dir, num_links) in &pinned_meta {
-            let grant_rec_applying = GrantJournalRecord {
+            let grant_record = |state| GrantJournalRecord {
                 profile_name: profile_name.clone(),
                 profile_sid: sid_str.clone(),
                 root_path: pin.path().to_path_buf(),
-                root_volume_guid: pin.identity().volume_guid.clone(),
+                root_volume_guid: pin.identity().volume_guid.to_string(),
                 root_file_id: pin.identity().file_id,
                 rights: pin.access().access_mask(),
-                state: GrantState::Applying,
+                state,
             };
-            if let Err(err) = journal.append_entries(&[JournalEntry::Grant(grant_rec_applying)]) {
-                let _ = rollback_grant_set(journal.journal_dir(), profile_sid, &applied_objects);
-                return Err(err);
+            if let Err(error) =
+                journal.append_entries(&[JournalEntry::Grant(grant_record(GrantState::Applying))])
+            {
+                return Err(GrantApplyFailure {
+                    error,
+                    applied_objects,
+                });
             }
 
             let mut counts = GrantPartialCounts::default();
@@ -2545,25 +2785,21 @@ mod win {
                 &mut counts,
                 cancel,
             );
-            if let Err(err) = walk_res {
-                let _ = rollback_grant_set(journal.journal_dir(), profile_sid, &applied_objects);
-                return Err(err);
+            if let Err(error) = walk_res {
+                return Err(GrantApplyFailure {
+                    error,
+                    applied_objects,
+                });
             }
 
-            let grant_rec_applied = GrantJournalRecord {
-                profile_name: profile_name.clone(),
-                profile_sid: sid_str.clone(),
-                root_path: pin.path().to_path_buf(),
-                root_volume_guid: pin.identity().volume_guid.clone(),
-                root_file_id: pin.identity().file_id,
-                rights: pin.access().access_mask(),
-                state: GrantState::Applied,
-            };
-            if let Err(err) = journal.append_entries(&[JournalEntry::Grant(grant_rec_applied)]) {
-                let _ = rollback_grant_set(journal.journal_dir(), profile_sid, &applied_objects);
-                return Err(err);
+            if let Err(error) =
+                journal.append_entries(&[JournalEntry::Grant(grant_record(GrantState::Applied))])
+            {
+                return Err(GrantApplyFailure {
+                    error,
+                    applied_objects,
+                });
             }
-
             partial_counts.push(counts);
         }
 
@@ -2575,12 +2811,65 @@ mod win {
         })
     }
 
+    /// Validate, pin, journal, and transactionally apply every grant in `grants`
+    /// for `profile_name` / `profile_sid` (RFC 0007 §§4, 5).
+    ///
+    /// Rolls back every applied entry and drops pins on any error or
+    /// cancellation before returning the error. A rollback error is logged,
+    /// and the journal keeps the records so the next sweep finishes the work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_grant_set(
+        journal: &AclJournal,
+        profile_name: &WindowsProfileId,
+        profile_sid: &OwnedSid,
+        grants: &[GrantSpec],
+        reserved: &ReservedPathsConfig,
+        max_grant_walk_objects: usize,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<AppliedGrantSet, WindowsSandboxError> {
+        if grants.is_empty() {
+            return Ok(AppliedGrantSet::empty());
+        }
+        let prepared = prepare_grant_set(grants, reserved, cancel)?;
+        match apply_prepared_grants(
+            journal,
+            profile_name,
+            profile_sid,
+            prepared,
+            max_grant_walk_objects,
+            cancel,
+        ) {
+            Ok(applied) => Ok(applied),
+            Err(failure) => {
+                if let Err(rollback_err) =
+                    rollback_grant_set(journal.journal_dir(), profile_sid, &failure.applied_objects)
+                {
+                    crate::windows::log_line(&format!(
+                        "rollback of profile `{profile_name}` is incomplete: {rollback_err}"
+                    ));
+                }
+                Err(failure.error)
+            }
+        }
+    }
+
+    fn is_not_found_status(status: i32) -> bool {
+        status == STATUS_OBJECT_NAME_NOT_FOUND
+            || status == STATUS_OBJECT_PATH_NOT_FOUND
+            || status == STATUS_NO_SUCH_FILE
+            || status == STATUS_DELETE_PENDING
+    }
+
     /// Removal steps 2 & 3 (RFC 0007 §5):
     /// - Reopen each granted root by `(volume_guid, file_id)` (never by path),
     ///   re-walk it handle-relatively, and remove `profile_sid` from every entry
     ///   in batches of up to 1024 under the volume lock.
     /// - Open every recorded object via `OpenFileById` and remove `profile_sid`
     ///   for objects not visited in step 2 (e.g. files moved out of the tree).
+    ///
+    /// Only an object that no longer exists counts as restored. Every other
+    /// error is collected and the walk goes on. The function returns one error
+    /// that lists them all, so the caller keeps the journal records.
     pub fn remove_profile_acls(
         journal_dir: &Path,
         profile_sid: &OwnedSid,
@@ -2596,65 +2885,144 @@ mod win {
         let mut vol_cache: std::collections::HashMap<String, OwnedHandle> =
             std::collections::HashMap::new();
         let mut seen: HashSet<FileIdentity> = HashSet::new();
+        let mut errors: Vec<String> = Vec::new();
+        let rw_share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let id_access = FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE;
 
-        // Helper to flush a removal batch under volume lock.
-        let mut flush_remove_batch = |vol: &str,
-                                      batch: &mut Vec<(OwnedHandle, PathBuf, FileIdentity)>|
-         -> Result<(), WindowsSandboxError> {
+        // A lock error aborts the batch and is reported by the caller of this helper.
+        let flush_remove_batch = |vol: &str,
+                                  batch: &mut Vec<(Arc<OwnedHandle>, PathBuf, FileIdentity)>,
+                                  seen: &mut HashSet<FileIdentity>,
+                                  errors: &mut Vec<String>| {
             if batch.is_empty() {
-                return Ok(());
+                return;
             }
-            let _vol_lock = acquire_volume_lock(journal_dir, vol, vol_timeout, None)?;
+            let _vol_lock = match acquire_volume_lock(journal_dir, vol, vol_timeout, None) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    errors.push(format!("volume lock for `{vol}`: {err}"));
+                    batch.clear();
+                    return;
+                }
+            };
             for (h, p, id) in batch.drain(..) {
-                remove_sid_from_object_dacl(h.as_raw(), &p, profile_sid)?;
-                seen.insert(id);
+                match remove_sid_from_object_dacl(h.as_raw(), &p, profile_sid) {
+                    Ok(()) => {
+                        seen.insert(id);
+                    }
+                    Err(err) => errors.push(format!("{}: {err}", p.display())),
+                }
             }
-            Ok(())
         };
 
         // Step 2: Reopen each root by `(volume_guid, file_id)` and re-walk.
         for root in roots {
             let vol = canonical_volume_guid(&root.volume_guid);
             if !vol_cache.contains_key(&vol) {
-                vol_cache.insert(vol.clone(), open_volume_hint(&vol)?);
+                match open_volume_hint(&vol) {
+                    Ok(h) => {
+                        vol_cache.insert(vol.clone(), h);
+                    }
+                    Err(err) => {
+                        errors.push(format!("open volume `{vol}`: {err}"));
+                        continue;
+                    }
+                }
             }
             let vol_hint = vol_cache[&vol].as_raw();
-            let Some(root_handle) = open_by_file_id(
+            let root_handle = match open_by_file_id(
                 vol_hint,
                 root.file_id,
                 FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            )?
-            else {
-                continue;
+                rw_share,
+            ) {
+                Ok(Some(h)) => h,
+                // The root no longer exists, so it holds no entry.
+                Ok(None) => continue,
+                Err(err) => {
+                    errors.push(format!("open root {:032x}: {err}", root.file_id));
+                    continue;
+                }
             };
 
             let root_placeholder = PathBuf::from(format!("{vol}{:032x}", root.file_id));
-            let root_basic = query_file_basic_info(root_handle.as_raw(), &root_placeholder)?;
+            let root_basic = match query_file_basic_info(root_handle.as_raw(), &root_placeholder) {
+                Ok(b) => b,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", root_placeholder.display()));
+                    continue;
+                }
+            };
             if (root_basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 continue;
             }
             let is_dir = (root_basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             let root_arc = Arc::new(root_handle);
 
-            let mut batch: Vec<(OwnedHandle, PathBuf, FileIdentity)> =
+            let mut batch: Vec<(Arc<OwnedHandle>, PathBuf, FileIdentity)> =
                 Vec::with_capacity(GRANT_BATCH_SIZE);
 
-            // Clean root itself via a short volume-locked re-open by ID (or direct handle).
-            if let Some(root_mod_h) = open_by_file_id(
-                vol_hint,
-                root.file_id,
-                FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            )? {
-                batch.push((root_mod_h, root_placeholder.clone(), root.clone()));
-            }
+            // The root handle already holds `WRITE_DAC`, so it serves the removal.
+            batch.push((
+                Arc::clone(&root_arc),
+                root_placeholder.clone(),
+                root.clone(),
+            ));
 
             if is_dir {
-                let mut dir_stack: Vec<(Arc<OwnedHandle>, PathBuf)> =
-                    vec![(Arc::clone(&root_arc), root_placeholder)];
-                while let Some((dir_handle, dir_path)) = dir_stack.pop() {
-                    let entries = enumerate_dir_entries(dir_handle.as_raw(), &dir_path)?;
+                let mut dir_stack: Vec<RemoveStackDir> = vec![RemoveStackDir::Open(
+                    Arc::clone(&root_arc),
+                    root_placeholder,
+                )];
+                let mut open_in_stack: usize = 1;
+                while let Some(next) = dir_stack.pop() {
+                    let (dir_handle, dir_path) = match next {
+                        RemoveStackDir::Open(handle, path) => {
+                            open_in_stack = open_in_stack.saturating_sub(1);
+                            (handle, path)
+                        }
+                        RemoveStackDir::Lazy { file_id, path } => {
+                            match open_by_file_id(
+                                vol_hint,
+                                file_id,
+                                FILE_LIST_DIRECTORY
+                                    | FILE_READ_ATTRIBUTES
+                                    | READ_CONTROL
+                                    | WRITE_DAC
+                                    | SYNCHRONIZE,
+                                rw_share,
+                            ) {
+                                Ok(Some(h)) => match query_object_stat(h.as_raw(), &path) {
+                                    Ok(stat)
+                                        if stat.is_dir
+                                            && !(stat.is_reparse()
+                                                && is_reparse_tag_name_surrogate(
+                                                    stat.reparse_tag,
+                                                )) =>
+                                    {
+                                        (Arc::new(h), path)
+                                    }
+                                    Ok(_) => continue,
+                                    Err(err) => {
+                                        errors.push(format!("{}: {err}", path.display()));
+                                        continue;
+                                    }
+                                },
+                                Ok(None) => continue,
+                                Err(err) => {
+                                    errors.push(format!("{}: {err}", path.display()));
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let entries = match enumerate_dir_entries(dir_handle.as_raw(), &dir_path) {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            errors.push(format!("{}: {err}", dir_path.display()));
+                            continue;
+                        }
+                    };
                     let mut child_dirs = Vec::new();
                     for entry in entries {
                         let child_name = OsString::from_wide(&entry.name_u16);
@@ -2663,20 +3031,41 @@ mod win {
                         let enum_is_reparse = (entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
                         if enum_is_reparse {
-                            let Ok(attr_h) = nt_open_relative(
+                            match nt_open_relative(
                                 dir_handle.as_raw(),
                                 &entry.name_u16,
                                 FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                rw_share,
                                 &child_path,
-                            ) else {
-                                continue;
-                            };
-                            if let Ok(tag_info) = query_file_tag_info(attr_h.as_raw(), &child_path)
-                                && (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                                && is_reparse_tag_name_surrogate(tag_info.ReparseTag)
-                            {
-                                continue;
+                            ) {
+                                Ok(attr_h) => {
+                                    match query_file_tag_info(attr_h.as_raw(), &child_path) {
+                                        Ok(tag_info)
+                                            if (tag_info.FileAttributes
+                                                & FILE_ATTRIBUTE_REPARSE_POINT)
+                                                != 0
+                                                && is_reparse_tag_name_surrogate(
+                                                    tag_info.ReparseTag,
+                                                ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            errors.push(format!("{}: {err}", child_path.display()));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Err(status) if is_not_found_status(status) => continue,
+                                Err(status) => {
+                                    errors.push(format!(
+                                        "{}: NtCreateFile status=0x{:08x}",
+                                        child_path.display(),
+                                        status as u32
+                                    ));
+                                    continue;
+                                }
                             }
                         }
 
@@ -2685,55 +3074,68 @@ mod win {
                             | READ_CONTROL
                             | WRITE_DAC
                             | SYNCHRONIZE;
-                        let Ok(child_h) = nt_open_relative(
+                        let child_h = match nt_open_relative(
                             dir_handle.as_raw(),
                             &entry.name_u16,
                             desired,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            rw_share,
                             &child_path,
-                        ) else {
-                            continue;
+                        ) {
+                            Ok(h) => h,
+                            Err(status) if is_not_found_status(status) => continue,
+                            Err(status) => {
+                                errors.push(format!(
+                                    "{}: NtCreateFile status=0x{:08x}",
+                                    child_path.display(),
+                                    status as u32
+                                ));
+                                continue;
+                            }
                         };
-                        let Ok(tag_info) = query_file_tag_info(child_h.as_raw(), &child_path)
-                        else {
-                            continue;
+                        let stat = match query_object_stat(child_h.as_raw(), &child_path) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                errors.push(format!("{}: {err}", child_path.display()));
+                                continue;
+                            }
                         };
-                        if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                            && is_reparse_tag_name_surrogate(tag_info.ReparseTag)
-                        {
+                        if stat.is_reparse() && is_reparse_tag_name_surrogate(stat.reparse_tag) {
                             continue;
                         }
-                        let Ok(child_id_128) = query_file_id_128(child_h.as_raw(), &child_path)
-                        else {
-                            continue;
+                        let child_id_128 = match query_file_id_128(child_h.as_raw(), &child_path) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                errors.push(format!("{}: {err}", child_path.display()));
+                                continue;
+                            }
                         };
                         let child_identity = FileIdentity::new(&vol, child_id_128);
 
+                        let arc_child = Arc::new(child_h);
                         if enum_is_dir {
-                            let arc_dir = Arc::new(child_h);
-                            child_dirs.push((Arc::clone(&arc_dir), child_path.clone()));
-                            if let Some(mod_h) = open_by_file_id(
-                                vol_hint,
+                            child_dirs.push((
+                                Arc::clone(&arc_child),
+                                child_path.clone(),
                                 child_id_128,
-                                FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            )? {
-                                batch.push((mod_h, child_path, child_identity));
-                            }
-                        } else {
-                            batch.push((child_h, child_path, child_identity));
+                            ));
                         }
+                        batch.push((arc_child, child_path, child_identity));
 
                         if batch.len() >= GRANT_BATCH_SIZE {
-                            flush_remove_batch(&vol, &mut batch)?;
+                            flush_remove_batch(&vol, &mut batch, &mut seen, &mut errors);
                         }
                     }
-                    for d in child_dirs.into_iter().rev() {
-                        dir_stack.push(d);
+                    for (handle, path, file_id) in child_dirs.into_iter().rev() {
+                        if open_in_stack < MAX_STACK_HANDLES {
+                            open_in_stack += 1;
+                            dir_stack.push(RemoveStackDir::Open(handle, path));
+                        } else {
+                            dir_stack.push(RemoveStackDir::Lazy { file_id, path });
+                        }
                     }
                 }
             }
-            flush_remove_batch(&vol, &mut batch)?;
+            flush_remove_batch(&vol, &mut batch, &mut seen, &mut errors);
         }
 
         // Step 3: Open every recorded object not seen in step 2 via `OpenFileById`.
@@ -2747,14 +3149,29 @@ mod win {
             let start = idx;
             while idx < remaining.len()
                 && (idx - start) < GRANT_BATCH_SIZE
-                && canonical_volume_guid(&remaining[idx].volume_guid) == vol
+                && (*remaining[idx].volume_guid == *remaining[start].volume_guid
+                    || canonical_volume_guid(&remaining[idx].volume_guid) == vol)
             {
                 idx += 1;
             }
 
-            let _vol_lock = acquire_volume_lock(journal_dir, &vol, vol_timeout, None)?;
+            let _vol_lock = match acquire_volume_lock(journal_dir, &vol, vol_timeout, None) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    errors.push(format!("volume lock for `{vol}`: {err}"));
+                    continue;
+                }
+            };
             if !vol_cache.contains_key(&vol) {
-                vol_cache.insert(vol.clone(), open_volume_hint(&vol)?);
+                match open_volume_hint(&vol) {
+                    Ok(h) => {
+                        vol_cache.insert(vol.clone(), h);
+                    }
+                    Err(err) => {
+                        errors.push(format!("open volume `{vol}`: {err}"));
+                        continue;
+                    }
+                }
             }
             let vol_hint = vol_cache[&vol].as_raw();
 
@@ -2762,38 +3179,67 @@ mod win {
                 if seen.contains(*obj) {
                     continue;
                 }
-                if let Some(h) = open_by_file_id(
-                    vol_hint,
-                    obj.file_id,
-                    FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                )? {
-                    let placeholder = PathBuf::from(format!("{vol}{:032x}", obj.file_id));
-                    remove_sid_from_object_dacl(h.as_raw(), &placeholder, profile_sid)?;
+                let placeholder = PathBuf::from(format!("{vol}{:032x}", obj.file_id));
+                match open_by_file_id(vol_hint, obj.file_id, id_access, rw_share) {
+                    Ok(Some(h)) => {
+                        match remove_sid_from_object_dacl(h.as_raw(), &placeholder, profile_sid) {
+                            Ok(()) => {
+                                seen.insert((*obj).clone());
+                            }
+                            Err(err) => errors.push(format!("{}: {err}", placeholder.display())),
+                        }
+                    }
+                    Ok(None) => {
+                        seen.insert((*obj).clone());
+                    }
+                    Err(err) => errors.push(format!("{}: {err}", placeholder.display())),
                 }
-                seen.insert((*obj).clone());
             }
         }
 
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(WindowsSandboxError::Apply {
+                reason: format!(
+                    "removal left {} object(s) with an entry: {}",
+                    errors.len(),
+                    errors.join("; ")
+                ),
+            })
+        }
     }
 
     /// Active Windows AppContainer profile coordinated with its ACL journal
     /// records and pin handles (RFC 0007 §§2, 4, 5).
+    ///
+    /// Dropping a handle that was never torn down runs the teardown once. That
+    /// closes every early return, but it blocks the caller. A caller on an
+    /// async thread calls [`Self::teardown`] on a blocking thread first.
     #[derive(Debug)]
     pub struct WindowsProfileHandle {
         profile: WindowsAppContainerProfile,
         pins: Vec<PinnedGrantRoot>,
+        roots: Vec<FileIdentity>,
         partial_counts: Vec<GrantPartialCounts>,
         ephemeral_workspace: Option<PathBuf>,
         journal: Arc<AclJournal>,
         job_id: Option<String>,
+        acls_removed: bool,
+        attempted: bool,
+        finished: bool,
     }
 
     impl WindowsProfileHandle {
         /// Create an AppContainer profile, record it in the ACL journal, create
         /// an ephemeral workspace directory if requested, validate/pin/apply
         /// all `grants` transactionally, and return a coordinated handle.
+        ///
+        /// The path checks and pins run first, so an invalid path creates no
+        /// profile and writes no journal record. On any later error the
+        /// function rolls back every entry. It deletes the profile and retires
+        /// its records only when every step succeeded. Otherwise the records
+        /// stay for the sweep.
         #[allow(clippy::too_many_arguments)]
         pub fn create_and_apply(
             journal: Arc<AclJournal>,
@@ -2816,9 +3262,6 @@ mod win {
 
             let profile_name = WindowsProfileId::generate(host_id)?;
             let (owner_pid, owner_start_time) = current_process_identity()?;
-
-            // Record profile BEFORE CreateAppContainerProfile and BEFORE creating
-            // any `PerSessionSubdir` ephemeral workspace (RFC 0007 §5).
             let profile_rec = ProfileJournalRecord {
                 profile_name: profile_name.clone(),
                 host_id: host_id.to_owned(),
@@ -2830,67 +3273,127 @@ mod win {
                 state: ProfileState::Creating,
                 ephemeral_workspace: ephemeral_ws.clone(),
             };
-            journal.append_entries(&[JournalEntry::Profile(profile_rec)])?;
 
+            // The record names the ephemeral workspace, so it must exist
+            // before the directory does (RFC 0007 §5).
+            let mut recorded = false;
             let mut created_ephemeral = false;
             if let Some(ws_dir) = &ephemeral_ws
                 && !ws_dir.exists()
             {
-                std::fs::create_dir_all(ws_dir).map_err(|e| WindowsSandboxError::Apply {
-                    reason: format!(
-                        "failed to create ephemeral workspace `{}`: {e}",
-                        ws_dir.display()
-                    ),
-                })?;
-                if let Err(err) = ensure_protected_owner_system_dacl(ws_dir, true) {
-                    let _ = delete_tree_safe(ws_dir);
-                    let _ = journal.retire_profile(&profile_name);
+                journal.append_entries(&[JournalEntry::Profile(profile_rec.clone())])?;
+                recorded = true;
+                let made = std::fs::create_dir_all(ws_dir)
+                    .map_err(|e| WindowsSandboxError::Apply {
+                        reason: format!(
+                            "failed to create ephemeral workspace `{}`: {e}",
+                            ws_dir.display()
+                        ),
+                    })
+                    .and_then(|()| ensure_protected_owner_system_dacl(ws_dir, true));
+                if let Err(err) = made {
+                    let dir_ok = delete_tree_safe(ws_dir).is_ok();
+                    if dir_ok {
+                        let _ = journal.retire_profile(&profile_name);
+                    }
                     return Err(err);
                 }
                 created_ephemeral = true;
             }
 
-            let profile = match WindowsAppContainerProfile::create(profile_name.clone()) {
+            // Path checks and pins come before the profile exists.
+            let prepared = match prepare_grant_set(grants, reserved, cancel) {
                 Ok(p) => p,
                 Err(err) => {
-                    if created_ephemeral && let Some(ws_dir) = &ephemeral_ws {
-                        let _ = delete_tree_safe(ws_dir);
-                    }
-                    let _ = journal.retire_profile(&profile_name);
-                    return Err(err);
-                }
-            };
-
-            let applied = match apply_grant_set(
-                &journal,
-                &profile_name,
-                profile.sid(),
-                grants,
-                reserved,
-                max_grant_walk_objects,
-                cancel,
-            ) {
-                Ok(applied) => applied,
-                Err(err) => {
-                    let ws_ok = if created_ephemeral && let Some(ws_dir) = &ephemeral_ws {
+                    let dir_ok = if created_ephemeral && let Some(ws_dir) = &ephemeral_ws {
                         delete_tree_safe(ws_dir).is_ok()
                     } else {
                         true
                     };
-                    if ws_ok && profile.delete().is_ok() {
+                    if recorded && dir_ok {
                         let _ = journal.retire_profile(&profile_name);
                     }
                     return Err(err);
                 }
             };
 
+            // Record the profile BEFORE `CreateAppContainerProfile`.
+            if !recorded {
+                journal.append_entries(&[JournalEntry::Profile(profile_rec)])?;
+            }
+
+            let profile = match WindowsAppContainerProfile::create(profile_name.clone()) {
+                Ok(p) => p,
+                Err(err) => {
+                    drop(prepared);
+                    let dir_ok = if created_ephemeral && let Some(ws_dir) = &ephemeral_ws {
+                        delete_tree_safe(ws_dir).is_ok()
+                    } else {
+                        true
+                    };
+                    if dir_ok {
+                        let _ = journal.retire_profile(&profile_name);
+                    }
+                    return Err(err);
+                }
+            };
+
+            let roots: Vec<FileIdentity> = prepared
+                .pins
+                .iter()
+                .map(|(p, _, _)| p.identity().clone())
+                .collect();
+            let applied = match apply_prepared_grants(
+                &journal,
+                &profile_name,
+                profile.sid(),
+                prepared,
+                max_grant_walk_objects,
+                cancel,
+            ) {
+                Ok(applied) => applied,
+                Err(failure) => {
+                    // Pins are released. Restore every entry, then remove the
+                    // directory and the profile. Retire the records last, and
+                    // only when every step worked.
+                    let rollback = rollback_grant_set(
+                        journal.journal_dir(),
+                        profile.sid(),
+                        &failure.applied_objects,
+                    );
+                    let mut clean = rollback.is_ok();
+                    if let Err(rollback_err) = rollback {
+                        crate::windows::log_line(&format!(
+                            "rollback of profile `{profile_name}` is incomplete: {rollback_err}"
+                        ));
+                    }
+                    if clean
+                        && created_ephemeral
+                        && let Some(ws_dir) = &ephemeral_ws
+                    {
+                        clean = delete_tree_safe(ws_dir).is_ok();
+                    }
+                    if clean {
+                        clean = profile.delete().is_ok();
+                    }
+                    if clean {
+                        let _ = journal.retire_profile(&profile_name);
+                    }
+                    return Err(failure.error);
+                }
+            };
+
             Ok(Self {
                 profile,
                 pins: applied.pins,
+                roots,
                 partial_counts: applied.partial_counts,
                 ephemeral_workspace: ephemeral_ws,
                 journal,
                 job_id: job_id.map(str::to_owned),
+                acls_removed: false,
+                attempted: false,
+                finished: false,
             })
         }
 
@@ -2937,41 +3440,66 @@ mod win {
         /// Execute RFC 0007 §5 removal steps 2–5 after the tree's job has zero
         /// active processes (and after any child sessions pinning the same
         /// workspace have completed step 4).
-        pub fn teardown(mut self) -> Result<(), WindowsSandboxError> {
-            let roots: Vec<FileIdentity> = self.pins.iter().map(|p| p.identity().clone()).collect();
-            let recorded_objects = self
-                .journal
-                .read_profile_objects(self.profile.profile_name())?;
+        ///
+        /// A failed step keeps its journal records and returns the error. A
+        /// later call resumes at the failed step.
+        pub fn teardown(&mut self) -> Result<(), WindowsSandboxError> {
+            if self.finished {
+                return Ok(());
+            }
+            self.attempted = true;
 
             // Steps 2 & 3: Reopen roots by ID + re-walk, then OpenFileById on moved objects.
-            remove_profile_acls(
-                self.journal.journal_dir(),
-                self.profile.sid(),
-                &roots,
-                &recorded_objects,
-                false,
-            )?;
+            if !self.acls_removed {
+                let recorded_objects = self
+                    .journal
+                    .read_profile_objects(self.profile.profile_name())?;
+                remove_profile_acls(
+                    self.journal.journal_dir(),
+                    self.profile.sid(),
+                    &self.roots,
+                    &recorded_objects,
+                    false,
+                )?;
+                self.acls_removed = true;
+            }
 
             // Step 4: Release pin handles, then remove ephemeral workspace (session profiles only).
             self.pins.clear();
             if self.job_id.is_none()
-                && let Some(ws) = self.ephemeral_workspace.take()
+                && let Some(ws) = self.ephemeral_workspace.clone()
             {
                 delete_tree_safe(&ws)?;
+                self.ephemeral_workspace = None;
             }
 
             // Step 5: Delete profile, storage folder, desktop, registry key, then retire journal record.
-            let profile_name = self.profile.profile_name().clone();
-            self.profile.delete()?;
-            self.journal.retire_profile(&profile_name)?;
+            self.profile.delete_in_place()?;
+            self.journal.retire_profile(self.profile.profile_name())?;
+            self.finished = true;
             Ok(())
+        }
+    }
+
+    impl Drop for WindowsProfileHandle {
+        fn drop(&mut self) {
+            if self.finished || self.attempted {
+                return;
+            }
+            if let Err(err) = self.teardown() {
+                crate::windows::log_line(&format!(
+                    "teardown of profile `{}` failed on drop, the sweep retries it: {err}",
+                    self.profile.profile_name()
+                ));
+            }
         }
     }
 }
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    WindowsProfileHandle, apply_grant_set, remove_profile_acls, reopen_and_pin_root,
+    GrantApplyFailure, PreparedGrantSet, WindowsProfileHandle, apply_grant_set,
+    apply_prepared_grants, prepare_grant_set, remove_profile_acls, reopen_and_pin_root,
     rollback_grant_set,
 };
 
@@ -3029,7 +3557,9 @@ mod tests {
         // Case difference in volume GUID still detects overlap.
         let journal_upper = vec![
             FileIdentity {
-                volume_guid: r"\\?\Volume{11111111-1111-1111-1111-111111111111}\".to_uppercase(),
+                volume_guid: std::sync::Arc::from(
+                    r"\\?\Volume{11111111-1111-1111-1111-111111111111}\".to_uppercase(),
+                ),
                 file_id: 15,
             },
             id(VOL_C, 5),

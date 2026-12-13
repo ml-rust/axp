@@ -12,6 +12,8 @@ pub mod journal;
 pub mod probe;
 pub mod process;
 pub mod profile;
+#[cfg(target_os = "windows")]
+pub(crate) mod win_util;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -62,6 +64,26 @@ pub use process::{
 #[cfg(target_os = "windows")]
 pub use profile::WindowsAppContainerProfile;
 pub use profile::WindowsProfileId;
+
+type LogSink = Box<dyn Fn(&str) + Send + Sync>;
+
+static LOG_SINK: std::sync::OnceLock<LogSink> = std::sync::OnceLock::new();
+
+/// Route runtime log lines of the Windows sandbox to `sink`.
+///
+/// The first call wins and later calls return `false`. Without a sink, lines
+/// go to standard error.
+pub fn set_log_sink(sink: impl Fn(&str) + Send + Sync + 'static) -> bool {
+    LOG_SINK.set(Box::new(sink)).is_ok()
+}
+
+/// Write one runtime log line, for example a stuck teardown or a removal error.
+pub fn log_line(message: &str) {
+    match LOG_SINK.get() {
+        Some(sink) => sink(message),
+        None => eprintln!("[axp-sandbox] {message}"),
+    }
+}
 
 /// Windows AppContainer confinement mode configured via `ServerPolicy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]

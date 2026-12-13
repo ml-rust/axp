@@ -115,6 +115,9 @@ pub struct ChannelRegistry {
     #[cfg_attr(not(unix), allow(dead_code))]
     egress_state: Arc<RwLock<Arc<EgressRuntimeState>>>,
     environments: Arc<RwLock<Option<EnvironmentRegistry>>>,
+    /// Windows sandbox of each session, shared with the job engine.
+    #[cfg(windows)]
+    sandboxes: Arc<RwLock<crate::job::SessionSandboxes>>,
 }
 
 impl std::fmt::Debug for ChannelRegistry {
@@ -154,7 +157,15 @@ impl ChannelRegistry {
             )))),
             egress_policy: Arc::new(RwLock::new(default_egress)),
             environments: Arc::new(RwLock::new(None)),
+            #[cfg(windows)]
+            sandboxes: Arc::new(RwLock::new(Arc::new(Mutex::new(HashMap::new())))),
         }
+    }
+
+    /// Share the job engine's per-session Windows sandboxes with terminals.
+    #[cfg(windows)]
+    pub(crate) fn set_windows_sandboxes(&self, sandboxes: crate::job::SessionSandboxes) {
+        *self.sandboxes.write().unwrap_or_else(|p| p.into_inner()) = sandboxes;
     }
 
     pub(crate) fn set_environments(&self, environments: EnvironmentRegistry) {
@@ -662,6 +673,29 @@ impl ChannelRegistry {
                 .clone();
             let egress_state =
                 Arc::clone(&self.egress_state.read().unwrap_or_else(|p| p.into_inner()));
+            let channel_id = self.next_channel_id();
+            #[cfg(windows)]
+            let sandboxes = self
+                .sandboxes
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            #[cfg(windows)]
+            let (source, pty_handle, windows_sandbox, windows_ended_by) =
+                terminal::spawn_terminal_pty(
+                    session_id,
+                    &channel_id,
+                    &sandboxes,
+                    ws,
+                    tier,
+                    capabilities,
+                    is_v0_2,
+                    &validated,
+                    &egress_policy,
+                    &egress_state,
+                )
+                .await?;
+            #[cfg(unix)]
             let (source, pty_handle, prepared_proxy) = terminal::spawn_terminal_pty(
                 ws,
                 tier,
@@ -671,8 +705,6 @@ impl ChannelRegistry {
                 &egress_policy,
                 &egress_state,
             )?;
-
-            let channel_id = self.next_channel_id();
             let directions = ChannelDirections {
                 down: Some(ChannelDirectionSpec {
                     delivery: DeliveryClass::reliable(),
@@ -772,8 +804,14 @@ impl ChannelRegistry {
             });
             #[cfg(windows)]
             tokio::spawn(async move {
-                terminal::run_terminal_pump(pump_channel, pty_handle, shutdown_rx, prepared_proxy)
-                    .await;
+                terminal::run_terminal_pump(
+                    pump_channel,
+                    pty_handle,
+                    shutdown_rx,
+                    windows_sandbox,
+                    windows_ended_by,
+                )
+                .await;
             });
 
             Ok(channel.open_response())
