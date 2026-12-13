@@ -3540,6 +3540,7 @@ impl JobEngine {
 
         let (task, cancel_rx) = self.register_running_job(req, cwd, None)?;
         let id = task.job_id.clone();
+        let id_for_task = id.clone();
         let job_handle = task.handle;
         let engine = self.clone();
         let job_timeout = self.job_timeout;
@@ -3592,7 +3593,7 @@ impl JobEngine {
             };
             let _ = job_timeout;
             drop(spawned);
-            engine.finish_job(id.clone(), session_id, job_handle, final_status);
+            engine.finish_job(id_for_task, session_id, job_handle, final_status);
         });
         drop(handle_join);
 
