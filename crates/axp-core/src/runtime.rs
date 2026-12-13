@@ -351,6 +351,61 @@ impl AxpRuntime {
         self
     }
 
+    /// Configure the maximum number of objects walked during a Windows ACL grant.
+    #[must_use]
+    pub fn with_max_grant_walk_objects(mut self, max: usize) -> Self {
+        self.engine.set_max_grant_walk_objects(max);
+        self
+    }
+
+    /// Set the maximum number of objects walked during a Windows ACL grant.
+    pub fn set_max_grant_walk_objects(&mut self, max: usize) {
+        self.engine.set_max_grant_walk_objects(max);
+    }
+
+    /// Configure additional reserved directories for Windows ACL grants.
+    #[must_use]
+    pub fn with_reserved_extra_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.engine.set_reserved_extra_dirs(dirs);
+        self
+    }
+
+    /// Set additional reserved directories for Windows ACL grants.
+    pub fn set_reserved_extra_dirs(&mut self, dirs: Vec<std::path::PathBuf>) {
+        self.engine.set_reserved_extra_dirs(dirs);
+    }
+
+    /// Initialize the Windows sandbox startup probe and orphan sweep.
+    ///
+    /// No-op on non-Windows hosts.
+    pub fn init_windows_sandbox(
+        &self,
+        mode: axp_sandbox::WindowsAppContainerMode,
+        durable_host: bool,
+        restored_session_ids: &std::collections::BTreeSet<String>,
+    ) {
+        #[cfg(target_os = "windows")]
+        {
+            let (_axp_root, _journal_dir, state_root) =
+                match axp_sandbox::windows::journal::default_axp_dirs() {
+                    Ok(dirs) => dirs,
+                    Err(_) => return,
+                };
+            let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
+            let _ = axp_sandbox::windows::init_windows_sandbox(
+                &state_root,
+                &host_id,
+                mode,
+                durable_host,
+                restored_session_ids,
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (mode, durable_host, restored_session_ids);
+        }
+    }
+
     /// Query outbound egress enforcement availability for `tier` (RFC 0005 §§1, 7, 8).
     pub async fn egress_availability(&self, tier: EnforcementTier) -> crate::EgressAvailability {
         self.egress_availability_for_session(tier, false).await
@@ -365,6 +420,8 @@ impl AxpRuntime {
     ) -> crate::EgressAvailability {
         if self.egress_state.is_unavailable() {
             crate::EgressAvailability::DescriptorLimit
+        } else if cfg!(target_os = "windows") && tier == EnforcementTier::ProcessToken {
+            crate::EgressAvailability::BackendUnavailable
         } else if (is_bound_env && tier == EnforcementTier::Container)
             || axp_sandbox::probe_egress(tier).await
         {

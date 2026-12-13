@@ -49,6 +49,18 @@ impl Workspace {
             path: original.clone(),
             reason: e.to_string(),
         })?;
+        #[cfg(target_os = "windows")]
+        let canonical = {
+            let stripped = axp_sandbox::strip_verbatim_drive_prefix(&canonical);
+            let s = stripped.to_string_lossy();
+            if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\Volume{") {
+                return Err(Error::InvalidWorkspace {
+                    path: original,
+                    reason: format!("unsupported Windows verbatim workspace path: {s}"),
+                });
+            }
+            stripped
+        };
 
         // Defensive check: canonicalize should always produce an absolute path,
         // but verify to catch hypothetical platform quirks.

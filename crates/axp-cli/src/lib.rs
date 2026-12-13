@@ -222,6 +222,7 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
         let policy = build_server_policy(&args)?;
         policy.validate_tcp_listener().map_err(invalid_input)?;
         let state = build_serve_state(args, policy)?;
+        state.init_windows_sandbox_if_needed();
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         if state.policy.base_path.is_root() {

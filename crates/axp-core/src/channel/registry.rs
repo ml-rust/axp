@@ -653,7 +653,7 @@ impl ChannelRegistry {
             Err(terminal::spawn_terminal_unsupported())
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let egress_policy = self
                 .egress_policy

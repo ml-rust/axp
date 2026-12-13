@@ -760,7 +760,8 @@ pub(crate) async fn open_session_with_policy(
                 .unwrap_or_default(),
         };
 
-        if !(negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL) && cfg!(unix))
+        if !(negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL)
+            && cfg!(any(unix, windows)))
             && caps
                 .grants()
                 .iter()
@@ -1209,6 +1210,10 @@ fn create_ephemeral_session_dir(root: &std::path::Path) -> Result<PathBuf, Trans
     {
         std::fs::create_dir(&subdir)
             .map_err(|e| TransportError::Internal(format!("create session workspace: {e}")))?;
+        #[cfg(target_os = "windows")]
+        axp_sandbox::windows::journal::ensure_protected_owner_system_dacl(&subdir).map_err(
+            |e| TransportError::Internal(format!("protect session workspace DACL: {e}")),
+        )?;
     }
     Ok(subdir)
 }

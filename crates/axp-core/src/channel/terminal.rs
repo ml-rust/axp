@@ -435,11 +435,265 @@ pub(crate) fn spawn_terminal_pty(
     Ok((source, handle, prepared))
 }
 
-/// Non-Unix stub: PTY channels are unsupported and fail with [`Error::GrantUnimplemented`].
-#[cfg(not(unix))]
+/// Non-Unix/non-Windows stub: PTY channels are unsupported and fail with [`Error::GrantUnimplemented`].
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn spawn_terminal_unsupported() -> Error {
     Error::GrantUnimplemented {
         grant: "channel.open(terminal)".to_owned(),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct TerminalSource {
+    io: Arc<axp_sandbox::windows::WindowsPtyIo>,
+    channel: std::sync::OnceLock<Arc<Channel>>,
+}
+
+#[cfg(windows)]
+impl TerminalSource {
+    pub(crate) fn new(io: Arc<axp_sandbox::windows::WindowsPtyIo>) -> Self {
+        Self {
+            io,
+            channel: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ChannelSource for TerminalSource {
+    fn attach_channel(&self, channel: Arc<Channel>) {
+        let _ = self.channel.set(channel);
+    }
+
+    fn write_up<'a>(
+        &'a self,
+        data: &'a [u8],
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.io.write_all(data).await.map_err(|e| Error::ChannelIo {
+                reason: e.to_string(),
+            })
+        })
+    }
+
+    fn resize<'a>(
+        &'a self,
+        cols: u16,
+        rows: u16,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.io.resize(cols, rows).map_err(|e| Error::ChannelIo {
+                reason: e.to_string(),
+            })
+        })
+    }
+
+    fn signal<'a>(
+        &'a self,
+        signal: axp_proto::TerminalSignal,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let action = axp_sandbox::windows::conpty::classify_terminal_signal(signal);
+            self.io.signal(signal).await.map_err(|e| Error::ChannelIo {
+                reason: e.to_string(),
+            })?;
+            if matches!(
+                action,
+                axp_sandbox::windows::conpty::WindowsTerminalSignalAction::CloseConpty
+            ) {
+                if let Some(ch) = self.channel.get() {
+                    let _ = ch.close(ChannelCloseReason::SourceEnded);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_terminal_pty(
+    session_id: &SessionId,
+    _channel_id: &str,
+    workspace: &Workspace,
+    effective_caps: &CapabilitySet,
+    tier: EnforcementTier,
+    _egress_policy: &EgressPolicy,
+    _egress_state: &Arc<EgressRuntimeState>,
+    cols: u16,
+    rows: u16,
+    shell: Option<&str>,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    implicit_workspace_read: bool,
+) -> Result<(
+    Arc<dyn ChannelSource>,
+    axp_sandbox::windows::WindowsPtyHandle,
+    Option<axp_sandbox::windows::acl::WindowsProfileHandle>,
+)> {
+    let resolved_cwd = cwd.unwrap_or_else(|| workspace.root()).to_path_buf();
+    let policy = crate::job::build_sandbox_policy(
+        tier,
+        Some(workspace),
+        effective_caps,
+        implicit_workspace_read,
+    );
+    let (shell_prog, shell_args): (String, Vec<String>) = match shell {
+        Some(s) => (s.to_owned(), args.to_vec()),
+        None => {
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+            let cmd_exe = PathBuf::from(&system_root)
+                .join("System32")
+                .join("cmd.exe")
+                .to_string_lossy()
+                .into_owned();
+            let mut a = vec!["/d".to_owned()];
+            a.extend(args.iter().cloned());
+            (cmd_exe, a)
+        }
+    };
+    let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
+    let job_obj = Arc::new(
+        axp_sandbox::windows::WindowsJobObject::create(&limits).map_err(|e| {
+            crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e)
+        })?,
+    );
+    let (_axp_root, journal_dir, state_root) = axp_sandbox::windows::journal::default_axp_dirs()
+        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+    let private_helper_exe = axp_sandbox::windows::profile::ensure_private_helper_exe(&state_root)
+        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+
+    let mut profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle> = None;
+    if tier == EnforcementTier::ProcessToken {
+        let journal = Arc::new(
+            axp_sandbox::windows::journal::AclJournal::open(&journal_dir).map_err(|e| {
+                crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e)
+            })?,
+        );
+        let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
+        let mut grants = Vec::new();
+        for p in policy.fs_read() {
+            grants.push(axp_sandbox::windows::acl::GrantSpec {
+                path: p.clone(),
+                access: axp_sandbox::windows::acl::GrantAccess::Read,
+            });
+        }
+        for p in policy.fs_write() {
+            grants.push(axp_sandbox::windows::acl::GrantSpec {
+                path: p.clone(),
+                access: axp_sandbox::windows::acl::GrantAccess::Write,
+            });
+        }
+        let reserved = axp_sandbox::windows::acl::ReservedPathsConfig {
+            state_root: state_root.clone(),
+            extra_dirs: Vec::new(),
+        };
+        let handle = axp_sandbox::windows::acl::WindowsProfileHandle::create_and_apply(
+            journal,
+            &host_id,
+            session_id.as_str(),
+            None,
+            false,
+            None,
+            &grants,
+            &reserved,
+            1_000_000,
+            None,
+        )
+        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+        profile = Some(handle);
+    }
+    let application_name = PathBuf::from(&shell_prog);
+    let argv_opt = if shell.is_some() || !args.is_empty() {
+        Some(shell_args.as_slice())
+    } else {
+        None
+    };
+    let command_line =
+        axp_sandbox::windows::conpty::WindowsPtySpawnSpec::format_shell_command_line(
+            &application_name,
+            argv_opt,
+        )
+        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let host_path = std::env::var("PATH").ok();
+    let system_path = axp_sandbox::windows::process::build_windows_system_path(
+        &system_root,
+        host_path.as_deref(),
+    );
+    let temp_dir = state_root.join("tmp").to_string_lossy().into_owned();
+    let env_block = axp_sandbox::windows::process::build_windows_env_block(
+        env,
+        &system_root,
+        &temp_dir,
+        &system_path,
+    );
+    let lpac = axp_sandbox::windows_probe_mode() == axp_sandbox::WindowsProbeMode::Lpac;
+    let app_container = profile.as_ref().map(|p| {
+        axp_sandbox::windows::process::WindowsAppContainerLaunch::from_profile(p.profile(), lpac)
+    });
+    let spec = axp_sandbox::windows::conpty::WindowsPtySpawnSpec {
+        application_name,
+        command_line,
+        current_dir: Some(resolved_cwd),
+        env_block,
+        cols,
+        rows,
+        allow_proc_spawn: limits.allow_proc_spawn,
+        private_helper_exe,
+    };
+    let handle = axp_sandbox::windows::WindowsPtyHandle::spawn(spec, job_obj, app_container)
+        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+    let source: Arc<dyn ChannelSource> = Arc::new(TerminalSource::new(handle.io()));
+    Ok((source, handle, profile))
+}
+
+#[cfg(windows)]
+pub(crate) async fn run_terminal_pump(
+    channel: Arc<Channel>,
+    mut pty_handle: axp_sandbox::windows::WindowsPtyHandle,
+    mut shutdown_rx: watch::Receiver<Option<ChannelCloseReason>>,
+    profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle>,
+) {
+    let pty_io = pty_handle.io();
+    let chunk_cap = usize::try_from(channel.limits().max_frame_bytes)
+        .unwrap_or(65_536)
+        .clamp(1, 4 * 1024 * 1024);
+    let mut buf = vec![0u8; chunk_cap];
+
+    loop {
+        if shutdown_rx.borrow().is_some() {
+            break;
+        }
+        tokio::select! {
+            read_res = pty_io.read(&mut buf) => {
+                match read_res {
+                    Ok(0) => {
+                        let _ = channel.close(ChannelCloseReason::SourceEnded);
+                        break;
+                    }
+                    Ok(n) => {
+                        let _ = channel.push_down_chunk(buf[..n].to_vec());
+                    }
+                    Err(_) => {
+                        let _ = channel.close(ChannelCloseReason::SourceEnded);
+                        break;
+                    }
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                break;
+            }
+        }
+    }
+
+    let _ = pty_handle
+        .shutdown(axp_sandbox::windows::DEFAULT_CONPTY_SHUTDOWN_GRACE)
+        .await;
+    if let Some(p) = profile {
+        let _ = p.teardown().await;
     }
 }
 

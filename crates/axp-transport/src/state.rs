@@ -901,8 +901,19 @@ impl AppState {
         self.runtime
             .environments()
             .set_policy(policy.environment_policy());
+        self.runtime
+            .set_max_grant_walk_objects(policy.max_grant_walk_objects);
         self.policy = policy;
         self
+    }
+
+    /// Initialize the Windows sandbox startup probe and orphan sweep if needed.
+    ///
+    /// No-op on non-Windows hosts.
+    pub fn init_windows_sandbox_if_needed(&self) {
+        let restored = std::collections::BTreeSet::new();
+        self.runtime
+            .init_windows_sandbox(self.policy.windows_appcontainer_mode, false, &restored);
     }
 
     /// Attach a [`ServerPolicy`] to this application state without startup validation.
@@ -937,7 +948,14 @@ impl AppState {
             map.remove(sid)
         };
         if let Some(dir) = path {
-            let _ = std::fs::remove_dir_all(dir);
+            #[cfg(target_os = "windows")]
+            {
+                let _ = axp_sandbox::windows::profile::delete_tree_safe(&dir);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 
@@ -950,7 +968,14 @@ impl AppState {
             map.drain().map(|(_, p)| p).collect()
         };
         for dir in dirs {
-            let _ = std::fs::remove_dir_all(dir);
+            #[cfg(target_os = "windows")]
+            {
+                let _ = axp_sandbox::windows::profile::delete_tree_safe(&dir);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 

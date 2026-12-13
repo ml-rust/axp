@@ -686,7 +686,7 @@ pub fn wire_capability_for(
 }
 
 /// Expand legacy `pty.open` grants into terminal channel grants when
-/// `has_terminal_profile && cfg!(unix)` (RFC 0003 §4.2).
+/// `has_terminal_profile && cfg!(any(unix, windows))` (RFC 0003 §4.2, RFC 0007 §7).
 ///
 /// Deduplicates grants when any of the expanded terminal channel capabilities
 /// are already present in `caps`. Otherwise leaves `pty.open` intact so
@@ -695,7 +695,8 @@ pub fn expand_channel_capabilities(
     caps: &CapabilitySet,
     has_terminal_profile: bool,
 ) -> CapabilitySet {
-    if !(has_terminal_profile && cfg!(unix)) || !caps.grants().contains(&RuntimeCapability::PtyOpen)
+    if !(has_terminal_profile && cfg!(any(unix, windows)))
+        || !caps.grants().contains(&RuntimeCapability::PtyOpen)
     {
         return caps.clone();
     }
@@ -801,6 +802,14 @@ pub fn evaluate_grants_with_egress(
     )
 }
 
+fn windows_fs_guarantees(probe_mode: axp_sandbox::WindowsProbeMode, scope: &str) -> Vec<String> {
+    if probe_mode == axp_sandbox::WindowsProbeMode::Lpac {
+        vec![scope.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_grants_with_context(
     caps: &CapabilitySet,
@@ -843,7 +852,7 @@ pub fn evaluate_grants_with_context(
                 };
                 if kind == "terminal"
                     && (!has_terminal_profile
-                        || (!is_bound_container && !cfg!(unix))
+                        || (!is_bound_container && !cfg!(any(unix, windows)))
                         || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
@@ -851,7 +860,7 @@ pub fn evaluate_grants_with_context(
                 let mut g = vec!["channel.open_gate".to_owned()];
                 if kind == "terminal" {
                     g.push("terminal.group_teardown".to_owned());
-                    if is_bound_container {
+                    if is_bound_container || cfg!(target_os = "windows") {
                         g.push("proc.tree_teardown".to_owned());
                     }
                 }
@@ -867,7 +876,7 @@ pub fn evaluate_grants_with_context(
                 };
                 if kind == "terminal"
                     && (!has_terminal_profile
-                        || (!is_bound_container && !cfg!(unix))
+                        || (!is_bound_container && !cfg!(any(unix, windows)))
                         || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
@@ -887,7 +896,7 @@ pub fn evaluate_grants_with_context(
                 };
                 if kind == "terminal"
                     && (!has_terminal_profile
-                        || (!is_bound_container && !cfg!(unix))
+                        || (!is_bound_container && !cfg!(any(unix, windows)))
                         || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
@@ -907,7 +916,7 @@ pub fn evaluate_grants_with_context(
                 };
                 if kind == "terminal"
                     && (!has_terminal_profile
-                        || (!is_bound_container && !cfg!(unix))
+                        || (!is_bound_container && !cfg!(any(unix, windows)))
                         || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
@@ -961,7 +970,14 @@ pub fn evaluate_grants_with_context(
                 } else if *os_enforced
                     .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
                 {
-                    (axp_proto::EnforcedBy::Os, vec!["fs.read_scope".to_owned()])
+                    let g = if cfg!(target_os = "windows")
+                        && tier == axp_proto::EnforcementTier::ProcessToken
+                    {
+                        windows_fs_guarantees(axp_sandbox::windows_probe_mode(), "fs.read_scope")
+                    } else {
+                        vec!["fs.read_scope".to_owned()]
+                    };
+                    (axp_proto::EnforcedBy::Os, g)
                 } else {
                     return Err(Error::grant_unenforced(wire.0));
                 }
@@ -979,14 +995,21 @@ pub fn evaluate_grants_with_context(
                 } else if *os_enforced
                     .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
                 {
-                    (axp_proto::EnforcedBy::Os, vec!["fs.write_scope".to_owned()])
+                    let g = if cfg!(target_os = "windows")
+                        && tier == axp_proto::EnforcementTier::ProcessToken
+                    {
+                        windows_fs_guarantees(axp_sandbox::windows_probe_mode(), "fs.write_scope")
+                    } else {
+                        vec!["fs.write_scope".to_owned()]
+                    };
+                    (axp_proto::EnforcedBy::Os, g)
                 } else {
                     return Err(Error::grant_unenforced(wire.0));
                 }
             }
             RuntimeCapability::ProcSpawn => {
                 let mut g = vec!["proc.spawn_gate".to_owned()];
-                if is_bound_container {
+                if is_bound_container || cfg!(target_os = "windows") {
                     g.push("proc.tree_teardown".to_owned());
                 }
                 (axp_proto::EnforcedBy::Runtime, g)
@@ -2945,5 +2968,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::GrantUnimplemented { .. }));
+    }
+
+    #[test]
+    fn windows_fs_guarantees_reports_scope_only_for_lpac() {
+        assert_eq!(
+            windows_fs_guarantees(axp_sandbox::WindowsProbeMode::Lpac, "fs.read_scope"),
+            vec!["fs.read_scope".to_owned()]
+        );
+        assert_eq!(
+            windows_fs_guarantees(axp_sandbox::WindowsProbeMode::Lpac, "fs.write_scope"),
+            vec!["fs.write_scope".to_owned()]
+        );
+        assert!(
+            windows_fs_guarantees(axp_sandbox::WindowsProbeMode::Standard, "fs.read_scope")
+                .is_empty()
+        );
+        assert!(
+            windows_fs_guarantees(
+                axp_sandbox::WindowsProbeMode::Unavailable {
+                    dev_none_available: true
+                },
+                "fs.write_scope"
+            )
+            .is_empty()
+        );
     }
 }
