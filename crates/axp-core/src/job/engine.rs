@@ -25,6 +25,7 @@
 //! no await inside, so a poisoned guard cannot expose a logically broken state.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::pin::Pin;
 #[cfg(feature = "codemode")]
 use std::sync::atomic::AtomicBool;
@@ -232,6 +233,10 @@ pub struct JobEngine {
     egress_state: Arc<EgressRuntimeState>,
     /// Optional execution environment registry (RFC 0006).
     environments: Arc<RwLock<Option<EnvironmentRegistry>>>,
+    /// Maximum number of filesystem objects walked during a Windows AppContainer ACL grant.
+    max_grant_walk_objects: usize,
+    /// Additional reserved directories checked during Windows AppContainer ACL grants.
+    reserved_extra_dirs: Vec<PathBuf>,
 }
 
 impl JobEngine {
@@ -267,7 +272,31 @@ impl JobEngine {
             egress_state: Arc::new(EgressRuntimeState::new(&default_policy)),
             egress_policy: Arc::new(RwLock::new(default_policy)),
             environments: Arc::new(RwLock::new(None)),
+            max_grant_walk_objects: 1_000_000,
+            reserved_extra_dirs: Vec::new(),
         }
+    }
+
+    /// Configure the maximum number of objects walked during a Windows ACL grant.
+    pub fn with_max_grant_walk_objects(mut self, max: usize) -> Self {
+        self.max_grant_walk_objects = max;
+        self
+    }
+
+    /// Set the maximum number of objects walked during a Windows ACL grant.
+    pub fn set_max_grant_walk_objects(&mut self, max: usize) {
+        self.max_grant_walk_objects = max;
+    }
+
+    /// Configure additional reserved directories for Windows ACL grants.
+    pub fn with_reserved_extra_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.reserved_extra_dirs = dirs;
+        self
+    }
+
+    /// Set additional reserved directories for Windows ACL grants.
+    pub fn set_reserved_extra_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.reserved_extra_dirs = dirs;
     }
 
     /// Share a caller-supplied [`EnvironmentRegistry`] with this engine.
@@ -539,11 +568,45 @@ impl JobEngine {
                         }),
                     );
                 }
-                let mut cmd = tokio::process::Command::new("sh");
-                cmd.arg("-c").arg(command);
-                let policy =
-                    build_sandbox_policy(tier, Some(ws), &effective_caps, implicit_workspace_read);
-                (cmd, policy)
+                #[cfg(target_os = "windows")]
+                {
+                    axp_sandbox::windows::process::validate_cmd_command_line(command)
+                        .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+                    let system_root =
+                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+                    let cmd_exe = PathBuf::from(&system_root).join("System32").join("cmd.exe");
+                    let cmd_line =
+                        axp_sandbox::windows::process::format_cmd_command_line(&cmd_exe, command)
+                            .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+                    let policy = build_sandbox_policy(
+                        tier,
+                        Some(ws),
+                        &effective_caps,
+                        implicit_workspace_read,
+                    );
+                    return self
+                        .start_windows_process_job(
+                            req,
+                            cmd_cwd.to_path_buf(),
+                            cmd_exe,
+                            cmd_line,
+                            policy,
+                            tier,
+                        )
+                        .await;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let mut cmd = tokio::process::Command::new("sh");
+                    cmd.arg("-c").arg(command);
+                    let policy = build_sandbox_policy(
+                        tier,
+                        Some(ws),
+                        &effective_caps,
+                        implicit_workspace_read,
+                    );
+                    (cmd, policy)
+                }
             }
             #[cfg(feature = "codemode")]
             JobPayload::Code { code, lang } => {
@@ -617,9 +680,34 @@ impl JobEngine {
                                 }),
                             );
                         }
-                        let mut cmd = tokio::process::Command::new(&resolved.program);
-                        cmd.args(&resolved.args);
-                        (cmd, policy)
+                        #[cfg(target_os = "windows")]
+                        {
+                            let resolved_prog =
+                                axp_sandbox::windows::process::resolve_windows_program(
+                                    &resolved.program,
+                                )
+                                .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+                            let cmd_line = axp_sandbox::windows::process::build_windows_argv_line(
+                                &resolved_prog.to_string_lossy(),
+                                &resolved.args,
+                            );
+                            return self
+                                .start_windows_process_job(
+                                    req,
+                                    cwd.unwrap_or_default(),
+                                    resolved_prog,
+                                    cmd_line,
+                                    policy,
+                                    tier,
+                                )
+                                .await;
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let mut cmd = tokio::process::Command::new(&resolved.program);
+                            cmd.args(&resolved.args);
+                            (cmd, policy)
+                        }
                     }
                     ExecutionTrust::TrustedInProcess => {
                         if !allow_in_process_providers {
@@ -3314,6 +3402,218 @@ pub(crate) fn cpu_time_limit_error_detail() -> axp_proto::ErrorDetail {
         retry_after_ms: None,
         field_path: None,
         details: Some(serde_json::json!({ "reason": "cpu_time_limit" })),
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl JobEngine {
+    #[allow(clippy::too_many_arguments)]
+    async fn start_windows_process_job(
+        &self,
+        req: JobRequest,
+        cwd: PathBuf,
+        program: PathBuf,
+        command_line: String,
+        policy: SandboxPolicy,
+        tier: EnforcementTier,
+    ) -> Result<JobHandle> {
+        let session_id = req.session_id.clone();
+        let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
+        let job_obj = std::sync::Arc::new(
+            axp_sandbox::windows::WindowsJobObject::create(&limits)
+                .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?,
+        );
+        let (_axp_root, journal_dir, state_root) =
+            axp_sandbox::windows::journal::default_axp_dirs()
+                .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+
+        let mut profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle> = None;
+        if tier == EnforcementTier::ProcessToken {
+            let journal = std::sync::Arc::new(
+                axp_sandbox::windows::journal::AclJournal::open(&journal_dir)
+                    .map_err(|e| map_windows_sandbox_error("fs.read", e))?,
+            );
+            let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
+            let mut grants = Vec::new();
+            for p in policy.fs_read() {
+                grants.push(axp_sandbox::windows::acl::GrantSpec {
+                    path: p.clone(),
+                    access: axp_sandbox::windows::acl::GrantAccess::Read,
+                });
+            }
+            for p in policy.fs_write() {
+                grants.push(axp_sandbox::windows::acl::GrantSpec {
+                    path: p.clone(),
+                    access: axp_sandbox::windows::acl::GrantAccess::Write,
+                });
+            }
+            let reserved = axp_sandbox::windows::acl::ReservedPathsConfig {
+                state_root: state_root.clone(),
+                extra_dirs: self.reserved_extra_dirs.clone(),
+            };
+            let handle = axp_sandbox::windows::acl::WindowsProfileHandle::create_and_apply(
+                journal,
+                &host_id,
+                session_id.as_str(),
+                None,
+                false,
+                None,
+                &grants,
+                &reserved,
+                self.max_grant_walk_objects,
+                None,
+            )
+            .map_err(|e| map_windows_sandbox_error("fs.read", e))?;
+            let partial = handle.partial_counts();
+            if partial.skipped_junctions > 0
+                || partial.skipped_symlinks > 0
+                || partial.skipped_acl_errors > 0
+            {
+                let _ = self.sessions.record_audit_event(
+                    &session_id,
+                    crate::audit::AuditEventKind::GrantAclPartial,
+                    serde_json::json!({
+                        "skipped_junctions": partial.skipped_junctions,
+                        "skipped_symlinks": partial.skipped_symlinks,
+                        "skipped_acl_errors": partial.skipped_acl_errors,
+                    }),
+                );
+            }
+            profile = Some(handle);
+        }
+
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let host_path = std::env::var("PATH").ok();
+        let system_path = axp_sandbox::windows::process::build_windows_system_path(
+            &system_root,
+            host_path.as_deref(),
+        );
+        let temp_dir = state_root.join("tmp").to_string_lossy().into_owned();
+        let env_block = axp_sandbox::windows::process::build_windows_env_block(
+            &[],
+            &system_root,
+            &temp_dir,
+            &system_path,
+        );
+        let lpac = axp_sandbox::windows_probe_mode() == axp_sandbox::WindowsProbeMode::Lpac;
+        let app_container = profile.as_ref().map(|p| {
+            axp_sandbox::windows::process::WindowsAppContainerLaunch::from_profile(
+                p.profile(),
+                lpac,
+            )
+        });
+        let spec = axp_sandbox::windows::process::WindowsCommandSpec {
+            application_name: program,
+            command_line,
+            current_dir: Some(cwd.clone()),
+            env_block,
+            job: std::sync::Arc::clone(&job_obj),
+            app_container,
+            allow_proc_spawn: limits.allow_proc_spawn,
+            create_no_window: true,
+            inherit_stdio_pipes: true,
+            pseudoconsole: None,
+        };
+        let spawned = axp_sandbox::windows::process::spawn_windows_process(spec)
+            .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+
+        let (task, mut cancel_rx) = self.register_running_job(req, cwd, None)?;
+        let id = task.job_id.clone();
+        let jobs = self.jobs.clone();
+        let sessions = self.sessions.clone();
+        let cancels = self.cancels.clone();
+        let active_tasks = self.active_tasks.clone();
+        let job_timeout = self.job_timeout;
+
+        let handle_join = tokio::spawn(async move {
+            let mut job_obj = job_obj;
+            let exit_res = tokio::select! {
+                res = job_obj.wait_exit_async() => res,
+                _ = cancel_rx.changed() => {
+                    let _ = job_obj.terminate_and_drain_async().await;
+                    Ok(axp_sandbox::windows::WindowsJobExit::Exited(-1))
+                }
+            };
+            let _ = job_obj.terminate_and_drain_async().await;
+            if let Some(p) = profile {
+                let _ = p.teardown().await;
+            }
+            match exit_res {
+                Ok(axp_sandbox::windows::WindowsJobExit::CpuTimeLimit) => {
+                    let detail = cpu_time_limit_error_detail();
+                    let _ = jobs.finish_failed(&id, Some(detail));
+                }
+                Ok(axp_sandbox::windows::WindowsJobExit::Exited(code)) => {
+                    let _ = jobs.finish_exited(&id, code);
+                }
+                Err(err) => {
+                    let _ = jobs.finish_failed(
+                        &id,
+                        Some(axp_proto::ErrorDetail::new(
+                            axp_proto::ErrorKind::Internal,
+                            err.to_string(),
+                        )),
+                    );
+                }
+            }
+            let _ = job_timeout;
+            let _ = spawned;
+            let _ = sessions;
+            cancels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            if let Some(tx) = active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id)
+            {
+                let _ = tx.send(true);
+            }
+        });
+        drop(handle_join);
+
+        Ok(task)
+    }
+}
+
+/// Map a [`axp_sandbox::WindowsSandboxError`] to the corresponding AXP [`Error`].
+#[allow(dead_code)]
+pub(crate) fn map_windows_sandbox_error(
+    grant: &str,
+    err: axp_sandbox::WindowsSandboxError,
+) -> Error {
+    match err {
+        axp_sandbox::WindowsSandboxError::GrantUnenforced {
+            cause,
+            path,
+            message,
+        } => Error::GrantUnenforced {
+            grant: grant.to_owned(),
+            cause: Some(cause.to_string()),
+            path: path.map(|p| p.display().to_string()),
+            message,
+        },
+        axp_sandbox::WindowsSandboxError::PathReserved { path } => Error::PathReserved {
+            path: path.display().to_string(),
+        },
+        axp_sandbox::WindowsSandboxError::BatchProgram { program } => {
+            Error::BatchProgram { program }
+        }
+        axp_sandbox::WindowsSandboxError::CommandMultiline => Error::CommandMultiline,
+        axp_sandbox::WindowsSandboxError::CommandTooLong { len, max } => {
+            Error::CommandTooLong { len, max }
+        }
+        axp_sandbox::WindowsSandboxError::ProgramNotFound { program } => {
+            Error::ProgramNotFound { program }
+        }
+        axp_sandbox::WindowsSandboxError::Unavailable { tier, reason } => {
+            Error::SandboxUnavailable {
+                source: axp_sandbox::SandboxError::Unavailable { tier, reason },
+            }
+        }
+        axp_sandbox::WindowsSandboxError::InvalidPolicy { reason } => Error::JobSpawn { reason },
+        axp_sandbox::WindowsSandboxError::Apply { reason } => Error::JobSpawn { reason },
     }
 }
 
@@ -6247,5 +6547,101 @@ mod tests {
             detail.details,
             Some(serde_json::json!({ "reason": "cpu_time_limit" }))
         );
+    }
+
+    #[test]
+    fn map_windows_sandbox_error_maps_all_variants() {
+        use axp_sandbox::{WindowsGrantCause, WindowsSandboxError};
+
+        let e = map_windows_sandbox_error(
+            "fs.read",
+            WindowsSandboxError::GrantUnenforced {
+                cause: WindowsGrantCause::AclTooManyObjects,
+                path: Some(PathBuf::from(r"C:\ws")),
+                message: Some("too many objects".to_owned()),
+            },
+        );
+        assert!(matches!(
+            &e,
+            Error::GrantUnenforced {
+                grant,
+                cause: Some(c),
+                path: Some(p),
+                message: Some(m),
+            } if grant == "fs.read" && c == "acl_too_many_objects" && p == r"C:\ws" && m == "too many objects"
+        ));
+
+        assert!(matches!(
+            map_windows_sandbox_error(
+                "fs.write",
+                WindowsSandboxError::PathReserved {
+                    path: PathBuf::from(r"C:\Windows")
+                }
+            ),
+            Error::PathReserved { .. }
+        ));
+        assert!(matches!(
+            map_windows_sandbox_error(
+                "proc.spawn",
+                WindowsSandboxError::BatchProgram {
+                    program: "run.bat".to_owned()
+                }
+            ),
+            Error::BatchProgram { .. }
+        ));
+        assert!(matches!(
+            map_windows_sandbox_error("proc.spawn", WindowsSandboxError::CommandMultiline),
+            Error::CommandMultiline
+        ));
+        assert!(matches!(
+            map_windows_sandbox_error(
+                "proc.spawn",
+                WindowsSandboxError::CommandTooLong {
+                    len: 9000,
+                    max: 8191
+                }
+            ),
+            Error::CommandTooLong {
+                len: 9000,
+                max: 8191
+            }
+        ));
+        assert!(matches!(
+            map_windows_sandbox_error(
+                "proc.spawn",
+                WindowsSandboxError::ProgramNotFound {
+                    program: "missing.exe".to_owned()
+                }
+            ),
+            Error::ProgramNotFound { .. }
+        ));
+        assert!(matches!(
+            map_windows_sandbox_error(
+                "proc.spawn",
+                WindowsSandboxError::Unavailable {
+                    tier: EnforcementTier::ProcessToken,
+                    reason: "unsupported".to_owned()
+                }
+            ),
+            Error::SandboxUnavailable { .. }
+        ));
+        assert!(matches!(
+            map_windows_sandbox_error(
+                "proc.spawn",
+                WindowsSandboxError::InvalidPolicy {
+                    reason: "bad".to_owned()
+                }
+            ),
+            Error::JobSpawn { .. }
+        ));
+        assert!(matches!(
+            map_windows_sandbox_error(
+                "proc.spawn",
+                WindowsSandboxError::Apply {
+                    reason: "failed".to_owned()
+                }
+            ),
+            Error::JobSpawn { .. }
+        ));
     }
 }
