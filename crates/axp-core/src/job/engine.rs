@@ -1653,10 +1653,13 @@ impl JobEngine {
                     Some(c) => JobStatus::Exited { code: c },
                     None => JobStatus::Killed,
                 },
-                Ok(Err(e)) => JobStatus::Failed {
-                    reason: e.to_string(),
-                    detail: None,
-                },
+                Ok(Err(_)) => {
+                    let mode = *env_stop_mode.lock().unwrap_or_else(|p| p.into_inner());
+                    match mode {
+                        Some(EnvironmentJobStopMode::Killed) => JobStatus::Killed,
+                        Some(EnvironmentJobStopMode::Interrupted) | None => JobStatus::Interrupted,
+                    }
+                }
                 Err(_) => JobStatus::Failed {
                     reason: "timed out waiting for child exit".into(),
                     detail: Some(axp_proto::ErrorDetail {

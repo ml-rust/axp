@@ -90,6 +90,25 @@ fn require_session_profile(
     Ok(())
 }
 
+fn require_v0_2_session_profile(
+    state: &AppState,
+    session_id: &SessionId,
+    profile: &str,
+) -> Result<(), TransportError> {
+    let session = state
+        .sessions
+        .get(session_id)
+        .ok_or(TransportError::Unauthorized)?;
+    let guard = session.read().unwrap_or_else(|p| p.into_inner());
+    if guard.is_closing() || guard.is_expired() {
+        return Err(TransportError::Unauthorized);
+    }
+    if !guard.is_v0_2() || !guard.has_profile(profile) {
+        return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
+    }
+    Ok(())
+}
+
 fn authenticated_session_capabilities(
     state: &AppState,
     id: &SessionId,
@@ -988,7 +1007,10 @@ pub(crate) async fn open_session_with_policy(
             .iter()
             .any(|g| matches!(g, axp_core::RuntimeCapability::NetConnect(_)));
         let egress = if sandbox_tier != EnforcementTier::DevNone && has_net_connect {
-            state.runtime.egress_availability(sandbox_tier).await
+            state
+                .runtime
+                .egress_availability_for_session(sandbox_tier, env_snap.is_some())
+                .await
         } else {
             axp_core::EgressAvailability::BackendUnavailable
         };
@@ -1728,7 +1750,7 @@ pub(crate) async fn environment_create(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<axp_proto::EnvironmentCreateRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
     require_environment_create_member(state, &req.session_id)?;
     let resp = state
         .runtime
@@ -1751,7 +1773,7 @@ pub(crate) async fn environment_status(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<axp_proto::EnvironmentStatusRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
     let resp = state
         .runtime
         .environments()
@@ -1767,7 +1789,7 @@ pub(crate) async fn environment_list(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<axp_proto::EnvironmentListRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
     let allow_create = has_environment_create_member(state, &req.session_id)?;
     let mut resp = state.runtime.environments().list(&req.session_id).await?;
     if !allow_create {
@@ -1783,7 +1805,7 @@ pub(crate) async fn environment_remove(
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<axp_proto::EnvironmentRemoveRequest>(params)?;
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
+    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
     require_environment_create_member(state, &req.session_id)?;
     let resp = state
         .runtime
