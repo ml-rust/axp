@@ -1261,12 +1261,54 @@ mod win {
             run_child_to_completion(child, CHECKER_HANDSHAKE_TIMEOUT).await?;
         let _ = job.terminate_and_drain_async(Duration::from_secs(2)).await;
 
-        let line = stdout.lines().rev().find(|l| !l.trim().is_empty()).ok_or_else(|| {
-            format!(
-                "checker suite produced no output (via_cmd={via_cmd}, exit={exit:?}, stderr={:?})",
-                stderr.trim()
-            )
-        })?;
+        let line = match stdout.lines().rev().find(|l| !l.trim().is_empty()) {
+            Some(l) => l,
+            None => {
+                let mut diag = String::new();
+                if via_cmd {
+                    for (label, test_cmd) in [
+                        ("builtin", "echo BUILTIN_OK"),
+                        ("system32", r"C:\Windows\System32\whoami.exe"),
+                        ("start_b", &format!("start /b /wait {}", checker_stripped.display())),
+                    ] {
+                        if let Ok(dj) = WindowsJobObject::create(&limits)
+                            && let Ok(deb) = build_sandbox_env(temp_dir)
+                        {
+                            let dj = Arc::new(dj);
+                            let cmd_s = strip_verbatim_drive_prefix(cmd_exe);
+                            let dc = format!(r#"{} /d /s /c "{test_cmd}""#, cmd_s.display());
+                            if let Ok(ch) = spawn_windows_process(WindowsCommandSpec {
+                                application_name: cmd_s,
+                                command_line: dc,
+                                current_dir: Some(temp_dir.to_path_buf()),
+                                env_block: deb,
+                                job: Arc::clone(&dj),
+                                app_container: Some(ac_launch.clone()),
+                                allow_proc_spawn: true,
+                                create_no_window: true,
+                                inherit_stdio_pipes: true,
+                                pseudoconsole: None,
+                            }) {
+                                if let Ok((ex, so, se)) =
+                                    run_child_to_completion(ch, Duration::from_secs(3)).await
+                                {
+                                    diag.push_str(&format!(
+                                        " [{label}: exit={ex:?} out={:?} err={:?}]",
+                                        so.trim(),
+                                        se.trim()
+                                    ));
+                                }
+                                let _ = dj.terminate_and_drain_async(Duration::from_secs(1)).await;
+                            }
+                        }
+                    }
+                }
+                return Err(format!(
+                    "checker suite produced no output (via_cmd={via_cmd}, exit={exit:?}, stderr={:?}){diag}",
+                    stderr.trim()
+                ));
+            }
+        };
         serde_json::from_str::<CheckerSuiteOutput>(line).map_err(|e| {
             format!(
                 "invalid checker suite JSON `{line}`: {e} (stderr={:?})",
