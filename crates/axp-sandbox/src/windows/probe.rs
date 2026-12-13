@@ -1261,58 +1261,16 @@ mod win {
             run_child_to_completion(child, CHECKER_HANDSHAKE_TIMEOUT).await?;
         let _ = job.terminate_and_drain_async(Duration::from_secs(2)).await;
 
-        let line = match stdout.lines().rev().find(|l| !l.trim().is_empty()) {
-            Some(l) => l,
-            None => {
-                let mut diag = String::new();
-                if via_cmd {
-                    let start_b = format!(
-                        "start /b /wait {}",
-                        strip_verbatim_drive_prefix(checker_exe).display()
-                    );
-                    for (label, test_cmd) in [
-                        ("builtin", "echo BUILTIN_OK"),
-                        ("system32", r"C:\Windows\System32\whoami.exe"),
-                        ("start_b", start_b.as_str()),
-                    ] {
-                        if let Ok(dj) = WindowsJobObject::create(&limits)
-                            && let Ok(deb) = build_sandbox_env(temp_dir)
-                        {
-                            let dj = Arc::new(dj);
-                            let cmd_s = strip_verbatim_drive_prefix(cmd_exe);
-                            let dc = format!(r#"{} /d /s /c "{test_cmd}""#, cmd_s.display());
-                            if let Ok(ch) = spawn_windows_process(WindowsCommandSpec {
-                                application_name: cmd_s,
-                                command_line: dc,
-                                current_dir: Some(temp_dir.to_path_buf()),
-                                env_block: deb,
-                                job: Arc::clone(&dj),
-                                app_container: Some(ac_launch.clone()),
-                                allow_proc_spawn: true,
-                                create_no_window: true,
-                                inherit_stdio_pipes: true,
-                                pseudoconsole: None,
-                            }) {
-                                if let Ok((ex, so, se)) =
-                                    run_child_to_completion(ch, Duration::from_secs(3)).await
-                                {
-                                    diag.push_str(&format!(
-                                        " [{label}: exit={ex:?} out={:?} err={:?}]",
-                                        so.trim(),
-                                        se.trim()
-                                    ));
-                                }
-                                let _ = dj.terminate_and_drain_async(Duration::from_secs(1)).await;
-                            }
-                        }
-                    }
-                }
-                return Err(format!(
-                    "checker suite produced no output (via_cmd={via_cmd}, exit={exit:?}, stderr={:?}){diag}",
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "checker suite produced no output (via_cmd={via_cmd}, exit={exit:?}, stderr={:?})",
                     stderr.trim()
-                ));
-            }
-        };
+                )
+            })?;
         serde_json::from_str::<CheckerSuiteOutput>(line).map_err(|e| {
             format!(
                 "invalid checker suite JSON `{line}`: {e} (stderr={:?})",
@@ -1400,7 +1358,10 @@ mod win {
         );
         let (app_name, cmd_line) = if via_cmd {
             let cmd_stripped = strip_verbatim_drive_prefix(cmd_exe);
-            let full = format!(r#"{} /d /s /c "{inner_cmd}""#, cmd_stripped.display());
+            let full = format!(
+                r#"{} /d /s /c "start /b /wait "" {inner_cmd}""#,
+                cmd_stripped.display()
+            );
             (cmd_stripped, full)
         } else {
             (checker_stripped, inner_cmd)
@@ -1554,7 +1515,7 @@ mod win {
 
         let result = (async {
             let checker_cmd = format!(
-                "{} {CHECKER_HELPER_ARG} conpty-wait\r\n",
+                "start /b /wait \"\" {} {CHECKER_HELPER_ARG} conpty-wait\r\n",
                 build_windows_argv_line(
                     &strip_verbatim_drive_prefix(checker_exe).to_string_lossy(),
                     &[]
@@ -1608,7 +1569,10 @@ mod win {
         );
         let (app_name, cmd_line) = if via_cmd {
             let cmd_stripped = strip_verbatim_drive_prefix(cmd_exe);
-            let full = format!(r#"{} /d /s /c "{inner_cmd}""#, cmd_stripped.display());
+            let full = format!(
+                r#"{} /d /s /c "start /b /wait "" {inner_cmd}""#,
+                cmd_stripped.display()
+            );
             (cmd_stripped, full)
         } else {
             (checker_stripped, inner_cmd)
