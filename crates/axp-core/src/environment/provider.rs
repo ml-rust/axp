@@ -376,6 +376,11 @@ pub trait EnvironmentProvider: Send + Sync + 'static {
     fn uses_in_process_egress(&self) -> bool {
         false
     }
+
+    /// Synchronously validate resolved shares before spawning async creation.
+    fn validate_shares(&self, _shares: &[ShareSpec]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Handle to a running, validated environment instance.
@@ -391,6 +396,12 @@ pub trait EnvironmentHandle: Send + Sync + 'static {
 
     /// Stop every process and delete the environment. Idempotent.
     fn remove(&self) -> BoxFuture<'_, Result<()>>;
+
+    /// Authoritative generation assigned by the provider, if it differs from
+    /// the registry's initial generation.
+    fn generation(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Handle to a single running process tree inside an environment.

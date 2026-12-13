@@ -174,9 +174,62 @@ impl EnvironmentProvider for VzEnvironmentProvider {
         })
     }
 
+    fn validate_shares(&self, shares: &[axp_core::environment::ShareSpec]) -> Result<()> {
+        axp_env_vm::shares::validate_vm_share_count(shares)?;
+        let vm_paths: Vec<axp_env_vm::shares::VmSharePath> = shares
+            .iter()
+            .map(|s| axp_env_vm::shares::VmSharePath::from_unix_path(&s.host_path))
+            .collect::<Result<_>>()?;
+        axp_env_vm::shares::check_vm_share_overlaps(&vm_paths, true, true)?;
+        #[cfg(target_os = "macos")]
+        {
+            for share in shares {
+                let path = std::path::Path::new(&share.source);
+                let _fd = macos_impl::open_no_follow_any(path).map_err(|e| {
+                    Error::EnvironmentShareInvalid {
+                        source: share.source.clone(),
+                        cause: axp_core::EnvironmentShareInvalidCause::PathForm,
+                        reason: format!("failed to open share `{}`: {e}", share.source),
+                    }
+                })?;
+                if !macos_impl::is_apfs(path).unwrap_or(false) {
+                    return Err(Error::EnvironmentShareInvalid {
+                        source: share.source.clone(),
+                        cause: axp_core::EnvironmentShareInvalidCause::FilesystemUnsupported,
+                        reason: format!("share `{}` must be on APFS", share.source),
+                    });
+                }
+                if macos_impl::has_mount_below(path).unwrap_or(false) {
+                    return Err(Error::EnvironmentShareInvalid {
+                        source: share.source.clone(),
+                        cause: axp_core::EnvironmentShareInvalidCause::MountBelow,
+                        reason: format!("share `{}` has a mount point below it", share.source),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn remove_unadopted<'a>(&'a self, record: &'a EnvironmentRecord) -> BoxFuture<'a, Result<()>> {
-        let _ = record;
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if self.config.state_root.exists() {
+                let mgr = axp_env_vm::state::VmStateManager::open(&self.config.state_root)?;
+                match mgr.try_lock_host_managed(&record.environment_id) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        return Err(Error::ExecutionFailed {
+                            reason: format!(
+                                "lock held by another runtime for `{}`",
+                                record.environment_id
+                            ),
+                        });
+                    }
+                    Ok(lock) => drop(lock),
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -345,11 +398,23 @@ mod macos_impl {
         config: &VzProviderConfig,
         host_id: &str,
     ) -> Result<Vec<EnvironmentRecord>> {
+        let mut records = Vec::new();
         if config.state_root.exists() {
             let mgr = VmStateManager::open(&config.state_root)?;
             let _ = mgr.sweep_stale_dirs(host_id, |_| Ok(()))?;
+            for rec in mgr.list_locked_host_managed(host_id) {
+                records.push(EnvironmentRecord {
+                    environment_id: rec.environment_id,
+                    generation: rec.generation,
+                    template: String::new(),
+                    config_hash: String::new(),
+                    host_managed: true,
+                    owner_session_id: None,
+                    egress_socket_path: None,
+                });
+            }
         }
-        Ok(Vec::new())
+        Ok(records)
     }
 
     pub(super) async fn probe(
@@ -993,9 +1058,7 @@ mod macos_impl {
         }
 
         let generation = if spec.host_managed {
-            state_mgr
-                .next_generation(&spec.environment_id)?
-                .max(spec.generation)
+            state_mgr.next_generation_at_least(&spec.environment_id, spec.generation)?
         } else {
             spec.generation.max(1)
         };

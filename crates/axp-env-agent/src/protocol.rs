@@ -226,6 +226,9 @@ pub enum AgentRequestOp {
     CheckMounts {
         shares: Vec<ShareCheckSpec>,
     },
+    ProbeRoDisk {
+        device: String,
+    },
     Spawn {
         tree_id: String,
         argv: Vec<String>,
@@ -285,6 +288,10 @@ pub enum AgentResponsePayload {
     Validation(ValidationReport),
     Mounts {
         shares: Vec<ObservedShare>,
+    },
+    ProbeRoDisk {
+        refused: bool,
+        detail: String,
     },
     Spawned {
         tree_id: String,
@@ -347,6 +354,7 @@ pub enum VmRootfsMode {
 #[serde(rename_all = "snake_case")]
 pub enum VmDiskLocator {
     VirtioSerial(String),
+    VirtioIndex(usize),
     ScsiLun(u32),
 }
 

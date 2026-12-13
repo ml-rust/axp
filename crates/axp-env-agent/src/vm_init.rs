@@ -95,13 +95,21 @@ pub fn find_block_device_in_sysfs(
     sys_block_dir: &Path,
     locator: &VmDiskLocator,
 ) -> io::Result<String> {
-    let entries = fs::read_dir(sys_block_dir)?;
-    for entry in entries.flatten() {
+    let mut virtio_devs: Vec<String> = Vec::new();
+    let mut any_virtio_serial = false;
+
+    for entry in fs::read_dir(sys_block_dir)?.flatten() {
         let name = entry.file_name();
         let Some(dev_name) = name.to_str() else {
             continue;
         };
         let dev_path = entry.path();
+        if dev_name.starts_with("vd") {
+            virtio_devs.push(dev_name.to_string());
+            if dev_path.join("serial").exists() {
+                any_virtio_serial = true;
+            }
+        }
         match locator {
             VmDiskLocator::VirtioSerial(expected_serial) => {
                 let serial_path = dev_path.join("serial");
@@ -111,6 +119,7 @@ pub fn find_block_device_in_sysfs(
                     return Ok(format!("/dev/{dev_name}"));
                 }
             }
+            VmDiskLocator::VirtioIndex(_) => {}
             VmDiskLocator::ScsiLun(expected_lun) => {
                 let device_link = dev_path.join("device");
                 if let Ok(target) = fs::read_link(device_link)
@@ -122,6 +131,31 @@ pub fn find_block_device_in_sysfs(
             }
         }
     }
+
+    virtio_devs.sort();
+    match locator {
+        VmDiskLocator::VirtioIndex(idx) => {
+            if let Some(dev_name) = virtio_devs.get(*idx) {
+                return Ok(format!("/dev/{dev_name}"));
+            }
+        }
+        VmDiskLocator::VirtioSerial(expected_serial) if !any_virtio_serial => {
+            // macOS 13 Virtualization.framework lacks `setBlockDeviceIdentifier:`;
+            // fall back deterministically to `vda` for root and `vdb` for data.
+            let fallback = match expected_serial.as_str() {
+                "axp-root" => Some("vda"),
+                "axp-data" => Some("vdb"),
+                _ => None,
+            };
+            if let Some(dev_name) = fallback
+                && virtio_devs.iter().any(|d| d == dev_name)
+            {
+                return Ok(format!("/dev/{dev_name}"));
+            }
+        }
+        _ => {}
+    }
+
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!("block device not found for locator {locator:?}"),
@@ -962,6 +996,35 @@ mod tests {
         let found_scsi =
             find_block_device_in_sysfs(&dir, &VmDiskLocator::ScsiLun(3)).expect("find lun");
         assert_eq!(found_scsi, "/dev/sdb");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_block_device_virtio_index_and_macos13_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("axp-vm-sysfs-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("vda")).unwrap();
+        fs::create_dir_all(dir.join("vdb")).unwrap();
+
+        assert_eq!(
+            find_block_device_in_sysfs(&dir, &VmDiskLocator::VirtioIndex(0)).unwrap(),
+            "/dev/vda"
+        );
+        assert_eq!(
+            find_block_device_in_sysfs(&dir, &VmDiskLocator::VirtioIndex(1)).unwrap(),
+            "/dev/vdb"
+        );
+        assert_eq!(
+            find_block_device_in_sysfs(&dir, &VmDiskLocator::VirtioSerial("axp-root".to_string()))
+                .unwrap(),
+            "/dev/vda"
+        );
+        assert_eq!(
+            find_block_device_in_sysfs(&dir, &VmDiskLocator::VirtioSerial("axp-data".to_string()))
+                .unwrap(),
+            "/dev/vdb"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

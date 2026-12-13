@@ -773,10 +773,22 @@ pub fn check_reserved_path_by_identity(
                     path: share_root.to_path_buf(),
                 });
             }
-        } else if share_root.starts_with(res) || res.starts_with(share_root) {
-            return Err(Error::EnvironmentPathReserved {
-                path: share_root.to_path_buf(),
-            });
+        } else {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let lexical_overlap = {
+                let share_lower = share_root.to_string_lossy().to_ascii_lowercase();
+                let res_lower = res.to_string_lossy().to_ascii_lowercase();
+                let share_p = Path::new(&share_lower);
+                let res_p = Path::new(&res_lower);
+                share_p.starts_with(res_p) || res_p.starts_with(share_p)
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let lexical_overlap = share_root.starts_with(res) || res.starts_with(share_root);
+            if lexical_overlap {
+                return Err(Error::EnvironmentPathReserved {
+                    path: share_root.to_path_buf(),
+                });
+            }
         }
         if let Some(leaf_id) = share_leaf_id
             && res

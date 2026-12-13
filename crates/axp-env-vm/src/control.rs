@@ -147,6 +147,7 @@ enum ExpectedReplyKind {
     Validation,
     Mounts,
     Spawn { tty: bool, stdin: bool },
+    ProbeRoDisk,
     Ack,
 }
 
@@ -158,6 +159,9 @@ enum ReplyOutcome {
         #[allow(dead_code)]
         init_pid: i32,
         streams: Vec<StreamNonceSpec>,
+    },
+    ProbeRoDisk {
+        refused: bool,
     },
     Ack,
 }
@@ -214,6 +218,7 @@ struct Inner {
     pending_spawns: Mutex<HashMap<String, PendingSpawnState>>,
     stream_notify: Notify,
     tree_exits: Mutex<HashMap<String, watch::Sender<Option<TreeExitOutcome>>>>,
+    stream_cancels: Mutex<Vec<Arc<StreamCancelSignal>>>,
     last_heartbeat: Mutex<Option<SleepAwareClock>>,
     loss_tx: watch::Sender<Option<EnvironmentLoss>>,
 }
@@ -340,6 +345,7 @@ impl VmControlServer {
             pending_spawns: Mutex::new(HashMap::new()),
             stream_notify: Notify::new(),
             tree_exits: Mutex::new(HashMap::new()),
+            stream_cancels: Mutex::new(Vec::new()),
             last_heartbeat: Mutex::new(None),
             loss_tx,
         });
@@ -760,6 +766,15 @@ impl VmControlServer {
         }
         reservation.mark_all_claimed();
 
+        let cancel_signal = Arc::new(StreamCancelSignal::new());
+        {
+            self.inner
+                .stream_cancels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Arc::clone(&cancel_signal));
+        }
+
         let (stdin, output): (Option<Pin<Box<dyn AsyncWrite + Send>>>, ProcessOutput) = if exec.tty
         {
             let pty_stream = claimed_streams.remove(&StreamKind::Pty).ok_or_else(|| {
@@ -767,6 +782,7 @@ impl VmControlServer {
                     reason: "missing claimed PTY stream".to_owned(),
                 }
             })?;
+            let pty_stream = CancelableVmStream::new(pty_stream, Arc::clone(&cancel_signal));
             let (rd, wr) = tokio::io::split(pty_stream);
             (Some(Box::pin(wr)), ProcessOutput::Terminal(Box::pin(rd)))
         } else {
@@ -780,9 +796,12 @@ impl VmControlServer {
                     reason: "missing claimed stderr stream".to_owned(),
                 }
             })?;
-            let stdin_writer = claimed_streams
-                .remove(&StreamKind::Stdin)
-                .map(|s| Box::pin(s) as Pin<Box<dyn AsyncWrite + Send>>);
+            let stdout_stream = CancelableVmStream::new(stdout_stream, Arc::clone(&cancel_signal));
+            let stderr_stream = CancelableVmStream::new(stderr_stream, Arc::clone(&cancel_signal));
+            let stdin_writer = claimed_streams.remove(&StreamKind::Stdin).map(|s| {
+                Box::pin(CancelableVmStream::new(s, Arc::clone(&cancel_signal)))
+                    as Pin<Box<dyn AsyncWrite + Send>>
+            });
             (
                 stdin_writer,
                 ProcessOutput::Pipes {
@@ -841,9 +860,33 @@ impl VmEnvironmentHandle {
     pub fn control(&self) -> &Arc<VmControlServer> {
         &self.server
     }
+
+    /// Probe whether a read-only block device refuses writes inside the guest.
+    pub async fn probe_ro_disk(&self, device: &str) -> Result<bool> {
+        match self
+            .server
+            .send_request(
+                AgentRequestOp::ProbeRoDisk {
+                    device: device.to_owned(),
+                },
+                ExpectedReplyKind::ProbeRoDisk,
+                Duration::from_secs(10),
+            )
+            .await?
+        {
+            ReplyOutcome::ProbeRoDisk { refused } => Ok(refused),
+            _ => Err(Error::EnvironmentAgentProtocol {
+                reason: "unexpected reply outcome for ProbeRoDisk".to_owned(),
+            }),
+        }
+    }
 }
 
 impl EnvironmentHandle for VmEnvironmentHandle {
+    fn generation(&self) -> Option<u64> {
+        Some(self.server.inner.generation)
+    }
+
     fn validation(&self) -> &InstanceValidation {
         &self.validation
     }
@@ -1445,6 +1488,10 @@ fn validate_vm_response(
         }
         (ExpectedReplyKind::Ack, Some(AgentResponsePayload::Ack)) => Ok(ReplyOutcome::Ack),
         (
+            ExpectedReplyKind::ProbeRoDisk,
+            Some(AgentResponsePayload::ProbeRoDisk { refused, .. }),
+        ) => Ok(ReplyOutcome::ProbeRoDisk { refused }),
+        (
             ExpectedReplyKind::Spawn { tty, stdin },
             Some(AgentResponsePayload::Spawned {
                 tree_id,
@@ -1823,6 +1870,132 @@ fn notify_all_trees_lost(inner: &Inner, reason: &str) {
     let mut exits = inner.tree_exits.lock().unwrap_or_else(|p| p.into_inner());
     for (_, tx) in exits.drain() {
         let _ = tx.send(Some(TreeExitOutcome::Lost(reason.to_owned())));
+    }
+    let mut cancels = inner
+        .stream_cancels
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for sig in cancels.drain(..) {
+        sig.cancel();
+    }
+}
+
+struct StreamCancelSignal {
+    cancelled: AtomicBool,
+    wakers: Mutex<Vec<std::task::Waker>>,
+}
+
+impl StreamCancelSignal {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let mut wakers = self.wakers.lock().unwrap_or_else(|p| p.into_inner());
+        for w in wakers.drain(..) {
+            w.wake();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn register(&self, waker: &std::task::Waker) {
+        let mut wakers = self.wakers.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.is_cancelled() {
+            wakers.push(waker.clone());
+        }
+    }
+}
+
+struct CancelableVmStream {
+    inner: BoxedVmStream,
+    signal: Arc<StreamCancelSignal>,
+}
+
+impl CancelableVmStream {
+    fn new(inner: BoxedVmStream, signal: Arc<StreamCancelSignal>) -> Self {
+        Self { inner, signal }
+    }
+}
+
+impl tokio::io::AsyncRead for CancelableVmStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.signal.is_cancelled() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            std::task::Poll::Pending => {
+                self.signal.register(cx.waker());
+                if self.signal.is_cancelled() {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for CancelableVmStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.signal.is_cancelled() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "control connection dropped",
+            )));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Pending => {
+                self.signal.register(cx.waker());
+                if self.signal.is_cancelled() {
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "control connection dropped",
+                    )))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.signal.is_cancelled() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "control connection dropped",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.signal.is_cancelled() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

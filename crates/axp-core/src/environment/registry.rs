@@ -966,6 +966,17 @@ impl EnvironmentRegistry {
             }
         };
 
+        if let Err(err) = provider.validate_shares(&pinned.shares) {
+            record_denied_audit(
+                &self.inner.sessions,
+                session_id,
+                EnvironmentOperation::Create,
+                Some(template_name.to_owned()),
+                None,
+                error_audit_reason(&err),
+            );
+            return Err(err);
+        }
         if !probe.shares_supported && !pinned.shares.is_empty() {
             record_denied_audit(
                 &self.inner.sessions,

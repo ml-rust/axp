@@ -199,6 +199,11 @@ pub fn set_read_only_immutable(path: &Path) -> io::Result<()> {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_READ, false)?;
+    }
+
     Ok(())
 }
 
@@ -243,6 +248,11 @@ pub fn clear_immutable_and_remove(path: &Path) -> io::Result<()> {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_ALL, false);
+    }
+
     #[cfg(windows)]
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
@@ -278,32 +288,168 @@ pub fn sync_file_stable(file: &File) -> io::Result<()> {
     }
 }
 
-/// Restrict directory permissions to owner-only (`0700` on Unix).
+/// Restrict directory permissions to owner-only (`0700` on Unix, protected user-only DACL on Windows).
 pub fn set_owner_only_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_ALL, true)?;
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         let _ = path;
     }
     Ok(())
 }
 
-/// Restrict file permissions to owner-only (`0600` on Unix).
+/// Restrict file permissions to owner-only (`0600` on Unix, protected user-only DACL on Windows).
 pub fn set_owner_only_file(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_ALL, false)?;
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         let _ = path;
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod win_dacl {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_ALL as WIN_GENERIC_ALL,
+        GENERIC_READ as WIN_GENERIC_READ, HANDLE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_INHERITANCE, SE_FILE_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetTokenInformation,
+        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub const GENERIC_ALL: u32 = WIN_GENERIC_ALL;
+    pub const GENERIC_READ: u32 = WIN_GENERIC_READ;
+
+    pub fn set_protected_user_dacl(
+        path: &Path,
+        access_mask: u32,
+        inherit_children: bool,
+    ) -> io::Result<()> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is a valid out-pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let result = (|| -> io::Result<()> {
+            let mut needed: u32 = 0;
+            // SAFETY: querying required buffer size for `TokenUser`.
+            unsafe {
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            }
+            if needed == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+                    return Err(err);
+                }
+            }
+
+            let mut buf = vec![0u8; needed as usize];
+            // SAFETY: `buf` has `needed` bytes allocated for `TOKEN_USER`.
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            // SAFETY: `GetTokenInformation(TokenUser)` populated `TOKEN_USER` at `buf.as_ptr()`.
+            let user_sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+
+            let inheritance = if inherit_children {
+                CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+            } else {
+                NO_INHERITANCE
+            };
+
+            let ea = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: access_mask,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: 0,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_USER,
+                    ptstrName: user_sid.cast(),
+                },
+            };
+
+            let mut new_dacl: *mut ACL = std::ptr::null_mut();
+            // SAFETY: `ea` points to a valid `EXPLICIT_ACCESS_W` with a valid SID for the lifetime of this call.
+            let rc = unsafe { SetEntriesInAclW(1, &ea, std::ptr::null(), &mut new_dacl) };
+            if rc != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+
+            let wide_path: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            // SAFETY: `wide_path` is NUL-terminated UTF-16 and `new_dacl` is a valid ACL allocated by `SetEntriesInAclW`.
+            let set_rc = unsafe {
+                SetNamedSecurityInfoW(
+                    wide_path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new_dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: `new_dacl` was allocated by `SetEntriesInAclW` and must be freed with `LocalFree`.
+            unsafe {
+                LocalFree(new_dacl.cast());
+            }
+
+            if set_rc != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(set_rc as i32));
+            }
+            Ok(())
+        })();
+
+        // SAFETY: `token` was opened by `OpenProcessToken`.
+        unsafe {
+            CloseHandle(token);
+        }
+        result
+    }
 }
 
 /// Monotonic clock that pauses while the host sleeps (`mach_absolute_time` on macOS,
