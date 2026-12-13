@@ -651,8 +651,13 @@ mod windows_live {
         assert!(srv.job_output(&job).contains("OS=Windows_NT"));
         let (_, job) = run_job(&srv, &sid, &tok, "echo TERM=%TERM%").await;
         assert!(srv.job_output(&job).contains("TERM=dumb"));
-        let ws_lower = srv.workspace_path().to_lowercase();
-        let ws_lower = ws_lower.trim_start_matches(r"\\?\").to_owned();
+        // The runtime canonicalizes the workspace, so an 8.3 short name in
+        // the temp path (`RUNNER~1` on CI runners) comes back in long form.
+        let ws_canonical = std::fs::canonicalize(srv.workspace_path())
+            .expect("canonicalize workspace")
+            .to_string_lossy()
+            .to_lowercase();
+        let ws_lower = ws_canonical.trim_start_matches(r"\\?\").to_owned();
         for var in ["HOME", "USERPROFILE"] {
             let (_, job) = run_job(&srv, &sid, &tok, &format!("echo {var}=%{var}%")).await;
             let out = srv.job_output(&job).to_lowercase();
