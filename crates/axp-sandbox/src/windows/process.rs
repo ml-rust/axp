@@ -1166,6 +1166,12 @@ mod win {
                     ),
                 });
             }
+            // Force Windows to attach stdin/stdout/stderr to the ConPTY rather than
+            // inheriting the parent's redirected pipes (e.g. under test runners).
+            si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = ptr::null_mut();
+            si.StartupInfo.hStdOutput = ptr::null_mut();
+            si.StartupInfo.hStdError = ptr::null_mut();
         }
 
         // 4. AppContainer SECURITY_CAPABILITIES + optional LPAC policy + private desktop.
@@ -1220,7 +1226,7 @@ mod win {
                 }
             }
 
-            if spec.pseudoconsole.is_none() {
+            if spec.pseudoconsole.is_none() && !spec.allow_proc_spawn {
                 desktop_w = to_wide_nul(&ac.desktop_name);
                 si.StartupInfo.lpDesktop = desktop_w.as_mut_ptr() as PWSTR;
             }
