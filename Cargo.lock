@@ -265,6 +265,7 @@ name = "axp-sandbox"
 version = "0.7.0"
 dependencies = [
  "axp-proto",
+ "crc32fast",
  "getrandom 0.2.17",
  "landlock",
  "libc",

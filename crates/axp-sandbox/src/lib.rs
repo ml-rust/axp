@@ -39,10 +39,13 @@
 //!   (`libc::read`, `libc::write`), resizes the PTY (`TIOCSWINSZ`), signals the
 //!   child process group (`libc::kill` on `-pgid <= -2`), and installs a
 //!   `pre_exec` hook calling `libc::setsid` and `TIOCSCTTY`.
-//! - `windows::{profile, job, process}` (Windows): wraps Win32 AppContainer
-//!   profile creation/deletion, private desktop DACLs, reparse-safe tree
-//!   deletion, Job Object + IOCP limit monitoring, and `CreateProcessW` with
-//!   `STARTUPINFOEXW` proc-thread attribute lists and async stdio pipes.
+//! - `windows::{profile, acl, journal, job, process}` (Windows): wraps Win32
+//!   AppContainer profile creation/deletion, private desktop DACLs,
+//!   reparse-safe tree deletion, handle-relative ACL tree walks with
+//!   `SetKernelObjectSecurity`, CRC-32 ACL journal + overlapped `LockFileEx`
+//!   coordination + startup sweep, Job Object + IOCP limit monitoring, and
+//!   `CreateProcessW` with `STARTUPINFOEXW` proc-thread attribute lists and
+//!   async stdio pipes.
 pub use axp_proto::EnforcementTier;
 
 #[cfg(target_os = "linux")]
@@ -79,12 +82,18 @@ pub use pty::{PtyExitStatus, PtyHandle, PtyIo};
 #[cfg(target_os = "linux")]
 pub use seccomp::{EnvTreeSeccompFilter, build_env_tree_seccomp};
 pub use share::{ShareIdentity, ShareResolveError, resolve_share_dir};
-pub use windows::{
-    GrantPartialCounts, WindowsAppContainerMode, WindowsGrantCause, WindowsJobExit,
-    WindowsJobLimits, WindowsProbeMode, WindowsProfileId, WindowsSandboxError, WindowsSandboxPlan,
-};
 #[cfg(target_os = "windows")]
 pub use windows::{
-    WindowsAppContainerLaunch, WindowsAppContainerProfile, WindowsChild, WindowsCommandSpec,
-    WindowsJobObject, WindowsPipeReader, WindowsPipeWriter, spawn_windows_process,
+    AclJournal, FileLockGuard, RestoredSessionProfile, SweepReport, WindowsAppContainerLaunch,
+    WindowsAppContainerProfile, WindowsChild, WindowsCommandSpec, WindowsJobObject,
+    WindowsPipeReader, WindowsPipeWriter, WindowsProfileHandle, acquire_journal_lock,
+    acquire_volume_lock, apply_grant_set, remove_profile_acls, rollback_grant_set,
+    spawn_windows_process,
+};
+pub use windows::{
+    AppliedGrantSet, FileIdentity, GrantAccess, GrantJournalRecord, GrantPartialCounts, GrantSpec,
+    GrantState, JournalEntry, JournalReplay, ObjectJournalRecord, PinnedGrantRoot,
+    ProfileJournalRecord, ProfileState, ReservedPathsConfig, SweepAction, WindowsAppContainerMode,
+    WindowsGrantCause, WindowsJobExit, WindowsJobLimits, WindowsProbeMode, WindowsProfileId,
+    WindowsSandboxError, WindowsSandboxPlan,
 };

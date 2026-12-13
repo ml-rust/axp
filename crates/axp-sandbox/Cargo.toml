@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 axp-proto = { workspace = true }
+crc32fast = "1"
 getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

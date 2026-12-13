@@ -13,7 +13,9 @@ use crate::windows::WindowsSandboxError;
 pub const PROFILE_NAME_PREFIX: &str = "axp.";
 
 /// Validated Windows AppContainer profile name of the form `axp.<12hex>.<32hex>`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(try_from = "String", into = "String")]
 pub struct WindowsProfileId(String);
 
