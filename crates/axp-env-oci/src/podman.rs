@@ -63,6 +63,8 @@ pub struct PodmanInfo {
     pub cgroup_version: String,
     pub cgroup_controllers: Vec<String>,
     pub graph_driver: Option<String>,
+    pub graph_root: Option<String>,
+    pub graph_status: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +99,10 @@ struct RawSecurityInfo {
 struct RawStoreInfo {
     #[serde(default)]
     graph_driver_name: Option<String>,
+    #[serde(default)]
+    graph_root: Option<String>,
+    #[serde(default)]
+    graph_status: HashMap<String, String>,
 }
 
 impl PodmanInfo {
@@ -114,12 +120,17 @@ impl PodmanInfo {
         let cgroup_version = host
             .cgroup_version
             .ok_or_else(|| "podman info JSON missing `host.cgroupVersion`".to_owned())?;
-        let graph_driver = raw.store.and_then(|s| s.graph_driver_name);
+        let (graph_driver, graph_root, graph_status) = match raw.store {
+            Some(s) => (s.graph_driver_name, s.graph_root, s.graph_status),
+            None => (None, None, HashMap::new()),
+        };
         Ok(Self {
             rootless,
             cgroup_version,
             cgroup_controllers: host.cgroup_controllers,
             graph_driver,
+            graph_root,
+            graph_status,
         })
     }
 
@@ -145,13 +156,86 @@ impl PodmanInfo {
         if template.pids > 0 && !self.has_controller("pids") {
             return Err("cgroup v2 `pids` controller is not delegated to the AXP user".to_owned());
         }
-        if template.disk_bytes.is_some() && self.graph_driver.as_deref() == Some("vfs") {
+        if template.disk_bytes.is_some() {
+            self.check_disk_quota_support()?;
+        }
+        Ok(())
+    }
+
+    /// Verify that the storage driver and backing filesystem support disk quotas (`disk_bytes`).
+    pub fn check_disk_quota_support(&self) -> Result<(), String> {
+        let driver = self.graph_driver.as_deref().unwrap_or("unknown");
+        if driver == "vfs" {
             return Err(
                 "template sets `disk_bytes`, which is unsupported on Podman `vfs` storage driver"
                     .to_owned(),
             );
         }
-        Ok(())
+        if matches!(driver, "btrfs" | "zfs") {
+            return Ok(());
+        }
+
+        let backing_fs = self
+            .graph_status
+            .get("Backing Filesystem")
+            .map(String::as_str);
+        match backing_fs {
+            Some("btrfs" | "zfs") => Ok(()),
+            Some("xfs") => {
+                let status_has_pquota = self.graph_status.iter().any(|(k, v)| {
+                    let kl = k.to_ascii_lowercase();
+                    let vl = v.to_ascii_lowercase();
+                    vl.contains("pquota")
+                        || vl.contains("prjquota")
+                        || (kl.contains("quota") && vl == "true")
+                });
+                if status_has_pquota || self.graph_root_has_pquota_mount() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "template sets `disk_bytes`, which requires `xfs` mounted with `pquota` (driver `{driver}`, backing filesystem `xfs` lacks `pquota`)"
+                    ))
+                }
+            }
+            Some(other) => Err(format!(
+                "template sets `disk_bytes`, which requires `xfs` (with `pquota`), `btrfs`, or `zfs` (found driver `{driver}`, backing filesystem `{other}`)"
+            )),
+            None => Err(format!(
+                "template sets `disk_bytes`, but Podman `store.graphStatus` is missing `Backing Filesystem` (driver `{driver}`)"
+            )),
+        }
+    }
+
+    fn graph_root_has_pquota_mount(&self) -> bool {
+        let Some(root) = self.graph_root.as_deref() else {
+            return false;
+        };
+        let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+            return false;
+        };
+        let mut best_match_len = 0usize;
+        let mut best_has_pquota = false;
+        for line in mounts.lines() {
+            let mut fields = line.split(' ');
+            let Some(mount_point) = fields.nth(1) else {
+                continue;
+            };
+            let Some(_fstype) = fields.next() else {
+                continue;
+            };
+            let Some(opts) = fields.next() else {
+                continue;
+            };
+            let matches_prefix = root == mount_point
+                || (mount_point == "/")
+                || (root.starts_with(mount_point)
+                    && root.as_bytes().get(mount_point.len()) == Some(&b'/'));
+            if matches_prefix && mount_point.len() >= best_match_len {
+                best_match_len = mount_point.len();
+                best_has_pquota = opts.split(',').any(|o| o == "pquota" || o == "prjquota");
+            }
+        }
+        best_has_pquota
     }
 
     fn has_controller(&self, name: &str) -> bool {
@@ -560,11 +644,70 @@ mod tests {
                 "cgroupVersion": "v2",
                 "cgroupControllers": ["cpu", "io", "memory", "pids"]
             },
-            "store": { "graphDriverName": "overlay" }
+            "store": {
+                "graphDriverName": "overlay",
+                "graphStatus": { "Backing Filesystem": "btrfs" }
+            }
         }"#;
         let info = PodmanInfo::parse(rootless_json).expect("parse rootless info");
         let tpl = sample_template();
         assert!(info.validate_for_template(&tpl).is_ok());
+
+        let extfs_json = r#"{
+            "host": {
+                "security": { "rootless": true },
+                "cgroupVersion": "v2",
+                "cgroupControllers": ["cpu", "memory", "pids"]
+            },
+            "store": {
+                "graphDriverName": "overlay",
+                "graphStatus": { "Backing Filesystem": "extfs" }
+            }
+        }"#;
+        let extfs = PodmanInfo::parse(extfs_json).expect("parse extfs info");
+        assert!(extfs.validate_for_template(&tpl).is_err());
+
+        let plain_overlay_json = r#"{
+            "host": {
+                "security": { "rootless": true },
+                "cgroupVersion": "v2",
+                "cgroupControllers": ["cpu", "memory", "pids"]
+            },
+            "store": { "graphDriverName": "overlay" }
+        }"#;
+        let plain_overlay = PodmanInfo::parse(plain_overlay_json).expect("parse plain overlay");
+        assert!(plain_overlay.validate_for_template(&tpl).is_err());
+
+        let xfs_no_pquota_json = r#"{
+            "host": {
+                "security": { "rootless": true },
+                "cgroupVersion": "v2",
+                "cgroupControllers": ["cpu", "memory", "pids"]
+            },
+            "store": {
+                "graphDriverName": "overlay",
+                "graphStatus": { "Backing Filesystem": "xfs" }
+            }
+        }"#;
+        let xfs_no_pquota = PodmanInfo::parse(xfs_no_pquota_json).expect("parse xfs no pquota");
+        assert!(xfs_no_pquota.validate_for_template(&tpl).is_err());
+
+        let xfs_pquota_json = r#"{
+            "host": {
+                "security": { "rootless": true },
+                "cgroupVersion": "v2",
+                "cgroupControllers": ["cpu", "memory", "pids"]
+            },
+            "store": {
+                "graphDriverName": "overlay",
+                "graphStatus": {
+                    "Backing Filesystem": "xfs",
+                    "Mount Options": "rw,relatime,pquota"
+                }
+            }
+        }"#;
+        let xfs_pquota = PodmanInfo::parse(xfs_pquota_json).expect("parse xfs pquota");
+        assert!(xfs_pquota.validate_for_template(&tpl).is_ok());
 
         let rootful_json = r#"{
             "host": {

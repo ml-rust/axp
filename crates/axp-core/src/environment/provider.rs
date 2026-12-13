@@ -161,6 +161,8 @@ pub struct EnvironmentRecord {
     pub host_managed: bool,
     /// Owning session id, if session-created.
     pub owner_session_id: Option<SessionId>,
+    /// Fresh egress proxy socket path prepared by the registry before `adopt`.
+    pub egress_socket_path: Option<PathBuf>,
 }
 
 /// Provider confirmation of a single mounted share's identity during instance validation.
@@ -281,6 +283,16 @@ pub trait EnvironmentProvider: Send + Sync + 'static {
         &'a self,
         record: &'a EnvironmentRecord,
     ) -> BoxFuture<'a, Result<Box<dyn EnvironmentHandle>>>;
+
+    /// Remove an environment discovered on restart without running full adoption/validation.
+    ///
+    /// Default implementation falls back to `adopt` + `remove`.
+    fn remove_unadopted<'a>(&'a self, record: &'a EnvironmentRecord) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let handle = self.adopt(record).await?;
+            handle.remove().await
+        })
+    }
 }
 
 /// Handle to a running, validated environment instance.

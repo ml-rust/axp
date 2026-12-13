@@ -9,8 +9,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axp_core::environment::{EnvironmentLoss, ExitStatus, ShareSpec, ShareVerification};
@@ -55,6 +55,13 @@ impl Default for WatchConfig {
             mount_check_interval: MOUNT_CHECK_INTERVAL,
         }
     }
+}
+
+/// Outcome observed by [`ControlHandle::spawn_tree`] exit watchers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeExitOutcome {
+    Exited(ExitStatus),
+    Lost(String),
 }
 
 /// Key provisioning mode for [`ControlHandle`].
@@ -113,13 +120,13 @@ struct ControlInner {
     next_req_id: AtomicU64,
     next_conn_id: AtomicU64,
     stopping: AtomicBool,
+    container_pid1: AtomicU32,
     auth_state: Mutex<AuthState>,
     active_conn: Mutex<Option<Arc<ActiveConnection>>>,
     authed_tx: watch::Sender<bool>,
     pending: Mutex<HashMap<u64, PendingRequest>>,
-    tree_exits: Mutex<HashMap<String, watch::Sender<Option<ExitStatus>>>>,
+    tree_exits: Mutex<HashMap<String, watch::Sender<Option<TreeExitOutcome>>>>,
     last_heartbeat: Mutex<Option<Instant>>,
-    missed_heartbeats: AtomicUsize,
     loss_tx: watch::Sender<Option<EnvironmentLoss>>,
 }
 
@@ -206,13 +213,13 @@ impl ControlHandle {
             next_req_id: AtomicU64::new(1),
             next_conn_id: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
+            container_pid1: AtomicU32::new(0),
             auth_state: Mutex::new(auth_state),
             active_conn: Mutex::new(None),
             authed_tx,
             pending: Mutex::new(HashMap::new()),
             tree_exits: Mutex::new(HashMap::new()),
             last_heartbeat: Mutex::new(None),
-            missed_heartbeats: AtomicUsize::new(0),
             loss_tx,
         });
 
@@ -237,9 +244,7 @@ impl ControlHandle {
             return Ok(());
         }
         if let Some(loss) = loss_rx.borrow().clone() {
-            return Err(Error::ExecutionFailed {
-                reason: loss.message,
-            });
+            return Err(loss_to_error(loss));
         }
         tokio::select! {
             res = tokio::time::timeout(timeout, rx.wait_for(|v| *v)) => {
@@ -254,16 +259,24 @@ impl ControlHandle {
                 }
             }
             loss_res = loss_rx.wait_for(|v| v.is_some()) => {
-                let msg = match loss_res {
-                    Ok(guard) => guard
-                        .as_ref()
-                        .map(|l| l.message.clone())
-                        .unwrap_or_else(|| "environment lost before authentication".to_owned()),
-                    Err(_) => "environment lost before authentication".to_owned(),
-                };
-                Err(Error::ExecutionFailed { reason: msg })
+                match loss_res {
+                    Ok(guard) => match guard.as_ref().cloned() {
+                        Some(loss) => Err(loss_to_error(loss)),
+                        None => Err(Error::ExecutionFailed {
+                            reason: "environment lost before authentication".to_owned(),
+                        }),
+                    },
+                    Err(_) => Err(Error::ExecutionFailed {
+                        reason: "environment lost before authentication".to_owned(),
+                    }),
+                }
             }
         }
+    }
+
+    /// Record the container PID 1 so unexpected control EOF can check liveness immediately.
+    pub fn set_container_pid1(&self, pid: u32) {
+        self.inner.container_pid1.store(pid, Ordering::Release);
     }
 
     /// Start background heartbeat (10s / 3 missed -> Lost) and mount-check (60s -> ValidationFailed) watchers.
@@ -272,9 +285,9 @@ impl ControlHandle {
         if slot.is_some() {
             return;
         }
-        let handle = Arc::clone(self);
+        let weak = Arc::downgrade(self);
         *slot = Some(tokio::spawn(async move {
-            run_watchers(handle).await;
+            run_watchers(weak).await;
         }));
     }
 
@@ -323,7 +336,7 @@ impl ControlHandle {
             .await?;
         match reply {
             ReplyOutcome::Validation(report) => Ok(report),
-            _ => Err(Error::ExecutionFailed {
+            _ => Err(Error::EnvironmentAgentProtocol {
                 reason: "unexpected reply kind for Validate".to_owned(),
             }),
         }
@@ -360,7 +373,7 @@ impl ControlHandle {
         uid: u32,
         gid: u32,
         has_shares: bool,
-    ) -> Result<(i32, Vec<OwnedFd>, watch::Receiver<Option<ExitStatus>>)> {
+    ) -> Result<(i32, Vec<OwnedFd>, watch::Receiver<Option<TreeExitOutcome>>)> {
         let (exit_tx, exit_rx) = watch::channel(None);
         {
             let mut exits = self
@@ -498,7 +511,7 @@ impl ControlHandle {
             let _ = conn.writer.shutdown(Shutdown::Both);
         }
         fail_all_pending(&self.inner, "environment stopped");
-        notify_all_trees_killed(&self.inner);
+        notify_all_trees_lost(&self.inner, "environment stopped");
         let _ = std::fs::remove_file(&self.sock_path);
     }
 
@@ -671,6 +684,7 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
             let Some(expected_pid1) = wait_for_pid1(&pid1_rx, deadline) else {
                 return;
             };
+            inner.container_pid1.store(expected_pid1, Ordering::Release);
             let Ok(actual_pid) = sys_linux::peer_pid(stream.as_raw_fd()) else {
                 return;
             };
@@ -790,7 +804,6 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
         .last_heartbeat
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-    inner.missed_heartbeats.store(0, Ordering::Release);
     inner.authed_tx.send_replace(true);
 
     read_loop(&stream, &inner);
@@ -803,7 +816,9 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
         }
     }
     fail_all_pending(&inner, "agent control connection closed");
-    notify_all_trees_killed(&inner);
+    if !inner.stopping.load(Ordering::Acquire) {
+        notify_all_trees_lost(&inner, "agent control connection lost unexpectedly");
+    }
 }
 
 fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
@@ -826,6 +841,18 @@ fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
                         None,
                         format!("control frame / SCM_RIGHTS protocol violation: {err}"),
                     );
+                } else {
+                    let pid1 = inner.container_pid1.load(Ordering::Acquire);
+                    if pid1 != 0 && is_pid_dead(pid1) {
+                        emit_loss(
+                            inner,
+                            EnvironmentFailureCause::Lost,
+                            None,
+                            format!(
+                                "container PID {pid1} exited unexpectedly (control EOF: {err})"
+                            ),
+                        );
+                    }
                 }
                 break;
             }
@@ -861,7 +888,6 @@ fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
                     .last_heartbeat
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-                inner.missed_heartbeats.store(0, Ordering::Release);
             }
             AgentMessage::TreeExited {
                 tree_id,
@@ -884,7 +910,7 @@ fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&tree_id);
                 if let Some(tx) = sender {
-                    let _ = tx.send(Some(ExitStatus { code, signal }));
+                    let _ = tx.send(Some(TreeExitOutcome::Exited(ExitStatus { code, signal })));
                 }
             }
             AgentMessage::Response {
@@ -919,8 +945,9 @@ fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
                             None,
                             "agent sent SCM_RIGHTS descriptors on failed response".to_owned(),
                         );
-                        let _ = req.tx.send(Err(Error::ExecutionFailed {
-                            reason: "agent protocol violation".to_owned(),
+                        let _ = req.tx.send(Err(Error::EnvironmentAgentProtocol {
+                            reason: "agent sent SCM_RIGHTS descriptors on failed response"
+                                .to_owned(),
                         }));
                         break;
                     }
@@ -948,7 +975,7 @@ fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
                         );
                         let _ = req
                             .tx
-                            .send(Err(Error::ExecutionFailed { reason: proto_msg }));
+                            .send(Err(Error::EnvironmentAgentProtocol { reason: proto_msg }));
                         break;
                     }
                 }
@@ -1039,8 +1066,25 @@ fn validate_response(
     }
 }
 
-async fn run_watchers(handle: Arc<ControlHandle>) {
-    let cfg = handle.inner.watch_config;
+async fn run_watchers(weak_handle: Weak<ControlHandle>) {
+    let (cfg, share_checks) = {
+        let Some(handle) = weak_handle.upgrade() else {
+            return;
+        };
+        let cfg = handle.inner.watch_config;
+        let checks = handle
+            .inner
+            .shares
+            .iter()
+            .map(|s| ShareCheckSpec {
+                container_path: s.container_path.to_string_lossy().into_owned(),
+                writable: s.writable,
+                expected_identity: Some(s.identity_token.clone()),
+            })
+            .collect::<Vec<_>>();
+        (cfg, checks)
+    };
+
     let mut hb_tick = tokio::time::interval(cfg.heartbeat_interval);
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume immediate initial tick.
@@ -1050,56 +1094,45 @@ async fn run_watchers(handle: Arc<ControlHandle>) {
     mount_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     mount_tick.tick().await;
 
-    let share_checks: Vec<ShareCheckSpec> = handle
-        .inner
-        .shares
-        .iter()
-        .map(|s| ShareCheckSpec {
-            container_path: s.container_path.to_string_lossy().into_owned(),
-            writable: s.writable,
-            expected_identity: Some(s.identity_token.clone()),
-        })
-        .collect();
+    let hb_timeout = cfg
+        .heartbeat_interval
+        .saturating_mul(cfg.max_missed_heartbeats);
 
     loop {
-        if handle.inner.stopping.load(Ordering::Acquire) || handle.inner.loss_tx.borrow().is_some()
-        {
-            break;
-        }
         tokio::select! {
             _ = hb_tick.tick() => {
-                if handle.inner.stopping.load(Ordering::Acquire) {
+                let Some(handle) = weak_handle.upgrade() else {
+                    break;
+                };
+                if handle.inner.stopping.load(Ordering::Acquire) || handle.inner.loss_tx.borrow().is_some() {
                     break;
                 }
-                let recent = {
+                let timed_out = {
                     let last = handle
                         .inner
                         .last_heartbeat
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    last.is_some_and(|t| t.elapsed() < cfg.heartbeat_interval)
+                    last.is_some_and(|t| t.elapsed() >= hb_timeout)
                 };
-                if recent {
-                    handle.inner.missed_heartbeats.store(0, Ordering::Release);
-                } else {
-                    let missed = handle
-                        .inner
-                        .missed_heartbeats
-                        .fetch_add(1, Ordering::AcqRel)
-                        + 1;
-                    if missed >= cfg.max_missed_heartbeats as usize {
-                        emit_loss(
-                            &handle.inner,
-                            EnvironmentFailureCause::Lost,
-                            None,
-                            format!("agent missed {missed} consecutive heartbeats"),
-                        );
-                        break;
-                    }
+                if timed_out {
+                    emit_loss(
+                        &handle.inner,
+                        EnvironmentFailureCause::Lost,
+                        None,
+                        format!(
+                            "agent missed heartbeats for >= {}s",
+                            hb_timeout.as_secs()
+                        ),
+                    );
+                    break;
                 }
             }
             _ = mount_tick.tick() => {
-                if handle.inner.stopping.load(Ordering::Acquire) {
+                let Some(handle) = weak_handle.upgrade() else {
+                    break;
+                };
+                if handle.inner.stopping.load(Ordering::Acquire) || handle.inner.loss_tx.borrow().is_some() {
                     break;
                 }
                 if share_checks.is_empty() {
@@ -1204,6 +1237,7 @@ fn emit_loss(
     check: Option<String>,
     message: String,
 ) {
+    let loss_msg = message.clone();
     let mut sent = false;
     inner.loss_tx.send_if_modified(|slot| {
         if slot.is_none() {
@@ -1228,7 +1262,38 @@ fn emit_loss(
             let _ = conn.writer.shutdown(Shutdown::Both);
         }
         fail_all_pending(inner, "environment lost");
-        notify_all_trees_killed(inner);
+        notify_all_trees_lost(inner, &loss_msg);
+    }
+}
+
+fn loss_to_error(loss: EnvironmentLoss) -> Error {
+    match loss.cause {
+        EnvironmentFailureCause::AgentProtocol => Error::EnvironmentAgentProtocol {
+            reason: loss.message,
+        },
+        EnvironmentFailureCause::ValidationFailed => Error::EnvironmentValidationFailed {
+            check: loss.check.unwrap_or_else(|| "validation".to_owned()),
+            reason: loss.message,
+        },
+        EnvironmentFailureCause::Lost => Error::ResourceUnavailable {
+            reason: loss.message,
+        },
+        _ => Error::ExecutionFailed {
+            reason: loss.message,
+        },
+    }
+}
+
+fn is_pid_dead(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: `kill(pid, 0)` only probes process existence.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        false
+    } else {
+        io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 }
 
@@ -1247,8 +1312,8 @@ fn fail_all_pending(inner: &ControlInner, reason: &str) {
     }
 }
 
-fn notify_all_trees_killed(inner: &ControlInner) {
-    let entries: Vec<watch::Sender<Option<ExitStatus>>> = inner
+fn notify_all_trees_lost(inner: &ControlInner, reason: &str) {
+    let entries: Vec<watch::Sender<Option<TreeExitOutcome>>> = inner
         .tree_exits
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1256,10 +1321,7 @@ fn notify_all_trees_killed(inner: &ControlInner) {
         .map(|(_, v)| v)
         .collect();
     for tx in entries {
-        let _ = tx.send(Some(ExitStatus {
-            code: None,
-            signal: Some("SIGKILL".to_owned()),
-        }));
+        let _ = tx.send(Some(TreeExitOutcome::Lost(reason.to_owned())));
     }
 }
 
@@ -1447,5 +1509,75 @@ mod tests {
             .expect("loss watch");
         let loss = loss_rx.borrow().clone().expect("loss set");
         assert_eq!(loss.cause, EnvironmentFailureCause::AgentProtocol);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_handle_drop_breaks_watcher_cycle_and_eof_resolves_tree_as_lost() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("control.sock");
+
+        let (_pid_tx, pid_rx) = watch::channel(Some(std::process::id()));
+        let ctrl = ControlHandle::bind(
+            sock_path.clone(),
+            "env_drop".to_owned(),
+            1,
+            Vec::new(),
+            KeyProvisionMode::Initial {
+                expected_pid1: pid_rx,
+                key_file_path: None,
+            },
+            WatchConfig {
+                auth_timeout: Duration::from_secs(2),
+                heartbeat_interval: Duration::from_millis(50),
+                max_missed_heartbeats: 3,
+                mount_check_interval: Duration::from_secs(60),
+            },
+        )
+        .expect("bind control.sock");
+
+        ctrl.start_watchers();
+
+        let mut agent = StdUnixStream::connect(&sock_path).expect("connect agent");
+        write_frame(
+            &mut agent,
+            &AgentHello {
+                version: CONTROL_PROTOCOL_VERSION,
+                environment_id: "env_drop".to_owned(),
+                generation: 1,
+            },
+        )
+        .expect("write hello");
+        let _: RuntimeAuthMessage = read_frame(&mut agent).expect("read ProvisionKey");
+        ctrl.wait_authenticated(Duration::from_secs(2))
+            .await
+            .expect("authenticated");
+
+        // Register a pending tree exit and simulate unexpected EOF from the agent.
+        let (exit_tx, mut exit_rx) = watch::channel(None);
+        ctrl.inner
+            .tree_exits
+            .lock()
+            .unwrap()
+            .insert("tree-1".to_owned(), exit_tx);
+
+        drop(agent);
+
+        tokio::time::timeout(Duration::from_secs(2), exit_rx.wait_for(|v| v.is_some()))
+            .await
+            .expect("tree exit wait timeout")
+            .expect("tree exit watch");
+        assert!(matches!(
+            exit_rx.borrow().as_ref(),
+            Some(TreeExitOutcome::Lost(_))
+        ));
+
+        // Dropping the last Arc<ControlHandle> must drop the handle cleanly (no Arc cycle).
+        let weak = Arc::downgrade(&ctrl);
+        drop(ctrl);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            weak.upgrade().is_none(),
+            "ControlHandle leaked due to Arc cycle"
+        );
     }
 }

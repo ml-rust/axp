@@ -374,6 +374,7 @@ struct EnvironmentRegistryInner {
     providers: RwLock<HashMap<String, Arc<dyn EnvironmentProvider>>>,
     probe_cache: RwLock<HashMap<String, CachedProbe>>,
     environments: RwLock<HashMap<String, EnvironmentEntry>>,
+    last_host_generations: Mutex<HashMap<String, u64>>,
     idempotency: Mutex<HashMap<(SessionId, String), EnvIdempotencyEntry>>,
     rate_limiters: Mutex<HashMap<SessionId, RateTokenBucket>>,
     next_env_id: AtomicU64,
@@ -485,6 +486,7 @@ impl EnvironmentRegistry {
                 providers: RwLock::new(HashMap::new()),
                 probe_cache: RwLock::new(HashMap::new()),
                 environments: RwLock::new(HashMap::new()),
+                last_host_generations: Mutex::new(HashMap::new()),
                 idempotency: Mutex::new(HashMap::new()),
                 rate_limiters: Mutex::new(HashMap::new()),
                 next_env_id: AtomicU64::new(1),
@@ -812,7 +814,18 @@ impl EnvironmentRegistry {
 
                 match action {
                     Action::Wait(notify) => {
-                        notify.notified().await;
+                        let mut notified = std::pin::pin!(notify.notified());
+                        notified.as_mut().enable();
+                        let still_pending = self
+                            .inner
+                            .idempotency
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&(session_id.clone(), key.to_owned()))
+                            .is_some_and(|e| matches!(e, EnvIdempotencyEntry::Pending(_, _)));
+                        if still_pending {
+                            notified.await;
+                        }
                     }
                     Action::ReturnExisting(env_id) => {
                         return self.status(session_id, &env_id, None).await;
@@ -967,6 +980,7 @@ impl EnvironmentRegistry {
                     "session lacks grants required by environment: {}",
                     uncovered_session.join(", ")
                 ),
+                uncovered: Some(uncovered_session),
             });
         }
 
@@ -1058,7 +1072,8 @@ impl EnvironmentRegistry {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
 
-            if let Err(err) = check_quotas(&envs, &policy, &template, Some(&root_sid), false) {
+            if let Err(err) = check_quotas(&envs, &policy, &template, Some(&root_sid), false, None)
+            {
                 drop(envs);
                 let limit_name = match &err {
                     Error::ResourceLimit { limit, .. } => limit.as_str(),
@@ -1255,8 +1270,22 @@ impl EnvironmentRegistry {
             if !transitional || Instant::now() >= dl {
                 return Ok(report);
             }
-            let notified = notify.notified();
-            if tokio::time::timeout_at(dl, notified).await.is_err() {
+            let mut notified = std::pin::pin!(notify.notified());
+            notified.as_mut().enable();
+            let still_transitional = {
+                let envs = self
+                    .inner
+                    .environments
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                envs.get(environment_id).is_some_and(|e| {
+                    matches!(
+                        e.state,
+                        EnvironmentState::Creating | EnvironmentState::Removing
+                    )
+                })
+            };
+            if still_transitional && tokio::time::timeout_at(dl, notified).await.is_err() {
                 // Re-read latest snapshot on timeout.
                 let now = Instant::now();
                 let retention = *self
@@ -1450,7 +1479,57 @@ impl EnvironmentRegistry {
 
     /// Transition all environments owned by `session_id` to `Removing` with
     /// reason [`EnvironmentRemoveReason::OwnerEnded`].
+    fn evict_stale_entries(&self, closed_session_id: Option<&SessionId>) {
+        let now = Instant::now();
+        let retention = *self
+            .inner
+            .ended_retention
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        {
+            let mut envs = self
+                .inner
+                .environments
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            envs.retain(|_, entry| entry.is_retained(now, retention));
+        }
+        {
+            let mut idem = self
+                .inner
+                .idempotency
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            idem.retain(|(sid, _), _| {
+                if closed_session_id == Some(sid) {
+                    return false;
+                }
+                self.inner.sessions.get(sid).is_some_and(|s| {
+                    let g = s.read().unwrap_or_else(|p| p.into_inner());
+                    !g.is_closing() && !g.is_expired()
+                })
+            });
+        }
+        {
+            let mut limiters = self
+                .inner
+                .rate_limiters
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            limiters.retain(|sid, _| {
+                if closed_session_id == Some(sid) {
+                    return false;
+                }
+                self.inner.sessions.get(sid).is_some_and(|s| {
+                    let g = s.read().unwrap_or_else(|p| p.into_inner());
+                    !g.is_closing() && !g.is_expired()
+                })
+            });
+        }
+    }
+
     pub fn on_owner_session_closed(&self, session_id: &SessionId) {
+        self.evict_stale_entries(Some(session_id));
         let owned_ids: Vec<String> = {
             let envs = self
                 .inner
@@ -1990,19 +2069,14 @@ impl EnvironmentRegistry {
                 .is_some_and(|sid| restored_sessions.contains(sid));
 
         if !should_keep {
-            match provider.adopt(record).await {
-                Ok(handle) => {
-                    let _ = handle.remove().await;
-                }
-                Err(err) => {
-                    log_host(
-                        &self.inner,
-                        &format!(
-                            "skipping session-created environment `{}` during sweep: {err}",
-                            record.environment_id
-                        ),
-                    );
-                }
+            if let Err(err) = provider.remove_unadopted(record).await {
+                log_host(
+                    &self.inner,
+                    &format!(
+                        "skipping session-created environment `{}` during sweep: {err}",
+                        record.environment_id
+                    ),
+                );
             }
             return;
         }
@@ -2013,9 +2087,7 @@ impl EnvironmentRegistry {
             .iter()
             .find(|t| t.name == record.template && t.provider == provider.id())
         else {
-            if let Ok(handle) = provider.adopt(record).await {
-                let _ = handle.remove().await;
-            }
+            let _ = provider.remove_unadopted(record).await;
             return;
         };
 
@@ -2026,11 +2098,75 @@ impl EnvironmentRegistry {
             return;
         }
 
-        match provider.adopt(record).await {
+        let (resolved_grants, shares) = match tpl_cfg
+            .max_capabilities
+            .iter()
+            .map(|c| RuntimeCapability::parse_str(&c.0))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|caps| resolve_and_pin_shares(&caps, None, false))
+        {
+            Ok(p) => (p.resolved_grants, p.shares),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        let _ = &shares;
+        let has_network = resolved_grants
+            .iter()
+            .any(|g| matches!(g, ResolvedEnvGrant::NetConnect { .. }));
+        let (proxy, sock_path) =
+            match self.setup_proxy_if_needed(&record.environment_id, has_network, &resolved_grants)
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    log_host(
+                        &self.inner,
+                        &format!(
+                            "failed to start proxy for adopted session environment `{}`: {err}",
+                            record.environment_id
+                        ),
+                    );
+                    let _ = provider.remove_unadopted(record).await;
+                    return;
+                }
+            };
+        let mut adopt_record = record.clone();
+        adopt_record.egress_socket_path = sock_path;
+
+        match provider.adopt(&adopt_record).await {
             Ok(handle) => {
                 let validation = handle.validation().clone();
-                let template = tpl_cfg.to_template();
                 let handle_arc: Arc<dyn EnvironmentHandle> = Arc::from(handle);
+                if let Err(check_err) =
+                    validate_instance_result(&validation, &[], &probe.guarantees, &[])
+                {
+                    log_host(
+                        &self.inner,
+                        &format!(
+                            "adopted session environment `{}` failed validation ({check_err:?}); removing",
+                            record.environment_id
+                        ),
+                    );
+                    drop(proxy);
+                    let _ = handle_arc.remove().await;
+                    return;
+                }
+                let template = tpl_cfg.to_template();
+                let cap_set = CapabilitySet::from_wire(&tpl_cfg.max_capabilities)
+                    .unwrap_or_else(|_| CapabilitySet::new(Vec::new()));
+                let grants_reports = crate::capability::evaluate_grants_with_context(
+                    &cap_set,
+                    probe.tier,
+                    None,
+                    false,
+                    false,
+                    false,
+                    &[],
+                    crate::EgressAvailability::Available,
+                    Some(crate::BoundEnvironmentContext {
+                        guarantees: &validation.guarantees,
+                        grants_enforced: true,
+                    }),
+                )
+                .unwrap_or_default();
                 let mut envs = self
                     .inner
                     .environments
@@ -2048,10 +2184,10 @@ impl EnvironmentRegistry {
                         .map(|s| root_session_id(&self.inner.sessions, s)),
                     state: EnvironmentState::Running,
                     tier: probe.tier,
-                    resolved_grants: Vec::new(),
+                    resolved_grants,
                     shares: Vec::new(),
-                    has_network: false,
-                    grants_reports: Vec::new(),
+                    has_network,
+                    grants_reports,
                     guarantees: validation.guarantees,
                     expected_guarantees: probe.guarantees,
                     required_guarantees: Vec::new(),
@@ -2107,10 +2243,8 @@ impl EnvironmentRegistry {
             .iter()
             .find(|h| h.id == record.environment_id)
         else {
-            // Host-managed environment removed from config: adopt & remove.
-            if let Ok(handle) = provider.adopt(record).await {
-                let _ = handle.remove().await;
-            }
+            // Host-managed environment removed from config: remove without full adopt.
+            let _ = provider.remove_unadopted(record).await;
             return;
         };
 
@@ -2119,9 +2253,7 @@ impl EnvironmentRegistry {
             .iter()
             .find(|t| t.name == host_cfg.template)
         else {
-            if let Ok(handle) = provider.adopt(record).await {
-                let _ = handle.remove().await;
-            }
+            let _ = provider.remove_unadopted(record).await;
             return;
         };
 
@@ -2131,9 +2263,7 @@ impl EnvironmentRegistry {
 
         if record.config_hash != prepared.config_hash || record.template != host_cfg.template {
             // Config changed: remove old container and recreate with generation + 1.
-            if let Ok(handle) = provider.adopt(record).await {
-                let _ = handle.remove().await;
-            }
+            let _ = provider.remove_unadopted(record).await;
             let next_g = record.generation.saturating_add(1);
             min_next_gen
                 .entry(host_cfg.id.clone())
@@ -2142,8 +2272,30 @@ impl EnvironmentRegistry {
             return;
         }
 
+        let proxy_res = self.setup_proxy_if_needed(
+            &host_cfg.id,
+            prepared.has_network,
+            &prepared.resolved_grants,
+        );
+        let (proxy, sock_path) = match proxy_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                log_host(
+                    &self.inner,
+                    &format!(
+                        "failed to start proxy for adopted host environment `{}`: {err}",
+                        host_cfg.id
+                    ),
+                );
+                let _ = provider.remove_unadopted(record).await;
+                return;
+            }
+        };
+        let mut adopt_record = record.clone();
+        adopt_record.egress_socket_path = sock_path;
+
         // Try adopting matching host-managed container.
-        match provider.adopt(record).await {
+        match provider.adopt(&adopt_record).await {
             Ok(handle) => {
                 let handle_arc: Arc<dyn EnvironmentHandle> = Arc::from(handle);
                 let validation = handle_arc.validation().clone();
@@ -2160,6 +2312,7 @@ impl EnvironmentRegistry {
                             host_cfg.id
                         ),
                     );
+                    drop(proxy);
                     let _ = handle_arc.remove().await;
                     let next_g = record.generation.saturating_add(1);
                     min_next_gen
@@ -2168,31 +2321,6 @@ impl EnvironmentRegistry {
                         .or_insert(next_g);
                     return;
                 }
-
-                let proxy_res = self.setup_proxy_if_needed(
-                    &host_cfg.id,
-                    prepared.has_network,
-                    &prepared.resolved_grants,
-                );
-                let (proxy, _sock_path) = match proxy_res {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        log_host(
-                            &self.inner,
-                            &format!(
-                                "failed to start proxy for adopted host environment `{}`: {err}",
-                                host_cfg.id
-                            ),
-                        );
-                        let _ = handle_arc.remove().await;
-                        let next_g = record.generation.saturating_add(1);
-                        min_next_gen
-                            .entry(host_cfg.id.clone())
-                            .and_modify(|g| *g = (*g).max(next_g))
-                            .or_insert(next_g);
-                        return;
-                    }
-                };
 
                 let effective_guarantees: Vec<String> = prepared
                     .expected_guarantees
@@ -2398,6 +2526,17 @@ impl EnvironmentRegistry {
     }
 
     async fn start_host_environment(&self, host_cfg: &HostEnvironmentConfig, generation: u64) {
+        let generation = {
+            let mut gens = self
+                .inner
+                .last_host_generations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let prev = gens.get(&host_cfg.id).copied().unwrap_or(0);
+            let next = generation.max(prev.saturating_add(1));
+            gens.insert(host_cfg.id.clone(), next);
+            next
+        };
         let tpl_cfg = {
             let policy = self.inner.policy.read().unwrap_or_else(|p| p.into_inner());
             policy
@@ -2460,7 +2599,14 @@ impl EnvironmentRegistry {
                 .environments
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Err(err) = check_quotas(&envs, &policy, &prepared.template, None, true) {
+            if let Err(err) = check_quotas(
+                &envs,
+                &policy,
+                &prepared.template,
+                None,
+                true,
+                Some(&host_cfg.id),
+            ) {
                 drop(envs);
                 log_host(
                     &self.inner,
@@ -2580,37 +2726,92 @@ impl EnvironmentRegistry {
         }
 
         let timeout_dur = Duration::from_millis(spec.template.create_timeout_ms);
+        let provider_clone = Arc::clone(&provider);
+        let spec_clone = spec.clone();
+        let mut create_task = tokio::spawn(async move { provider_clone.create(spec_clone).await });
         let create_outcome = tokio::select! {
             biased;
             _ = cancel_create.notified() => {
                 // Cancelled during Creating (either environment.remove or owner_ended).
+                let inner = Arc::clone(&self.inner);
+                let eid = env_id.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(handle)) = create_task.await {
+                        let _ = handle.remove().await;
+                    }
+                    let mut envs = inner.environments.write().unwrap_or_else(|p| p.into_inner());
+                    if let Some(entry) = envs.get_mut(&eid)
+                        && entry.generation == generation
+                    {
+                        entry.provider_released = true;
+                    }
+                });
                 return;
             }
-            res = tokio::time::timeout(timeout_dur, provider.create(spec.clone())) => res,
+            res = tokio::time::timeout(timeout_dur, &mut create_task) => res,
         };
 
         let handle = match create_outcome {
-            Ok(Ok(h)) => h,
-            Ok(Err(err)) => {
+            Ok(Ok(Ok(h))) => h,
+            Ok(Ok(Err(err))) => {
+                let (cause, check, msg) = match &err {
+                    Error::EnvironmentValidationFailed { check, reason } => (
+                        EnvironmentFailureCause::ValidationFailed,
+                        Some(check.as_str()),
+                        reason.clone(),
+                    ),
+                    Error::EnvironmentAgentProtocol { reason } => {
+                        (EnvironmentFailureCause::AgentProtocol, None, reason.clone())
+                    }
+                    _ => (EnvironmentFailureCause::StartFailed, None, err.to_string()),
+                };
+                self.fail_environment(
+                    &env_id,
+                    generation,
+                    cause,
+                    check.map(str::to_owned),
+                    &msg,
+                    true,
+                )
+                .await;
+                return;
+            }
+            Ok(Err(join_err)) => {
                 self.fail_environment(
                     &env_id,
                     generation,
                     EnvironmentFailureCause::StartFailed,
                     None,
-                    &err.to_string(),
+                    &format!("creation task panicked: {join_err}"),
                     true,
                 )
                 .await;
                 return;
             }
             Err(_) => {
+                let inner = Arc::clone(&self.inner);
+                let eid = env_id.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(handle)) = create_task.await {
+                        let _ = handle.remove().await;
+                    }
+                    let mut envs = inner
+                        .environments
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(entry) = envs.get_mut(&eid)
+                        && entry.generation == generation
+                    {
+                        entry.provider_released = true;
+                    }
+                });
                 self.fail_environment(
                     &env_id,
                     generation,
                     EnvironmentFailureCause::CreateTimeout,
                     None,
                     "environment creation timed out",
-                    true,
+                    false,
                 )
                 .await;
                 return;
@@ -3040,8 +3241,11 @@ impl EnvironmentRegistry {
             ) {
                 return;
             }
+            let handle = entry.handle.take();
+            let proxy = entry.proxy.take();
+            let has_resources = handle.is_some() || proxy.is_some();
             entry.state = EnvironmentState::Removed;
-            entry.provider_released = true;
+            entry.provider_released = !has_resources;
             entry.ended_at = Some(Instant::now());
             entry.state_revision = entry.state_revision.saturating_add(1);
             entry.cancel_create.notify_waiters();
@@ -3050,9 +3254,30 @@ impl EnvironmentRegistry {
                 entry.generation,
                 entry.owner_session_id.clone(),
                 entry.state_revision,
+                handle,
+                proxy,
             )
         };
-        let (generation, owner_sid, rev) = info;
+        let (generation, owner_sid, rev, handle, proxy) = info;
+        if handle.is_some() || proxy.is_some() {
+            let inner = Arc::clone(&self.inner);
+            let eid = env_id.to_owned();
+            tokio::spawn(async move {
+                drop(proxy);
+                if let Some(h) = handle {
+                    let _ = h.remove().await;
+                }
+                let mut envs = inner
+                    .environments
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = envs.get_mut(&eid)
+                    && entry.generation == generation
+                {
+                    entry.provider_released = true;
+                }
+            });
+        }
         fire_stop_hooks(
             &self.inner,
             env_id,
@@ -3426,6 +3651,7 @@ fn check_quotas(
     template: &EnvironmentTemplate,
     root_sid: Option<&SessionId>,
     host_managed: bool,
+    exclude_env_id: Option<&str>,
 ) -> Result<()> {
     let mut session_env_count = 0usize;
     let mut root_env_count = 0usize;
@@ -3434,7 +3660,7 @@ fn check_quotas(
     let mut disk_total = 0u64;
 
     for entry in envs.values() {
-        if entry.provider_released {
+        if entry.provider_released || exclude_env_id == Some(entry.environment_id.as_str()) {
             continue;
         }
         if !entry.host_managed {
@@ -3733,14 +3959,7 @@ fn create_fingerprint(
 }
 
 fn wire_failure_cause(cause: EnvironmentFailureCause) -> &'static str {
-    match cause {
-        EnvironmentFailureCause::StartFailed => "environment_start_failed",
-        EnvironmentFailureCause::CreateTimeout => "environment_create_timeout",
-        EnvironmentFailureCause::ValidationFailed => "environment_validation_failed",
-        EnvironmentFailureCause::AgentProtocol => "environment_agent_protocol",
-        EnvironmentFailureCause::Lost => "environment_lost",
-        EnvironmentFailureCause::AdoptFailed => "environment_adopt_failed",
-    }
+    cause.as_str()
 }
 
 fn failure_error_detail(
@@ -4481,6 +4700,7 @@ mod tests {
                 config_hash: "h".to_owned(),
                 host_managed: false,
                 owner_session_id: Some(SessionId("s_gone".into())),
+                egress_socket_path: None,
             },
             EnvironmentRecord {
                 environment_id: "env_kept".to_owned(),
@@ -4489,6 +4709,7 @@ mod tests {
                 config_hash: "h".to_owned(),
                 host_managed: false,
                 owner_session_id: Some(kept_sid.clone()),
+                egress_socket_path: None,
             },
             EnvironmentRecord {
                 environment_id: "agent-box".to_owned(),
@@ -4497,6 +4718,7 @@ mod tests {
                 config_hash: "outdated-hash".to_owned(),
                 host_managed: true,
                 owner_session_id: None,
+                egress_socket_path: None,
             },
         ];
         registry.register_provider(provider.clone()).unwrap();

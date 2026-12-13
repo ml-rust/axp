@@ -1614,3 +1614,126 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         .expect("environment_remove");
     assert_eq!(rem.state, EnvironmentState::Removed);
 }
+
+#[tokio::test]
+async fn bound_container_net_connect_grants_egress_scope() {
+    let net_cap = "net.connect(=example.com:443)";
+    let mut tpl = sample_template_cfg("tpl_net", "/tmp");
+    tpl.max_capabilities = vec![Capability(net_cap.into())];
+    let host_env = HostEnvironmentConfig {
+        id: "host_net_env".into(),
+        template: "tpl_net".into(),
+        capabilities: vec![Capability(net_cap.into())],
+    };
+    let policy = ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_default_sandbox_tier(EnforcementTier::DevNone)
+        .with_default_workspace_empty()
+        .with_environment_templates(vec![tpl])
+        .with_host_environments(vec![host_env]);
+
+    let runtime = AxpRuntime::new();
+    let ctrl = MockControl::new();
+    runtime
+        .environments()
+        .register_provider(Arc::new(MockProvider::new("mock", ctrl)))
+        .unwrap();
+    let srv = TestServer::start(runtime, policy).await;
+
+    // 1. Open a bound container session directly against host-managed env with net.connect.
+    let bound_open = assert_rpc_ok(
+        &srv.rpc(
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "resources": [{ "kind": "environment", "id": "host_net_env" }],
+                "sandbox_tier": "container",
+                "capabilities": ["environment.bind(host_net_env)", "proc.spawn", net_cap],
+                "profiles": { "axp.environment": ["0.1"] }
+            }),
+        )
+        .await,
+    );
+    let grants = bound_open["grants"].as_array().expect("grants array");
+    let net_grant = grants
+        .iter()
+        .find(|g| g["grant"].as_str() == Some(net_cap))
+        .expect("net.connect grant present");
+    assert!(
+        net_grant["guarantees"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|g| g.as_str() == Some("net.egress_scope")),
+        "expected net.egress_scope guarantee on bound container session, got {net_grant:?}"
+    );
+
+    // 2. Open a dev-none orchestrator session, create an env with net.connect, and delegate a bound container child.
+    let open_sess = assert_rpc_ok(
+        &srv.rpc(
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["environment.create(tpl_net)", "proc.spawn", net_cap],
+                "profiles": { "axp.environment": ["0.1"] }
+            }),
+        )
+        .await,
+    );
+    let sid = open_sess["session_id"].as_str().unwrap();
+    let tok = open_sess["cap_token"].as_str().unwrap();
+
+    let created = assert_rpc_ok(
+        &srv.rpc(
+            "environment.create",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "template": "tpl_net",
+                "capabilities": [net_cap]
+            }),
+        )
+        .await,
+    );
+    let env_id = created["environment_id"].as_str().unwrap();
+    let ready = assert_rpc_ok(
+        &srv.rpc(
+            "environment.status",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "environment_id": env_id,
+                "wait_ms": 5000
+            }),
+        )
+        .await,
+    );
+    assert_eq!(ready["state"].as_str(), Some("running"));
+
+    let delegated = assert_rpc_ok(
+        &srv.rpc(
+            "session.delegate",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "resources": [{ "kind": "environment", "id": env_id }],
+                "capabilities": [format!("environment.bind({env_id})"), "proc.spawn", net_cap]
+            }),
+        )
+        .await,
+    );
+    let del_grants = delegated["grants"].as_array().expect("delegated grants");
+    let del_net = del_grants
+        .iter()
+        .find(|g| g["grant"].as_str() == Some(net_cap))
+        .expect("delegated net.connect grant present");
+    assert!(
+        del_net["guarantees"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|g| g.as_str() == Some("net.egress_scope")),
+        "expected net.egress_scope guarantee on delegated bound container session, got {del_net:?}"
+    );
+}

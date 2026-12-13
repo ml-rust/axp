@@ -177,12 +177,18 @@ impl TransportError {
                     field_path: None,
                     details: Some(serde_json::json!({ "reason": "workspace_required" })),
                 },
-                CoreError::DelegationWidens { .. } => ErrorDetail {
+                CoreError::DelegationWidens { uncovered, .. } => ErrorDetail {
                     kind: ErrorKind::Forbidden,
                     retryable: false,
                     retry_after_ms: None,
                     field_path: None,
-                    details: Some(serde_json::json!({ "reason": "delegation_widens" })),
+                    details: Some(match uncovered {
+                        Some(uncovered) => serde_json::json!({
+                            "reason": "delegation_widens",
+                            "uncovered": uncovered,
+                        }),
+                        None => serde_json::json!({ "reason": "delegation_widens" }),
+                    }),
                 },
                 CoreError::GrantUnenforced { cause, .. } => {
                     let details = match cause {
@@ -385,7 +391,7 @@ impl TransportError {
                     details: Some(serde_json::json!({ "reason": "environment_job_unsupported" })),
                 },
                 CoreError::EnvironmentGrantMismatch { uncovered } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
+                    kind: ErrorKind::Forbidden,
                     retryable: false,
                     retry_after_ms: None,
                     field_path: None,
@@ -435,6 +441,23 @@ impl TransportError {
                     retry_after_ms: None,
                     field_path: None,
                     details: Some(serde_json::json!({ "reason": "not_found" })),
+                },
+                CoreError::EnvironmentValidationFailed { check, .. } => ErrorDetail {
+                    kind: ErrorKind::Internal,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "environment_validation_failed",
+                        "check": check,
+                    })),
+                },
+                CoreError::EnvironmentAgentProtocol { .. } => ErrorDetail {
+                    kind: ErrorKind::Internal,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_agent_protocol" })),
                 },
                 _ => ErrorDetail {
                     kind: ErrorKind::Internal,
@@ -516,13 +539,13 @@ impl TransportError {
                 | CoreError::ChannelControllerBusy { .. }
                 | CoreError::ChannelClosed { .. }
                 | CoreError::LeaseNotHeld { .. }
-                | CoreError::EnvironmentGrantMismatch { .. }
                 | CoreError::EnvironmentNotReady { .. } => CONFLICT,
 
                 CoreError::DelegationWidens { .. }
                 | CoreError::GrantUnenforced { .. }
                 | CoreError::GrantUnimplemented { .. }
                 | CoreError::GuaranteeUnavailable { .. }
+                | CoreError::EnvironmentGrantMismatch { .. }
                 | CoreError::EnvironmentPolicyDenied { .. }
                 | CoreError::EnvironmentHostManaged { .. }
                 | CoreError::EnvironmentBackendUnavailable { .. } => DENIED,
@@ -828,6 +851,7 @@ mod tests {
             (
                 axp_core::Error::DelegationWidens {
                     reason: "extra resource".into(),
+                    uncovered: None,
                 },
                 DENIED,
                 ErrorKind::Forbidden,
@@ -1137,16 +1161,16 @@ mod tests {
             ),
             (
                 CoreError::EnvironmentGrantMismatch { uncovered: None },
-                CONFLICT,
-                ErrorKind::Conflict,
+                DENIED,
+                ErrorKind::Forbidden,
                 serde_json::json!({ "reason": "environment_grant_mismatch" }),
             ),
             (
                 CoreError::EnvironmentGrantMismatch {
                     uncovered: Some(vec!["net.connect(example.com)".into()]),
                 },
-                CONFLICT,
-                ErrorKind::Conflict,
+                DENIED,
+                ErrorKind::Forbidden,
                 serde_json::json!({
                     "reason": "environment_grant_mismatch",
                     "uncovered": ["net.connect(example.com)"],

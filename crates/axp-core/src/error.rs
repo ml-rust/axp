@@ -256,6 +256,8 @@ pub enum Error {
     DelegationWidens {
         /// Human-readable explanation of how delegation widened authority.
         reason: String,
+        /// Uncovered grants, if known.
+        uncovered: Option<Vec<String>>,
     },
 
     /// A requested capability grant cannot be enforced at the session's sandbox tier.
@@ -480,6 +482,22 @@ pub enum Error {
         /// The unknown environment id.
         environment_id: String,
     },
+
+    /// Environment validation failed.
+    #[error("environment validation failed ({check}): {reason}")]
+    EnvironmentValidationFailed {
+        /// The failed validation check name.
+        check: String,
+        /// Human-readable failure reason.
+        reason: String,
+    },
+
+    /// Environment agent protocol error.
+    #[error("environment agent protocol error: {reason}")]
+    EnvironmentAgentProtocol {
+        /// Human-readable protocol error reason.
+        reason: String,
+    },
 }
 
 /// Machine-readable cause for an environment failure audit event.
@@ -503,12 +521,12 @@ impl EnvironmentFailureCause {
     /// Return the wire/audit string representation.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::StartFailed => "start_failed",
-            Self::CreateTimeout => "create_timeout",
-            Self::ValidationFailed => "validation_failed",
-            Self::AgentProtocol => "agent_protocol",
-            Self::Lost => "lost",
-            Self::AdoptFailed => "adopt_failed",
+            Self::StartFailed => "environment_start_failed",
+            Self::CreateTimeout => "environment_create_timeout",
+            Self::ValidationFailed => "environment_validation_failed",
+            Self::AgentProtocol => "environment_agent_protocol",
+            Self::Lost => "environment_lost",
+            Self::AdoptFailed => "environment_adopt_failed",
         }
     }
 }

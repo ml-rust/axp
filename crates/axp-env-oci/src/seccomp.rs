@@ -475,6 +475,9 @@ pub fn build_container_seccomp_profile() -> SeccompProfile {
             "SCMP_ARCH_X32".to_owned(),
             "SCMP_ARCH_AARCH64".to_owned(),
             "SCMP_ARCH_ARM".to_owned(),
+            "SCMP_ARCH_RISCV64".to_owned(),
+            "SCMP_ARCH_S390X".to_owned(),
+            "SCMP_ARCH_PPC64LE".to_owned(),
         ],
         syscalls,
     }

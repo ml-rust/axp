@@ -10,7 +10,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axp_env_agent::protocol::{
@@ -34,6 +35,8 @@ const MAX_SCAN_FD: libc::c_int = 1 << 20;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const CAP_KILL_NUM: u32 = 5;
 const NETLINK_AUDIT: libc::c_int = 9;
+const MAX_PROXY_CONNECTIONS: usize = 64;
+const DEFAULT_FALLBACK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 const MASKED_PROC_PATHS: &[&str] = &[
     "/proc/asound",
@@ -461,40 +464,86 @@ fn authenticate_connection(
     }
 }
 
+struct ProxyConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ProxyConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_proxy_slot(active: &AtomicUsize) -> bool {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_PROXY_CONNECTIONS {
+            return false;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn run_proxy_relay(egress_sock_path: &str) {
     let listener = match TcpListener::bind(("127.0.0.1", LINUX_PROXY_PORT)) {
         Ok(l) => l,
         Err(_) => return,
     };
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     for conn in listener.incoming() {
         let Ok(tcp) = conn else {
             continue;
         };
+        if !try_acquire_proxy_slot(&active_conns) {
+            drop(tcp);
+            continue;
+        }
+        let guard = ProxyConnGuard(Arc::clone(&active_conns));
         let sock_path = egress_sock_path.to_string();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("axp-proxy-conn".to_string())
-            .spawn(move || relay_tcp_to_unix(tcp, &sock_path));
+            .spawn(move || {
+                let _guard = guard;
+                relay_tcp_to_unix(tcp, &sock_path);
+            })
+            .is_err()
+        {
+            // `guard` is dropped here if spawn failed, releasing the slot.
+        }
     }
 }
 
 fn relay_tcp_to_unix(mut tcp_in: TcpStream, egress_sock_path: &str) {
     let Ok(mut unix_out) = UnixStream::connect(egress_sock_path) else {
+        let _ = tcp_in.shutdown(Shutdown::Both);
         return;
     };
     let Ok(mut tcp_out) = tcp_in.try_clone() else {
+        let _ = tcp_in.shutdown(Shutdown::Both);
+        let _ = unix_out.shutdown(Shutdown::Both);
         return;
     };
     let Ok(mut unix_in) = unix_out.try_clone() else {
+        let _ = tcp_in.shutdown(Shutdown::Both);
+        let _ = unix_out.shutdown(Shutdown::Both);
         return;
     };
 
     let t1 = std::thread::spawn(move || {
         let _ = io::copy(&mut tcp_in, &mut unix_out);
-        let _ = unix_out.shutdown(Shutdown::Write);
+        let _ = tcp_in.shutdown(Shutdown::Both);
+        let _ = unix_out.shutdown(Shutdown::Both);
     });
     let _ = io::copy(&mut unix_in, &mut tcp_out);
-    let _ = tcp_out.shutdown(Shutdown::Write);
+    let _ = unix_in.shutdown(Shutdown::Both);
+    let _ = tcp_out.shutdown(Shutdown::Both);
     let _ = t1.join();
 }
 
@@ -1041,19 +1090,24 @@ fn parse_mountinfo() -> Vec<MountInfoEntry> {
     };
     let mut entries = Vec::new();
     for line in text.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() < 10 {
-            continue;
-        }
-        let Some(sep_idx) = fields.iter().position(|&f| f == "-") else {
+        let mut fields = line.split(' ');
+        let Some(mount_point_raw) = fields.nth(4) else {
             continue;
         };
-        if sep_idx + 3 >= fields.len() {
+        let Some(mount_opts_raw) = fields.next() else {
+            continue;
+        };
+        if !fields.any(|f| f == "-") {
             continue;
         }
-        let mount_point = unescape_mount_path(fields[4]);
-        let mount_opts = fields[5].split(',').map(str::to_string).collect();
-        let super_opts = fields[sep_idx + 3].split(',').map(str::to_string).collect();
+        let _fstype = fields.next();
+        let _source = fields.next();
+        let Some(super_opts_raw) = fields.next() else {
+            continue;
+        };
+        let mount_point = unescape_mount_path(mount_point_raw);
+        let mount_opts = mount_opts_raw.split(',').map(str::to_string).collect();
+        let super_opts = super_opts_raw.split(',').map(str::to_string).collect();
         entries.push(MountInfoEntry {
             mount_point,
             mount_opts,
@@ -1475,11 +1529,37 @@ fn self_check_no_new_privs() -> bool {
 }
 
 fn self_check_proc_masked() -> bool {
-    let Ok(mut f) = fs::File::open("/proc/kcore") else {
-        return true;
-    };
-    let mut buf = [0u8; 16];
-    matches!(f.read(&mut buf), Ok(0) | Err(_))
+    let entries = parse_mountinfo();
+    for &path_str in MASKED_PROC_PATHS {
+        let meta = match fs::symlink_metadata(path_str) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        let has_mount = entries
+            .iter()
+            .any(|e| normalize_mount_path(&e.mount_point) == path_str);
+        if !has_mount {
+            return false;
+        }
+        if meta.is_dir() {
+            let Ok(mut rd) = fs::read_dir(path_str) else {
+                return false;
+            };
+            if rd.next().is_some() {
+                return false;
+            }
+        } else {
+            let Ok(mut f) = fs::File::open(path_str) else {
+                return false;
+            };
+            let mut buf = [0u8; 16];
+            if !matches!(f.read(&mut buf), Ok(0)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn self_check_seccomp() -> bool {
@@ -1776,11 +1856,14 @@ fn build_exe_candidates(argv0: &str, env: &[(String, String)]) -> io::Result<Vec
         let c = CString::new(argv0).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         return Ok(vec![c]);
     }
+    let container_path = std::env::var("PATH").ok().filter(|p| !p.is_empty());
     let path_val = env
         .iter()
         .find(|(k, _)| k == "PATH")
         .map(|(_, v)| v.as_str())
-        .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        .filter(|v| !v.is_empty())
+        .or(container_path.as_deref())
+        .unwrap_or(DEFAULT_FALLBACK_PATH);
     let mut candidates = Vec::new();
     for dir in path_val.split(':') {
         let prefix = if dir.is_empty() { "." } else { dir };
@@ -1821,10 +1904,25 @@ fn spawn_tree_from_spawner(
         };
         argv_c.push(c);
     }
-    let mut env_c = Vec::with_capacity(spec.env.len());
+    let has_non_empty_path = spec.env.iter().any(|(k, v)| k == "PATH" && !v.is_empty());
+    let mut env_c = Vec::with_capacity(spec.env.len() + usize::from(!has_non_empty_path));
     for (k, v) in &spec.env {
+        if k == "PATH" && v.is_empty() {
+            continue;
+        }
         let Ok(c) = CString::new(format!("{k}={v}")) else {
             send_spawner_error(cmd_fd, "invalid_params", "env contains NUL byte");
+            return;
+        };
+        env_c.push(c);
+    }
+    if !has_non_empty_path {
+        let default_path = std::env::var("PATH")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| DEFAULT_FALLBACK_PATH.to_string());
+        let Ok(c) = CString::new(format!("PATH={default_path}")) else {
+            send_spawner_error(cmd_fd, "invalid_params", "PATH contains NUL byte");
             return;
         };
         env_c.push(c);
@@ -2309,6 +2407,8 @@ fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
+    let dir = empty_dir
+        .ok_or_else(|| io::Error::other("missing empty read-only directory for /proc masking"))?;
     let dev_null = c"/dev/null";
     for path in MASKED_PROC_PATHS {
         let Ok(cpath) = CString::new(*path) else {
@@ -2322,31 +2422,35 @@ fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
         }
         let is_dir = (stat_buf.st_mode & libc::S_IFMT) == libc::S_IFDIR;
         if is_dir {
-            if let Some(dir) = empty_dir {
-                // SAFETY: `dir` and `cpath` are NUL-terminated paths.
-                let _ = unsafe {
-                    libc::mount(
-                        dir.as_ptr(),
-                        cpath.as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND,
-                        std::ptr::null(),
-                    )
-                };
-                // SAFETY: remount bind read-only.
-                let _ = unsafe {
-                    libc::mount(
-                        std::ptr::null(),
-                        cpath.as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-                        std::ptr::null(),
-                    )
-                };
+            // SAFETY: `dir` and `cpath` are NUL-terminated paths.
+            if unsafe {
+                libc::mount(
+                    dir.as_ptr(),
+                    cpath.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: remount bind read-only.
+            if unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    cpath.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
             }
         } else {
             // SAFETY: `dev_null` and `cpath` are NUL-terminated paths.
-            let _ = unsafe {
+            if unsafe {
                 libc::mount(
                     dev_null.as_ptr(),
                     cpath.as_ptr(),
@@ -2354,7 +2458,10 @@ fn setup_tree_proc(empty_dir: Option<&CStr>) -> io::Result<()> {
                     libc::MS_BIND,
                     std::ptr::null(),
                 )
-            };
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
     }
     Ok(())

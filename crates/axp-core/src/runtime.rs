@@ -353,9 +353,21 @@ impl AxpRuntime {
 
     /// Query outbound egress enforcement availability for `tier` (RFC 0005 §§1, 7, 8).
     pub async fn egress_availability(&self, tier: EnforcementTier) -> crate::EgressAvailability {
+        self.egress_availability_for_session(tier, false).await
+    }
+
+    /// Query outbound egress enforcement availability for a session, bypassing
+    /// host `probe_egress(Container)` when bound to an environment at `Container` tier.
+    pub async fn egress_availability_for_session(
+        &self,
+        tier: EnforcementTier,
+        is_bound_env: bool,
+    ) -> crate::EgressAvailability {
         if self.egress_state.is_unavailable() {
             crate::EgressAvailability::DescriptorLimit
-        } else if axp_sandbox::probe_egress(tier).await {
+        } else if (is_bound_env && tier == EnforcementTier::Container)
+            || axp_sandbox::probe_egress(tier).await
+        {
             crate::EgressAvailability::Available
         } else {
             crate::EgressAvailability::BackendUnavailable
@@ -603,9 +615,15 @@ impl AxpRuntime {
         let (child_workspace, child_resources) = match (is_v0_2, resources) {
             (false, _) | (true, None) => (parent_workspace, parent_resources),
             (true, Some(req_refs)) => {
+                let has_env_profile = parent_profiles.contains_key(axp_proto::PROFILE_ENVIRONMENT);
                 let default_host = parent_resources.first().and_then(|r| r.host.as_deref());
                 let mut bound = Vec::with_capacity(req_refs.len());
                 for req in req_refs {
+                    if req.kind == "environment" && !has_env_profile {
+                        return Err(Error::ResourceKindUnsupported {
+                            kind: req.kind.clone(),
+                        });
+                    }
                     let resolved_host = req.host.as_deref().or(default_host);
                     let matched = parent_resources.iter().find(|p| {
                         p.kind == req.kind
@@ -620,9 +638,33 @@ impl AxpRuntime {
                         if !bound.contains(parent_res) {
                             bound.push(parent_res.clone());
                         }
-                    } else if req.kind == "environment"
-                        && self.environments.can_bind(parent_session_id, &req.id)
-                    {
+                    } else if req.kind == "environment" {
+                        if let Some(host) = req.host.as_deref() {
+                            if let Some(dh) = default_host {
+                                if host != dh {
+                                    return Err(Error::DelegationWidens {
+                                        reason: format!(
+                                            "resource `{}:{}` targets non-local host `{host}`",
+                                            req.kind, req.id
+                                        ),
+                                        uncovered: None,
+                                    });
+                                }
+                            } else {
+                                return Err(Error::DelegationWidens {
+                                    reason: format!(
+                                        "resource `{}:{}` targets non-local host `{host}`",
+                                        req.kind, req.id
+                                    ),
+                                    uncovered: None,
+                                });
+                            }
+                        }
+                        if !self.environments.can_bind(parent_session_id, &req.id) {
+                            return Err(Error::EnvironmentNotFound {
+                                environment_id: req.id.clone(),
+                            });
+                        }
                         let mut env_ref = req.clone();
                         if env_ref.host.is_none() {
                             env_ref.host = resolved_host.map(str::to_owned);
@@ -636,6 +678,7 @@ impl AxpRuntime {
                                 "resource `{}:{}` is not bound to parent session",
                                 req.kind, req.id
                             ),
+                            uncovered: None,
                         });
                     }
                 }
@@ -744,14 +787,15 @@ impl AxpRuntime {
             (_, Some(allow)) => allow,
             (parent_allow, None) => parent_allow,
         };
-        let egress_avail = if !is_v0_2 || tier == EnforcementTier::DevNone {
+        let egress_avail = if !is_v0_2 || child_tier == EnforcementTier::DevNone {
             crate::EgressAvailability::BackendUnavailable
         } else if self.egress_state.is_unavailable() {
             crate::EgressAvailability::DescriptorLimit
-        } else if parent_caps
-            .grants()
-            .iter()
-            .any(|g| matches!(g, RuntimeCapability::NetConnect(_)))
+        } else if (child_bound_env.is_some() && child_tier == EnforcementTier::Container)
+            || parent_caps
+                .grants()
+                .iter()
+                .any(|g| matches!(g, RuntimeCapability::NetConnect(_)))
         {
             crate::EgressAvailability::Available
         } else {
@@ -2013,6 +2057,7 @@ fn attenuate_delegated_capabilities(
                 ) {
                     return Err(Error::DelegationWidens {
                         reason: format!("capability `{cap}` exceeds parent session grants"),
+                        uncovered: None,
                     });
                 }
                 return Err(Error::CapabilityDenied {
