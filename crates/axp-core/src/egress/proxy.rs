@@ -2,14 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axp_proto::{ChannelId, EgressDestinationSummary, JobId, SessionId};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -20,16 +22,17 @@ use crate::{Error, Result};
 use super::EgressPolicy;
 use super::addr::{NormalizedHost, is_public_ip, normalize_request_host};
 use super::http::{
-    HttpMethod, HttpParseError, MAX_HTTP_HEAD_BYTES, ParsedHttpRequest, has_bare_line_ending,
-    parse_http_head, verify_basic_auth,
+    HttpMethod, HttpParseError, MAX_HTTP_HEAD_BYTES, ParsedHttpRequest,
+    extract_basic_auth_password, has_bare_line_ending, parse_http_head, verify_basic_auth,
 };
 use super::limits::{DnsResolver, EgressRuntimeState, FdBudgetGuard, TreeLimits};
 use super::socks5::{
     SOCKS_VERSION_5, SOCKS5_AUTH_VERSION, SOCKS5_METHOD_NO_ACCEPTABLE, SOCKS5_METHOD_USERPASS,
     SOCKS5_REP_ADDR_NOT_SUPPORTED, SOCKS5_REP_CMD_NOT_SUPPORTED, SOCKS5_REP_CONNECTION_REFUSED,
     SOCKS5_REP_GENERAL_FAILURE, SOCKS5_REP_HOST_UNREACHABLE, SOCKS5_REP_NOT_ALLOWED,
-    SOCKS5_REP_SUCCEEDED, Socks5ParseError, Socks5Target, parse_socks5_auth, parse_socks5_greeting,
-    parse_socks5_request, socks5_reply, verify_socks5_auth,
+    SOCKS5_REP_SUCCEEDED, Socks5ParseError, Socks5Target, extract_socks5_auth_password,
+    parse_socks5_auth, parse_socks5_greeting, parse_socks5_request, socks5_reply,
+    verify_socks5_auth,
 };
 use super::tls::{ClientHelloOutcome, MAX_TLS_CLIENT_HELLO_BYTES, inspect_tls_client_hello};
 
@@ -335,32 +338,165 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Single-tree credential and state for a dedicated per-tree egress proxy.
 #[derive(Clone)]
-struct ProxyContext {
+pub struct SingleTreeAuth {
     session_id: SessionId,
     password: Arc<String>,
-    grants: Arc<RwLock<Vec<NetConnectTarget>>>,
     tunnels: Arc<Mutex<Vec<RegisteredTunnel>>>,
+    tree_limits: Arc<TreeLimits>,
+    audit: AuditTracker,
+}
+
+impl SingleTreeAuth {
+    fn to_dispatch(&self) -> TreeDispatch {
+        TreeDispatch {
+            session_id: self.session_id.clone(),
+            tunnels: Arc::clone(&self.tunnels),
+            tree_limits: Arc::clone(&self.tree_limits),
+            audit: self.audit.clone(),
+            _tree_in_flight: None,
+        }
+    }
+}
+
+/// Registered process-tree entry on a shared environment egress proxy (RFC 0006 §7).
+#[derive(Clone)]
+pub struct RegisteredTree {
+    session_id: SessionId,
+    tunnels: Arc<Mutex<Vec<RegisteredTunnel>>>,
+    tree_limits: Arc<TreeLimits>,
+    audit: AuditTracker,
+    in_flight: Arc<InFlightCounter>,
+    finished: Arc<AtomicBool>,
+    summary_emitted: Arc<AtomicBool>,
+}
+
+impl RegisteredTree {
+    fn to_dispatch(&self, tree_in_flight: InFlightGuard) -> TreeDispatch {
+        TreeDispatch {
+            session_id: self.session_id.clone(),
+            tunnels: Arc::clone(&self.tunnels),
+            tree_limits: Arc::clone(&self.tree_limits),
+            audit: self.audit.clone(),
+            _tree_in_flight: Some(tree_in_flight),
+        }
+    }
+}
+
+/// Authentication and per-tree accounting mode for an [`EgressProxyHandle`].
+#[derive(Clone)]
+pub enum ProxyAuthMode {
+    /// Dedicated per-tree proxy with a single password (RFC 0005).
+    Single(SingleTreeAuth),
+    /// Shared per-environment proxy keyed by per-tree passwords (RFC 0006 §7).
+    Shared(Arc<RwLock<HashMap<String, RegisteredTree>>>),
+}
+
+struct TreeDispatch {
+    session_id: SessionId,
+    tunnels: Arc<Mutex<Vec<RegisteredTunnel>>>,
+    tree_limits: Arc<TreeLimits>,
+    audit: AuditTracker,
+    _tree_in_flight: Option<InFlightGuard>,
+}
+
+/// RAII guard for a process tree registered on a shared environment egress proxy.
+///
+/// Calling [`EnvironmentTreeGuard::finish`] revokes the tree's password, cancels
+/// its active tunnels, waits for its in-flight connections to complete, and
+/// emits `EgressSummary` to the tree's starting session. Dropping the guard
+/// without calling `finish` performs synchronous cleanup.
+pub struct EnvironmentTreeGuard {
+    password: String,
+    tree: RegisteredTree,
+    map: Arc<RwLock<HashMap<String, RegisteredTree>>>,
+    completed: bool,
+}
+
+impl EnvironmentTreeGuard {
+    /// Revoke this tree's password, cancel its active tunnels, wait for its
+    /// in-flight connections, and emit `EgressSummary` to its starting session.
+    pub async fn finish(mut self) {
+        self.completed = true;
+        {
+            let mut map = self.map.write().unwrap_or_else(|p| p.into_inner());
+            map.remove(&self.password);
+        }
+        self.tree.finished.store(true, Ordering::Release);
+        {
+            let tunnels = self.tree.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+            for tunnel in tunnels.iter() {
+                tunnel.cancel.cancel();
+            }
+        }
+        self.tree.in_flight.wait_zero().await;
+        if !self.tree.summary_emitted.swap(true, Ordering::AcqRel) {
+            self.tree.audit.emit_summary();
+        }
+    }
+}
+
+impl Drop for EnvironmentTreeGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut map = self.map.write().unwrap_or_else(|p| p.into_inner());
+            map.remove(&self.password);
+        }
+        self.tree.finished.store(true, Ordering::Release);
+        {
+            let tunnels = self.tree.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+            for tunnel in tunnels.iter() {
+                tunnel.cancel.cancel();
+            }
+        }
+        if !self.tree.summary_emitted.swap(true, Ordering::AcqRel) {
+            self.tree.audit.emit_summary();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ProxyContext {
+    auth_mode: ProxyAuthMode,
+    grants: Arc<RwLock<Vec<NetConnectTarget>>>,
     next_tunnel_id: Arc<AtomicU64>,
     policy: Arc<EgressPolicy>,
     runtime_state: EgressRuntimeState,
-    tree_limits: Arc<TreeLimits>,
+    shared_handshake_limiter: Arc<Semaphore>,
     resolver: Arc<dyn DnsResolver>,
-    audit: AuditTracker,
     in_flight: Arc<InFlightCounter>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
-/// Handle to a running per-tree HTTP/SOCKS5 egress proxy.
+impl ProxyContext {
+    fn try_acquire_handshake(&self) -> Option<OwnedSemaphorePermit> {
+        match &self.auth_mode {
+            ProxyAuthMode::Single(single) => single.tree_limits.try_acquire_handshake(),
+            ProxyAuthMode::Shared(_) => self
+                .shared_handshake_limiter
+                .clone()
+                .try_acquire_owned()
+                .ok(),
+        }
+    }
+}
+
+/// Handle to a running per-tree or shared-environment HTTP/SOCKS5 egress proxy.
 pub struct EgressProxyHandle {
     password: String,
     local_addrs: Vec<SocketAddr>,
+    #[cfg(unix)]
+    unix_socket_path: Option<PathBuf>,
+    auth_mode: ProxyAuthMode,
     grants: Arc<RwLock<Vec<NetConnectTarget>>>,
-    tunnels: Arc<Mutex<Vec<RegisteredTunnel>>>,
+    policy: Arc<EgressPolicy>,
     shutdown_tx: watch::Sender<bool>,
     accept_handles: Vec<JoinHandle<()>>,
     in_flight: Arc<InFlightCounter>,
-    audit: AuditTracker,
     _fd_guard: Option<FdBudgetGuard>,
 }
 
@@ -390,18 +526,26 @@ impl EgressProxyHandle {
         let in_flight = Arc::new(InFlightCounter::new());
         let audit = AuditTracker::new(owner, session_id.clone(), sessions);
         let tree_limits = Arc::new(TreeLimits::new(&policy));
+        let shared_handshake_limiter =
+            Arc::new(Semaphore::new(policy.max_egress_handshakes.max(1)));
 
-        let ctx = ProxyContext {
+        let auth_mode = ProxyAuthMode::Single(SingleTreeAuth {
             session_id,
             password: Arc::new(password.clone()),
-            grants: Arc::clone(&grants),
-            tunnels: Arc::clone(&tunnels),
-            next_tunnel_id: Arc::new(AtomicU64::new(1)),
-            policy: Arc::new(policy),
-            runtime_state,
+            tunnels,
             tree_limits,
+            audit,
+        });
+        let policy_arc = Arc::new(policy.clone());
+
+        let ctx = ProxyContext {
+            auth_mode: auth_mode.clone(),
+            grants: Arc::clone(&grants),
+            next_tunnel_id: Arc::new(AtomicU64::new(1)),
+            policy: Arc::clone(&policy_arc),
+            runtime_state,
+            shared_handshake_limiter,
             resolver,
-            audit: audit.clone(),
             in_flight: Arc::clone(&in_flight),
             shutdown_rx,
         };
@@ -415,17 +559,130 @@ impl EgressProxyHandle {
         Self {
             password,
             local_addrs,
+            #[cfg(unix)]
+            unix_socket_path: None,
+            auth_mode,
             grants,
-            tunnels,
+            policy: policy_arc,
             shutdown_tx,
             accept_handles,
             in_flight,
-            audit,
             _fd_guard: fd_guard,
         }
     }
 
-    /// Return the proxy password (`axp:<password>`).
+    /// Spawn a shared Unix-socket egress proxy for an execution environment (RFC 0006 §7).
+    ///
+    /// Binds `socket_path` with mode `0o666`, accepts connections using
+    /// [`ProxyAuthMode::Shared`], and unlinks `socket_path` on shutdown.
+    #[cfg(unix)]
+    pub fn spawn_environment_unix(
+        socket_path: PathBuf,
+        grants: Vec<NetConnectTarget>,
+        policy: EgressPolicy,
+        runtime_state: EgressRuntimeState,
+        resolver: Arc<dyn DnsResolver>,
+        fd_guard: Option<FdBudgetGuard>,
+    ) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let listener =
+            tokio::net::UnixListener::bind(&socket_path).map_err(|err| Error::ExecutionFailed {
+                reason: format!(
+                    "failed to bind environment egress socket `{}`: {err}",
+                    socket_path.display()
+                ),
+            })?;
+        if let Err(err) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666))
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(Error::ExecutionFailed {
+                reason: format!(
+                    "failed to set permissions on `{}`: {err}",
+                    socket_path.display()
+                ),
+            });
+        }
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let grants = Arc::new(RwLock::new(grants));
+        let in_flight = Arc::new(InFlightCounter::new());
+        let shared_handshake_limiter =
+            Arc::new(Semaphore::new(policy.max_egress_handshakes.max(1)));
+        let auth_mode = ProxyAuthMode::Shared(Arc::new(RwLock::new(HashMap::new())));
+        let policy_arc = Arc::new(policy);
+
+        let ctx = ProxyContext {
+            auth_mode: auth_mode.clone(),
+            grants: Arc::clone(&grants),
+            next_tunnel_id: Arc::new(AtomicU64::new(1)),
+            policy: Arc::clone(&policy_arc),
+            runtime_state,
+            shared_handshake_limiter,
+            resolver,
+            in_flight: Arc::clone(&in_flight),
+            shutdown_rx,
+        };
+
+        let accept_handle = tokio::spawn(accept_loop_unix(listener, ctx));
+
+        Ok(Self {
+            password: String::new(),
+            local_addrs: Vec::new(),
+            unix_socket_path: Some(socket_path),
+            auth_mode,
+            grants,
+            policy: policy_arc,
+            shutdown_tx,
+            accept_handles: vec![accept_handle],
+            in_flight,
+            _fd_guard: fd_guard,
+        })
+    }
+
+    /// Register a new process tree on a shared environment proxy, returning a
+    /// fresh 128-bit password and a guard that revokes and summarizes the tree.
+    pub fn register_tree(
+        &self,
+        owner: EgressOwner,
+        session_id: SessionId,
+        sessions: SessionStore,
+    ) -> Result<(String, EnvironmentTreeGuard)> {
+        let ProxyAuthMode::Shared(map) = &self.auth_mode else {
+            return Err(Error::InvalidParams {
+                reason: "register_tree requires a shared environment proxy".to_owned(),
+            });
+        };
+
+        let tree = RegisteredTree {
+            session_id: session_id.clone(),
+            tunnels: Arc::new(Mutex::new(Vec::new())),
+            tree_limits: Arc::new(TreeLimits::new(&self.policy)),
+            audit: AuditTracker::new(owner, session_id, sessions),
+            in_flight: Arc::new(InFlightCounter::new()),
+            finished: Arc::new(AtomicBool::new(false)),
+            summary_emitted: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+        let mut password = generate_proxy_password()?;
+        while guard.contains_key(&password) {
+            password = generate_proxy_password()?;
+        }
+        guard.insert(password.clone(), tree.clone());
+        drop(guard);
+
+        let tree_guard = EnvironmentTreeGuard {
+            password: password.clone(),
+            tree,
+            map: Arc::clone(map),
+            completed: false,
+        };
+        Ok((password, tree_guard))
+    }
+
+    /// Return the proxy password (`axp:<password>`). Empty for shared proxies.
     pub fn password(&self) -> &str {
         &self.password
     }
@@ -435,7 +692,13 @@ impl EgressProxyHandle {
         &self.local_addrs
     }
 
-    /// Withdraw `revoked` grants from the tree's effective set and immediately
+    /// Return the bound Unix socket path when running as a shared Unix proxy.
+    #[cfg(unix)]
+    pub fn unix_socket_path(&self) -> Option<&Path> {
+        self.unix_socket_path.as_deref()
+    }
+
+    /// Withdraw `revoked` grants from the proxy's effective set and immediately
     /// cancel every open tunnel no remaining grant covers (RFC 0005 §3).
     pub fn revoke_grants(&self, revoked: &[NetConnectTarget]) {
         if revoked.is_empty() {
@@ -444,29 +707,112 @@ impl EgressProxyHandle {
         let mut grants = self.grants.write().unwrap_or_else(|p| p.into_inner());
         grants.retain(|g| !revoked.contains(g));
 
-        let tunnels = self.tunnels.lock().unwrap_or_else(|p| p.into_inner());
-        for tunnel in tunnels.iter() {
-            if !host_is_granted(&grants, &tunnel.host, tunnel.port) {
-                tunnel.cancel.cancel();
+        match &self.auth_mode {
+            ProxyAuthMode::Single(single) => {
+                let tunnels = single.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+                for tunnel in tunnels.iter() {
+                    if !host_is_granted(&grants, &tunnel.host, tunnel.port) {
+                        tunnel.cancel.cancel();
+                    }
+                }
+            }
+            ProxyAuthMode::Shared(map) => {
+                let trees: Vec<RegisteredTree> = {
+                    let guard = map.read().unwrap_or_else(|p| p.into_inner());
+                    guard.values().cloned().collect()
+                };
+                for tree in trees {
+                    let tunnels = tree.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+                    for tunnel in tunnels.iter() {
+                        if !host_is_granted(&grants, &tunnel.host, tunnel.port) {
+                            tunnel.cancel.cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Signal the proxy to stop accepting connections and cancel all active tunnels
+    /// without consuming `self` (used when shared behind an `Arc`).
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        match &self.auth_mode {
+            ProxyAuthMode::Single(single) => {
+                let tunnels = single.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+                for tunnel in tunnels.iter() {
+                    tunnel.cancel.cancel();
+                }
+            }
+            ProxyAuthMode::Shared(map) => {
+                let trees: Vec<RegisteredTree> = {
+                    let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+                    guard.drain().map(|(_, tree)| tree).collect()
+                };
+                for tree in trees {
+                    tree.finished.store(true, Ordering::Release);
+                    let tunnels = tree.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+                    for tunnel in tunnels.iter() {
+                        tunnel.cancel.cancel();
+                    }
+                }
             }
         }
     }
 
     /// Stop all listeners, close all open tunnels, wait for in-flight handlers
     /// to finish accounting, and emit `EgressSummary` (always after `EgressDenied`).
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        {
-            let tunnels = self.tunnels.lock().unwrap_or_else(|p| p.into_inner());
-            for tunnel in tunnels.iter() {
-                tunnel.cancel.cancel();
+        match &self.auth_mode {
+            ProxyAuthMode::Single(single) => {
+                let tunnels = single.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+                for tunnel in tunnels.iter() {
+                    tunnel.cancel.cancel();
+                }
+            }
+            ProxyAuthMode::Shared(map) => {
+                let trees: Vec<RegisteredTree> = {
+                    let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+                    guard.drain().map(|(_, tree)| tree).collect()
+                };
+                for tree in trees {
+                    tree.finished.store(true, Ordering::Release);
+                    {
+                        let tunnels = tree.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+                        for tunnel in tunnels.iter() {
+                            tunnel.cancel.cancel();
+                        }
+                    }
+                    tree.in_flight.wait_zero().await;
+                    if !tree.summary_emitted.swap(true, Ordering::AcqRel) {
+                        tree.audit.emit_summary();
+                    }
+                }
             }
         }
-        for handle in self.accept_handles {
+        let handles = std::mem::take(&mut self.accept_handles);
+        for handle in handles {
             let _ = handle.await;
         }
         self.in_flight.wait_zero().await;
-        self.audit.emit_summary();
+        if let ProxyAuthMode::Single(single) = &self.auth_mode {
+            single.audit.emit_summary();
+        }
+        #[cfg(unix)]
+        if let Some(path) = self.unix_socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for EgressProxyHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        #[cfg(unix)]
+        if let Some(path) = self.unix_socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -486,28 +832,7 @@ async fn accept_loop(listener: TcpListener, mut ctx: ProxyContext) {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
-                        // At-accept limits: handshakes, total connections, and 2-fd budget.
-                        let Some(handshake_guard) = ctx.tree_limits.try_acquire_handshake() else {
-                            drop(stream);
-                            continue;
-                        };
-                        let Some(total_conn_guard) = ctx.runtime_state.try_acquire_total_connection() else {
-                            drop(stream);
-                            continue;
-                        };
-                        let Some(fd_guard) = ctx.runtime_state.try_reserve_connection_fds() else {
-                            drop(stream);
-                            continue;
-                        };
-
-                        let task_guard = ctx.in_flight.enter();
-                        let conn_ctx = ctx.clone();
-                        tokio::spawn(async move {
-                            let _task_guard = task_guard;
-                            let _total_conn_guard = total_conn_guard;
-                            let _fd_guard = fd_guard;
-                            handle_client(stream, conn_ctx, handshake_guard).await;
-                        });
+                        spawn_accepted_client(stream, &ctx);
                     }
                     Err(err) => {
                         let backoff = if is_fd_exhaustion(&err) {
@@ -524,6 +849,62 @@ async fn accept_loop(listener: TcpListener, mut ctx: ProxyContext) {
             }
         }
     }
+}
+
+#[cfg(unix)]
+async fn accept_loop_unix(listener: tokio::net::UnixListener, mut ctx: ProxyContext) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut ctx.shutdown_rx) => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        spawn_accepted_client(stream, &ctx);
+                    }
+                    Err(err) => {
+                        let backoff = if is_fd_exhaustion(&err) {
+                            Duration::from_millis(100)
+                        } else {
+                            Duration::from_millis(10)
+                        };
+                        tokio::select! {
+                            _ = wait_shutdown(&mut ctx.shutdown_rx) => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn spawn_accepted_client<S>(stream: S, ctx: &ProxyContext)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // At-accept limits: handshakes, total connections, and 2-fd budget.
+    let Some(handshake_guard) = ctx.try_acquire_handshake() else {
+        drop(stream);
+        return;
+    };
+    let Some(total_conn_guard) = ctx.runtime_state.try_acquire_total_connection() else {
+        drop(stream);
+        return;
+    };
+    let Some(fd_guard) = ctx.runtime_state.try_reserve_connection_fds() else {
+        drop(stream);
+        return;
+    };
+
+    let task_guard = ctx.in_flight.enter();
+    let conn_ctx = ctx.clone();
+    tokio::spawn(async move {
+        let _task_guard = task_guard;
+        let _total_conn_guard = total_conn_guard;
+        let _fd_guard = fd_guard;
+        handle_client(stream, conn_ctx, handshake_guard).await;
+    });
 }
 
 #[cfg(unix)]
@@ -591,21 +972,23 @@ impl DenialReason {
     }
 }
 
-async fn handle_client(
-    mut client: TcpStream,
+async fn handle_client<S>(
+    mut client: S,
     mut ctx: ProxyContext,
     handshake_guard: OwnedSemaphorePermit,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let request_timeout = Duration::from_millis(ctx.policy.egress_request_timeout_ms);
 
     // Steps 1 & 2: Read request and verify credential within egress_request_timeout_ms.
     let step1_res = tokio::select! {
         _ = wait_shutdown(&mut ctx.shutdown_rx) => return,
-        res = tokio::time::timeout(request_timeout, read_and_auth_request(&mut client, &ctx.password)) => res,
+        res = tokio::time::timeout(request_timeout, read_and_auth_request(&mut client, &ctx.auth_mode)) => res,
     };
 
-    let proto = match step1_res {
-        Ok(Some(p)) => p,
+    let (proto, tree) = match step1_res {
+        Ok(Some(res)) => res,
         Ok(None) | Err(_) => return,
     };
 
@@ -637,7 +1020,7 @@ async fn handle_client(
     // Step 3: Normalize destination host and match against active grants before resolution.
     let Ok(normalized_host) = normalize_request_host(&raw_host) else {
         deny_and_audit(
-            &ctx,
+            &tree.audit,
             &mut client,
             is_socks5,
             &raw_host,
@@ -649,10 +1032,11 @@ async fn handle_client(
     };
     let audit_host = normalized_host.to_string();
 
-    let Some((tunnel_cancel, _reg_guard)) = register_if_granted(&ctx, &normalized_host, port)
+    let Some((tunnel_cancel, _reg_guard)) =
+        register_if_granted(&ctx, &tree, &normalized_host, port)
     else {
         deny_and_audit(
-            &ctx,
+            &tree.audit,
             &mut client,
             is_socks5,
             &audit_host,
@@ -664,9 +1048,9 @@ async fn handle_client(
     };
 
     // Step 4: Limits (per-tree connections, per-session connections, lookup slots, connect rate).
-    let Some(_tree_conn_guard) = ctx.tree_limits.try_acquire_connection() else {
+    let Some(_tree_conn_guard) = tree.tree_limits.try_acquire_connection() else {
         deny_and_audit(
-            &ctx,
+            &tree.audit,
             &mut client,
             is_socks5,
             &audit_host,
@@ -677,11 +1061,11 @@ async fn handle_client(
         return;
     };
     let Some(_session_conn_guard) = ctx.runtime_state.try_acquire_session_connection(
-        &ctx.session_id,
+        &tree.session_id,
         ctx.policy.max_egress_connections_per_session,
     ) else {
         deny_and_audit(
-            &ctx,
+            &tree.audit,
             &mut client,
             is_socks5,
             &audit_host,
@@ -694,9 +1078,9 @@ async fn handle_client(
 
     let lookup_permits = match &normalized_host {
         NormalizedHost::Dns(_) => {
-            let Some(tree_l) = ctx.tree_limits.try_acquire_lookup() else {
+            let Some(tree_l) = tree.tree_limits.try_acquire_lookup() else {
                 deny_and_audit(
-                    &ctx,
+                    &tree.audit,
                     &mut client,
                     is_socks5,
                     &audit_host,
@@ -708,7 +1092,7 @@ async fn handle_client(
             };
             let Some(total_l) = ctx.runtime_state.try_acquire_lookup_slot() else {
                 deny_and_audit(
-                    &ctx,
+                    &tree.audit,
                     &mut client,
                     is_socks5,
                     &audit_host,
@@ -723,9 +1107,9 @@ async fn handle_client(
         NormalizedHost::Ip(_) => None,
     };
 
-    if !ctx.tree_limits.try_take_connect_token() {
+    if !tree.tree_limits.try_take_connect_token() {
         deny_and_audit(
-            &ctx,
+            &tree.audit,
             &mut client,
             is_socks5,
             &audit_host,
@@ -761,7 +1145,7 @@ async fn handle_client(
                 Ok(Ok(Ok(addrs))) if !addrs.is_empty() => addrs,
                 _ => {
                     deny_and_audit(
-                        &ctx,
+                        &tree.audit,
                         &mut client,
                         is_socks5,
                         &audit_host,
@@ -780,7 +1164,7 @@ async fn handle_client(
                 .any(|exempt| exempt.matches_destination(dns, None, port));
             if !private_allowed && addrs.iter().any(|a| !is_public_ip(a.ip())) {
                 deny_and_audit(
-                    &ctx,
+                    &tree.audit,
                     &mut client,
                     is_socks5,
                     &audit_host,
@@ -807,7 +1191,7 @@ async fn handle_client(
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) if is_fd_exhaustion(&err) => {
             deny_and_audit(
-                &ctx,
+                &tree.audit,
                 &mut client,
                 is_socks5,
                 &audit_host,
@@ -819,7 +1203,7 @@ async fn handle_client(
         }
         Ok(Err(_)) | Err(_) => {
             deny_and_audit(
-                &ctx,
+                &tree.audit,
                 &mut client,
                 is_socks5,
                 &audit_host,
@@ -846,7 +1230,7 @@ async fn handle_client(
             let Some(head) = forward_head else {
                 return;
             };
-            ctx.audit.record_allowed(&audit_host, port);
+            tree.audit.record_allowed(&audit_host, port);
             drop(handshake_guard);
             if upstream.write_all(&head).await.is_err() {
                 return;
@@ -854,7 +1238,7 @@ async fn handle_client(
             initial_up_bytes = initial_up_bytes.saturating_add(head.len() as u64);
             if !pending_client_bytes.is_empty() {
                 if upstream.write_all(&pending_client_bytes).await.is_err() {
-                    ctx.audit
+                    tree.audit
                         .record_bytes(&audit_host, port, initial_up_bytes, 0);
                     return;
                 }
@@ -871,7 +1255,7 @@ async fn handle_client(
             {
                 return;
             }
-            ctx.audit.record_allowed(&audit_host, port);
+            tree.audit.record_allowed(&audit_host, port);
             drop(handshake_guard);
             if let NormalizedHost::Dns(dns) = &normalized_host {
                 expected_tls_sni = Some(dns.clone());
@@ -882,7 +1266,7 @@ async fn handle_client(
             if client.write_all(&reply).await.is_err() {
                 return;
             }
-            ctx.audit.record_allowed(&audit_host, port);
+            tree.audit.record_allowed(&audit_host, port);
             drop(handshake_guard);
             if let NormalizedHost::Dns(dns) = &normalized_host {
                 expected_tls_sni = Some(dns.clone());
@@ -898,7 +1282,7 @@ async fn handle_client(
         expected_tls_sni,
         request_timeout,
         idle_timeout,
-        &ctx.audit,
+        &tree.audit,
         &audit_host,
         port,
         tunnel_cancel,
@@ -906,7 +1290,7 @@ async fn handle_client(
     )
     .await;
 
-    ctx.audit.record_bytes(
+    tree.audit.record_bytes(
         &audit_host,
         port,
         initial_up_bytes.saturating_add(up_bytes),
@@ -915,8 +1299,8 @@ async fn handle_client(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn relay_tunnel(
-    client: TcpStream,
+async fn relay_tunnel<S>(
+    client: S,
     upstream: TcpStream,
     initial_client_bytes: Vec<u8>,
     expected_tls_sni: Option<String>,
@@ -927,8 +1311,11 @@ async fn relay_tunnel(
     port: u16,
     cancel: Arc<TunnelCancel>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> (u64, u64) {
-    let (mut client_r, mut client_w) = client.into_split();
+) -> (u64, u64)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut client_r, mut client_w) = tokio::io::split(client);
     let (mut up_r, mut up_w) = upstream.into_split();
 
     let tunnel_start = Instant::now();
@@ -1105,6 +1492,7 @@ async fn wait_idle(tunnel_start: Instant, last_activity_ms: &AtomicU64, idle_tim
 
 fn register_if_granted(
     ctx: &ProxyContext,
+    tree: &TreeDispatch,
     host: &NormalizedHost,
     port: u16,
 ) -> Option<(Arc<TunnelCancel>, TunnelRegistrationGuard)> {
@@ -1115,7 +1503,7 @@ fn register_if_granted(
 
     let id = ctx.next_tunnel_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(TunnelCancel::new());
-    let mut tunnels = ctx.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+    let mut tunnels = tree.tunnels.lock().unwrap_or_else(|p| p.into_inner());
     tunnels.push(RegisteredTunnel {
         id,
         host: host.clone(),
@@ -1127,7 +1515,7 @@ fn register_if_granted(
         cancel,
         TunnelRegistrationGuard {
             id,
-            tunnels: Arc::clone(&ctx.tunnels),
+            tunnels: Arc::clone(&tree.tunnels),
         },
     ))
 }
@@ -1143,10 +1531,53 @@ fn host_is_granted(grants: &[NetConnectTarget], host: &NormalizedHost, port: u16
     }
 }
 
-async fn read_and_auth_request(
-    client: &mut TcpStream,
-    expected_password: &str,
-) -> Option<ClientProtocol> {
+fn authenticate_socks5(
+    auth: &super::socks5::Socks5Auth,
+    auth_mode: &ProxyAuthMode,
+) -> Option<TreeDispatch> {
+    match auth_mode {
+        ProxyAuthMode::Single(single) => {
+            verify_socks5_auth(auth, &single.password).then(|| single.to_dispatch())
+        }
+        ProxyAuthMode::Shared(map) => {
+            let pw = extract_socks5_auth_password(auth)?;
+            let guard = map.read().unwrap_or_else(|p| p.into_inner());
+            let tree = guard.get(pw)?;
+            if tree.finished.load(Ordering::Acquire) {
+                return None;
+            }
+            let in_flight_guard = tree.in_flight.enter();
+            Some(tree.to_dispatch(in_flight_guard))
+        }
+    }
+}
+
+fn authenticate_http(header: Option<&str>, auth_mode: &ProxyAuthMode) -> Option<TreeDispatch> {
+    let hdr = header?;
+    match auth_mode {
+        ProxyAuthMode::Single(single) => {
+            verify_basic_auth(hdr, &single.password).then(|| single.to_dispatch())
+        }
+        ProxyAuthMode::Shared(map) => {
+            let pw = extract_basic_auth_password(hdr)?;
+            let guard = map.read().unwrap_or_else(|p| p.into_inner());
+            let tree = guard.get(&pw)?;
+            if tree.finished.load(Ordering::Acquire) {
+                return None;
+            }
+            let in_flight_guard = tree.in_flight.enter();
+            Some(tree.to_dispatch(in_flight_guard))
+        }
+    }
+}
+
+async fn read_and_auth_request<S>(
+    client: &mut S,
+    auth_mode: &ProxyAuthMode,
+) -> Option<(ClientProtocol, TreeDispatch)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
@@ -1164,16 +1595,19 @@ async fn read_and_auth_request(
     match buf[0] {
         // SOCKS4 / SOCKS4a: refused silently by closing connection.
         0x04 => None,
-        SOCKS_VERSION_5 => handle_socks5_negotiation(client, buf, expected_password).await,
-        _ => handle_http_head_and_auth(client, buf, expected_password).await,
+        SOCKS_VERSION_5 => handle_socks5_negotiation(client, buf, auth_mode).await,
+        _ => handle_http_head_and_auth(client, buf, auth_mode).await,
     }
 }
 
-async fn handle_socks5_negotiation(
-    client: &mut TcpStream,
+async fn handle_socks5_negotiation<S>(
+    client: &mut S,
     mut buf: Vec<u8>,
-    expected_password: &str,
-) -> Option<ClientProtocol> {
+    auth_mode: &ProxyAuthMode,
+) -> Option<(ClientProtocol, TreeDispatch)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // 1. Greeting
     let greeting = loop {
         match parse_socks5_greeting(&buf) {
@@ -1216,10 +1650,10 @@ async fn handle_socks5_negotiation(
     };
     buf.drain(..auth.consumed);
 
-    if !verify_socks5_auth(&auth, expected_password) {
+    let Some(tree) = authenticate_socks5(&auth, auth_mode) else {
         let _ = client.write_all(&[SOCKS5_AUTH_VERSION, 0x01]).await;
         return None;
-    }
+    };
     if client
         .write_all(&[SOCKS5_AUTH_VERSION, 0x00])
         .await
@@ -1254,18 +1688,24 @@ async fn handle_socks5_negotiation(
     };
     buf.drain(..req.consumed);
 
-    Some(ClientProtocol::Socks5 {
-        target: req.target,
-        port: req.port,
-        initial_client_bytes: buf,
-    })
+    Some((
+        ClientProtocol::Socks5 {
+            target: req.target,
+            port: req.port,
+            initial_client_bytes: buf,
+        },
+        tree,
+    ))
 }
 
-async fn handle_http_head_and_auth(
-    client: &mut TcpStream,
+async fn handle_http_head_and_auth<S>(
+    client: &mut S,
     mut buf: Vec<u8>,
-    expected_password: &str,
-) -> Option<ClientProtocol> {
+    auth_mode: &ProxyAuthMode,
+) -> Option<(ClientProtocol, TreeDispatch)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (parsed, initial_client_bytes) = loop {
         let search_len = buf.len().min(MAX_HTTP_HEAD_BYTES);
         if let Some(pos) = buf[..search_len].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1304,11 +1744,7 @@ async fn handle_http_head_and_auth(
         }
     };
 
-    let authed = parsed
-        .auth_header
-        .as_deref()
-        .is_some_and(|hdr| verify_basic_auth(hdr, expected_password));
-    if !authed {
+    let Some(tree) = authenticate_http(parsed.auth_header.as_deref(), auth_mode) else {
         let body = "proxy authentication required\n";
         let resp = format!(
             "HTTP/1.1 407 Proxy Authentication Required\r\n\
@@ -1321,15 +1757,21 @@ async fn handle_http_head_and_auth(
         );
         let _ = client.write_all(resp.as_bytes()).await;
         return None;
-    }
+    };
 
-    Some(ClientProtocol::Http {
-        req: parsed,
-        initial_client_bytes,
-    })
+    Some((
+        ClientProtocol::Http {
+            req: parsed,
+            initial_client_bytes,
+        },
+        tree,
+    ))
 }
 
-async fn read_more_into(client: &mut TcpStream, buf: &mut Vec<u8>, max_len: usize) -> bool {
+async fn read_more_into<S>(client: &mut S, buf: &mut Vec<u8>, max_len: usize) -> bool
+where
+    S: AsyncRead + Unpin,
+{
     if buf.len() >= max_len {
         return false;
     }
@@ -1344,25 +1786,29 @@ async fn read_more_into(client: &mut TcpStream, buf: &mut Vec<u8>, max_len: usiz
     }
 }
 
-async fn deny_and_audit(
-    ctx: &ProxyContext,
-    client: &mut TcpStream,
+async fn deny_and_audit<S>(
+    audit: &AuditTracker,
+    client: &mut S,
     is_socks5: bool,
     host: &str,
     port: u16,
     reason: DenialReason,
-) {
-    ctx.audit.record_denial(host, port, reason.as_str());
+) where
+    S: AsyncWrite + Unpin,
+{
+    audit.record_denial(host, port, reason.as_str());
     send_denial(client, is_socks5, host, port, reason).await;
 }
 
-async fn send_denial(
-    client: &mut TcpStream,
+async fn send_denial<S>(
+    client: &mut S,
     is_socks5: bool,
     host: &str,
     port: u16,
     reason: DenialReason,
-) {
+) where
+    S: AsyncWrite + Unpin,
+{
     if is_socks5 {
         let reply = socks5_reply(reason.socks5_rep(), unspec_v4());
         let _ = client.write_all(&reply).await;
@@ -1373,7 +1819,10 @@ async fn send_denial(
     }
 }
 
-async fn send_http_error(client: &mut TcpStream, code: u16, phrase: &str, body: &str) {
+async fn send_http_error<S>(client: &mut S, code: u16, phrase: &str, body: &str)
+where
+    S: AsyncWrite + Unpin,
+{
     let resp = format!(
         "HTTP/1.1 {code} {phrase}\r\n\
          Content-Type: text/plain\r\n\
@@ -2031,5 +2480,193 @@ mod tests {
             }
             other => panic!("expected EgressSummary, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_unix_proxy_authenticates_two_trees_and_routes_audits_separately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let port = echo_addr.port();
+
+        let sessions = SessionStore::new();
+        let sid1 = SessionId("s_tree1".into());
+        let sid2 = SessionId("s_tree2".into());
+        sessions
+            .open(
+                sid1.clone(),
+                None,
+                EnforcementTier::Container,
+                CapabilitySet::default(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+        sessions
+            .open(
+                sid2.clone(),
+                None,
+                EnforcementTier::Container,
+                CapabilitySet::default(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("egress.sock");
+        let policy = EgressPolicy {
+            egress_private_hosts: vec![NetConnectTarget::parse("allowed.example").unwrap()],
+            ..EgressPolicy::default()
+        };
+        let resolver = MockDns::fixed(vec![("allowed.example", "127.0.0.1".parse().unwrap())]);
+        let grants = vec![NetConnectTarget::parse(&format!("allowed.example:{port}")).unwrap()];
+        let runtime_state = EgressRuntimeState::with_soft_nofile(&policy, None);
+
+        let proxy = EgressProxyHandle::spawn_environment_unix(
+            sock_path.clone(),
+            grants,
+            policy,
+            runtime_state,
+            resolver,
+            None,
+        )
+        .unwrap();
+
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+
+        let (pw1, guard1) = proxy
+            .register_tree(
+                EgressOwner::Job(JobId("j_1".into())),
+                sid1.clone(),
+                sessions.clone(),
+            )
+            .unwrap();
+        let (pw2, guard2) = proxy
+            .register_tree(
+                EgressOwner::Channel(ChannelId("ch_1".into())),
+                sid2.clone(),
+                sessions.clone(),
+            )
+            .unwrap();
+        assert_ne!(pw1, pw2);
+
+        let auth1 = basic_auth_header(&pw1);
+        let auth2 = basic_auth_header(&pw2);
+
+        // Tree 1 allowed CONNECT + echo
+        let mut s1 = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        s1.write_all(
+            format!(
+                "CONNECT allowed.example:{port} HTTP/1.1\r\nProxy-Authorization: {auth1}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 64];
+        let n = s1.read(&mut head).await.unwrap();
+        assert!(
+            std::str::from_utf8(&head[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200 ")
+        );
+        s1.write_all(b"hi").await.unwrap();
+        let mut echo = [0u8; 2];
+        s1.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"hi");
+        drop(s1);
+
+        // Tree 1 denied host
+        let mut s1_deny = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        s1_deny
+            .write_all(
+                format!(
+                    "CONNECT tree1-bad.example:443 HTTP/1.1\r\nProxy-Authorization: {auth1}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp1 = String::new();
+        s1_deny.read_to_string(&mut resp1).await.unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 403 "));
+
+        // Tree 2 denied host
+        let mut s2_deny = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        s2_deny
+            .write_all(
+                format!(
+                    "CONNECT tree2-bad.example:443 HTTP/1.1\r\nProxy-Authorization: {auth2}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp2 = String::new();
+        s2_deny.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 403 "));
+
+        // Finish tree 1 -> revokes pw1 and emits summary to sid1 only
+        guard1.finish().await;
+
+        let mut s1_revoked = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        s1_revoked
+            .write_all(
+                format!("CONNECT allowed.example:{port} HTTP/1.1\r\nProxy-Authorization: {auth1}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp_rev = String::new();
+        s1_revoked.read_to_string(&mut resp_rev).await.unwrap();
+        assert!(resp_rev.starts_with("HTTP/1.1 407 "));
+
+        // Tree 2 still works until guard2 finishes
+        guard2.finish().await;
+
+        // Audit logs are isolated per session
+        {
+            let h1 = sessions.get(&sid1).unwrap();
+            let g1 = h1.read().unwrap();
+            let ev1: Vec<_> = g1.audit_events().iter().map(|e| &e.kind).collect();
+            assert!(ev1.iter().any(|e| matches!(
+                e,
+                AuditEventKind::EgressDenied { job_id: Some(j), channel_id: None, host, .. }
+                if j.0 == "j_1" && host == "tree1-bad.example"
+            )));
+            assert!(!ev1.iter().any(|e| matches!(
+                e,
+                AuditEventKind::EgressDenied { host, .. } if host == "tree2-bad.example"
+            )));
+            assert!(matches!(
+                ev1.last().unwrap(),
+                AuditEventKind::EgressSummary { job_id: Some(j), channel_id: None, destinations, .. }
+                if j.0 == "j_1" && destinations.iter().any(|d| d.host == "allowed.example" && d.bytes_up == 2 && d.bytes_down == 2)
+            ));
+        }
+        {
+            let h2 = sessions.get(&sid2).unwrap();
+            let g2 = h2.read().unwrap();
+            let ev2: Vec<_> = g2.audit_events().iter().map(|e| &e.kind).collect();
+            assert!(ev2.iter().any(|e| matches!(
+                e,
+                AuditEventKind::EgressDenied { job_id: None, channel_id: Some(c), host, .. }
+                if c.0 == "ch_1" && host == "tree2-bad.example"
+            )));
+            assert!(!ev2.iter().any(|e| matches!(
+                e,
+                AuditEventKind::EgressDenied { host, .. } if host == "tree1-bad.example"
+            )));
+            assert!(matches!(
+                ev2.last().unwrap(),
+                AuditEventKind::EgressSummary { job_id: None, channel_id: Some(c), destinations, .. }
+                if c.0 == "ch_1" && destinations.len() == 1 && destinations[0].host == "tree2-bad.example"
+            ));
+        }
+
+        proxy.shutdown().await;
+        assert!(!sock_path.exists());
+        echo_task.abort();
     }
 }

@@ -172,6 +172,15 @@ pub fn verify_socks5_auth(auth: &Socks5Auth, expected_password: &str) -> bool {
     user_ok && pass_ok
 }
 
+/// Extract the UTF-8 password from an RFC 1929 auth frame when the username
+/// matches `"axp"` in constant time.
+pub fn extract_socks5_auth_password(auth: &Socks5Auth) -> Option<&str> {
+    if !constant_time_eq(&auth.username, b"axp") {
+        return None;
+    }
+    std::str::from_utf8(&auth.password).ok()
+}
+
 /// Parse a SOCKS5 request (`VER | CMD | RSV | ATYP | DST.ADDR | DST.PORT`).
 ///
 /// Supports IPv4 (`0x01`), Domain (`0x03`), and IPv6 (`0x04`).

@@ -17,7 +17,10 @@ pub use limits::{
     TokenBucket, TotalConnectionGuard, TreeLimits, detect_soft_nofile,
     effective_max_connections_total,
 };
-pub use proxy::{EgressOwner, EgressProxyHandle, generate_proxy_password, proxy_env_vars};
+pub use proxy::{
+    EgressOwner, EgressProxyHandle, EnvironmentTreeGuard, ProxyAuthMode, RegisteredTree,
+    SingleTreeAuth, generate_proxy_password, proxy_env_vars,
+};
 pub use socks5::{
     SOCKS5_CMD_BIND, SOCKS5_CMD_CONNECT, SOCKS5_CMD_UDP_ASSOCIATE, SOCKS5_METHOD_NO_ACCEPTABLE,
     SOCKS5_METHOD_USERPASS, SOCKS5_REP_ADDR_NOT_SUPPORTED, SOCKS5_REP_CMD_NOT_SUPPORTED,
