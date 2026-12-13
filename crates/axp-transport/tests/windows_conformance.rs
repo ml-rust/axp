@@ -197,7 +197,9 @@ mod windows_live {
     async fn rfc0007_02_windows_probe_and_process_token_lifecycle() {
         let requested_mode = configured_mode();
         let runtime = AxpRuntime::new();
-        runtime.init_windows_sandbox(requested_mode, false, &std::collections::BTreeSet::new());
+        runtime
+            .init_windows_sandbox(requested_mode, false, &std::collections::BTreeSet::new())
+            .await;
         let mode = axp_core::windows_probe_mode();
         let is_unavailable = matches!(mode, axp_core::WindowsProbeMode::Unavailable { .. });
         if std::env::var("AXP_WINDOWS_SANDBOX_REQUIRED").as_deref() == Ok("1") {

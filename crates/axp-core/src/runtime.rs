@@ -378,7 +378,7 @@ impl AxpRuntime {
     /// Initialize the Windows sandbox startup probe and orphan sweep.
     ///
     /// No-op on non-Windows hosts.
-    pub fn init_windows_sandbox(
+    pub async fn init_windows_sandbox(
         &self,
         mode: axp_sandbox::WindowsAppContainerMode,
         durable_host: bool,
@@ -393,17 +393,14 @@ impl AxpRuntime {
                 };
             let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
             let dirs = [state_root];
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let _ = tokio::task::block_in_place(|| {
-                    handle.block_on(axp_sandbox::windows::init_windows_sandbox(
-                        mode,
-                        &host_id,
-                        &dirs,
-                        durable_host,
-                        restored_session_ids,
-                    ))
-                });
-            }
+            let _ = axp_sandbox::windows::init_windows_sandbox(
+                mode,
+                &host_id,
+                &dirs,
+                durable_host,
+                restored_session_ids,
+            )
+            .await;
         }
         #[cfg(not(target_os = "windows"))]
         {
