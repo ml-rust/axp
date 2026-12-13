@@ -916,6 +916,7 @@ pub(crate) async fn open_session_with_policy(
                 opaque_workspace,
                 idle_timeout: state.policy.session_idle_timeout,
                 max_egress_audit_events: state.policy.max_egress_audit_events,
+                bound_environment: None,
             },
         )?;
         if let Some(dir) = ephemeral_guard.0.take() {
@@ -1019,6 +1020,7 @@ pub(crate) async fn open_session_with_policy(
             opaque_workspace: false,
             idle_timeout: state.policy.session_idle_timeout,
             max_egress_audit_events: state.policy.max_egress_audit_events,
+            bound_environment: None,
         },
     )?;
     if let Some(dir) = ephemeral_guard.0.take() {

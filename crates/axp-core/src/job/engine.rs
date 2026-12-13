@@ -57,8 +57,12 @@ use crate::{
     builtins::validate_read_file_path,
     capability::{CapabilitySet, NetConnectTarget, RuntimeCapability},
     egress::{
-        EgressOwner, EgressPolicy, EgressProxyHandle, EgressRuntimeState, FdBudgetGuard,
-        generate_proxy_password, proxy_env_vars,
+        EgressOwner, EgressPolicy, EgressProxyHandle, EgressRuntimeState, EnvironmentTreeGuard,
+        FdBudgetGuard, generate_proxy_password, proxy_env_vars,
+    },
+    environment::{
+        BoundEnvironmentInfo, EnvironmentExec, EnvironmentJobStopMode, EnvironmentProcess,
+        EnvironmentRegistry, ProcessOutput, resolve_environment_cwd,
     },
     job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq},
     provider::{
@@ -107,6 +111,8 @@ struct CancelEntry {
     #[cfg(feature = "codemode")]
     host_capability_cancel: Option<Arc<HostCapabilityCancelState>>,
     cancel_token: Option<CancellationToken>,
+    environment_binding: Option<(String, u64)>,
+    env_stop_mode: Option<Arc<Mutex<Option<EnvironmentJobStopMode>>>>,
 }
 
 #[cfg(feature = "codemode")]
@@ -224,6 +230,8 @@ pub struct JobEngine {
     egress_policy: Arc<RwLock<EgressPolicy>>,
     /// Shared runtime egress resource accounting.
     egress_state: Arc<EgressRuntimeState>,
+    /// Optional execution environment registry (RFC 0006).
+    environments: Arc<RwLock<Option<EnvironmentRegistry>>>,
 }
 
 impl JobEngine {
@@ -258,7 +266,19 @@ impl JobEngine {
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             egress_state: Arc::new(EgressRuntimeState::new(&default_policy)),
             egress_policy: Arc::new(RwLock::new(default_policy)),
+            environments: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Share a caller-supplied [`EnvironmentRegistry`] with this engine.
+    pub fn with_environments(self, environments: EnvironmentRegistry) -> Self {
+        self.set_environments(environments);
+        self
+    }
+
+    /// Attach or replace the [`EnvironmentRegistry`] used for bound-environment jobs.
+    pub fn set_environments(&self, environments: EnvironmentRegistry) {
+        *self.environments.write().unwrap_or_else(|p| p.into_inner()) = Some(environments);
     }
 
     /// Share a caller-supplied [`ArtifactStore`] with this engine.
@@ -434,18 +454,38 @@ impl JobEngine {
         let effective_caps =
             self.validate_job_capabilities(&req.capabilities, &session_caps, workspace.as_ref())?;
 
-        // 3. Resolve the working directory against the workspace when present.
-        let cwd = match workspace.as_ref() {
-            Some(ws) => Some(crate::job::store::resolve_cwd_with_opacity(
-                req.cwd.as_deref(),
-                ws,
-                opaque_workspace,
-            )?),
-            None => {
-                if req.cwd.is_some() {
-                    return Err(Error::WorkspaceRequired);
+        let bound_env = {
+            let env_reg = self
+                .environments
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            match env_reg {
+                Some(reg) => reg
+                    .get_bound_environment_for_session(&req.session_id)?
+                    .map(|info| (reg, info)),
+                None => None,
+            }
+        };
+
+        // 3. Resolve the working directory against the workspace when present
+        //    (unless a bound environment is active for a Command payload).
+        let is_command = matches!(&req.payload, JobPayload::Command { .. });
+        let cwd = if is_command && bound_env.is_some() {
+            None
+        } else {
+            match workspace.as_ref() {
+                Some(ws) => Some(crate::job::store::resolve_cwd_with_opacity(
+                    req.cwd.as_deref(),
+                    ws,
+                    opaque_workspace,
+                )?),
+                None => {
+                    if req.cwd.is_some() {
+                        return Err(Error::WorkspaceRequired);
+                    }
+                    None
                 }
-                None
             }
         };
         let implicit_workspace_read = !is_v0_2;
@@ -454,13 +494,40 @@ impl JobEngine {
         //    the command + sandbox policy (or dispatch code/in-process jobs).
         let (cmd, policy) = match &req.payload {
             JobPayload::Command { command } => {
-                let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
-                let cmd_cwd = cwd.as_deref().ok_or(Error::WorkspaceRequired)?;
                 if !effective_caps.permits(&RuntimeCapability::ProcSpawn) {
                     return Err(Error::CapabilityDenied {
                         required: "proc.spawn".into(),
                     });
                 }
+                if let Some((env_reg, env)) = bound_env {
+                    env_reg.check_binding_invariant(
+                        &env.environment_id,
+                        &req.session_id,
+                        &effective_caps,
+                        workspace.as_ref(),
+                    )?;
+                    let env_cwd =
+                        resolve_environment_cwd(req.cwd.as_deref(), workspace.as_ref(), &env)?;
+                    if req.dry_run {
+                        return self.finish_dry_run_job(
+                            req,
+                            env_cwd,
+                            serde_json::json!({
+                                "dry_run": true,
+                                "kind": "command",
+                                "command": command,
+                            }),
+                        );
+                    }
+                    return self
+                        .start_env_command_job(req, env_reg, env, env_cwd, command)
+                        .await;
+                }
+                if tier == EnforcementTier::Container {
+                    return Err(Error::EnvironmentRequired);
+                }
+                let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
+                let cmd_cwd = cwd.as_deref().ok_or(Error::WorkspaceRequired)?;
                 if req.dry_run {
                     return self.finish_dry_run_job(
                         req,
@@ -521,6 +588,9 @@ impl JobEngine {
 
                 match provider.trust() {
                     ExecutionTrust::SandboxedSubprocess => {
+                        if bound_env.is_some() {
+                            return Err(Error::EnvironmentJobUnsupported { kind: name.clone() });
+                        }
                         let (resolved, policy) = prepare_subprocess_capability(
                             &*provider,
                             SubprocessCapMeta {
@@ -657,7 +727,142 @@ impl JobEngine {
             #[cfg(feature = "codemode")]
             host_capability_cancel: None,
             cancel_token,
+            environment_binding: None,
+            env_stop_mode: None,
         })
+    }
+
+    async fn start_env_command_job(
+        &self,
+        req: &JobStartRequest,
+        env_reg: EnvironmentRegistry,
+        env: BoundEnvironmentInfo,
+        env_cwd: std::path::PathBuf,
+        command: &str,
+    ) -> Result<JobId> {
+        let id = self.next_job_id();
+        let mut env_vars = Vec::new();
+        let (proxy_password, tree_guard) = if env.has_network {
+            match env_reg.register_egress_tree(
+                &env.environment_id,
+                EgressOwner::Job(id.clone()),
+                req.session_id.clone(),
+            )? {
+                Some((pw, guard)) => {
+                    env_vars.extend(
+                        proxy_env_vars(3128, &pw)
+                            .into_iter()
+                            .map(|(k, v)| (k.to_owned(), v)),
+                    );
+                    (Some(pw), Some(guard))
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut proc = match env
+            .spawn(EnvironmentExec {
+                argv: vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()],
+                env: env_vars,
+                cwd: env_cwd.clone(),
+                tty: false,
+                terminal_size: None,
+                stdin: false,
+                proxy_password,
+            })
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(guard) = tree_guard {
+                    guard.finish().await;
+                }
+                return Err(e);
+            }
+        };
+
+        let binding = (env.environment_id.clone(), env.generation);
+        let env_stop_mode = Arc::new(Mutex::new(None));
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.cancels().insert(
+            id.clone(),
+            CancelEntry {
+                signal: cancel_tx,
+                #[cfg(feature = "codemode")]
+                code_interrupt: None,
+                #[cfg(feature = "codemode")]
+                host_capability_cancel: None,
+                cancel_token: None,
+                environment_binding: Some(binding.clone()),
+                env_stop_mode: Some(Arc::clone(&env_stop_mode)),
+            },
+        );
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), done_tx);
+
+        let replay_log = Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap));
+        let mut job = Job::new(
+            id.clone(),
+            req.session_id.clone(),
+            req.payload.clone(),
+            env_cwd,
+            replay_log,
+        );
+        job.status = JobStatus::Running;
+        job.started_at = Some(SystemTime::now());
+        job.environment_binding = Some(binding);
+        let handle = self.jobs.insert(job);
+
+        if !self.is_session_open(&req.session_id) {
+            self.cancels().remove(&id);
+            self.active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            self.jobs.remove(&id);
+            let _ = proc.kill_tree().await;
+            if let Some(guard) = tree_guard {
+                guard.finish().await;
+            }
+            return Err(Error::SessionNotFound(req.session_id.clone()));
+        }
+
+        self.record_session_audit(
+            &req.session_id,
+            AuditEventKind::JobStarted { job_id: id.clone() },
+        );
+
+        let (stdout, stderr) = match proc.output() {
+            ProcessOutput::Pipes { stdout, stderr } => (Some(stdout), Some(stderr)),
+            ProcessOutput::Terminal(term) => (Some(term), None),
+        };
+
+        let task = JobTask {
+            job_id: id.clone(),
+            session_id: req.session_id.clone(),
+            handle,
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine
+                .run_env_process_to_completion(
+                    task,
+                    proc,
+                    stdout,
+                    stderr,
+                    cancel_rx,
+                    env_stop_mode,
+                    tree_guard,
+                )
+                .await;
+        });
+
+        Ok(id)
     }
 
     fn register_running_entry(
@@ -814,6 +1019,8 @@ impl JobEngine {
             code_interrupt: Some(interrupt.clone()),
             host_capability_cancel: Some(host_cancel.clone()),
             cancel_token: Some(cancel_token.clone()),
+            environment_binding: None,
+            env_stop_mode: None,
         }) {
             Ok(registered) => registered,
             Err(err) => {
@@ -1303,6 +1510,169 @@ impl JobEngine {
         self.finish_job(job_id, session_id, handle, final_status);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_env_process_to_completion(
+        &self,
+        task: JobTask,
+        mut proc: Box<dyn EnvironmentProcess>,
+        mut stdout: Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>,
+        mut stderr: Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>,
+        mut cancel_rx: oneshot::Receiver<()>,
+        env_stop_mode: Arc<Mutex<Option<EnvironmentJobStopMode>>>,
+        tree_guard: Option<EnvironmentTreeGuard>,
+    ) {
+        let JobTask {
+            job_id,
+            session_id,
+            handle,
+        } = task;
+
+        let mut out_done = stdout.is_none();
+        let mut err_done = stderr.is_none();
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let mut overflowed = false;
+        let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let mut timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>> =
+            self.job_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+
+        let mut buf_out = [0u8; DRAIN_BUF_SIZE];
+        let mut buf_err = [0u8; DRAIN_BUF_SIZE];
+
+        loop {
+            tokio::select! {
+                biased;
+
+                res = (&mut cancel_rx), if !cancelled => {
+                    let _ = res;
+                    cancelled = true;
+                    timeout_sleep = None;
+                    let _ = proc.kill_tree().await;
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                }
+
+                _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
+                    timed_out = true;
+                    timeout_sleep = None;
+                    let _ = proc.kill_tree().await;
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                }
+
+                _ = sleep_or_pending(&mut drain_sleep), if drain_sleep.is_some() => {
+                    out_done = true;
+                    err_done = true;
+                    drain_sleep = None;
+                }
+
+                n = read_into(&mut stdout, &mut buf_out), if !out_done => {
+                    match n {
+                        Ok(0) | Err(_) => out_done = true,
+                        Ok(n) => {
+                            if self
+                                .push_log(
+                                    &handle,
+                                    LogStream::Stdout,
+                                    Bytes::copy_from_slice(&buf_out[..n]),
+                                )
+                                .is_err()
+                            {
+                                overflowed = true;
+                                let _ = proc.kill_tree().await;
+                                out_done = true;
+                                err_done = true;
+                                drain_sleep = None;
+                                timeout_sleep = None;
+                            }
+                        }
+                    }
+                }
+
+                n = read_into(&mut stderr, &mut buf_err), if !err_done => {
+                    match n {
+                        Ok(0) | Err(_) => err_done = true,
+                        Ok(n) => {
+                            if self
+                                .push_log(
+                                    &handle,
+                                    LogStream::Stderr,
+                                    Bytes::copy_from_slice(&buf_err[..n]),
+                                )
+                                .is_err()
+                            {
+                                overflowed = true;
+                                let _ = proc.kill_tree().await;
+                                out_done = true;
+                                err_done = true;
+                                drain_sleep = None;
+                                timeout_sleep = None;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if out_done && err_done {
+                break;
+            }
+        }
+
+        let wait_result = tokio::time::timeout(WAIT_TIMEOUT, proc.wait()).await;
+        if wait_result.is_err() {
+            let _ = proc.kill_tree().await;
+        }
+
+        if let Some(guard) = tree_guard {
+            guard.finish().await;
+        }
+
+        let final_status = if overflowed {
+            JobStatus::Failed {
+                reason: "log buffer overflow".into(),
+                detail: None,
+            }
+        } else if timed_out {
+            JobStatus::Failed {
+                reason: "job timed out".into(),
+                detail: Some(axp_proto::ErrorDetail {
+                    kind: axp_proto::ErrorKind::Timeout,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: None,
+                }),
+            }
+        } else if cancelled {
+            let mode = *env_stop_mode.lock().unwrap_or_else(|p| p.into_inner());
+            match mode {
+                Some(EnvironmentJobStopMode::Interrupted) => JobStatus::Interrupted,
+                Some(EnvironmentJobStopMode::Killed) | None => JobStatus::Killed,
+            }
+        } else {
+            match wait_result {
+                Ok(Ok(es)) => match es.code {
+                    Some(c) => JobStatus::Exited { code: c },
+                    None => JobStatus::Killed,
+                },
+                Ok(Err(e)) => JobStatus::Failed {
+                    reason: e.to_string(),
+                    detail: None,
+                },
+                Err(_) => JobStatus::Failed {
+                    reason: "timed out waiting for child exit".into(),
+                    detail: Some(axp_proto::ErrorDetail {
+                        kind: axp_proto::ErrorKind::Timeout,
+                        retryable: true,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: None,
+                    }),
+                },
+            }
+        };
+
+        self.finish_job(job_id, session_id, handle, final_status);
+    }
+
     /// Push a chunk of output into a job's replay log.
     ///
     /// The write lock is acquired and dropped entirely within this synchronous
@@ -1512,6 +1882,39 @@ impl JobEngine {
     /// Intended for graceful server shutdown. Collects active job ids under a
     /// short lock, drops the lock guard before signalling each job, and returns
     /// the number of jobs signalled.
+    /// Stop all running jobs bound to `(environment_id, generation)` using `mode`.
+    pub fn stop_jobs_for_environment(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        mode: EnvironmentJobStopMode,
+    ) -> usize {
+        let job_ids: Vec<JobId> = {
+            let cancels = self.cancels();
+            let mut ids = Vec::new();
+            for (id, entry) in cancels.iter() {
+                if entry
+                    .environment_binding
+                    .as_ref()
+                    .is_some_and(|(eid, g)| eid == environment_id && *g == generation)
+                {
+                    if let Some(stop_mode) = &entry.env_stop_mode {
+                        *stop_mode.lock().unwrap_or_else(|p| p.into_inner()) = Some(mode);
+                    }
+                    ids.push(id.clone());
+                }
+            }
+            ids
+        };
+        let mut n = 0;
+        for id in job_ids {
+            if self.kill_job(&id).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn cancel_all(&self) -> usize {
         let job_ids: Vec<JobId> = {
             let cancels = self.cancels();

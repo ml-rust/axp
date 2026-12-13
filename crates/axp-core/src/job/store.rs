@@ -43,6 +43,8 @@ pub struct Job {
     pub structured_notify: Arc<tokio::sync::Notify>,
     /// Next sequence number assigned to a pushed structured frame (starts at 1).
     pub next_event_seq: u64,
+    /// Bound `(environment_id, generation)` if this job runs inside an execution environment.
+    pub environment_binding: Option<(String, u64)>,
 }
 
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
@@ -79,6 +81,7 @@ impl Job {
             structured_events: Vec::new(),
             structured_notify: Arc::new(tokio::sync::Notify::new()),
             next_event_seq: 1,
+            environment_binding: None,
         }
     }
 
