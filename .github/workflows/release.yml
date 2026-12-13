@@ -131,7 +131,7 @@ jobs:
             done
           }
 
-          CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-transport axp-studio axp-client axp-cli)
+          CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-env-vz axp-env-hcs axp-transport axp-studio axp-client axp-cli)
 
           for crate in "${CRATES[@]}"; do
             if is_published "$crate" "$VERSION"; then

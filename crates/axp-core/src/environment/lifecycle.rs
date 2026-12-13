@@ -206,6 +206,7 @@ impl EnvironmentRegistry {
             &env_id,
             spec.has_network,
             &self.get_resolved_grants(&env_id),
+            provider.uses_in_process_egress(),
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -222,6 +223,7 @@ impl EnvironmentRegistry {
             }
         };
         spec.egress_socket_path = sock_path;
+        spec.egress_proxy = proxy.clone();
         {
             let mut envs = self
                 .inner
@@ -262,11 +264,14 @@ impl EnvironmentRegistry {
             }
             res = tokio::time::timeout(timeout_dur, &mut create_task) => res,
         };
-        drop(_permit);
 
         let handle = match create_outcome {
-            Ok(Ok(Ok(h))) => h,
+            Ok(Ok(Ok(h))) => {
+                drop(_permit);
+                h
+            }
             Ok(Ok(Err(err))) => {
+                drop(_permit);
                 let (cause, check, msg) = match &err {
                     Error::EnvironmentValidationFailed { check, reason } => (
                         EnvironmentFailureCause::ValidationFailed,
@@ -290,6 +295,7 @@ impl EnvironmentRegistry {
                 return;
             }
             Ok(Err(join_err)) => {
+                drop(_permit);
                 self.fail_environment(
                     &env_id,
                     generation,
@@ -305,6 +311,7 @@ impl EnvironmentRegistry {
                 let inner = Arc::clone(&self.inner);
                 let eid = env_id.clone();
                 tokio::spawn(async move {
+                    let _permit = _permit;
                     if let Ok(Ok(handle)) = create_task.await {
                         let _ = handle.remove().await;
                     }
@@ -895,19 +902,46 @@ impl EnvironmentRegistry {
         env_id: &str,
         has_network: bool,
         resolved_grants: &[ResolvedEnvGrant],
+        in_process: bool,
     ) -> Result<(Option<Arc<EgressProxyHandle>>, Option<PathBuf>)> {
         if !has_network {
             return Ok((None, None));
         }
+        let net_targets: Vec<NetConnectTarget> = resolved_grants
+            .iter()
+            .filter_map(|g| match g {
+                ResolvedEnvGrant::NetConnect { target, .. } => Some(target.clone()),
+                _ => None,
+            })
+            .collect();
+        let policy = self
+            .inner
+            .egress_policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let state = self
+            .inner
+            .egress_state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .clone();
+        let resolver = self
+            .inner
+            .dns_resolver
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        if in_process {
+            let proxy =
+                EgressProxyHandle::spawn_in_process(net_targets, policy, state, resolver, None);
+            return Ok((Some(Arc::new(proxy)), None));
+        }
+
         #[cfg(unix)]
         {
-            let net_targets: Vec<NetConnectTarget> = resolved_grants
-                .iter()
-                .filter_map(|g| match g {
-                    ResolvedEnvGrant::NetConnect { target, .. } => Some(target.clone()),
-                    _ => None,
-                })
-                .collect();
             let sock_dir = self
                 .inner
                 .socket_dir
@@ -916,25 +950,6 @@ impl EnvironmentRegistry {
                 .clone();
             let sock_path = sock_dir.join(format!("axp-egress-{env_id}.sock"));
             let _ = std::fs::remove_file(&sock_path);
-            let policy = self
-                .inner
-                .egress_policy
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let state = self
-                .inner
-                .egress_state
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                .clone();
-            let resolver = self
-                .inner
-                .dns_resolver
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
 
             let proxy = EgressProxyHandle::spawn_environment_unix(
                 sock_path.clone(),
@@ -948,7 +963,7 @@ impl EnvironmentRegistry {
         }
         #[cfg(not(unix))]
         {
-            let _ = (env_id, resolved_grants);
+            let _ = (env_id, net_targets, policy, state, resolver);
             Err(Error::EnvironmentBackendUnavailable {
                 reason: "environment egress proxy requires Unix domain sockets".to_owned(),
                 cause: None,

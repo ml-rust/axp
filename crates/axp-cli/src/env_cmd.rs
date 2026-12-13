@@ -76,7 +76,16 @@ pub fn default_vm_state_root() -> PathBuf {
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::temp_dir().join("axp-env-vz")
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("axp")
+                    .join("env-vm")
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("axp-env-vm"))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {

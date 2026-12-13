@@ -256,22 +256,25 @@ impl EnvironmentRegistry {
         let has_network = resolved_grants
             .iter()
             .any(|g| matches!(g, ResolvedEnvGrant::NetConnect { .. }));
-        let (proxy, sock_path) =
-            match self.setup_proxy_if_needed(&record.environment_id, has_network, &resolved_grants)
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    log_host(
-                        &self.inner,
-                        &format!(
-                            "failed to start proxy for adopted session environment `{}`: {err}",
-                            record.environment_id
-                        ),
-                    );
-                    let _ = provider.remove_unadopted(record).await;
-                    return;
-                }
-            };
+        let (proxy, sock_path) = match self.setup_proxy_if_needed(
+            &record.environment_id,
+            has_network,
+            &resolved_grants,
+            provider.uses_in_process_egress(),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                log_host(
+                    &self.inner,
+                    &format!(
+                        "failed to start proxy for adopted session environment `{}`: {err}",
+                        record.environment_id
+                    ),
+                );
+                let _ = provider.remove_unadopted(record).await;
+                return;
+            }
+        };
         let mut adopt_record = record.clone();
         adopt_record.egress_socket_path = sock_path;
 
@@ -421,6 +424,7 @@ impl EnvironmentRegistry {
             &host_cfg.id,
             prepared.has_network,
             &prepared.resolved_grants,
+            provider.uses_in_process_egress(),
         );
         let (proxy, sock_path) = match proxy_res {
             Ok(pair) => pair,
@@ -986,6 +990,7 @@ impl EnvironmentRegistry {
             shares: prepared.shares,
             has_network: prepared.has_network,
             egress_socket_path: None,
+            egress_proxy: None,
         };
 
         let reg = self.clone();

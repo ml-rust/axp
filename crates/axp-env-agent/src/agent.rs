@@ -1061,7 +1061,11 @@ fn handle_request(
                 error_message: None,
             };
             let _ = send_control_message(ctrl_fd, &msg, &[]);
-            sync_and_poweroff();
+            if config.vm_mode {
+                sync_and_poweroff();
+            } else {
+                std::process::exit(0);
+            }
         }
     }
 }
@@ -1740,6 +1744,10 @@ pub fn run_self_check(mode: &str, share_socket_path: Option<&str>) -> i32 {
                 std::thread::sleep(Duration::from_secs(60));
             }
         }
+        "ro-disk" => {
+            let device = share_socket_path.unwrap_or("/dev/sda");
+            self_check_ro_disk(device)
+        }
         "vm-view" => {
             let mut dev_entries = Vec::new();
             if let Ok(entries) = fs::read_dir("/dev") {
@@ -1776,6 +1784,101 @@ pub fn run_self_check(mode: &str, share_socket_path: Option<&str>) -> i32 {
             }
         }
         _ => 2,
+    }
+}
+
+fn self_check_ro_disk(device: &str) -> i32 {
+    use std::ffi::CString;
+
+    const BLKROSET: libc::c_ulong = 0x125d;
+    const SG_IO: libc::c_ulong = 0x2285;
+    const SG_DXFER_TO_DEV: libc::c_int = -2;
+
+    #[repr(C)]
+    struct SgIoHdr {
+        interface_id: libc::c_int,
+        dxfer_direction: libc::c_int,
+        cmd_len: u8,
+        mx_sb_len: u8,
+        iovec_count: u16,
+        dxfer_len: libc::c_uint,
+        dxferp: *mut libc::c_void,
+        cmdp: *mut u8,
+        sbp: *mut u8,
+        timeout: libc::c_uint,
+        flags: libc::c_uint,
+        pack_id: libc::c_int,
+        usr_ptr: *mut libc::c_void,
+        status: u8,
+        masked_status: u8,
+        msg_status: u8,
+        sb_len_wr: u8,
+        host_status: u16,
+        driver_status: u16,
+        resid: libc::c_int,
+        duration: libc::c_uint,
+        info: libc::c_uint,
+    }
+
+    let Ok(c_dev) = CString::new(device) else {
+        return 1;
+    };
+
+    // SAFETY: `c_dev` is a valid NUL-terminated path.
+    let mut fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES)) {
+            return 0;
+        }
+        // SAFETY: `c_dev` is a valid NUL-terminated path.
+        fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+        if fd < 0 {
+            return 1;
+        }
+    }
+
+    let ro_val: libc::c_int = 0;
+    // SAFETY: `fd` is a valid open file descriptor and `ro_val` is a valid `c_int`.
+    let _ = unsafe { libc::ioctl(fd, BLKROSET as _, &ro_val) };
+
+    let mut data = [0u8; 512];
+    let mut cdb = [0x2au8, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    let mut sense = [0u8; 32];
+    let mut hdr = SgIoHdr {
+        interface_id: b'S' as libc::c_int,
+        dxfer_direction: SG_DXFER_TO_DEV,
+        cmd_len: cdb.len() as u8,
+        mx_sb_len: sense.len() as u8,
+        iovec_count: 0,
+        dxfer_len: data.len() as libc::c_uint,
+        dxferp: data.as_mut_ptr().cast(),
+        cmdp: cdb.as_mut_ptr(),
+        sbp: sense.as_mut_ptr(),
+        timeout: 5000,
+        flags: 0,
+        pack_id: 0,
+        usr_ptr: std::ptr::null_mut(),
+        status: 0,
+        masked_status: 0,
+        msg_status: 0,
+        sb_len_wr: 0,
+        host_status: 0,
+        driver_status: 0,
+        resid: 0,
+        duration: 0,
+        info: 0,
+    };
+
+    // SAFETY: `fd` is an open block device fd and `hdr` points to valid stack buffers.
+    let rc = unsafe { libc::ioctl(fd, SG_IO as _, &mut hdr) };
+    // SAFETY: `fd` is valid and owned here.
+    unsafe { libc::close(fd) };
+
+    if rc < 0 || hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
+        0
+    } else {
+        1
     }
 }
 
