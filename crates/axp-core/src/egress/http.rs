@@ -272,6 +272,33 @@ pub fn parse_http_head(buf: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> 
     })
 }
 
+/// Extract the password from a `Proxy-Authorization: Basic ...` header when
+/// the username matches `"axp"` in constant time.
+pub fn extract_basic_auth_password(header: &str) -> Option<String> {
+    let trimmed = trim_ows_str(header);
+    if trimmed.len() < 6 {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_at(5);
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let b64 = trim_ows_str(rest);
+    if b64.is_empty() {
+        return None;
+    }
+    let decoded = general_purpose::STANDARD.decode(b64).ok()?;
+    let decoded_str = String::from_utf8(decoded).ok()?;
+    let (user, pass) = decoded_str.split_once(':')?;
+    if !constant_time_eq(user.as_bytes(), b"axp") {
+        return None;
+    }
+    Some(pass.to_owned())
+}
+
 /// Constant-time verification of a `Proxy-Authorization: Basic ...` header value
 /// against expected username `"axp"` and `expected_password`.
 pub fn verify_basic_auth(header: &str, expected_password: &str) -> bool {

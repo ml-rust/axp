@@ -1,0 +1,34 @@
+//! Execution environments module (RFC 0006): provider traits, templates & policy,
+//! share pinning, state provider, and lifecycle registry.
+
+pub mod config;
+pub mod provider;
+pub mod registry;
+pub mod shares;
+pub mod state;
+
+pub use config::{
+    DEFAULT_ENVIRONMENT_CPUS, DEFAULT_ENVIRONMENT_CREATE_RATE_PER_MINUTE,
+    DEFAULT_ENVIRONMENT_CREATE_TIMEOUT_MS, DEFAULT_ENVIRONMENT_MEMORY_BYTES,
+    DEFAULT_ENVIRONMENT_PIDS, DEFAULT_ENVIRONMENT_USER, DEFAULT_ENVIRONMENT_WORKDIR,
+    DEFAULT_MAX_ENVIRONMENT_CPUS_TOTAL, DEFAULT_MAX_ENVIRONMENT_MEMORY_BYTES_TOTAL,
+    DEFAULT_MAX_ENVIRONMENTS, DEFAULT_MAX_ENVIRONMENTS_PER_ROOT_SESSION, EnvironmentPolicy,
+    EnvironmentTemplateConfig, HostEnvironmentConfig, validate_create_grants,
+    validate_environment_share_path,
+};
+pub use provider::{
+    BoxFuture, EnvironmentExec, EnvironmentHandle, EnvironmentLoss, EnvironmentProcess,
+    EnvironmentProvider, EnvironmentRecord, EnvironmentSpec, EnvironmentTemplate, ExitStatus,
+    ImagePullPolicy, InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, RootfsMode,
+    ShareSpec, ShareVerification, TerminalSize,
+};
+pub use registry::{
+    BoundEnvironmentInfo, EnvironmentChannelsHook, EnvironmentHostLogHook, EnvironmentJobStopMode,
+    EnvironmentJobsHook, EnvironmentRegistry, compute_config_hash, resolve_environment_cwd,
+};
+pub use shares::{
+    PinnedShares, ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares,
+};
+pub use state::{
+    ENVIRONMENT_STATE_URI_PREFIX, EnvironmentStateProvider, environment_uri, parse_environment_uri,
+};

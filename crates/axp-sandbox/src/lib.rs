@@ -55,6 +55,7 @@ mod process;
 pub mod pty;
 #[cfg(target_os = "linux")]
 mod seccomp;
+pub mod share;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
@@ -68,4 +69,5 @@ pub use probe::{SandboxCapabilities, landlock_available, probe_capabilities, pro
 pub use process::kill_process_group;
 #[cfg(unix)]
 pub use pty::{PtyExitStatus, PtyHandle, PtyIo};
+pub use share::{ShareIdentity, ShareResolveError, resolve_share_dir};
 pub use windows::{WindowsJobLimits, WindowsSandboxPlan};
