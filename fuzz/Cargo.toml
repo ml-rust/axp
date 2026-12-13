@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 axp-core = { path = "../crates/axp-core" }
+axp-env-agent = { path = "../crates/axp-env-agent" }
 
 [[bin]]
 name = "egress_http_head"
@@ -37,6 +38,13 @@ bench = false
 [[bin]]
 name = "egress_grant_parse"
 path = "fuzz_targets/egress_grant_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "env_control_frame"
+path = "fuzz_targets/env_control_frame.rs"
 test = false
 doc = false
 bench = false
