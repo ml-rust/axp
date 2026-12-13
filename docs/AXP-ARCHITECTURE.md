@@ -68,7 +68,7 @@ A CAD application can implement core, execution, state and artifacts. A remote d
 
 In this example, AXP defines how a client discovers a desktop, requests access, negotiates a stream, obtains control and loses it on revocation. The product implements capture, encoding, rendering, networking, OS integration and the user experience. Any AXP client can then drive any compatible desktop product.
 
-`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`, `axp.channel` (`0.1`), `axp.terminal` (`0.1`), and `axp.lease` (`0.1`) exist today. The desktop, browser, environment and filesystem profiles are not specified yet.
+`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`, `axp.channel` (`0.1`), `axp.terminal` (`0.1`), `axp.lease` (`0.1`), and `axp.environment` (`0.1`) exist today. The desktop, browser, and filesystem profiles are not specified yet.
 
 ### 1.4 Design principles
 
@@ -300,8 +300,9 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 
 ## 9. Implementation
 
-- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-transport`, `axp-studio`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
-- **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-proto` adds optional `rkyv` derives, `axp-transport` adds optional `sonic` JSON parsing, and `axp-client` adds optional `tls` (`reqwest/rustls`, enabled in `axp-cli`).
+- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-env-agent`, `axp-env-oci`, `axp-transport`, `axp-studio`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
+- **Execution environments:** `axp-core` defines the environment provider traits and `axp.environment` `0.1` lifecycle. `axp-env-oci` implements the rootless Podman reference provider (`oci`), and `axp-env-agent` provides the static Linux PID-1 guest agent with 4-stage validation (image/policy check, container/agent startup, handshake/capability check, and readiness/liveness verification).
+- **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-cli` and `axp-transport` offer `env-oci` for rootless Podman execution environments. `axp-proto` adds optional `rkyv` derives, `axp-transport` adds optional `sonic` JSON parsing, and `axp-client` adds optional `tls` (`reqwest/rustls`, enabled in `axp-cli`).
 - **SDKs:** `axp-client` provides the Rust async HTTP/SSE client. TypeScript, Python, and Go SDKs are planned.
 
 ---
