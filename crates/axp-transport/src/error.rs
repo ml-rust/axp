@@ -316,6 +316,126 @@ impl TransportError {
                     field_path: None,
                     details: None,
                 },
+                CoreError::EnvironmentTemplateUnknown { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_template_unknown" })),
+                },
+                CoreError::EnvironmentGrantClass { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_grant_class" })),
+                },
+                CoreError::EnvironmentPathReserved { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_path_reserved" })),
+                },
+                CoreError::EnvironmentShareInvalid { cause, .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({
+                        "reason": "environment_share_invalid",
+                        "cause": cause,
+                    })),
+                },
+                CoreError::EnvironmentWriteWithoutRead { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(
+                        serde_json::json!({ "reason": "environment_write_without_read" }),
+                    ),
+                },
+                CoreError::EnvironmentCwdInvalid { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_cwd_invalid" })),
+                },
+                CoreError::EnvironmentTierMismatch { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_tier_mismatch" })),
+                },
+                CoreError::EnvironmentRequired => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_required" })),
+                },
+                CoreError::EnvironmentJobUnsupported { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_job_unsupported" })),
+                },
+                CoreError::EnvironmentGrantMismatch { uncovered } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(match uncovered {
+                        Some(uncovered) => serde_json::json!({
+                            "reason": "environment_grant_mismatch",
+                            "uncovered": uncovered,
+                        }),
+                        None => serde_json::json!({
+                            "reason": "environment_grant_mismatch",
+                        }),
+                    }),
+                },
+                CoreError::EnvironmentPolicyDenied { .. } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_policy_denied" })),
+                },
+                CoreError::EnvironmentHostManaged { .. } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_host_managed" })),
+                },
+                CoreError::EnvironmentBackendUnavailable { .. } => ErrorDetail {
+                    kind: ErrorKind::Forbidden,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(
+                        serde_json::json!({ "reason": "environment_backend_unavailable" }),
+                    ),
+                },
+                CoreError::EnvironmentNotReady { .. } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_not_ready" })),
+                },
+                CoreError::EnvironmentNotFound { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "environment_not_found" })),
+                },
                 _ => ErrorDetail {
                     kind: ErrorKind::Internal,
                     retryable: false,
@@ -375,21 +495,37 @@ impl TransportError {
                 | CoreError::WorkspaceRequired
                 | CoreError::ChannelKindUnsupported { .. }
                 | CoreError::BindingUnsupported { .. }
-                | CoreError::LeaseUnsupported { .. } => INVALID_PARAMS,
+                | CoreError::LeaseUnsupported { .. }
+                | CoreError::EnvironmentTemplateUnknown { .. }
+                | CoreError::EnvironmentGrantClass { .. }
+                | CoreError::EnvironmentPathReserved { .. }
+                | CoreError::EnvironmentShareInvalid { .. }
+                | CoreError::EnvironmentWriteWithoutRead { .. }
+                | CoreError::EnvironmentCwdInvalid { .. }
+                | CoreError::EnvironmentTierMismatch { .. }
+                | CoreError::EnvironmentRequired
+                | CoreError::EnvironmentJobUnsupported { .. } => INVALID_PARAMS,
 
-                CoreError::LeaseNotFound { .. } => NOT_FOUND,
+                CoreError::LeaseNotFound { .. } | CoreError::EnvironmentNotFound { .. } => {
+                    NOT_FOUND
+                }
 
                 CoreError::ResourceUnavailable { .. }
                 | CoreError::IdempotencyConflict
                 | CoreError::ReplayGap { .. }
                 | CoreError::ChannelControllerBusy { .. }
                 | CoreError::ChannelClosed { .. }
-                | CoreError::LeaseNotHeld { .. } => CONFLICT,
+                | CoreError::LeaseNotHeld { .. }
+                | CoreError::EnvironmentGrantMismatch { .. }
+                | CoreError::EnvironmentNotReady { .. } => CONFLICT,
 
                 CoreError::DelegationWidens { .. }
                 | CoreError::GrantUnenforced { .. }
                 | CoreError::GrantUnimplemented { .. }
-                | CoreError::GuaranteeUnavailable { .. } => DENIED,
+                | CoreError::GuaranteeUnavailable { .. }
+                | CoreError::EnvironmentPolicyDenied { .. }
+                | CoreError::EnvironmentHostManaged { .. }
+                | CoreError::EnvironmentBackendUnavailable { .. } => DENIED,
 
                 CoreError::JobCancelled => INTERNAL_ERROR,
 
@@ -914,6 +1050,161 @@ mod tests {
                     "limit": expected_limit,
                 })),
                 "reason={reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_error_wire_mappings() {
+        use axp_core::Error as CoreError;
+        use axp_proto::{EnforcementTier, ErrorKind};
+
+        let cases: Vec<(CoreError, i64, ErrorKind, serde_json::Value)> = vec![
+            (
+                CoreError::EnvironmentTemplateUnknown {
+                    template: "missing".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_template_unknown" }),
+            ),
+            (
+                CoreError::EnvironmentGrantClass {
+                    grant: "fs.read(*)".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_grant_class" }),
+            ),
+            (
+                CoreError::EnvironmentPathReserved {
+                    path: "/axp".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_path_reserved" }),
+            ),
+            (
+                CoreError::EnvironmentShareInvalid {
+                    path: "/tmp/x".into(),
+                    cause: "symlink_escape".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({
+                    "reason": "environment_share_invalid",
+                    "cause": "symlink_escape",
+                }),
+            ),
+            (
+                CoreError::EnvironmentWriteWithoutRead {
+                    path: "/tmp/w".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_write_without_read" }),
+            ),
+            (
+                CoreError::EnvironmentCwdInvalid {
+                    cwd: "../bad".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_cwd_invalid" }),
+            ),
+            (
+                CoreError::EnvironmentTierMismatch {
+                    requested: EnforcementTier::KernelLsm,
+                    environment: EnforcementTier::Container,
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_tier_mismatch" }),
+            ),
+            (
+                CoreError::EnvironmentRequired,
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_required" }),
+            ),
+            (
+                CoreError::EnvironmentJobUnsupported {
+                    kind: "code".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_job_unsupported" }),
+            ),
+            (
+                CoreError::EnvironmentGrantMismatch { uncovered: None },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({ "reason": "environment_grant_mismatch" }),
+            ),
+            (
+                CoreError::EnvironmentGrantMismatch {
+                    uncovered: Some(vec!["net.connect(example.com)".into()]),
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({
+                    "reason": "environment_grant_mismatch",
+                    "uncovered": ["net.connect(example.com)"],
+                }),
+            ),
+            (
+                CoreError::EnvironmentPolicyDenied {
+                    reason: "disallowed".into(),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({ "reason": "environment_policy_denied" }),
+            ),
+            (
+                CoreError::EnvironmentHostManaged {
+                    environment_id: "env-1".into(),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({ "reason": "environment_host_managed" }),
+            ),
+            (
+                CoreError::EnvironmentBackendUnavailable {
+                    reason: "docker down".into(),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({ "reason": "environment_backend_unavailable" }),
+            ),
+            (
+                CoreError::EnvironmentNotReady {
+                    environment_id: "env-1".into(),
+                },
+                CONFLICT,
+                ErrorKind::Conflict,
+                serde_json::json!({ "reason": "environment_not_ready" }),
+            ),
+            (
+                CoreError::EnvironmentNotFound {
+                    environment_id: "env-404".into(),
+                },
+                NOT_FOUND,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "environment_not_found" }),
+            ),
+        ];
+
+        for (core_err, expected_code, expected_kind, expected_details) in cases {
+            let err = TransportError::Runtime(core_err);
+            let rpc = err.to_jsonrpc_error();
+            assert_eq!(rpc.code, expected_code, "msg={}", rpc.message);
+            let detail = err.to_error_detail();
+            assert_eq!(detail.kind, expected_kind, "msg={}", rpc.message);
+            assert_eq!(
+                detail.details,
+                Some(expected_details),
+                "msg={}",
+                rpc.message
             );
         }
     }

@@ -49,8 +49,9 @@ pub use artifact::{
 pub use auth::CapToken;
 pub use builtins::builtin_registry;
 pub use capability::{
-    CapabilitySet, EgressAvailability, NetConnectHost, NetConnectTarget, RuntimeCapability,
-    evaluate_grants, evaluate_grants_with_egress, expand_channel_capabilities, wire_capability_for,
+    BoundEnvironmentContext, CapabilitySet, EgressAvailability, NetConnectHost, NetConnectTarget,
+    RuntimeCapability, evaluate_grants, evaluate_grants_with_context, evaluate_grants_with_egress,
+    expand_channel_capabilities, is_valid_environment_token, wire_capability_for,
 };
 pub use channel::{
     AttachmentCommand, CHANNEL_STATE_URI_PREFIX, Channel, ChannelAttachment, ChannelCloseHook,
@@ -83,7 +84,7 @@ pub use egress::{
     parse_socks5_auth, parse_socks5_greeting, parse_socks5_request, proxy_env_vars, socks5_reply,
     verify_basic_auth, verify_socks5_auth,
 };
-pub use error::{Error, Result};
+pub use error::{EnvironmentFailureCause, Error, Result};
 pub use job::{
     AppendLogEvent, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,
     DEFAULT_MAX_RETAINED_JOBS_PER_SESSION, FileJobReplayLog, Job, JobEngine, JobEventStream,

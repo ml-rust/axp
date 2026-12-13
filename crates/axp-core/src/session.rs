@@ -196,6 +196,46 @@ pub enum AuditEventKind {
     },
     /// Per-session egress audit cap was reached; subsequent egress audit events were dropped.
     EgressAuditTruncated,
+    /// An environment was created.
+    EnvironmentCreated {
+        /// The id of the created environment.
+        environment_id: String,
+        /// The environment generation.
+        generation: u64,
+        /// The template used to create the environment.
+        template: String,
+    },
+    /// An environment failed.
+    EnvironmentFailed {
+        /// The id of the environment that failed.
+        environment_id: String,
+        /// The environment generation.
+        generation: u64,
+        /// Machine-readable failure cause.
+        cause: String,
+    },
+    /// An environment was removed.
+    EnvironmentRemoved {
+        /// The id of the removed environment.
+        environment_id: String,
+        /// The environment generation.
+        generation: u64,
+        /// Why the environment was removed.
+        reason: axp_proto::EnvironmentRemoveReason,
+        /// The session that removed the environment, if any.
+        by_session_id: Option<axp_proto::SessionId>,
+    },
+    /// An environment operation was denied by policy.
+    EnvironmentDenied {
+        /// The denied environment operation.
+        operation: axp_proto::EnvironmentOperation,
+        /// The template name, if applicable.
+        template: Option<String>,
+        /// The environment id, if applicable.
+        environment_id: Option<String>,
+        /// Human-readable denial reason.
+        reason: String,
+    },
 }
 
 // ── Session ───────────────────────────────────────────────────────────────────

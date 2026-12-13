@@ -222,6 +222,29 @@ pub enum RuntimeCapability {
         /// Optional channel id narrowing this grant to a single channel.
         channel_id: Option<axp_proto::ChannelId>,
     },
+    /// Permission to create an environment from a template.
+    EnvironmentCreate(String),
+    /// Permission to observe an environment.
+    EnvironmentObserve(String),
+    /// Permission to bind a session to an environment.
+    EnvironmentBind(String),
+    /// Permission to remove an environment.
+    EnvironmentRemove(String),
+}
+
+/// Returns `true` iff `token` matches `^[a-z0-9][a-z0-9._-]{0,62}$`.
+pub fn is_valid_environment_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-'
+    })
 }
 
 impl RuntimeCapability {
@@ -347,6 +370,37 @@ impl RuntimeCapability {
             return Ok(RuntimeCapability::Tool(name.to_owned()));
         }
 
+        for (prefix, ctor) in [
+            (
+                "environment.create(",
+                RuntimeCapability::EnvironmentCreate as fn(String) -> RuntimeCapability,
+            ),
+            (
+                "environment.observe(",
+                RuntimeCapability::EnvironmentObserve as fn(String) -> RuntimeCapability,
+            ),
+            (
+                "environment.bind(",
+                RuntimeCapability::EnvironmentBind as fn(String) -> RuntimeCapability,
+            ),
+            (
+                "environment.remove(",
+                RuntimeCapability::EnvironmentRemove as fn(String) -> RuntimeCapability,
+            ),
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                let inner = rest.strip_suffix(')').ok_or_else(|| Error::InvalidParams {
+                    reason: format!("missing closing `)` in `{s}`"),
+                })?;
+                if !is_valid_environment_token(inner) {
+                    return Err(Error::InvalidParams {
+                        reason: format!("invalid environment token `{inner}` in `{s}`"),
+                    });
+                }
+                return Ok(ctor(inner.to_owned()));
+            }
+        }
+
         // Bare-name fallback: ONLY if the string does not start with a known
         // verb prefix (already handled above), is non-empty, and contains no
         // whitespace.
@@ -442,6 +496,21 @@ impl RuntimeCapability {
                     channel_id: cid,
                 },
             ) => pk == ck && (pid.is_none() || pid == cid),
+            (RuntimeCapability::EnvironmentCreate(p), RuntimeCapability::EnvironmentCreate(c)) => {
+                p == c
+            }
+            (
+                RuntimeCapability::EnvironmentObserve(p),
+                RuntimeCapability::EnvironmentObserve(c),
+            ) => p == c,
+            (
+                RuntimeCapability::EnvironmentBind(p),
+                RuntimeCapability::EnvironmentBind(c) | RuntimeCapability::EnvironmentObserve(c),
+            ) => p == c,
+            (
+                RuntimeCapability::EnvironmentRemove(p),
+                RuntimeCapability::EnvironmentRemove(c) | RuntimeCapability::EnvironmentObserve(c),
+            ) => p == c,
             _ => false,
         }
     }
@@ -497,6 +566,10 @@ impl std::fmt::Display for RuntimeCapability {
                 kind,
                 channel_id: Some(id),
             } => write!(f, "channel.takeover({kind},{id})"),
+            RuntimeCapability::EnvironmentCreate(t) => write!(f, "environment.create({t})"),
+            RuntimeCapability::EnvironmentObserve(id) => write!(f, "environment.observe({id})"),
+            RuntimeCapability::EnvironmentBind(id) => write!(f, "environment.bind({id})"),
+            RuntimeCapability::EnvironmentRemove(id) => write!(f, "environment.remove({id})"),
         }
     }
 }
@@ -693,6 +766,15 @@ pub fn evaluate_grants(
     )
 }
 
+/// Context for a session bound to a container environment.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundEnvironmentContext<'a> {
+    /// Guarantees provided by the bound environment.
+    pub guarantees: &'a [String],
+    /// Whether the bound environment enforces session grants.
+    pub grants_enforced: bool,
+}
+
 /// Evaluate granted capabilities against the session's enforcement tier,
 /// client-required security guarantees, and egress availability (RFC 0005).
 #[allow(clippy::too_many_arguments)]
@@ -706,34 +788,87 @@ pub fn evaluate_grants_with_egress(
     required_guarantees: &[String],
     egress: EgressAvailability,
 ) -> Result<Vec<axp_proto::GrantReport>> {
+    evaluate_grants_with_context(
+        caps,
+        tier,
+        workspace,
+        opaque_workspace,
+        enforce_artifact_read_grant,
+        has_terminal_profile,
+        required_guarantees,
+        egress,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_grants_with_context(
+    caps: &CapabilitySet,
+    tier: axp_proto::EnforcementTier,
+    workspace: Option<&Workspace>,
+    opaque_workspace: bool,
+    enforce_artifact_read_grant: bool,
+    has_terminal_profile: bool,
+    required_guarantees: &[String],
+    egress: EgressAvailability,
+    bound_env: Option<BoundEnvironmentContext<'_>>,
+) -> Result<Vec<axp_proto::GrantReport>> {
     let mut os_enforced: Option<bool> = None;
+    let is_bound_container = tier == axp_proto::EnforcementTier::Container && bound_env.is_some();
 
     let mut reports = Vec::with_capacity(caps.grants().len());
     for grant in caps.grants() {
         let wire = wire_capability_for(grant, workspace, opaque_workspace);
         let (enforced_by, guarantees) = match grant {
             RuntimeCapability::PtyOpen => {
-                return Err(Error::GrantUnimplemented { grant: wire.0 });
+                if is_bound_container && has_terminal_profile {
+                    (
+                        axp_proto::EnforcedBy::Runtime,
+                        vec![
+                            "terminal.group_teardown".to_owned(),
+                            "proc.tree_teardown".to_owned(),
+                        ],
+                    )
+                } else {
+                    return Err(Error::GrantUnimplemented { grant: wire.0 });
+                }
             }
             RuntimeCapability::ChannelOpen { kind } => {
-                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
-                    && !*os_enforced
-                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
-                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                let tier_unsupported = if is_bound_container && kind == "terminal" {
+                    false
+                } else {
+                    tier != axp_proto::EnforcementTier::DevNone
+                        && !*os_enforced
+                            .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
+                };
+                if kind == "terminal"
+                    && (!has_terminal_profile
+                        || (!is_bound_container && !cfg!(unix))
+                        || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
                 }
                 let mut g = vec!["channel.open_gate".to_owned()];
                 if kind == "terminal" {
                     g.push("terminal.group_teardown".to_owned());
+                    if is_bound_container {
+                        g.push("proc.tree_teardown".to_owned());
+                    }
                 }
                 (axp_proto::EnforcedBy::Runtime, g)
             }
             RuntimeCapability::ChannelControl { kind, .. } => {
-                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
-                    && !*os_enforced
-                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
-                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                let tier_unsupported = if is_bound_container && kind == "terminal" {
+                    false
+                } else {
+                    tier != axp_proto::EnforcementTier::DevNone
+                        && !*os_enforced
+                            .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
+                };
+                if kind == "terminal"
+                    && (!has_terminal_profile
+                        || (!is_bound_container && !cfg!(unix))
+                        || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
                 }
@@ -743,10 +878,17 @@ pub fn evaluate_grants_with_egress(
                 )
             }
             RuntimeCapability::ChannelObserve { kind, .. } => {
-                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
-                    && !*os_enforced
-                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
-                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                let tier_unsupported = if is_bound_container && kind == "terminal" {
+                    false
+                } else {
+                    tier != axp_proto::EnforcementTier::DevNone
+                        && !*os_enforced
+                            .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
+                };
+                if kind == "terminal"
+                    && (!has_terminal_profile
+                        || (!is_bound_container && !cfg!(unix))
+                        || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
                 }
@@ -756,10 +898,17 @@ pub fn evaluate_grants_with_egress(
                 )
             }
             RuntimeCapability::ChannelTakeover { kind, .. } => {
-                let tier_unsupported = tier != axp_proto::EnforcementTier::DevNone
-                    && !*os_enforced
-                        .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier));
-                if kind == "terminal" && (!has_terminal_profile || !cfg!(unix) || tier_unsupported)
+                let tier_unsupported = if is_bound_container && kind == "terminal" {
+                    false
+                } else {
+                    tier != axp_proto::EnforcementTier::DevNone
+                        && !*os_enforced
+                            .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
+                };
+                if kind == "terminal"
+                    && (!has_terminal_profile
+                        || (!is_bound_container && !cfg!(unix))
+                        || tier_unsupported)
                 {
                     return Err(Error::GrantUnimplemented { grant: wire.0 });
                 }
@@ -775,10 +924,18 @@ pub fn evaluate_grants_with_egress(
                     return Err(Error::InvalidParams { reason });
                 } else {
                     match egress {
-                        EgressAvailability::Available => (
-                            axp_proto::EnforcedBy::Runtime,
-                            vec!["net.egress_scope".to_owned()],
-                        ),
+                        EgressAvailability::Available => {
+                            let g = if let Some(env) = bound_env {
+                                if is_bound_container && !env.grants_enforced {
+                                    Vec::new()
+                                } else {
+                                    vec!["net.egress_scope".to_owned()]
+                                }
+                            } else {
+                                vec!["net.egress_scope".to_owned()]
+                            };
+                            (axp_proto::EnforcedBy::Runtime, g)
+                        }
                         EgressAvailability::BackendUnavailable => {
                             return Err(Error::grant_unenforced_with_cause(
                                 wire.0,
@@ -794,6 +951,13 @@ pub fn evaluate_grants_with_egress(
             RuntimeCapability::FsRead(_) | RuntimeCapability::FsReadWorkspace(_) => {
                 if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
+                } else if let (true, Some(env)) = (is_bound_container, bound_env) {
+                    let g = if env.grants_enforced {
+                        vec!["fs.read_scope".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                    (axp_proto::EnforcedBy::Provider, g)
                 } else if *os_enforced
                     .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
                 {
@@ -805,6 +969,13 @@ pub fn evaluate_grants_with_egress(
             RuntimeCapability::FsWrite(_) | RuntimeCapability::FsWriteWorkspace(_) => {
                 if tier == axp_proto::EnforcementTier::DevNone {
                     (axp_proto::EnforcedBy::None, Vec::new())
+                } else if let (true, Some(env)) = (is_bound_container, bound_env) {
+                    let g = if env.grants_enforced {
+                        vec!["fs.write_scope".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                    (axp_proto::EnforcedBy::Provider, g)
                 } else if *os_enforced
                     .get_or_insert_with(|| axp_sandbox::probe_capabilities().supports(tier))
                 {
@@ -813,10 +984,13 @@ pub fn evaluate_grants_with_egress(
                     return Err(Error::grant_unenforced(wire.0));
                 }
             }
-            RuntimeCapability::ProcSpawn => (
-                axp_proto::EnforcedBy::Runtime,
-                vec!["proc.spawn_gate".to_owned()],
-            ),
+            RuntimeCapability::ProcSpawn => {
+                let mut g = vec!["proc.spawn_gate".to_owned()];
+                if is_bound_container {
+                    g.push("proc.tree_teardown".to_owned());
+                }
+                (axp_proto::EnforcedBy::Runtime, g)
+            }
             RuntimeCapability::Tool(_) => {
                 (axp_proto::EnforcedBy::Runtime, vec!["tool.gate".to_owned()])
             }
@@ -832,6 +1006,22 @@ pub fn evaluate_grants_with_egress(
                     return Err(Error::grant_unenforced(wire.0));
                 }
             }
+            RuntimeCapability::EnvironmentCreate(_) => (
+                axp_proto::EnforcedBy::Runtime,
+                vec!["environment.create_gate".to_owned()],
+            ),
+            RuntimeCapability::EnvironmentObserve(_) => (
+                axp_proto::EnforcedBy::Runtime,
+                vec!["environment.observe_gate".to_owned()],
+            ),
+            RuntimeCapability::EnvironmentBind(_) => (
+                axp_proto::EnforcedBy::Runtime,
+                vec!["environment.bind_gate".to_owned()],
+            ),
+            RuntimeCapability::EnvironmentRemove(_) => (
+                axp_proto::EnforcedBy::Runtime,
+                vec!["environment.remove_gate".to_owned()],
+            ),
         };
         reports.push(axp_proto::GrantReport {
             grant: wire,
@@ -843,6 +1033,14 @@ pub fn evaluate_grants_with_egress(
     if !required_guarantees.is_empty() {
         let mut missing = Vec::new();
         for req in required_guarantees {
+            if req.starts_with("env.") {
+                let satisfied =
+                    bound_env.is_some_and(|env| env.guarantees.iter().any(|g| g == req));
+                if !satisfied && !missing.iter().any(|m| m == req) {
+                    missing.push(req.clone());
+                }
+                continue;
+            }
             let mut saw_matching = false;
             let mut all_satisfied = true;
             for (grant, report) in caps.grants().iter().zip(&reports) {
@@ -881,13 +1079,26 @@ fn grant_matches_guarantee(grant: &RuntimeCapability, guarantee: &str) -> bool {
         "artifact.read_gate" => matches!(grant, RuntimeCapability::ArtifactRead(_)),
         "net.egress_scope" => matches!(grant, RuntimeCapability::NetConnect(_)),
         "channel.open_gate" => matches!(grant, RuntimeCapability::ChannelOpen { .. }),
-        "terminal.group_teardown" | "proc.tree_teardown" => matches!(
+        "terminal.group_teardown" => matches!(
             grant,
             RuntimeCapability::ChannelOpen { kind } if kind == "terminal"
         ),
+        "proc.tree_teardown" => {
+            matches!(
+                grant,
+                RuntimeCapability::ProcSpawn | RuntimeCapability::PtyOpen
+            ) || matches!(
+                grant,
+                RuntimeCapability::ChannelOpen { kind } if kind == "terminal"
+            )
+        }
         "channel.control_gate" => matches!(grant, RuntimeCapability::ChannelControl { .. }),
         "channel.observe_gate" => matches!(grant, RuntimeCapability::ChannelObserve { .. }),
         "channel.takeover_gate" => matches!(grant, RuntimeCapability::ChannelTakeover { .. }),
+        "environment.create_gate" => matches!(grant, RuntimeCapability::EnvironmentCreate(_)),
+        "environment.observe_gate" => matches!(grant, RuntimeCapability::EnvironmentObserve(_)),
+        "environment.bind_gate" => matches!(grant, RuntimeCapability::EnvironmentBind(_)),
+        "environment.remove_gate" => matches!(grant, RuntimeCapability::EnvironmentRemove(_)),
         _ => false,
     }
 }
@@ -2556,5 +2767,181 @@ mod tests {
             matches!(err, Error::GrantUnimplemented { ref grant } if grant == "channel.takeover(terminal)"),
             "expected GrantUnimplemented when has_terminal_profile=false, got {err:?}"
         );
+    }
+
+    #[test]
+    fn environment_token_validation_and_parsing() {
+        assert!(is_valid_environment_token("a"));
+        assert!(is_valid_environment_token("dev-env_1.0"));
+        assert!(is_valid_environment_token(&"a".repeat(63)));
+
+        assert!(!is_valid_environment_token(""));
+        assert!(!is_valid_environment_token(&"a".repeat(64)));
+        assert!(!is_valid_environment_token("*"));
+        assert!(!is_valid_environment_token("Dev"));
+        assert!(!is_valid_environment_token(".leading-dot"));
+        assert!(!is_valid_environment_token("-leading-dash"));
+        assert!(!is_valid_environment_token("_leading-underscore"));
+        assert!(!is_valid_environment_token("has space"));
+
+        for (raw, expected) in [
+            (
+                "environment.create(default)",
+                RuntimeCapability::EnvironmentCreate("default".into()),
+            ),
+            (
+                "environment.observe(env-1)",
+                RuntimeCapability::EnvironmentObserve("env-1".into()),
+            ),
+            (
+                "environment.bind(env_2)",
+                RuntimeCapability::EnvironmentBind("env_2".into()),
+            ),
+            (
+                "environment.remove(env.3)",
+                RuntimeCapability::EnvironmentRemove("env.3".into()),
+            ),
+        ] {
+            let parsed = RuntimeCapability::parse_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+        }
+
+        for bad in [
+            "environment.create(default",
+            "environment.create(*)",
+            "environment.observe()",
+            "environment.bind(BAD)",
+            "environment.remove(a b)",
+            &format!("environment.create({})", "a".repeat(64)),
+        ] {
+            assert!(
+                matches!(
+                    RuntimeCapability::parse_str(bad),
+                    Err(Error::InvalidParams { .. })
+                ),
+                "expected InvalidParams for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_capability_attenuation() {
+        let create_a = RuntimeCapability::EnvironmentCreate("a".into());
+        let create_b = RuntimeCapability::EnvironmentCreate("b".into());
+        let obs_a = RuntimeCapability::EnvironmentObserve("a".into());
+        let obs_b = RuntimeCapability::EnvironmentObserve("b".into());
+        let bind_a = RuntimeCapability::EnvironmentBind("a".into());
+        let rem_a = RuntimeCapability::EnvironmentRemove("a".into());
+
+        assert!(create_a.permits(&create_a));
+        assert!(!create_a.permits(&create_b));
+        assert!(!create_a.permits(&obs_a));
+
+        assert!(obs_a.permits(&obs_a));
+        assert!(!obs_a.permits(&obs_b));
+        assert!(!obs_a.permits(&bind_a));
+
+        assert!(bind_a.permits(&bind_a));
+        assert!(bind_a.permits(&obs_a));
+        assert!(!bind_a.permits(&obs_b));
+        assert!(!bind_a.permits(&rem_a));
+
+        assert!(rem_a.permits(&rem_a));
+        assert!(rem_a.permits(&obs_a));
+        assert!(!rem_a.permits(&obs_b));
+        assert!(!rem_a.permits(&bind_a));
+    }
+
+    #[test]
+    fn bound_container_evaluates_grants_and_env_guarantees() {
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::FsReadWorkspace(std::path::PathBuf::new()),
+            RuntimeCapability::FsWriteWorkspace(std::path::PathBuf::new()),
+            RuntimeCapability::ProcSpawn,
+            RuntimeCapability::PtyOpen,
+            RuntimeCapability::ChannelOpen {
+                kind: "terminal".into(),
+            },
+            RuntimeCapability::EnvironmentCreate("dev".into()),
+        ]);
+
+        let env_guarantees = vec!["env.rootfs_isolated".to_owned()];
+        let reports = evaluate_grants_with_context(
+            &caps,
+            axp_proto::EnforcementTier::Container,
+            None,
+            false,
+            false,
+            true,
+            &[
+                "fs.read_scope".to_owned(),
+                "proc.tree_teardown".to_owned(),
+                "env.rootfs_isolated".to_owned(),
+            ],
+            EgressAvailability::Available,
+            Some(BoundEnvironmentContext {
+                guarantees: &env_guarantees,
+                grants_enforced: true,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(reports[0].enforced_by, axp_proto::EnforcedBy::Provider);
+        assert_eq!(reports[0].guarantees, vec!["fs.read_scope"]);
+        assert_eq!(reports[1].enforced_by, axp_proto::EnforcedBy::Provider);
+        assert_eq!(reports[1].guarantees, vec!["fs.write_scope"]);
+        assert!(
+            reports[2]
+                .guarantees
+                .contains(&"proc.tree_teardown".to_owned())
+        );
+        assert!(
+            reports[3]
+                .guarantees
+                .contains(&"proc.tree_teardown".to_owned())
+        );
+        assert!(
+            reports[4]
+                .guarantees
+                .contains(&"proc.tree_teardown".to_owned())
+        );
+        assert_eq!(reports[5].guarantees, vec!["environment.create_gate"]);
+
+        // Missing env.* guarantee -> GuaranteeUnavailable
+        let err = evaluate_grants_with_context(
+            &caps,
+            axp_proto::EnforcementTier::Container,
+            None,
+            false,
+            false,
+            true,
+            &["env.missing".to_owned()],
+            EgressAvailability::Available,
+            Some(BoundEnvironmentContext {
+                guarantees: &env_guarantees,
+                grants_enforced: true,
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::GuaranteeUnavailable { ref missing } if missing == &vec!["env.missing".to_owned()]
+        ));
+
+        // Unbound Container still rejects PtyOpen
+        let err = evaluate_grants_with_context(
+            &CapabilitySet::new(vec![RuntimeCapability::PtyOpen]),
+            axp_proto::EnforcementTier::Container,
+            None,
+            false,
+            false,
+            true,
+            &[],
+            EgressAvailability::Available,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::GrantUnimplemented { .. }));
     }
 }

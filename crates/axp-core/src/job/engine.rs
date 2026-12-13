@@ -1853,7 +1853,11 @@ pub(crate) fn build_sandbox_policy(
             | RuntimeCapability::ChannelOpen { .. }
             | RuntimeCapability::ChannelControl { .. }
             | RuntimeCapability::ChannelObserve { .. }
-            | RuntimeCapability::ChannelTakeover { .. } => {}
+            | RuntimeCapability::ChannelTakeover { .. }
+            | RuntimeCapability::EnvironmentCreate(_)
+            | RuntimeCapability::EnvironmentObserve(_)
+            | RuntimeCapability::EnvironmentBind(_)
+            | RuntimeCapability::EnvironmentRemove(_) => {}
         }
     }
     SandboxPolicy::from_parts(tier, fs_read, fs_write, allow_proc_spawn, egress_proxy)

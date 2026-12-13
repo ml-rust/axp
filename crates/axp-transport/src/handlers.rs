@@ -525,6 +525,46 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
             truncated: *truncated,
         },
         AuditEventKind::EgressAuditTruncated => SessionAuditEventKind::EgressAuditTruncated,
+        AuditEventKind::EnvironmentCreated {
+            environment_id,
+            generation,
+            template,
+        } => SessionAuditEventKind::EnvironmentCreated {
+            environment_id: axp_proto::EnvironmentId(environment_id.clone()),
+            generation: *generation,
+            template: template.clone(),
+        },
+        AuditEventKind::EnvironmentFailed {
+            environment_id,
+            generation,
+            cause,
+        } => SessionAuditEventKind::EnvironmentFailed {
+            environment_id: axp_proto::EnvironmentId(environment_id.clone()),
+            generation: *generation,
+            cause: cause.clone(),
+        },
+        AuditEventKind::EnvironmentRemoved {
+            environment_id,
+            generation,
+            reason,
+            by_session_id,
+        } => SessionAuditEventKind::EnvironmentRemoved {
+            environment_id: axp_proto::EnvironmentId(environment_id.clone()),
+            generation: *generation,
+            reason: *reason,
+            by_session_id: by_session_id.clone(),
+        },
+        AuditEventKind::EnvironmentDenied {
+            operation,
+            template,
+            environment_id,
+            reason,
+        } => SessionAuditEventKind::EnvironmentDenied {
+            operation: *operation,
+            template: template.clone(),
+            environment_id: environment_id.clone().map(axp_proto::EnvironmentId),
+            reason: reason.clone(),
+        },
         other => {
             return Err(TransportError::Internal(format!(
                 "unsupported session audit event kind: {other:?}"
