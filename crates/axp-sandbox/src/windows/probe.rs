@@ -1266,7 +1266,10 @@ mod win {
             None => {
                 let mut diag = String::new();
                 if via_cmd {
-                    let start_b = format!("start /b /wait {}", checker_stripped.display());
+                    let start_b = format!(
+                        "start /b /wait {}",
+                        strip_verbatim_drive_prefix(checker_exe).display()
+                    );
                     for (label, test_cmd) in [
                         ("builtin", "echo BUILTIN_OK"),
                         ("system32", r"C:\Windows\System32\whoami.exe"),
