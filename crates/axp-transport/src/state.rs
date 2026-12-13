@@ -198,6 +198,7 @@ impl Default for ServerPolicy {
             min_protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
             enabled_profiles: axp_proto::SUPPORTED_PROFILES
                 .iter()
+                .filter(|profile| **profile != axp_proto::PROFILE_ENVIRONMENT)
                 .map(|profile| (*profile).to_owned())
                 .collect(),
             session_idle_timeout: None,

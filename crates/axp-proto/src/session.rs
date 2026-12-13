@@ -32,6 +32,16 @@ impl ResourceRef {
             id: id.into(),
         }
     }
+
+    /// Convenience constructor for a local environment resource reference.
+    #[must_use]
+    pub fn environment(id: impl Into<String>) -> Self {
+        Self {
+            host: None,
+            kind: "environment".to_owned(),
+            id: id.into(),
+        }
+    }
 }
 
 /// Negotiated protocol profile version and optional capabilities (v0.2+).
@@ -622,6 +632,49 @@ pub enum SessionAuditEventKind {
     },
     /// Per-session egress audit cap was reached; subsequent egress audit events were dropped.
     EgressAuditTruncated,
+    /// An environment was created.
+    EnvironmentCreated {
+        /// The id of the created environment.
+        environment_id: crate::EnvironmentId,
+        /// Monotonic generation counter of the environment.
+        generation: u64,
+        /// Template name used to create the environment.
+        template: String,
+    },
+    /// An environment failed during provisioning or execution.
+    EnvironmentFailed {
+        /// The id of the failed environment.
+        environment_id: crate::EnvironmentId,
+        /// Monotonic generation counter of the environment.
+        generation: u64,
+        /// Human-readable cause of failure.
+        cause: String,
+    },
+    /// An environment was removed.
+    EnvironmentRemoved {
+        /// The id of the removed environment.
+        environment_id: crate::EnvironmentId,
+        /// Monotonic generation counter of the environment.
+        generation: u64,
+        /// Reason the environment was removed.
+        reason: crate::EnvironmentRemoveReason,
+        /// Session that removed the environment, if applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_session_id: Option<SessionId>,
+    },
+    /// An environment operation was denied.
+    EnvironmentDenied {
+        /// Operation that was denied.
+        operation: crate::EnvironmentOperation,
+        /// Template name, if applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+        /// Environment id, if applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment_id: Option<crate::EnvironmentId>,
+        /// Reason for denial.
+        reason: String,
+    },
     /// Forward-compatible catch-all for an event this version does not know.
     /// A newer host can add events without breaking `session.audit` for older
     /// clients. Its fields are dropped.
@@ -1152,5 +1205,64 @@ mod tests {
         assert_eq!(trunc_val["event"], "egress_audit_truncated");
         let trunc_back: SessionAuditEvent = serde_json::from_value(trunc_val).unwrap();
         assert_eq!(trunc, trunc_back);
+    }
+
+    #[test]
+    fn environment_audit_events_round_trip() {
+        let events = [
+            (
+                SessionAuditEvent {
+                    ts_millis: 1_700_000_000_000,
+                    kind: SessionAuditEventKind::EnvironmentCreated {
+                        environment_id: crate::EnvironmentId("env_1".into()),
+                        generation: 1,
+                        template: "rust-dev".into(),
+                    },
+                },
+                "environment_created",
+            ),
+            (
+                SessionAuditEvent {
+                    ts_millis: 1_700_000_000_100,
+                    kind: SessionAuditEventKind::EnvironmentFailed {
+                        environment_id: crate::EnvironmentId("env_1".into()),
+                        generation: 1,
+                        cause: "oom".into(),
+                    },
+                },
+                "environment_failed",
+            ),
+            (
+                SessionAuditEvent {
+                    ts_millis: 1_700_000_000_200,
+                    kind: SessionAuditEventKind::EnvironmentRemoved {
+                        environment_id: crate::EnvironmentId("env_1".into()),
+                        generation: 1,
+                        reason: crate::EnvironmentRemoveReason::Client,
+                        by_session_id: Some(SessionId("s_1".into())),
+                    },
+                },
+                "environment_removed",
+            ),
+            (
+                SessionAuditEvent {
+                    ts_millis: 1_700_000_000_300,
+                    kind: SessionAuditEventKind::EnvironmentDenied {
+                        operation: crate::EnvironmentOperation::Create,
+                        template: Some("rust-dev".into()),
+                        environment_id: None,
+                        reason: "not_granted".into(),
+                    },
+                },
+                "environment_denied",
+            ),
+        ];
+
+        for (event, tag) in events {
+            let val = serde_json::to_value(&event).unwrap();
+            assert_eq!(val["event"], tag);
+            let back: SessionAuditEvent = serde_json::from_value(val).unwrap();
+            assert_eq!(back, event);
+        }
     }
 }

@@ -10,6 +10,7 @@
 mod capability;
 mod channel;
 mod discovery;
+mod environment;
 mod ids;
 mod job;
 mod lease;
@@ -21,6 +22,7 @@ mod version;
 pub use capability::*;
 pub use channel::*;
 pub use discovery::*;
+pub use environment::*;
 pub use ids::*;
 pub use job::*;
 pub use lease::*;
@@ -28,9 +30,9 @@ pub use session::*;
 pub use state::*;
 pub use tier::*;
 pub use version::{
-    PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_LEASE,
-    PROFILE_STATE, PROFILE_TERMINAL, PROTOCOL_VERSION, PROTOCOL_VERSION_0_1, SUPPORTED_FEATURES,
-    SUPPORTED_PROFILES, SUPPORTED_PROTOCOL_VERSIONS, profile_version,
+    PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_ENVIRONMENT, PROFILE_EXECUTION,
+    PROFILE_LEASE, PROFILE_STATE, PROFILE_TERMINAL, PROTOCOL_VERSION, PROTOCOL_VERSION_0_1,
+    SUPPORTED_FEATURES, SUPPORTED_PROFILES, SUPPORTED_PROTOCOL_VERSIONS, profile_version,
 };
 
 #[cfg(all(test, feature = "rkyv"))]
@@ -727,6 +729,218 @@ mod rkyv_tests {
             SessionAuditEventKind::EgressAuditTruncated,
         ];
         for event in egress_events {
+            let bytes = rkyv::to_bytes::<Error>(&event).expect("serialize SessionAuditEventKind");
+            let archived = rkyv::access::<ArchivedSessionAuditEventKind, Error>(&bytes)
+                .expect("access SessionAuditEventKind");
+            let back: SessionAuditEventKind =
+                rkyv::deserialize::<SessionAuditEventKind, Error>(archived)
+                    .expect("deserialize SessionAuditEventKind");
+            assert_eq!(event, back);
+        }
+
+        let env_id = EnvironmentId("env_1".into());
+        let env_id_bytes = rkyv::to_bytes::<Error>(&env_id).expect("serialize EnvironmentId");
+        let env_id_archived = rkyv::access::<ArchivedEnvironmentId, Error>(&env_id_bytes)
+            .expect("access EnvironmentId");
+        let env_id_back: EnvironmentId = rkyv::deserialize::<EnvironmentId, Error>(env_id_archived)
+            .expect("deserialize EnvironmentId");
+        assert_eq!(env_id, env_id_back);
+
+        let env_state = EnvironmentState::Running;
+        let env_state_bytes =
+            rkyv::to_bytes::<Error>(&env_state).expect("serialize EnvironmentState");
+        let env_state_archived = rkyv::access::<ArchivedEnvironmentState, Error>(&env_state_bytes)
+            .expect("access EnvironmentState");
+        let env_state_back: EnvironmentState =
+            rkyv::deserialize::<EnvironmentState, Error>(env_state_archived)
+                .expect("deserialize EnvironmentState");
+        assert_eq!(env_state, env_state_back);
+
+        let env_remove_reason = EnvironmentRemoveReason::OwnerEnded;
+        let env_remove_reason_bytes =
+            rkyv::to_bytes::<Error>(&env_remove_reason).expect("serialize EnvironmentRemoveReason");
+        let env_remove_reason_archived =
+            rkyv::access::<ArchivedEnvironmentRemoveReason, Error>(&env_remove_reason_bytes)
+                .expect("access EnvironmentRemoveReason");
+        let env_remove_reason_back: EnvironmentRemoveReason =
+            rkyv::deserialize::<EnvironmentRemoveReason, Error>(env_remove_reason_archived)
+                .expect("deserialize EnvironmentRemoveReason");
+        assert_eq!(env_remove_reason, env_remove_reason_back);
+
+        let env_op = EnvironmentOperation::Bind;
+        let env_op_bytes =
+            rkyv::to_bytes::<Error>(&env_op).expect("serialize EnvironmentOperation");
+        let env_op_archived = rkyv::access::<ArchivedEnvironmentOperation, Error>(&env_op_bytes)
+            .expect("access EnvironmentOperation");
+        let env_op_back: EnvironmentOperation =
+            rkyv::deserialize::<EnvironmentOperation, Error>(env_op_archived)
+                .expect("deserialize EnvironmentOperation");
+        assert_eq!(env_op, env_op_back);
+
+        let env_limits = EnvironmentLimits {
+            cpus: 4,
+            memory_bytes: 2_147_483_648,
+            pids: 256,
+            disk_bytes: None,
+        };
+        let env_limits_bytes =
+            rkyv::to_bytes::<Error>(&env_limits).expect("serialize EnvironmentLimits");
+        let env_limits_archived =
+            rkyv::access::<ArchivedEnvironmentLimits, Error>(&env_limits_bytes)
+                .expect("access EnvironmentLimits");
+        let env_limits_back: EnvironmentLimits =
+            rkyv::deserialize::<EnvironmentLimits, Error>(env_limits_archived)
+                .expect("deserialize EnvironmentLimits");
+        assert_eq!(env_limits, env_limits_back);
+
+        let env_template = EnvironmentTemplateInfo {
+            name: "rust-dev".into(),
+            description: "Rust dev env".into(),
+            tier: EnforcementTier::KernelLsm,
+            guarantees: vec!["network_isolated".into()],
+            max_capabilities: vec![Capability("fs.read(/proj)".into())],
+        };
+        let env_template_bytes =
+            rkyv::to_bytes::<Error>(&env_template).expect("serialize EnvironmentTemplateInfo");
+        let env_template_archived =
+            rkyv::access::<ArchivedEnvironmentTemplateInfo, Error>(&env_template_bytes)
+                .expect("access EnvironmentTemplateInfo");
+        let env_template_back: EnvironmentTemplateInfo =
+            rkyv::deserialize::<EnvironmentTemplateInfo, Error>(env_template_archived)
+                .expect("deserialize EnvironmentTemplateInfo");
+        assert_eq!(env_template, env_template_back);
+
+        let env_report = EnvironmentReport {
+            environment_id: env_id.clone(),
+            generation: 1,
+            template: "rust-dev".into(),
+            state: env_state,
+            owner_session_id: Some(SessionId("s_1".into())),
+            host_managed: false,
+            tier: EnforcementTier::KernelLsm,
+            grants: vec![GrantReport {
+                grant: Capability("fs.read(/proj)".into()),
+                enforced_by: EnforcedBy::Provider,
+                guarantees: vec!["path_confined".into()],
+            }],
+            guarantees: vec!["network_isolated".into()],
+            runs_inside: vec!["container".into()],
+            limits: env_limits,
+            created_at_millis: 1_700_000_000_000,
+            error: None,
+        };
+        let env_report_bytes =
+            rkyv::to_bytes::<Error>(&env_report).expect("serialize EnvironmentReport");
+        let env_report_archived =
+            rkyv::access::<ArchivedEnvironmentReport, Error>(&env_report_bytes)
+                .expect("access EnvironmentReport");
+        let env_report_back: EnvironmentReport =
+            rkyv::deserialize::<EnvironmentReport, Error>(env_report_archived)
+                .expect("deserialize EnvironmentReport");
+        assert_eq!(env_report, env_report_back);
+
+        let env_create_req = EnvironmentCreateRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "tok".into(),
+            template: "rust-dev".into(),
+            capabilities: vec![Capability("fs.read(/proj)".into())],
+            required_guarantees: Some(vec!["network_isolated".into()]),
+            idempotency_key: Some("idem_1".into()),
+        };
+        let env_create_req_bytes =
+            rkyv::to_bytes::<Error>(&env_create_req).expect("serialize EnvironmentCreateRequest");
+        let env_create_req_archived =
+            rkyv::access::<ArchivedEnvironmentCreateRequest, Error>(&env_create_req_bytes)
+                .expect("access EnvironmentCreateRequest");
+        let env_create_req_back: EnvironmentCreateRequest =
+            rkyv::deserialize::<EnvironmentCreateRequest, Error>(env_create_req_archived)
+                .expect("deserialize EnvironmentCreateRequest");
+        assert_eq!(env_create_req, env_create_req_back);
+
+        let env_status_req = EnvironmentStatusRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "tok".into(),
+            environment_id: env_id.clone(),
+            wait_ms: Some(500),
+        };
+        let env_status_req_bytes =
+            rkyv::to_bytes::<Error>(&env_status_req).expect("serialize EnvironmentStatusRequest");
+        let env_status_req_archived =
+            rkyv::access::<ArchivedEnvironmentStatusRequest, Error>(&env_status_req_bytes)
+                .expect("access EnvironmentStatusRequest");
+        let env_status_req_back: EnvironmentStatusRequest =
+            rkyv::deserialize::<EnvironmentStatusRequest, Error>(env_status_req_archived)
+                .expect("deserialize EnvironmentStatusRequest");
+        assert_eq!(env_status_req, env_status_req_back);
+
+        let env_list_req = EnvironmentListRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "tok".into(),
+        };
+        let env_list_req_bytes =
+            rkyv::to_bytes::<Error>(&env_list_req).expect("serialize EnvironmentListRequest");
+        let env_list_req_archived =
+            rkyv::access::<ArchivedEnvironmentListRequest, Error>(&env_list_req_bytes)
+                .expect("access EnvironmentListRequest");
+        let env_list_req_back: EnvironmentListRequest =
+            rkyv::deserialize::<EnvironmentListRequest, Error>(env_list_req_archived)
+                .expect("deserialize EnvironmentListRequest");
+        assert_eq!(env_list_req, env_list_req_back);
+
+        let env_remove_req = EnvironmentRemoveRequest {
+            session_id: SessionId("s_1".into()),
+            cap_token: "tok".into(),
+            environment_id: env_id.clone(),
+        };
+        let env_remove_req_bytes =
+            rkyv::to_bytes::<Error>(&env_remove_req).expect("serialize EnvironmentRemoveRequest");
+        let env_remove_req_archived =
+            rkyv::access::<ArchivedEnvironmentRemoveRequest, Error>(&env_remove_req_bytes)
+                .expect("access EnvironmentRemoveRequest");
+        let env_remove_req_back: EnvironmentRemoveRequest =
+            rkyv::deserialize::<EnvironmentRemoveRequest, Error>(env_remove_req_archived)
+                .expect("deserialize EnvironmentRemoveRequest");
+        assert_eq!(env_remove_req, env_remove_req_back);
+
+        let env_list_resp = EnvironmentListResponse {
+            environments: vec![env_report],
+            templates: vec![env_template],
+        };
+        let env_list_resp_bytes =
+            rkyv::to_bytes::<Error>(&env_list_resp).expect("serialize EnvironmentListResponse");
+        let env_list_resp_archived =
+            rkyv::access::<ArchivedEnvironmentListResponse, Error>(&env_list_resp_bytes)
+                .expect("access EnvironmentListResponse");
+        let env_list_resp_back: EnvironmentListResponse =
+            rkyv::deserialize::<EnvironmentListResponse, Error>(env_list_resp_archived)
+                .expect("deserialize EnvironmentListResponse");
+        assert_eq!(env_list_resp, env_list_resp_back);
+
+        let env_events = [
+            SessionAuditEventKind::EnvironmentCreated {
+                environment_id: env_id.clone(),
+                generation: 1,
+                template: "rust-dev".into(),
+            },
+            SessionAuditEventKind::EnvironmentFailed {
+                environment_id: env_id.clone(),
+                generation: 1,
+                cause: "oom".into(),
+            },
+            SessionAuditEventKind::EnvironmentRemoved {
+                environment_id: env_id.clone(),
+                generation: 1,
+                reason: env_remove_reason,
+                by_session_id: Some(SessionId("s_1".into())),
+            },
+            SessionAuditEventKind::EnvironmentDenied {
+                operation: env_op,
+                template: Some("rust-dev".into()),
+                environment_id: Some(env_id),
+                reason: "not_granted".into(),
+            },
+        ];
+        for event in env_events {
             let bytes = rkyv::to_bytes::<Error>(&event).expect("serialize SessionAuditEventKind");
             let archived = rkyv::access::<ArchivedSessionAuditEventKind, Error>(&bytes)
                 .expect("access SessionAuditEventKind");
