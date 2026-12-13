@@ -1224,9 +1224,12 @@ mod win {
     /// protected owner+SYSTEM+`ALL RESTRICTED APPLICATION PACKAGES` RX DACL and
     /// atomic `MoveFileExW` replacement (RFC 0007 §7).
     pub fn ensure_private_helper_exe(state_root: &Path) -> Result<PathBuf, WindowsSandboxError> {
-        let current_exe = std::env::current_exe().map_err(|e| WindowsSandboxError::Apply {
-            reason: format!("std::env::current_exe failed: {e}"),
-        })?;
+        let current_exe = match std::env::var_os("AXP_HELPER_EXE") {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => std::env::current_exe().map_err(|e| WindowsSandboxError::Apply {
+                reason: format!("std::env::current_exe failed: {e}"),
+            })?,
+        };
         let mut src_file = File::open(&current_exe).map_err(|e| WindowsSandboxError::Apply {
             reason: format!(
                 "failed to open current_exe `{}`: {e}",
