@@ -1,20 +1,18 @@
 //! Terminal channel kind (`axp.terminal` `0.1`) backed by `axp_sandbox::PtyHandle` on Unix.
 
 use std::path::PathBuf;
-#[cfg(unix)]
+use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
-use axp_proto::TerminalOpenParams;
 #[cfg(unix)]
-use axp_proto::{ChannelCloseReason, EnforcementTier, TerminalSignal};
+use axp_proto::EnforcementTier;
+use axp_proto::{ChannelCloseReason, TerminalOpenParams, TerminalSignal};
 #[cfg(unix)]
 use axp_sandbox::{PtyExitStatus, PtyHandle, PtyIo, SandboxError};
-#[cfg(unix)]
 use bytes::Bytes;
-#[cfg(unix)]
-use tokio::sync::watch;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
 
 #[cfg(unix)]
 use crate::{
@@ -25,11 +23,18 @@ use crate::{
         generate_proxy_password, proxy_env_vars,
     },
 };
-use crate::{Error, Result, Workspace};
+use crate::{
+    Error, Result, Workspace,
+    egress::EnvironmentTreeGuard,
+    environment::{
+        BoundEnvironmentInfo, EnvironmentProcess, ProcessSignal, TerminalSize,
+        resolve_environment_cwd,
+    },
+};
 
-use super::ChannelLimitsPolicy;
-#[cfg(unix)]
-use super::{BackpressureAction, Channel, ChannelSource, SourceFuture, TerminalControl};
+use super::{
+    BackpressureAction, Channel, ChannelLimitsPolicy, ChannelSource, SourceFuture, TerminalControl,
+};
 
 /// Default terminal width in columns (RFC 0003 §7).
 pub const DEFAULT_TERMINAL_COLS: u16 = 80;
@@ -121,12 +126,34 @@ fn is_blocked_env_key(key: &str) -> bool {
         )
 }
 
+/// Parse and validate `TerminalOpenParams` for a bound execution environment.
+pub(crate) fn parse_terminal_params_in_env(
+    params: Option<serde_json::Value>,
+    limits: &ChannelLimitsPolicy,
+    session_workspace: Option<&Workspace>,
+    bound: &BoundEnvironmentInfo,
+) -> Result<ValidatedTerminalParams> {
+    parse_terminal_params_with_cwd(params, limits, |requested| {
+        resolve_environment_cwd(requested, session_workspace, bound)
+    })
+}
+
 /// Parse and validate `TerminalOpenParams` from raw JSON `params`.
 pub(crate) fn parse_terminal_params(
     params: Option<serde_json::Value>,
     limits: &ChannelLimitsPolicy,
     workspace: &Workspace,
     opaque_workspace: bool,
+) -> Result<ValidatedTerminalParams> {
+    parse_terminal_params_with_cwd(params, limits, |requested| {
+        resolve_terminal_cwd(requested, workspace, opaque_workspace)
+    })
+}
+
+fn parse_terminal_params_with_cwd(
+    params: Option<serde_json::Value>,
+    limits: &ChannelLimitsPolicy,
+    resolve_cwd_fn: impl FnOnce(Option<&str>) -> Result<PathBuf>,
 ) -> Result<ValidatedTerminalParams> {
     let parsed: TerminalOpenParams = match params {
         None | Some(serde_json::Value::Null) => TerminalOpenParams::default(),
@@ -173,7 +200,7 @@ pub(crate) fn parse_terminal_params(
         });
     }
 
-    let cwd = resolve_terminal_cwd(parsed.cwd.as_deref(), workspace, opaque_workspace)?;
+    let cwd = resolve_cwd_fn(parsed.cwd.as_deref())?;
 
     let mut env = Vec::new();
     if let Some(raw_env) = parsed.env {
@@ -538,6 +565,228 @@ pub(crate) async fn run_terminal_pump(
 
     if let Some(proxy) = egress_proxy {
         proxy.shutdown().await;
+    }
+
+    channel.mark_source_finished();
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EnvTerminalCtrl {
+    Resize { cols: u16, rows: u16 },
+    Signal(TerminalSignal),
+}
+
+fn terminal_signal_to_process_signal(sig: TerminalSignal) -> ProcessSignal {
+    match sig {
+        TerminalSignal::Hup => ProcessSignal::Hangup,
+        TerminalSignal::Int => ProcessSignal::Interrupt,
+        TerminalSignal::Quit => ProcessSignal::Quit,
+        TerminalSignal::Kill => ProcessSignal::Kill,
+        TerminalSignal::Term => ProcessSignal::Terminate,
+    }
+}
+
+/// Portable interactive terminal source backed by [`EnvironmentProcess`] streams.
+pub(crate) struct EnvTerminalSource {
+    stdin: tokio::sync::Mutex<Option<Pin<Box<dyn AsyncWrite + Send>>>>,
+    ctrl_tx: mpsc::UnboundedSender<EnvTerminalCtrl>,
+}
+
+impl std::fmt::Debug for EnvTerminalSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvTerminalSource").finish()
+    }
+}
+
+impl EnvTerminalSource {
+    pub(crate) fn new(
+        stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+        ctrl_tx: mpsc::UnboundedSender<EnvTerminalCtrl>,
+    ) -> Self {
+        Self {
+            stdin: tokio::sync::Mutex::new(stdin),
+            ctrl_tx,
+        }
+    }
+}
+
+impl ChannelSource for EnvTerminalSource {
+    fn write_all<'a>(&'a self, data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async move {
+            let mut guard = self.stdin.lock().await;
+            let Some(writer) = guard.as_mut() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "terminal stdin is closed",
+                ));
+            };
+            writer.write_all(data).await?;
+            writer.flush().await
+        })
+    }
+
+    fn apply_control<'a>(&'a self, ctrl: TerminalControl) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async move {
+            let msg = match ctrl {
+                TerminalControl::Resize { cols, rows } => EnvTerminalCtrl::Resize { cols, rows },
+                TerminalControl::Signal(sig) => EnvTerminalCtrl::Signal(sig),
+            };
+            self.ctrl_tx.send(msg).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "terminal process ended")
+            })
+        })
+    }
+
+    fn send_hup(&self) {
+        let _ = self
+            .ctrl_tx
+            .send(EnvTerminalCtrl::Signal(TerminalSignal::Hup));
+    }
+}
+
+async fn close_env_process_with_grace(proc: &mut Box<dyn EnvironmentProcess>, grace: Duration) {
+    let _ = proc.signal(ProcessSignal::Hangup).await;
+    if tokio::time::timeout(grace, proc.wait()).await.is_err() {
+        let _ = proc.kill_tree().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), proc.wait()).await;
+    }
+}
+
+/// Background reader and lifecycle task for a bound-environment terminal channel.
+pub(crate) async fn run_env_terminal_pump(
+    channel: Arc<Channel>,
+    mut proc: Box<dyn EnvironmentProcess>,
+    mut term_out: Option<Pin<Box<dyn AsyncRead + Send>>>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<EnvTerminalCtrl>,
+    mut shutdown_rx: watch::Receiver<Option<ChannelCloseReason>>,
+    tree_guard: Option<EnvironmentTreeGuard>,
+) {
+    let chunk_cap = usize::try_from(channel.limits().max_frame_bytes)
+        .unwrap_or(65_536)
+        .clamp(1, 4 * 1024 * 1024);
+    let mut buf = vec![0u8; chunk_cap];
+
+    loop {
+        if shutdown_rx.borrow().is_some() {
+            break;
+        }
+
+        while let Ok(ctrl) = ctrl_rx.try_recv() {
+            match ctrl {
+                EnvTerminalCtrl::Resize { cols, rows } => {
+                    let _ = proc.resize(TerminalSize { cols, rows }).await;
+                }
+                EnvTerminalCtrl::Signal(sig) => {
+                    let _ = proc.signal(terminal_signal_to_process_signal(sig)).await;
+                }
+            }
+        }
+
+        match channel.check_controller_backpressure() {
+            BackpressureAction::Proceed => {}
+            BackpressureAction::Closed => break,
+            BackpressureAction::WaitUntil(deadline) => {
+                let notified = channel.source_resume_notify().notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if !channel.is_controller_paused() || shutdown_rx.borrow().is_some() {
+                    continue;
+                }
+
+                tokio::select! {
+                    _ = notified => continue,
+                    _ = shutdown_rx.changed() => continue,
+                    _ = tokio::time::sleep_until(deadline) => continue,
+                }
+            }
+        }
+
+        let Some(reader) = term_out.as_mut() else {
+            break;
+        };
+
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                break;
+            }
+            Some(ctrl) = ctrl_rx.recv() => {
+                match ctrl {
+                    EnvTerminalCtrl::Resize { cols, rows } => {
+                        let _ = proc.resize(TerminalSize { cols, rows }).await;
+                    }
+                    EnvTerminalCtrl::Signal(sig) => {
+                        let _ = proc
+                            .signal(terminal_signal_to_process_signal(sig))
+                            .await;
+                    }
+                }
+            }
+            read_res = reader.read(&mut buf) => {
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        channel.push_down_chunk(Bytes::copy_from_slice(&buf[..n]));
+                    }
+                    Err(err) => {
+                        channel.transition_closed(
+                            ChannelCloseReason::Error,
+                            Some(serde_json::json!({ "error": err.to_string() })),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let grace = Duration::from_millis(channel.limits().close_grace_ms);
+    let shutdown_reason = *shutdown_rx.borrow();
+    if let Some(reason) = shutdown_reason {
+        close_env_process_with_grace(&mut proc, grace).await;
+        channel.transition_closed(reason, None);
+    } else if channel.is_open() {
+        enum WaitOutcome {
+            Exited(Result<crate::environment::ExitStatus>),
+            Shutdown(ChannelCloseReason),
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                let reason = shutdown_rx.borrow().unwrap_or(ChannelCloseReason::Client);
+                close_env_process_with_grace(&mut proc, grace).await;
+                WaitOutcome::Shutdown(reason)
+            }
+            res = proc.wait() => WaitOutcome::Exited(res),
+        };
+
+        match outcome {
+            WaitOutcome::Shutdown(reason) => {
+                channel.transition_closed(reason, None);
+            }
+            WaitOutcome::Exited(Ok(es)) => {
+                let detail = if let Some(code) = es.code {
+                    Some(serde_json::json!({ "exit_code": code }))
+                } else {
+                    es.signal.map(|sig| serde_json::json!({ "signal": sig }))
+                };
+                channel.transition_closed(ChannelCloseReason::SourceEnded, detail);
+            }
+            WaitOutcome::Exited(Err(err)) => {
+                channel.transition_closed(
+                    ChannelCloseReason::Error,
+                    Some(serde_json::json!({ "error": err.to_string() })),
+                );
+            }
+        }
+    } else {
+        close_env_process_with_grace(&mut proc, grace).await;
+    }
+
+    if let Some(guard) = tree_guard {
+        guard.finish().await;
     }
 
     channel.mark_source_finished();

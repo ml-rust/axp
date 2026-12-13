@@ -73,6 +73,25 @@ pub type EnvironmentChannelsHook = Arc<dyn Fn(&str, u64, ChannelCloseReason) + S
 /// Hook invoked for host-managed environment lifecycle log messages.
 pub type EnvironmentHostLogHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Lightweight metadata snapshot of a retained environment for session open/delegate checks.
+#[derive(Debug, Clone)]
+pub struct EnvironmentBindingSnapshot {
+    /// Environment identifier.
+    pub environment_id: String,
+    /// Environment generation.
+    pub generation: u64,
+    /// Whether this environment is host-managed.
+    pub host_managed: bool,
+    /// Current lifecycle state.
+    pub state: EnvironmentState,
+    /// Enforcement tier (`Container`).
+    pub tier: EnforcementTier,
+    /// Validated `env.*` guarantees.
+    pub guarantees: Vec<String>,
+    /// Whether session grants are effectively enforced by the environment.
+    pub grants_enforced: bool,
+}
+
 /// Snapshot of a `Running` environment bound to a session for executing commands or terminals.
 #[derive(Clone)]
 pub struct BoundEnvironmentInfo {
@@ -1466,6 +1485,35 @@ impl EnvironmentRegistry {
         }
     }
 
+    /// Async variant of [`on_owner_session_closed`](Self::on_owner_session_closed) that
+    /// awaits `Removing`/`Removed` transitions and stop hooks before returning.
+    pub async fn on_owner_session_closed_async(&self, session_id: &SessionId) {
+        let owned_ids: Vec<String> = {
+            let envs = self
+                .inner
+                .environments
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            envs.values()
+                .filter(|e| {
+                    !e.host_managed
+                        && e.owner_session_id.as_ref() == Some(session_id)
+                        && matches!(
+                            e.state,
+                            EnvironmentState::Creating | EnvironmentState::Running
+                        )
+                })
+                .map(|e| e.environment_id.clone())
+                .collect()
+        };
+
+        for env_id in owned_ids {
+            let _ = self
+                .begin_remove(&env_id, EnvironmentRemoveReason::OwnerEnded, None)
+                .await;
+        }
+    }
+
     /// Returns `true` if `session_id` holds observe authority over `environment_id`.
     pub fn can_observe(&self, session_id: &SessionId, environment_id: &str) -> bool {
         can_observe_inner(&self.inner, session_id, environment_id)
@@ -1553,20 +1601,100 @@ impl EnvironmentRegistry {
                 ))
     }
 
+    /// Returns `true` if `parent_session_id` is the owner of the environment named
+    /// by `cap` (`EnvironmentObserve(id)`, `EnvironmentBind(id)`, or
+    /// `EnvironmentRemove(id)`), allowing delegation of that grant even though
+    /// owner authority is not stored in `parent.capabilities` (RFC 0006 §3).
+    #[must_use]
+    pub fn owner_can_delegate_environment_grant(
+        &self,
+        parent_session_id: &SessionId,
+        cap: &RuntimeCapability,
+    ) -> bool {
+        let env_id = match cap {
+            RuntimeCapability::EnvironmentObserve(id)
+            | RuntimeCapability::EnvironmentBind(id)
+            | RuntimeCapability::EnvironmentRemove(id) => id.as_str(),
+            _ => return false,
+        };
+        let now = Instant::now();
+        let retention = *self
+            .inner
+            .ended_retention
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let envs = self
+            .inner
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = envs.get(env_id) else {
+            return false;
+        };
+        entry.is_retained(now, retention)
+            && !entry.host_managed
+            && entry.owner_session_id.as_ref() == Some(parent_session_id)
+    }
+
+    /// Return a lightweight metadata snapshot for `environment_id` if retained.
+    pub fn get_environment_binding_snapshot(
+        &self,
+        environment_id: &str,
+    ) -> Result<EnvironmentBindingSnapshot> {
+        let now = Instant::now();
+        let retention = *self
+            .inner
+            .ended_retention
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let envs = self
+            .inner
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = envs.get(environment_id) else {
+            return Err(Error::EnvironmentNotFound {
+                environment_id: environment_id.to_owned(),
+            });
+        };
+        if !entry.is_retained(now, retention) {
+            return Err(Error::EnvironmentNotFound {
+                environment_id: environment_id.to_owned(),
+            });
+        }
+        let has_shares = !entry.shares.is_empty();
+        let grants_enforced =
+            !has_shares || entry.guarantees.iter().any(|g| g == "env.host_ipc_none");
+        Ok(EnvironmentBindingSnapshot {
+            environment_id: entry.environment_id.clone(),
+            generation: entry.generation,
+            host_managed: entry.host_managed,
+            state: entry.state,
+            tier: entry.tier,
+            guarantees: entry.guarantees.clone(),
+            grants_enforced,
+        })
+    }
+
     /// Return the bound environment metadata for `session_id` if its `resources`
-    /// contain an `"environment"` resource, verifying that it is [`EnvironmentState::Running`].
+    /// contain an `"environment"` resource, verifying that it is [`EnvironmentState::Running`]
+    /// and matches any stamped `(environment_id, generation)` on the session.
     pub fn get_bound_environment_for_session(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<BoundEnvironmentInfo>> {
-        let (resources, session_ws) = {
+        let (resources, session_ws, stamped_env) = {
             let handle = self
                 .inner
                 .sessions
                 .get(session_id)
                 .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?;
             let guard = handle.read().unwrap_or_else(|p| p.into_inner());
-            (guard.resources.clone(), guard.workspace.clone())
+            (
+                guard.resources.clone(),
+                guard.workspace.clone(),
+                guard.bound_environment.clone(),
+            )
         };
 
         let env_refs: Vec<&str> = resources
@@ -1604,6 +1732,16 @@ impl EnvironmentRegistry {
         if !entry.is_retained(now, retention) {
             return Err(Error::EnvironmentNotFound {
                 environment_id: env_id.to_owned(),
+            });
+        }
+        if let Some((stamped_id, stamped_gen)) = stamped_env
+            && (stamped_id != env_id || entry.generation != stamped_gen)
+        {
+            return Err(Error::ResourceUnavailable {
+                reason: format!(
+                    "environment `{env_id}` generation mismatch (bound {stamped_id}:{stamped_gen}, current {}:{})",
+                    entry.environment_id, entry.generation
+                ),
             });
         }
 
@@ -1660,6 +1798,30 @@ impl EnvironmentRegistry {
         caller_caps: &CapabilitySet,
         caller_workspace: Option<&Workspace>,
     ) -> Result<()> {
+        self.check_binding_invariant_inner(environment_id, caller_caps, caller_workspace, || {
+            self.can_observe(observer_session_id, environment_id)
+        })
+    }
+
+    /// Enforce the RFC 0006 §2 binding invariant before a session id exists (e.g. `session.open`),
+    /// using an explicit `caller_can_observe` flag for redacting `uncovered`.
+    pub fn check_binding_invariant_for_caps(
+        &self,
+        env_id: &str,
+        caller_can_observe: bool,
+        caps: &CapabilitySet,
+        workspace: Option<&Workspace>,
+    ) -> Result<()> {
+        self.check_binding_invariant_inner(env_id, caps, workspace, || caller_can_observe)
+    }
+
+    fn check_binding_invariant_inner(
+        &self,
+        environment_id: &str,
+        caller_caps: &CapabilitySet,
+        caller_workspace: Option<&Workspace>,
+        can_observe: impl FnOnce() -> bool,
+    ) -> Result<()> {
         let resolved_grants = {
             let now = Instant::now();
             let retention = *self
@@ -1691,9 +1853,8 @@ impl EnvironmentRegistry {
             return Ok(());
         }
 
-        let can_obs = self.can_observe(observer_session_id, environment_id);
         Err(Error::EnvironmentGrantMismatch {
-            uncovered: if can_obs { Some(uncovered) } else { None },
+            uncovered: if can_observe() { Some(uncovered) } else { None },
         })
     }
 

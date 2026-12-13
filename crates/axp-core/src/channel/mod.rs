@@ -22,13 +22,11 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-#[cfg(any(unix, test))]
 use std::sync::Weak;
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-#[cfg(any(unix, test))]
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -271,7 +269,6 @@ pub(crate) trait ChannelSource: Send + Sync {
     fn send_hup(&self);
 }
 
-#[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BackpressureAction {
     Proceed,
@@ -436,6 +433,8 @@ pub struct Channel {
     pub(crate) shutdown_tx: watch::Sender<Option<ChannelCloseReason>>,
     source_finished: AtomicBool,
     closed_notify: Arc<Notify>,
+    pub(crate) environment_binding: Option<(String, u64)>,
+    environments: RwLock<Option<crate::environment::EnvironmentRegistry>>,
 }
 
 impl std::fmt::Debug for Channel {
@@ -450,7 +449,6 @@ impl std::fmt::Debug for Channel {
 }
 
 impl Channel {
-    #[cfg(any(unix, test))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         channel_id: ChannelId,
@@ -466,6 +464,41 @@ impl Channel {
         resize_hook: Option<TerminalResizeHook>,
         has_background_source: bool,
         owner_has_lease_profile: bool,
+    ) -> crate::Result<(Arc<Self>, watch::Receiver<Option<ChannelCloseReason>>)> {
+        Self::new_with_environment(
+            channel_id,
+            kind,
+            owner_session_id,
+            resource,
+            directions,
+            binding,
+            limits,
+            source,
+            sessions,
+            down_chunk_hook,
+            resize_hook,
+            has_background_source,
+            owner_has_lease_profile,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_environment(
+        channel_id: ChannelId,
+        kind: String,
+        owner_session_id: SessionId,
+        resource: Option<ResourceRef>,
+        directions: ChannelDirections,
+        binding: ChannelBindingSpec,
+        limits: ChannelLimitsPolicy,
+        source: Arc<dyn ChannelSource>,
+        sessions: SessionStore,
+        down_chunk_hook: Option<DownChunkHook>,
+        resize_hook: Option<TerminalResizeHook>,
+        has_background_source: bool,
+        owner_has_lease_profile: bool,
+        environment_binding: Option<(String, u64)>,
     ) -> crate::Result<(Arc<Self>, watch::Receiver<Option<ChannelCloseReason>>)> {
         limits.validate()?;
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -517,6 +550,8 @@ impl Channel {
             shutdown_tx,
             source_finished: AtomicBool::new(!has_background_source),
             closed_notify: Arc::new(Notify::new()),
+            environment_binding,
+            environments: RwLock::new(None),
         });
 
         // Spawn the channel-owned FIFO upstream writer task. It uses a `Weak`
@@ -671,6 +706,43 @@ impl Channel {
 
     pub(crate) fn set_state_store(&self, state_store: Option<WeakHostStateStore>) {
         *self.state_store.write().unwrap_or_else(|p| p.into_inner()) = state_store;
+    }
+
+    pub(crate) fn environment_binding(&self) -> Option<(&str, u64)> {
+        self.environment_binding
+            .as_ref()
+            .map(|(id, generation)| (id.as_str(), *generation))
+    }
+
+    pub(crate) fn set_environments(&self, envs: Option<crate::environment::EnvironmentRegistry>) {
+        *self.environments.write().unwrap_or_else(|p| p.into_inner()) = envs;
+    }
+
+    pub(crate) fn can_session_hold_env_lease(&self, session_id: &SessionId) -> bool {
+        let Some((env_id, _)) = self.environment_binding() else {
+            return true;
+        };
+        let Some(env_reg) = self
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return true;
+        };
+        let Some(handle) = self.sessions.get(session_id) else {
+            return false;
+        };
+        let (caps, ws) = {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            if guard.closing || guard.is_expired() {
+                return false;
+            }
+            (guard.capabilities.clone(), guard.workspace.clone())
+        };
+        env_reg
+            .check_binding_invariant(env_id, session_id, &caps, ws.as_ref())
+            .is_ok()
     }
 
     pub(crate) fn alloc_lease_id(&self) -> LeaseId {
@@ -953,7 +1025,6 @@ impl Channel {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn source_resume_notify(&self) -> &Arc<Notify> {
         &self.source_resume_notify
     }
@@ -978,7 +1049,6 @@ impl Channel {
         seq
     }
 
-    #[cfg(unix)]
     fn is_controller_backpressured(&self, st: &ChannelStateInner) -> bool {
         if st.state != ChannelState::Open {
             return false;
@@ -1000,7 +1070,6 @@ impl Channel {
     /// returns [`BackpressureAction::Proceed`] so reading immediately resumes.
     /// Under an explicit lease, detaching preserves the held lease and arms its
     /// TTL timer (RFC 0004 §2).
-    #[cfg(unix)]
     pub(crate) fn check_controller_backpressure(&self) -> BackpressureAction {
         let actions = {
             let mut st = self.lock_state();
@@ -1041,7 +1110,6 @@ impl Channel {
         BackpressureAction::Proceed
     }
 
-    #[cfg(unix)]
     pub(crate) fn is_controller_paused(&self) -> bool {
         let st = self.lock_state();
         self.is_controller_backpressured(&st)
@@ -1135,7 +1203,6 @@ impl Channel {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn mark_source_finished(&self) {
         self.source_finished.store(true, Ordering::Release);
         self.closed_notify.notify_waiters();

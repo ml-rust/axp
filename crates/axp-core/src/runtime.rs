@@ -14,19 +14,24 @@ use std::time::{Duration, SystemTime};
 use axp_proto::{
     ApprovalDecision, Capability, CapabilityDetail, ChannelBindingSpec, ChannelCloseReason,
     ChannelCloseResponse, ChannelId, ChannelListResponse, ChannelOpenResponse, ChannelRole,
-    ChannelState, ChannelStatusResponse, DescribeBatchResponse, EnforcementTier, IndexResponse,
-    JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobPayload, JobRespondRequest,
-    JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest, JobStatusResponse,
-    LeaseAcquireResponse, LeaseActor, LeaseId, LeaseMode, LeaseReleaseResponse, LeaseRenewResponse,
-    ResourceRef, SessionId, StateListResponse, StateReadBatchResponse, StateReadResponse,
+    ChannelState, ChannelStatusResponse, DescribeBatchResponse, EnforcementTier, EnvironmentState,
+    IndexResponse, JobAttachRequest, JobCancelRequest, JobCancelResponse, JobId, JobPayload,
+    JobRespondRequest, JobRespondResponse, JobStartRequest, JobStartResponse, JobStatusRequest,
+    JobStatusResponse, LeaseAcquireResponse, LeaseActor, LeaseId, LeaseMode, LeaseReleaseResponse,
+    LeaseRenewResponse, ResourceRef, SessionId, StateListResponse, StateReadBatchResponse,
+    StateReadResponse,
 };
 use tokio::sync::Notify;
 
 use crate::{
-    ArtifactStore, AuditEvent, CHANNEL_STATE_URI_PREFIX, CapToken, CapabilitySet,
-    ChannelAttachment, ChannelLimitsPolicy, ChannelRegistry, Error, HostStateStore, JobEngine,
-    JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result, RuntimeCapability,
-    SessionOptions, SessionStore, StateUriFilter, TerminalScreenStore, Workspace, builtin_registry,
+    ArtifactStore, AuditEvent, BoundEnvironmentContext, CHANNEL_STATE_URI_PREFIX, CapToken,
+    CapabilitySet, ChannelAttachment, ChannelLimitsPolicy, ChannelRegistry, Error, HostStateStore,
+    JobEngine, JobEventStream, JobLogStream, JobStore, Provider, ProviderRegistry, Result,
+    RuntimeCapability, SessionOptions, SessionStore, StateUriFilter, TerminalScreenStore,
+    Workspace, builtin_registry,
+    environment::{
+        ENVIRONMENT_STATE_URI_PREFIX, EnvironmentPolicy, EnvironmentRegistry, parse_environment_uri,
+    },
     parse_channel_state_uri, parse_lease_uri,
 };
 
@@ -141,6 +146,7 @@ pub struct AxpRuntime {
     artifacts: ArtifactStore,
     state: HostStateStore,
     channels: ChannelRegistry,
+    environments: EnvironmentRegistry,
     terminal_screens: Arc<TerminalScreenStore>,
     egress_policy: Arc<RwLock<crate::EgressPolicy>>,
     egress_state: Arc<crate::EgressRuntimeState>,
@@ -214,13 +220,36 @@ impl AxpRuntime {
             &default_egress_policy,
             soft_nofile,
         ));
+        let environments = EnvironmentRegistry::new(sessions.clone(), EnvironmentPolicy::default());
+        environments.set_state_store(&state);
+        environments.set_egress_config(
+            default_egress_policy.clone(),
+            Arc::clone(&egress_state),
+            egress_state.resolver(),
+        );
         let egress_policy = Arc::new(RwLock::new(default_egress_policy));
         channels.set_egress_state(Arc::clone(&egress_state));
+        channels.set_environments(environments.clone());
 
         let engine = JobEngine::new(sessions.clone(), jobs.clone(), Arc::clone(&registry))
             .with_artifacts(artifacts.clone())
             .with_egress_policy(Arc::clone(&egress_policy))
-            .with_egress_state(Arc::clone(&egress_state));
+            .with_egress_state(Arc::clone(&egress_state))
+            .with_environments(environments.clone());
+
+        {
+            let eng = engine.clone();
+            environments.set_jobs_hook(Arc::new(move |env_id, generation, mode| {
+                eng.stop_jobs_for_environment(env_id, generation, mode);
+            }));
+        }
+        {
+            let ch = channels.clone();
+            environments.set_channels_hook(Arc::new(move |env_id, generation, reason| {
+                ch.close_channels_for_environment(env_id, generation, reason);
+            }));
+        }
+
         Self {
             sessions,
             jobs,
@@ -229,6 +258,7 @@ impl AxpRuntime {
             artifacts,
             state,
             channels,
+            environments,
             terminal_screens,
             egress_policy,
             egress_state,
@@ -249,7 +279,8 @@ impl AxpRuntime {
         )
         .with_artifacts(artifacts.clone())
         .with_egress_policy(Arc::clone(&self.egress_policy))
-        .with_egress_state(Arc::clone(&self.egress_state));
+        .with_egress_state(Arc::clone(&self.egress_state))
+        .with_environments(self.environments.clone());
         self.artifacts = artifacts;
         self
     }
@@ -290,6 +321,11 @@ impl AxpRuntime {
     pub fn set_egress_policy(&self, policy: crate::EgressPolicy) {
         self.egress_state.update_policy(&policy);
         self.channels.set_egress_policy(policy.clone());
+        self.environments.set_egress_config(
+            policy.clone(),
+            Arc::clone(&self.egress_state),
+            self.egress_state.resolver(),
+        );
         *self
             .egress_policy
             .write()
@@ -305,6 +341,11 @@ impl AxpRuntime {
     #[must_use]
     pub fn with_egress_state(mut self, state: Arc<crate::EgressRuntimeState>) -> Self {
         self.channels.set_egress_state(Arc::clone(&state));
+        self.environments.set_egress_config(
+            self.egress_policy(),
+            Arc::clone(&state),
+            state.resolver(),
+        );
         self.engine = self.engine.with_egress_state(Arc::clone(&state));
         self.egress_state = state;
         self
@@ -324,6 +365,11 @@ impl AxpRuntime {
     /// Borrow the runtime's [`ChannelRegistry`].
     pub fn channels(&self) -> &ChannelRegistry {
         &self.channels
+    }
+
+    /// Borrow the runtime's [`EnvironmentRegistry`].
+    pub fn environments(&self) -> &EnvironmentRegistry {
+        &self.environments
     }
 
     /// Borrow the runtime's [`TerminalScreenStore`].
@@ -384,9 +430,80 @@ impl AxpRuntime {
         workspace: Option<Workspace>,
         tier: EnforcementTier,
         capabilities: CapabilitySet,
-        options: SessionOptions,
+        mut options: SessionOptions,
     ) -> Result<(SessionId, CapToken)> {
         let capabilities = capabilities.resolve_workspace(workspace.as_ref())?;
+
+        let env_refs: Vec<&ResourceRef> = options
+            .resources
+            .iter()
+            .filter(|r| r.kind == "environment")
+            .collect();
+        if !env_refs.is_empty() {
+            if options.protocol_version == axp_proto::PROTOCOL_VERSION
+                && !options
+                    .negotiated_profiles
+                    .contains_key(axp_proto::PROFILE_ENVIRONMENT)
+            {
+                return Err(Error::ResourceKindUnsupported {
+                    kind: "environment".to_owned(),
+                });
+            }
+            if env_refs.len() > 1 {
+                return Err(Error::resource_limit(
+                    "max_environments_per_session",
+                    "a session may bind at most one environment",
+                ));
+            }
+            let env_id = &env_refs[0].id;
+            let snap = self.environments.get_environment_binding_snapshot(env_id)?;
+            if !snap.host_managed {
+                return Err(Error::EnvironmentNotFound {
+                    environment_id: env_id.clone(),
+                });
+            }
+            let can_observe =
+                capabilities.permits(&RuntimeCapability::EnvironmentObserve(env_id.clone()));
+            if !capabilities.permits(&RuntimeCapability::EnvironmentBind(env_id.clone())) {
+                if !can_observe {
+                    return Err(Error::EnvironmentNotFound {
+                        environment_id: env_id.clone(),
+                    });
+                }
+                return Err(Error::CapabilityDenied {
+                    required: format!("environment.bind({env_id})"),
+                });
+            }
+            match snap.state {
+                EnvironmentState::Running => {}
+                EnvironmentState::Creating => {
+                    return Err(Error::EnvironmentNotReady {
+                        environment_id: env_id.clone(),
+                    });
+                }
+                EnvironmentState::Failed
+                | EnvironmentState::Removing
+                | EnvironmentState::Removed => {
+                    return Err(Error::ResourceUnavailable {
+                        reason: format!("environment `{env_id}` is in state {:?}", snap.state),
+                    });
+                }
+            }
+            if tier != snap.tier {
+                return Err(Error::EnvironmentTierMismatch {
+                    requested: tier,
+                    environment: snap.tier,
+                });
+            }
+            self.environments.check_binding_invariant_for_caps(
+                env_id,
+                can_observe,
+                &capabilities,
+                workspace.as_ref(),
+            )?;
+            options.bound_environment = Some((env_id.clone(), snap.generation));
+        }
+
         let cap_token = CapToken::generate()?;
         let id = self.next_session_id();
         self.sessions.open_with_options(
@@ -499,16 +616,27 @@ impl AxpRuntime {
                                 _ => false,
                             }
                     });
-                    let Some(parent_res) = matched else {
+                    if let Some(parent_res) = matched {
+                        if !bound.contains(parent_res) {
+                            bound.push(parent_res.clone());
+                        }
+                    } else if req.kind == "environment"
+                        && self.environments.can_bind(parent_session_id, &req.id)
+                    {
+                        let mut env_ref = req.clone();
+                        if env_ref.host.is_none() {
+                            env_ref.host = resolved_host.map(str::to_owned);
+                        }
+                        if !bound.contains(&env_ref) {
+                            bound.push(env_ref);
+                        }
+                    } else {
                         return Err(Error::DelegationWidens {
                             reason: format!(
                                 "resource `{}:{}` is not bound to parent session",
                                 req.kind, req.id
                             ),
                         });
-                    };
-                    if !bound.contains(parent_res) {
-                        bound.push(parent_res.clone());
                     }
                 }
                 let has_workspace = bound.iter().any(|r| r.kind == "workspace");
@@ -521,12 +649,63 @@ impl AxpRuntime {
             }
         };
 
+        let env_refs: Vec<&ResourceRef> = child_resources
+            .iter()
+            .filter(|r| r.kind == "environment")
+            .collect();
+        if env_refs.len() > 1 {
+            return Err(Error::resource_limit(
+                "max_environments_per_session",
+                "a session may bind at most one environment",
+            ));
+        }
+
         let child_caps = attenuate_delegated_capabilities(
             capabilities,
             &parent_caps,
             child_workspace.as_ref(),
             parent_has_terminal_profile,
+            Some((&self.environments, parent_session_id)),
         )?;
+
+        let (child_tier, child_bound_env, env_snap) = if let Some(env_res) = env_refs.first() {
+            if !child_caps.permits(&RuntimeCapability::EnvironmentBind(env_res.id.clone())) {
+                return Err(Error::CapabilityDenied {
+                    required: format!("environment.bind({})", env_res.id),
+                });
+            }
+            let snap = self
+                .environments
+                .get_environment_binding_snapshot(&env_res.id)?;
+            match snap.state {
+                EnvironmentState::Running => {}
+                EnvironmentState::Creating => {
+                    return Err(Error::EnvironmentNotReady {
+                        environment_id: env_res.id.clone(),
+                    });
+                }
+                EnvironmentState::Failed
+                | EnvironmentState::Removing
+                | EnvironmentState::Removed => {
+                    return Err(Error::ResourceUnavailable {
+                        reason: format!(
+                            "environment `{}` is in state {:?}",
+                            env_res.id, snap.state
+                        ),
+                    });
+                }
+            }
+            self.environments.check_binding_invariant(
+                &env_res.id,
+                parent_session_id,
+                &child_caps,
+                child_workspace.as_ref(),
+            )?;
+            let binding = (env_res.id.clone(), snap.generation);
+            (snap.tier, Some(binding), Some(snap))
+        } else {
+            (tier, None, None)
+        };
         // RFC 0003 §4: instance-scoped channel grants require the named channel
         // to be reachable from the parent when the grant is issued.
         for cap in child_caps.grants() {
@@ -579,15 +758,20 @@ impl AxpRuntime {
             crate::EgressAvailability::BackendUnavailable
         };
         let grant_reports = if is_v0_2 {
-            crate::capability::evaluate_grants_with_egress(
+            let bound_ctx = env_snap.as_ref().map(|snap| BoundEnvironmentContext {
+                guarantees: &snap.guarantees,
+                grants_enforced: snap.grants_enforced,
+            });
+            crate::capability::evaluate_grants_with_context(
                 &child_caps,
-                tier,
+                child_tier,
                 child_workspace.as_ref(),
                 parent_opaque_workspace,
                 enforce_artifact_read_grant,
                 parent_has_terminal_profile,
                 &[],
                 egress_avail,
+                bound_ctx,
             )?
         } else {
             Vec::new()
@@ -600,7 +784,7 @@ impl AxpRuntime {
             child_id.clone(),
             parent_session_id.clone(),
             child_workspace,
-            tier,
+            child_tier,
             child_caps,
             cap_token.clone(),
             SessionOptions {
@@ -611,6 +795,7 @@ impl AxpRuntime {
                 opaque_workspace: parent_opaque_workspace,
                 idle_timeout: parent_idle_timeout,
                 max_egress_audit_events: self.egress_policy().max_egress_audit_events,
+                bound_environment: child_bound_env,
             },
             child_expires_at,
         )?;
@@ -636,7 +821,7 @@ impl AxpRuntime {
 
         Ok(DelegatedSession {
             session_id: child_id,
-            granted_tier: tier,
+            granted_tier: child_tier,
             cap_token,
             resources: child_resources,
             grants: grant_reports,
@@ -669,6 +854,7 @@ impl AxpRuntime {
                 }
             }
 
+            self.environments.on_owner_session_closed(&current_id);
             total_cancelled += self.engine.cancel_for_session(&current_id);
             self.channels.on_session_closed(&current_id);
             let close_res = self.sessions.close(&current_id);
@@ -708,6 +894,9 @@ impl AxpRuntime {
                 }
             }
 
+            self.environments
+                .on_owner_session_closed_async(&current_id)
+                .await;
             total_cancelled += self.engine.cancel_for_session_and_wait(&current_id).await;
             self.channels.on_session_closed_and_wait(&current_id).await;
             let close_res = self.sessions.close(&current_id);
@@ -841,14 +1030,21 @@ impl AxpRuntime {
     }
 
     fn can_access_channel_state(&self, session_id: &SessionId, uri: &str) -> bool {
-        can_access_channel_state_in(&self.channels, &self.sessions, session_id, uri)
+        can_access_state_in(
+            &self.channels,
+            &self.environments,
+            &self.sessions,
+            session_id,
+            uri,
+        )
     }
 
     fn state_uri_filter_for_session(&self, session_id: SessionId) -> StateUriFilter {
         let channels = self.channels.clone();
+        let environments = self.environments.clone();
         let sessions = self.sessions.clone();
         Arc::new(move |uri: &str| {
-            can_access_channel_state_in(&channels, &sessions, &session_id, uri)
+            can_access_state_in(&channels, &environments, &sessions, &session_id, uri)
         })
     }
 
@@ -1245,7 +1441,9 @@ impl AxpRuntime {
         }
 
         let Some(key) = idempotency_key else {
-            return self.open_channel_inner(session_id, kind, resource, params, bindings);
+            return self
+                .open_channel_inner(session_id, kind, resource, params, bindings)
+                .await;
         };
 
         let fingerprint =
@@ -1324,7 +1522,10 @@ impl AxpRuntime {
                         armed: true,
                     };
 
-                    match self.open_channel_inner(session_id, kind, resource, params, bindings) {
+                    match self
+                        .open_channel_inner(session_id, kind, resource, params, bindings)
+                        .await
+                    {
                         Ok(resp) => {
                             {
                                 let mut map = lock_channel_idempotency(&self.channel_idempotency);
@@ -1355,7 +1556,7 @@ impl AxpRuntime {
         }
     }
 
-    fn open_channel_inner(
+    async fn open_channel_inner(
         &self,
         session_id: &SessionId,
         kind: &str,
@@ -1451,21 +1652,39 @@ impl AxpRuntime {
                 required: "proc.spawn".to_owned(),
             });
         }
-        let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
-        ws.verify_identity()?;
+        let bound_env = self
+            .environments
+            .get_bound_environment_for_session(session_id)?;
+        if let Some(env) = &bound_env {
+            self.environments.check_binding_invariant(
+                &env.environment_id,
+                session_id,
+                &capabilities,
+                workspace.as_ref(),
+            )?;
+            if let Some(ws) = workspace.as_ref() {
+                ws.verify_identity()?;
+            }
+        } else {
+            let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
+            ws.verify_identity()?;
+        }
 
-        self.channels.open_terminal_channel(
-            session_id,
-            ws,
-            tier,
-            &capabilities,
-            is_v0_2,
-            opaque_workspace,
-            has_lease_profile,
-            resource,
-            params,
-            selected_binding,
-        )
+        self.channels
+            .open_terminal_channel(
+                session_id,
+                workspace.as_ref(),
+                tier,
+                &capabilities,
+                is_v0_2,
+                opaque_workspace,
+                has_lease_profile,
+                resource,
+                params,
+                selected_binding,
+                bound_env,
+            )
+            .await
     }
 
     /// Return current status for a reachable channel covered by a `channel.observe`
@@ -1621,19 +1840,31 @@ impl Default for AxpRuntime {
     }
 }
 
-fn can_access_channel_state_in(
+fn can_access_state_in(
     channels: &ChannelRegistry,
+    environments: &EnvironmentRegistry,
     sessions: &SessionStore,
     session_id: &SessionId,
     uri: &str,
 ) -> bool {
-    if !uri.starts_with(CHANNEL_STATE_URI_PREFIX) {
-        return true;
+    if uri.starts_with(CHANNEL_STATE_URI_PREFIX) {
+        let Some(channel_id) = parse_channel_state_uri(uri) else {
+            return false;
+        };
+        return channels.can_access_channel(
+            sessions,
+            session_id,
+            &channel_id,
+            ChannelRole::Observe,
+        );
     }
-    let Some(channel_id) = parse_channel_state_uri(uri) else {
-        return false;
-    };
-    channels.can_access_channel(sessions, session_id, &channel_id, ChannelRole::Observe)
+    if uri.starts_with(ENVIRONMENT_STATE_URI_PREFIX) {
+        let Some(env_id) = parse_environment_uri(uri) else {
+            return false;
+        };
+        return environments.can_observe(session_id, env_id);
+    }
+    true
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
@@ -1753,6 +1984,7 @@ fn attenuate_delegated_capabilities(
     parent_caps: &CapabilitySet,
     child_workspace: Option<&Workspace>,
     has_terminal_profile: bool,
+    env_owner_check: Option<(&EnvironmentRegistry, &SessionId)>,
 ) -> Result<CapabilitySet> {
     if requested.is_empty() {
         return Ok(CapabilitySet::default());
@@ -1764,7 +1996,10 @@ fn attenuate_delegated_capabilities(
         let expanded =
             crate::capability::expand_channel_capabilities(&resolved, has_terminal_profile);
         for cap in expanded.grants() {
-            if !parent_caps.permits(cap) {
+            let permitted = parent_caps.permits(cap)
+                || env_owner_check
+                    .is_some_and(|(reg, pid)| reg.owner_can_delegate_environment_grant(pid, cap));
+            if !permitted {
                 if matches!(
                     cap,
                     RuntimeCapability::ChannelOpen { .. }

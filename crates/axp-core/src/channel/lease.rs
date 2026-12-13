@@ -504,7 +504,9 @@ impl Channel {
 
     fn pop_live_pending_locked(&self, st: &mut ChannelStateInner) -> Option<PendingRequest> {
         while let Some(req) = st.lease.pending.pop_front() {
-            if self.is_session_active_with_control(&req.session_id) {
+            if self.is_session_active_with_control(&req.session_id)
+                && self.can_session_hold_env_lease(&req.session_id)
+            {
                 return Some(req);
             }
         }
@@ -517,7 +519,10 @@ impl Channel {
                 || entry
                     .demoted_attachment_id
                     .is_some_and(|id| st.observers.contains_key(&id));
-            if implicit_ok && self.is_session_active_with_control(&entry.session_id) {
+            if implicit_ok
+                && self.is_session_active_with_control(&entry.session_id)
+                && self.can_session_hold_env_lease(&entry.session_id)
+            {
                 return Some(entry);
             }
         }

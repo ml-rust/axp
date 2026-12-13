@@ -6,6 +6,8 @@ pub mod provider;
 pub mod registry;
 pub mod shares;
 pub mod state;
+#[cfg(test)]
+mod tests;
 
 pub use config::{
     DEFAULT_ENVIRONMENT_CPUS, DEFAULT_ENVIRONMENT_CREATE_RATE_PER_MINUTE,
@@ -23,8 +25,9 @@ pub use provider::{
     ShareSpec, ShareVerification, TerminalSize,
 };
 pub use registry::{
-    BoundEnvironmentInfo, EnvironmentChannelsHook, EnvironmentHostLogHook, EnvironmentJobStopMode,
-    EnvironmentJobsHook, EnvironmentRegistry, compute_config_hash, resolve_environment_cwd,
+    BoundEnvironmentInfo, EnvironmentBindingSnapshot, EnvironmentChannelsHook,
+    EnvironmentHostLogHook, EnvironmentJobStopMode, EnvironmentJobsHook, EnvironmentRegistry,
+    compute_config_hash, resolve_environment_cwd,
 };
 pub use shares::{
     PinnedShares, ResolvedEnvGrant, check_grants_cover_environment, resolve_and_pin_shares,

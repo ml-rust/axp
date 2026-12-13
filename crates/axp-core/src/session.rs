@@ -297,6 +297,8 @@ pub struct Session {
     pub(crate) egress_audit_count: usize,
     /// Whether the per-session egress audit cap has been reached.
     pub(crate) egress_audit_truncated: bool,
+    /// Bound execution environment `(environment_id, generation)` stamped at session open/delegate.
+    pub bound_environment: Option<(String, u64)>,
 }
 
 impl Session {
@@ -333,7 +335,16 @@ impl Session {
             max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
             egress_audit_count: 0,
             egress_audit_truncated: false,
+            bound_environment: None,
         }
+    }
+
+    /// Return the bound `(environment_id, generation)` for this session, if any.
+    #[must_use]
+    pub fn bound_environment(&self) -> Option<(&str, u64)> {
+        self.bound_environment
+            .as_ref()
+            .map(|(id, generation)| (id.as_str(), *generation))
     }
 
     /// Returns `true` when this session uses protocol version `0.2.0`.
@@ -511,6 +522,8 @@ pub struct SessionOptions {
     pub idle_timeout: Option<Duration>,
     /// Maximum number of egress audit events recorded on this session (RFC 0005 §9).
     pub max_egress_audit_events: usize,
+    /// Bound execution environment `(environment_id, generation)` stamped at session open/delegate.
+    pub bound_environment: Option<(String, u64)>,
 }
 
 impl Default for SessionOptions {
@@ -523,6 +536,7 @@ impl Default for SessionOptions {
             opaque_workspace: false,
             idle_timeout: None,
             max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
+            bound_environment: None,
         }
     }
 }
@@ -622,6 +636,7 @@ impl SessionStore {
         session.resources = init.options.resources;
         session.opaque_workspace = init.options.opaque_workspace;
         session.max_egress_audit_events = init.options.max_egress_audit_events;
+        session.bound_environment = init.options.bound_environment;
         session.record_audit(AuditEventKind::SessionOpened);
 
         let handle = Arc::new(RwLock::new(session));
@@ -1238,6 +1253,7 @@ mod tests {
                     opaque_workspace: true,
                     idle_timeout: None,
                     max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
+                    bound_environment: None,
                 },
             )
             .expect("open v0.2 session without workspace");

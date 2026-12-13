@@ -1,32 +1,31 @@
 //! Thread-safe channel registry, session reachability, and slot reservation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicU64};
 use std::time::Duration;
 
 use axp_proto::{
-    ChannelBindingSpec, ChannelCloseReason, ChannelCloseResponse, ChannelId, ChannelListResponse,
-    ChannelOpenResponse, ChannelRole, ChannelStatusResponse, EnforcementTier, LeaseAcquireResponse,
-    LeaseActor, LeaseId, LeaseMode, LeaseReleaseResponse, LeaseRenewResponse, ResourceRef,
-    SessionId, StateEntry,
+    ChannelBindingSpec, ChannelCloseReason, ChannelCloseResponse, ChannelDirectionSpec,
+    ChannelDirections, ChannelId, ChannelListResponse, ChannelOpenResponse, ChannelRole,
+    ChannelStatusResponse, DeliveryClass, EnforcementTier, LeaseAcquireResponse, LeaseActor,
+    LeaseId, LeaseMode, LeaseReleaseResponse, LeaseRenewResponse, ResourceRef, SessionId,
+    StateEntry,
 };
-#[cfg(unix)]
-use axp_proto::{ChannelDirectionSpec, ChannelDirections, DeliveryClass};
 
 use super::lease::LeaseStateProvider;
-#[cfg(unix)]
 use super::record_session_audit;
 use super::{
     Channel, ChannelAttachment, ChannelCloseHook, ChannelLimitsPolicy, ChannelOpenHook,
     DownChunkHook, TerminalResizeHook, has_covering_grant, required_grant_string, terminal,
 };
-#[cfg(unix)]
 use crate::AuditEventKind;
 #[cfg(unix)]
-use crate::egress::{EgressOwner, EgressProxyHandle};
-use crate::egress::{EgressPolicy, EgressRuntimeState};
+use crate::egress::EgressProxyHandle;
+use crate::egress::{EgressOwner, EgressPolicy, EgressRuntimeState, proxy_env_vars};
+use crate::environment::{
+    BoundEnvironmentInfo, EnvironmentExec, EnvironmentRegistry, ProcessOutput, TerminalSize,
+};
 use crate::state_store::WeakHostStateStore;
 use crate::{
     CapabilitySet, Error, HostStateStore, Result, RuntimeCapability, SessionStore, Workspace,
@@ -102,7 +101,6 @@ pub struct ChannelRegistry {
     policy: Arc<RwLock<ChannelLimitsPolicy>>,
     channels: Arc<RwLock<HashMap<ChannelId, Arc<Channel>>>>,
     reserved: Arc<Mutex<HashMap<SessionId, (usize, usize)>>>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     counter: Arc<AtomicU64>,
     next_lease_id: Arc<AtomicU64>,
     lease_index: Arc<RwLock<HashMap<LeaseId, ChannelId>>>,
@@ -116,6 +114,7 @@ pub struct ChannelRegistry {
     egress_policy: Arc<RwLock<EgressPolicy>>,
     #[cfg_attr(not(unix), allow(dead_code))]
     egress_state: Arc<RwLock<Arc<EgressRuntimeState>>>,
+    environments: Arc<RwLock<Option<EnvironmentRegistry>>>,
 }
 
 impl std::fmt::Debug for ChannelRegistry {
@@ -154,6 +153,21 @@ impl ChannelRegistry {
                 &default_egress,
             )))),
             egress_policy: Arc::new(RwLock::new(default_egress)),
+            environments: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub(crate) fn set_environments(&self, environments: EnvironmentRegistry) {
+        *self.environments.write().unwrap_or_else(|p| p.into_inner()) = Some(environments.clone());
+        let snapshot: Vec<Arc<Channel>> = self
+            .channels
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for ch in snapshot {
+            ch.set_environments(Some(environments.clone()));
         }
     }
 
@@ -258,7 +272,6 @@ impl ChannelRegistry {
         }
     }
 
-    #[cfg(unix)]
     fn next_channel_id(&self) -> ChannelId {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         ChannelId(format!("c_{n}"))
@@ -426,10 +439,10 @@ impl ChannelRegistry {
 
     /// Open a `"terminal"` channel after caller/profile/grant/binding validation.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_terminal_channel(
+    pub(crate) async fn open_terminal_channel(
         &self,
         session_id: &SessionId,
-        workspace: &Workspace,
+        workspace: Option<&Workspace>,
         tier: EnforcementTier,
         capabilities: &CapabilitySet,
         is_v0_2: bool,
@@ -438,10 +451,191 @@ impl ChannelRegistry {
         resource: Option<ResourceRef>,
         params: Option<serde_json::Value>,
         selected_binding: ChannelBindingSpec,
+        bound_env: Option<BoundEnvironmentInfo>,
     ) -> Result<ChannelOpenResponse> {
         let policy = self.policy();
-        let validated =
-            terminal::parse_terminal_params(params, &policy, workspace, opaque_workspace)?;
+        if let Some(env) = bound_env {
+            let validated =
+                terminal::parse_terminal_params_in_env(params, &policy, workspace, &env)?;
+            let slot_guard = self.reserve_session_slot(session_id, &policy)?;
+            let channel_id = self.next_channel_id();
+
+            let env_reg = self
+                .environments
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let mut env_vars = vec![("TERM".to_owned(), validated.term.clone())];
+            let (proxy_password, tree_guard) = if env.has_network {
+                if let Some(reg) = &env_reg {
+                    match reg.register_egress_tree(
+                        &env.environment_id,
+                        EgressOwner::Channel(channel_id.clone()),
+                        session_id.clone(),
+                    )? {
+                        Some((pw, guard)) => {
+                            env_vars.extend(
+                                proxy_env_vars(3128, &pw)
+                                    .into_iter()
+                                    .map(|(k, v)| (k.to_owned(), v)),
+                            );
+                            (Some(pw), Some(guard))
+                        }
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            for (k, v) in &validated.env {
+                if env.has_network
+                    && (k.eq_ignore_ascii_case("HTTP_PROXY")
+                        || k.eq_ignore_ascii_case("HTTPS_PROXY")
+                        || k.eq_ignore_ascii_case("ALL_PROXY")
+                        || k.eq_ignore_ascii_case("NO_PROXY"))
+                {
+                    continue;
+                }
+                env_vars.push((k.clone(), v.clone()));
+            }
+
+            let mut proc = match env
+                .spawn(EnvironmentExec {
+                    argv: validated.argv,
+                    env: env_vars,
+                    cwd: validated.cwd,
+                    tty: true,
+                    terminal_size: Some(TerminalSize {
+                        cols: validated.cols,
+                        rows: validated.rows,
+                    }),
+                    stdin: true,
+                    proxy_password,
+                })
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(guard) = tree_guard {
+                        guard.finish().await;
+                    }
+                    return Err(e);
+                }
+            };
+
+            let stdin = proc.input();
+            let term_out = match proc.output() {
+                ProcessOutput::Terminal(t) => Some(t),
+                ProcessOutput::Pipes { stdout, .. } => Some(stdout),
+            };
+            let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+            let source: Arc<dyn super::ChannelSource> =
+                Arc::new(terminal::EnvTerminalSource::new(stdin, ctrl_tx));
+
+            let directions = ChannelDirections {
+                down: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+                up: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+            };
+            let down_hook = self
+                .down_chunk_hook
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let resize_hook = self
+                .resize_hook
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let state_store = self
+                .state_store
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+
+            let (channel, shutdown_rx) = match Channel::new_with_environment(
+                channel_id.clone(),
+                "terminal".to_owned(),
+                session_id.clone(),
+                resource,
+                directions,
+                selected_binding,
+                policy,
+                source,
+                self.sessions.clone(),
+                down_hook,
+                resize_hook,
+                true,
+                owner_has_lease_profile,
+                Some((env.environment_id.clone(), env.generation)),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = proc.kill_tree().await;
+                    if let Some(guard) = tree_guard {
+                        guard.finish().await;
+                    }
+                    return Err(e);
+                }
+            };
+            channel.set_lease_context(
+                Arc::clone(&self.next_lease_id),
+                state_store,
+                Arc::clone(&self.lease_index),
+            );
+            channel.set_environments(env_reg);
+
+            {
+                let mut map = self.channels.write().unwrap_or_else(|p| p.into_inner());
+                map.insert(channel_id.clone(), Arc::clone(&channel));
+            }
+            drop(slot_guard);
+
+            if channel.is_lease_managed() {
+                channel.notify_lease_state_changed(1);
+            }
+
+            let open_hook = self
+                .open_hook
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(hook) = open_hook {
+                hook(&channel_id, "terminal", validated.cols, validated.rows);
+            }
+
+            record_session_audit(
+                &self.sessions,
+                session_id,
+                AuditEventKind::ChannelOpened {
+                    channel_id: channel_id.clone(),
+                    kind: "terminal".to_owned(),
+                },
+            );
+
+            let pump_channel = Arc::clone(&channel);
+            tokio::spawn(async move {
+                terminal::run_env_terminal_pump(
+                    pump_channel,
+                    proc,
+                    term_out,
+                    ctrl_rx,
+                    shutdown_rx,
+                    tree_guard,
+                )
+                .await;
+            });
+
+            return Ok(channel.open_response());
+        }
+
+        let ws = workspace.ok_or(Error::WorkspaceRequired)?;
+        let validated = terminal::parse_terminal_params(params, &policy, ws, opaque_workspace)?;
         let slot_guard = self.reserve_session_slot(session_id, &policy)?;
 
         #[cfg(not(unix))]
@@ -469,7 +663,7 @@ impl ChannelRegistry {
             let egress_state =
                 Arc::clone(&self.egress_state.read().unwrap_or_else(|p| p.into_inner()));
             let (source, pty_handle, prepared_proxy) = terminal::spawn_terminal_pty(
-                workspace,
+                ws,
                 tier,
                 capabilities,
                 is_v0_2,
@@ -664,7 +858,36 @@ impl ChannelRegistry {
         control_epoch: Option<u64>,
     ) -> Result<ChannelAttachment> {
         let ch = self.lookup_checked(caller, caller_caps, channel_id, role)?;
+        if role == ChannelRole::Control {
+            self.check_channel_env_binding(&ch, caller, caller_caps)?;
+        }
         ch.attach(caller.clone(), role, from_seq, lease_aware, control_epoch)
+    }
+
+    fn check_channel_env_binding(
+        &self,
+        ch: &Channel,
+        caller: &SessionId,
+        caller_caps: &CapabilitySet,
+    ) -> Result<()> {
+        let Some((env_id, _)) = ch.environment_binding() else {
+            return Ok(());
+        };
+        let Some(env_reg) = self
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        let caller_ws = self.sessions.get(caller).and_then(|h| {
+            h.read()
+                .unwrap_or_else(|p| p.into_inner())
+                .workspace
+                .clone()
+        });
+        env_reg.check_binding_invariant(env_id, caller, caller_caps, caller_ws.as_ref())
     }
 
     /// Acquire (or request / take over) a control lease on `channel_id` (RFC 0004 §3).
@@ -714,6 +937,7 @@ impl ChannelRegistry {
                 channel_id: channel_id.clone(),
             });
         }
+        self.check_channel_env_binding(&ch, caller, caller_caps)?;
 
         let reserved_takeover_ts = if mode == LeaseMode::Takeover && !ch.is_held_by(caller) {
             let max_per_min = ch.limits().max_takeovers_per_minute as usize;
@@ -931,6 +1155,38 @@ impl ChannelRegistry {
         for ch in others {
             ch.on_non_owner_session_closed(session_id);
         }
+    }
+
+    /// Close all channels bound to `(environment_id, generation)` with `reason`.
+    pub fn close_channels_for_environment(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        reason: ChannelCloseReason,
+    ) -> usize {
+        let matching: Vec<Arc<Channel>> = {
+            let map = self.channels.read().unwrap_or_else(|p| p.into_inner());
+            map.values()
+                .filter(|ch| {
+                    ch.environment_binding()
+                        .is_some_and(|(eid, g)| eid == environment_id && g == generation)
+                })
+                .cloned()
+                .collect()
+        };
+        let close_hook = self
+            .close_hook
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let count = matching.len();
+        for ch in matching {
+            ch.close_sync(reason);
+            if let Some(hook) = &close_hook {
+                hook(ch.id());
+            }
+        }
+        count
     }
 
     /// Close all live channels across all sessions (used on runtime shutdown).
