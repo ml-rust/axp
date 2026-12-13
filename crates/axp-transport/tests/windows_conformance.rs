@@ -67,7 +67,7 @@ fn rfc0007_01_server_policy_and_error_wire_shapes() {
 mod windows_live {
     use std::time::Duration;
 
-    use axp_core::{AxpRuntime, WindowsAppContainerMode, WindowsSandboxMode};
+    use axp_core::{AxpRuntime, WindowsAppContainerMode, WindowsProbeMode};
     use axp_transport::{AppState, ServerPolicy, build_router};
     use reqwest::Client;
     use serde_json::{Value, json};
@@ -146,7 +146,6 @@ mod windows_live {
             .as_str()
         {
             "standard" => WindowsAppContainerMode::Standard,
-            "lpac" => WindowsAppContainerMode::Lpac,
             _ => WindowsAppContainerMode::Auto,
         }
     }
@@ -261,7 +260,7 @@ mod windows_live {
             .expect("fs.read grant");
         let read_guarantees = read_grant["guarantees"].as_array().unwrap();
         let has_read_scope = read_guarantees.iter().any(|g| g == "fs.read_scope");
-        if mode == WindowsSandboxMode::Lpac {
+        if mode == WindowsProbeMode::Lpac {
             assert!(
                 has_read_scope,
                 "Lpac mode must advertise fs.read_scope: {read_grant}"
