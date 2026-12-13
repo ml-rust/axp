@@ -39,13 +39,14 @@
 //!   (`libc::read`, `libc::write`), resizes the PTY (`TIOCSWINSZ`), signals the
 //!   child process group (`libc::kill` on `-pgid <= -2`), and installs a
 //!   `pre_exec` hook calling `libc::setsid` and `TIOCSCTTY`.
-//! - `windows::{profile, acl, journal, job, process}` (Windows): wraps Win32
-//!   AppContainer profile creation/deletion, private desktop DACLs,
+//! - `windows::{profile, acl, journal, job, process, conpty, probe}` (Windows):
+//!   wraps Win32 AppContainer profile creation/deletion, private desktop DACLs,
 //!   reparse-safe tree deletion, handle-relative ACL tree walks with
 //!   `SetKernelObjectSecurity`, CRC-32 ACL journal + overlapped `LockFileEx`
-//!   coordination + startup sweep, Job Object + IOCP limit monitoring, and
+//!   coordination + startup sweep, Job Object + IOCP limit monitoring,
 //!   `CreateProcessW` with `STARTUPINFOEXW` proc-thread attribute lists and
-//!   async stdio pipes.
+//!   async stdio pipes, ConPTY + out-of-sandbox signal helper, and RFC 0007 §8
+//!   startup self-checks.
 pub use axp_proto::EnforcementTier;
 
 #[cfg(target_os = "linux")]
@@ -86,14 +87,20 @@ pub use share::{ShareIdentity, ShareResolveError, resolve_share_dir};
 pub use windows::{
     AclJournal, FileLockGuard, RestoredSessionProfile, SweepReport, WindowsAppContainerLaunch,
     WindowsAppContainerProfile, WindowsChild, WindowsCommandSpec, WindowsJobObject,
-    WindowsPipeReader, WindowsPipeWriter, WindowsProfileHandle, acquire_journal_lock,
-    acquire_volume_lock, apply_grant_set, remove_profile_acls, rollback_grant_set,
-    spawn_windows_process,
+    WindowsPipeReader, WindowsPipeWriter, WindowsProfileHandle, WindowsPtyHandle, WindowsPtyIo,
+    acquire_journal_lock, acquire_volume_lock, apply_grant_set, init_windows_sandbox,
+    init_windows_sandbox_with_report, remove_profile_acls, rollback_grant_set,
+    run_checker_helper_main, run_signal_helper_main, spawn_windows_process,
 };
 pub use windows::{
-    AppliedGrantSet, FileIdentity, GrantAccess, GrantJournalRecord, GrantPartialCounts, GrantSpec,
-    GrantState, JournalEntry, JournalReplay, ObjectJournalRecord, PinnedGrantRoot,
-    ProfileJournalRecord, ProfileState, ReservedPathsConfig, SweepAction, WindowsAppContainerMode,
-    WindowsGrantCause, WindowsJobExit, WindowsJobLimits, WindowsProbeMode, WindowsProfileId,
-    WindowsSandboxError, WindowsSandboxPlan,
+    AppliedGrantSet, CHECKER_HANDSHAKE_TIMEOUT, CHECKER_HELPER_ARG, CheckerSuiteInput,
+    CheckerSuiteOutput, DEFAULT_CONPTY_SHUTDOWN_GRACE, FileIdentity, GrantAccess,
+    GrantJournalRecord, GrantPartialCounts, GrantSpec, GrantState, InternalHelperMode,
+    JournalEntry, JournalReplay, ObjectJournalRecord, PinnedGrantRoot, ProfileJournalRecord,
+    ProfileState, ReservedPathsConfig, SIGNAL_HELPER_ARG, SIGNAL_HELPER_QUIT_CMD,
+    SignalHelperCommand, SweepAction, WindowsAppContainerMode, WindowsGrantCause, WindowsJobExit,
+    WindowsJobLimits, WindowsProbeMode, WindowsProbeReport, WindowsProfileId, WindowsPtySpawnSpec,
+    WindowsSandboxError, WindowsSandboxPlan, WindowsTerminalSignalAction, classify_terminal_signal,
+    parse_helper_mode_from_args, parse_signal_helper_line, run_helper_if_requested,
+    select_windows_probe_mode, windows_probe_mode,
 };

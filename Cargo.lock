@@ -167,6 +167,7 @@ dependencies = [
  "axp-core",
  "axp-env-oci",
  "axp-proto",
+ "axp-sandbox",
  "axp-transport",
  "base64 0.22.1",
  "clap",

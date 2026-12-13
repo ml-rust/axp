@@ -74,13 +74,42 @@ pub fn probe_capabilities() -> SandboxCapabilities {
     }
     #[cfg(target_os = "windows")]
     {
+        use crate::windows::WindowsProbeMode;
+        use crate::windows::probe::windows_probe_mode_cached;
+
+        let (process_token, dev_none, details) = match windows_probe_mode_cached() {
+            None => (
+                false,
+                true,
+                "Windows process-token startup probe has not run; kernel-lsm and container are unsupported",
+            ),
+            Some(WindowsProbeMode::Lpac) => (
+                true,
+                true,
+                "Windows process-token (LPAC AppContainer + Job Object + ConPTY) available; kernel-lsm and container are unsupported",
+            ),
+            Some(WindowsProbeMode::Standard) => (
+                true,
+                true,
+                "Windows process-token (standard AppContainer + Job Object + ConPTY) available; kernel-lsm and container are unsupported",
+            ),
+            Some(WindowsProbeMode::Unavailable { dev_none_available }) => (
+                false,
+                dev_none_available,
+                if dev_none_available {
+                    "Windows process-token startup checks failed; dev-none is available; kernel-lsm and container are unsupported"
+                } else {
+                    "Windows process-token and dev-none startup checks failed; kernel-lsm and container are unsupported"
+                },
+            ),
+        };
         SandboxCapabilities {
             platform: std::env::consts::OS,
             kernel_lsm: false,
             container: false,
-            process_token: false,
-            dev_none: true,
-            details: "Windows process-token is fail-closed until AppContainer + Job Object process-creation wrapper is wired; kernel-lsm and container are unsupported",
+            process_token,
+            dev_none,
+            details,
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
