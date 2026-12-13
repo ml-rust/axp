@@ -93,6 +93,22 @@ jobs:
           cargo check -p axp-transport --no-default-features --features sonic --all-targets
       - name: Test axp-sandbox
         run: cargo nextest run -p axp-sandbox
+      - name: Build axp-cli helper for Windows conformance
+        if: matrix.os == 'windows-latest'
+        run: cargo build -p axp-cli
+      - name: Run Windows conformance (auto mode)
+        if: matrix.os == 'windows-latest'
+        env:
+          AXP_WINDOWS_SANDBOX_REQUIRED: '1'
+          AXP_HELPER_EXE: ${{ github.workspace }}\target\debug\axp.exe
+        run: cargo nextest run -p axp-transport --test windows_conformance --no-capture
+      - name: Run Windows conformance (standard AppContainer mode)
+        if: matrix.os == 'windows-latest'
+        env:
+          AXP_WINDOWS_SANDBOX_REQUIRED: '1'
+          AXP_WINDOWS_APPCONTAINER_MODE: standard
+          AXP_HELPER_EXE: ${{ github.workspace }}\target\debug\axp.exe
+        run: cargo nextest run -p axp-transport --test windows_conformance --no-capture
 
   fuzz:
     name: Fuzz Egress Parsers (Linux)
