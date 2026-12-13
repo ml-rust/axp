@@ -234,6 +234,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "axp-env-oci"
+version = "0.6.0"
+dependencies = [
+ "axp-core",
+ "axp-env-agent",
+ "axp-proto",
+ "axp-sandbox",
+ "getrandom 0.2.17",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "axp-proto"
 version = "0.6.0"
 dependencies = [

@@ -44,6 +44,7 @@ hmac = "0.12"
 # Internal
 axp-proto = { path = "crates/axp-proto", version = "0.6.0" }
 axp-env-agent = { path = "crates/axp-env-agent", version = "0.6.0" }
+axp-env-oci = { path = "crates/axp-env-oci", version = "0.6.0" }
 axp-core = { path = "crates/axp-core", version = "0.6.0" }
 axp-sandbox = { path = "crates/axp-sandbox", version = "0.6.0" }
 axp-transport = { path = "crates/axp-transport", version = "0.6.0" }
