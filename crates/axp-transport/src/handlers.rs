@@ -415,6 +415,17 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
     let kind = match &event.kind {
         AuditEventKind::SessionOpened => SessionAuditEventKind::SessionOpened,
         AuditEventKind::SessionClosed => SessionAuditEventKind::SessionClosed,
+        AuditEventKind::GrantAclPartial {
+            grant,
+            skipped_hard_links,
+            skipped_reparse_points,
+            labelled,
+        } => SessionAuditEventKind::GrantAclPartial {
+            grant: grant.clone(),
+            skipped_hard_links: *skipped_hard_links,
+            skipped_reparse_points: *skipped_reparse_points,
+            labelled: *labelled,
+        },
         AuditEventKind::JobStarted { job_id } => SessionAuditEventKind::JobStarted {
             job_id: job_id.clone(),
         },

@@ -267,6 +267,44 @@ pub enum Error {
         grant: String,
         /// Optional machine-readable cause (e.g. `"egress_backend_unavailable"`).
         cause: Option<String>,
+        /// Optional filesystem path associated with the unenforced grant.
+        path: Option<String>,
+        /// Optional human-readable diagnostic message.
+        message: Option<String>,
+    },
+
+    /// A filesystem path targets a Windows reserved device name.
+    #[error("path targets a reserved device name: `{path}`")]
+    PathReserved {
+        /// The offending path.
+        path: String,
+    },
+
+    /// A batch script program (`.bat`/`.cmd`) cannot be executed directly.
+    #[error("batch program cannot be executed directly: `{program}`")]
+    BatchProgram {
+        /// The offending program name or path.
+        program: String,
+    },
+
+    /// A command string contains multiple lines.
+    #[error("command must be a single line")]
+    CommandMultiline,
+
+    /// A command string exceeds the maximum allowed length.
+    #[error("command length {len} exceeds maximum {max}")]
+    CommandTooLong {
+        /// Actual command length in bytes/chars.
+        len: usize,
+        /// Maximum allowed length.
+        max: usize,
+    },
+
+    /// The requested program could not be found.
+    #[error("program not found: `{program}`")]
+    ProgramNotFound {
+        /// The requested program name or path.
+        program: String,
     },
 
     /// A requested capability grant is not implemented on this runtime.
@@ -552,6 +590,8 @@ impl Error {
         Self::GrantUnenforced {
             grant: grant.into(),
             cause: None,
+            path: None,
+            message: None,
         }
     }
 
@@ -560,6 +600,36 @@ impl Error {
         Self::GrantUnenforced {
             grant: grant.into(),
             cause: Some(cause.into()),
+            path: None,
+            message: None,
+        }
+    }
+
+    /// Construct a [`Error::GrantUnenforced`] with a machine-readable `cause` and `path`.
+    pub fn grant_unenforced_with_path(
+        grant: impl Into<String>,
+        cause: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Self {
+        Self::GrantUnenforced {
+            grant: grant.into(),
+            cause: Some(cause.into()),
+            path: Some(path.into()),
+            message: None,
+        }
+    }
+
+    /// Construct a [`Error::GrantUnenforced`] with a machine-readable `cause` and `message`.
+    pub fn grant_unenforced_with_message(
+        grant: impl Into<String>,
+        cause: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::GrantUnenforced {
+            grant: grant.into(),
+            cause: Some(cause.into()),
+            path: None,
+            message: Some(message.into()),
         }
     }
 }

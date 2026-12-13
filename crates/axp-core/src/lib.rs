@@ -48,6 +48,7 @@ pub use artifact::{
     DiskArtifactBackend, InMemoryArtifactBackend, is_valid_artifact_id, sha256_hex,
 };
 pub use auth::CapToken;
+pub use axp_sandbox::WindowsAppContainerMode;
 pub use builtins::builtin_registry;
 pub use capability::{
     BoundEnvironmentContext, CapabilitySet, EgressAvailability, NetConnectHost, NetConnectTarget,

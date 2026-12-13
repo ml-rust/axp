@@ -190,21 +190,69 @@ impl TransportError {
                         None => serde_json::json!({ "reason": "delegation_widens" }),
                     }),
                 },
-                CoreError::GrantUnenforced { cause, .. } => {
-                    let details = match cause {
-                        Some(c) => {
-                            serde_json::json!({ "reason": "grant_unenforced", "cause": c })
-                        }
-                        None => serde_json::json!({ "reason": "grant_unenforced" }),
-                    };
+                CoreError::GrantUnenforced {
+                    cause,
+                    path,
+                    message,
+                    ..
+                } => {
+                    let mut map = serde_json::Map::new();
+                    map.insert(
+                        "reason".to_owned(),
+                        serde_json::Value::String("grant_unenforced".to_owned()),
+                    );
+                    if let Some(c) = cause {
+                        map.insert("cause".to_owned(), serde_json::Value::String(c.clone()));
+                    }
+                    if let Some(p) = path {
+                        map.insert("path".to_owned(), serde_json::Value::String(p.clone()));
+                    }
+                    if let Some(m) = message {
+                        map.insert("message".to_owned(), serde_json::Value::String(m.clone()));
+                    }
                     ErrorDetail {
                         kind: ErrorKind::Forbidden,
                         retryable: false,
                         retry_after_ms: None,
                         field_path: None,
-                        details: Some(details),
+                        details: Some(serde_json::Value::Object(map)),
                     }
                 }
+                CoreError::PathReserved { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "path_reserved" })),
+                },
+                CoreError::BatchProgram { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "batch_program" })),
+                },
+                CoreError::CommandMultiline => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "command_multiline" })),
+                },
+                CoreError::CommandTooLong { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "command_too_long" })),
+                },
+                CoreError::ProgramNotFound { .. } => ErrorDetail {
+                    kind: ErrorKind::InvalidParams,
+                    retryable: false,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "program_not_found" })),
+                },
                 CoreError::GrantUnimplemented { .. } => ErrorDetail {
                     kind: ErrorKind::Forbidden,
                     retryable: false,
@@ -527,7 +575,12 @@ impl TransportError {
                 | CoreError::EnvironmentCwdInvalid { .. }
                 | CoreError::EnvironmentTierMismatch { .. }
                 | CoreError::EnvironmentRequired
-                | CoreError::EnvironmentJobUnsupported { .. } => INVALID_PARAMS,
+                | CoreError::EnvironmentJobUnsupported { .. }
+                | CoreError::PathReserved { .. }
+                | CoreError::BatchProgram { .. }
+                | CoreError::CommandMultiline
+                | CoreError::CommandTooLong { .. }
+                | CoreError::ProgramNotFound { .. } => INVALID_PARAMS,
 
                 CoreError::LeaseNotFound { .. } | CoreError::EnvironmentNotFound { .. } => {
                     NOT_FOUND
@@ -861,6 +914,8 @@ mod tests {
                 axp_core::Error::GrantUnenforced {
                     grant: "net.connect(example.com)".into(),
                     cause: None,
+                    path: None,
+                    message: None,
                 },
                 DENIED,
                 ErrorKind::Forbidden,
@@ -870,6 +925,8 @@ mod tests {
                 axp_core::Error::GrantUnenforced {
                     grant: "net.connect(example.com)".into(),
                     cause: Some("egress_backend_unavailable".into()),
+                    path: None,
+                    message: None,
                 },
                 DENIED,
                 ErrorKind::Forbidden,
@@ -1215,6 +1272,67 @@ mod tests {
                 NOT_FOUND,
                 ErrorKind::InvalidParams,
                 serde_json::json!({ "reason": "not_found" }),
+            ),
+            (
+                CoreError::grant_unenforced_with_path("fs.read(/proj)", "acl_failed", "/proj"),
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({
+                    "reason": "grant_unenforced",
+                    "cause": "acl_failed",
+                    "path": "/proj"
+                }),
+            ),
+            (
+                CoreError::grant_unenforced_with_message(
+                    "fs.read(/proj)",
+                    "acl_failed",
+                    "access denied",
+                ),
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({
+                    "reason": "grant_unenforced",
+                    "cause": "acl_failed",
+                    "message": "access denied"
+                }),
+            ),
+            (
+                CoreError::PathReserved { path: "CON".into() },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "path_reserved" }),
+            ),
+            (
+                CoreError::BatchProgram {
+                    program: "run.bat".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "batch_program" }),
+            ),
+            (
+                CoreError::CommandMultiline,
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "command_multiline" }),
+            ),
+            (
+                CoreError::CommandTooLong {
+                    len: 40_000,
+                    max: 32_767,
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "command_too_long" }),
+            ),
+            (
+                CoreError::ProgramNotFound {
+                    program: "missing.exe".into(),
+                },
+                INVALID_PARAMS,
+                ErrorKind::InvalidParams,
+                serde_json::json!({ "reason": "program_not_found" }),
             ),
         ];
 

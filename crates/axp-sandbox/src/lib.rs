@@ -74,4 +74,4 @@ pub use pty::{PtyExitStatus, PtyHandle, PtyIo};
 #[cfg(target_os = "linux")]
 pub use seccomp::{EnvTreeSeccompFilter, build_env_tree_seccomp};
 pub use share::{ShareIdentity, ShareResolveError, resolve_share_dir};
-pub use windows::{WindowsJobLimits, WindowsSandboxPlan};
+pub use windows::{WindowsAppContainerMode, WindowsJobLimits, WindowsSandboxPlan};

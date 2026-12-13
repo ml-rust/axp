@@ -48,6 +48,12 @@ pub struct ServerPolicy {
     /// Whether `session.open` allows the unsandboxed `dev-none` tier (defaults to `false`; fail closed).
     pub allow_dev_none: bool,
 
+    /// Maximum number of filesystem objects walked when applying Windows AppContainer ACLs.
+    pub max_grant_walk_objects: usize,
+
+    /// Windows AppContainer confinement mode.
+    pub windows_appcontainer_mode: axp_core::WindowsAppContainerMode,
+
     /// Canonical directory roots permitted for session workspaces.
     ///
     /// Empty means unrestricted.
@@ -192,6 +198,8 @@ impl Default for ServerPolicy {
     fn default() -> Self {
         Self {
             allow_dev_none: false,
+            max_grant_walk_objects: 1_000_000,
+            windows_appcontainer_mode: axp_core::WindowsAppContainerMode::Auto,
             allowed_workspace_roots: Vec::new(),
             bootstrap_token: None,
             allowed_hosts: Vec::new(),
@@ -255,6 +263,21 @@ impl ServerPolicy {
     /// Set whether `dev-none` sessions are allowed.
     pub fn with_allow_dev_none(mut self, allow: bool) -> Self {
         self.allow_dev_none = allow;
+        self
+    }
+
+    /// Set the maximum number of filesystem objects walked for Windows AppContainer ACLs.
+    pub fn with_max_grant_walk_objects(mut self, max: usize) -> Self {
+        self.max_grant_walk_objects = max;
+        self
+    }
+
+    /// Set the Windows AppContainer confinement mode.
+    pub fn with_windows_appcontainer_mode(
+        mut self,
+        mode: axp_core::WindowsAppContainerMode,
+    ) -> Self {
+        self.windows_appcontainer_mode = mode;
         self
     }
 
@@ -749,6 +772,9 @@ impl ServerPolicy {
                     "egress_private_hosts contains invalid target `{target}`: {reason}"
                 ));
             }
+        }
+        if self.max_grant_walk_objects == 0 {
+            return Err("max_grant_walk_objects must be greater than 0".to_owned());
         }
         self.environment_policy()
             .validate()
@@ -1556,6 +1582,15 @@ mod tests {
                 .is_empty(),
             "closing parent session must immediately purge cascaded child attach tickets"
         );
+    }
+
+    #[test]
+    fn validate_startup_rejects_zero_max_grant_walk_objects() {
+        let err = ServerPolicy::default()
+            .with_max_grant_walk_objects(0)
+            .validate_startup()
+            .expect_err("zero max_grant_walk_objects must be rejected");
+        assert!(err.contains("max_grant_walk_objects"), "err={err}");
     }
 
     #[test]

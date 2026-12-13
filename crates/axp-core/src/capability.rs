@@ -2222,6 +2222,7 @@ mod tests {
             Err(Error::GrantUnenforced {
                 grant,
                 cause: Some(cause),
+                ..
             }) if grant == "net.connect(example.com)" && cause == "egress_backend_unavailable"
         ));
 
@@ -2239,6 +2240,7 @@ mod tests {
             Err(Error::GrantUnenforced {
                 grant,
                 cause: Some(cause),
+                ..
             }) if grant == "net.connect(example.com)" && cause == "egress_limit"
         ));
 

@@ -481,6 +481,17 @@ pub enum SessionAuditEventKind {
     SessionOpened,
     /// The session was closed.
     SessionClosed,
+    /// A Windows AppContainer ACL grant walk skipped some non-regular entries.
+    GrantAclPartial {
+        /// The grant string that was partially applied.
+        grant: String,
+        /// Number of hard-linked files skipped during the walk.
+        skipped_hard_links: u64,
+        /// Number of reparse points (symlinks/junctions) skipped during the walk.
+        skipped_reparse_points: u64,
+        /// Number of entries successfully labelled with the AppContainer ACL.
+        labelled: u64,
+    },
     /// A job was started in this session.
     JobStarted {
         /// The id of the job that started.
@@ -1013,6 +1024,27 @@ mod tests {
             SessionAuditEventKind::SessionOpened
         );
         assert_eq!(response.events[1].kind, SessionAuditEventKind::Unknown);
+    }
+
+    #[test]
+    fn session_audit_grant_acl_partial_round_trips() {
+        let ev = SessionAuditEvent {
+            ts_millis: 42,
+            kind: SessionAuditEventKind::GrantAclPartial {
+                grant: "fs.read(/proj)".into(),
+                skipped_hard_links: 2,
+                skipped_reparse_points: 1,
+                labelled: 10,
+            },
+        };
+        let val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(val["event"], "grant_acl_partial");
+        assert_eq!(val["grant"], "fs.read(/proj)");
+        assert_eq!(val["skipped_hard_links"], 2);
+        assert_eq!(val["skipped_reparse_points"], 1);
+        assert_eq!(val["labelled"], 10);
+        let back: SessionAuditEvent = serde_json::from_value(val).unwrap();
+        assert_eq!(ev, back);
     }
 
     #[test]
