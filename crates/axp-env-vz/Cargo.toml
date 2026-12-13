@@ -1,0 +1,80 @@
+[package]
+name = "axp-env-vz"
+description = "macOS Virtualization.framework (vz) execution environment provider for AXP (RFC 0008)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+axp-core = { workspace = true }
+axp-env-agent = { workspace = true }
+axp-env-vm = { workspace = true }
+axp-proto = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSError",
+    "NSFileHandle",
+    "NSObject",
+    "NSString",
+    "NSURL",
+] }
+objc2-virtualization = { version = "0.3", features = [
+    "VZBootLoader",
+    "VZDirectoryShare",
+    "VZDirectorySharingDevice",
+    "VZDirectorySharingDeviceConfiguration",
+    "VZDiskImageStorageDeviceAttachment",
+    "VZEntropyDeviceConfiguration",
+    "VZFileHandleSerialPortAttachment",
+    "VZGenericPlatformConfiguration",
+    "VZLinuxBootLoader",
+    "VZPlatformConfiguration",
+    "VZSerialPortAttachment",
+    "VZSerialPortConfiguration",
+    "VZSharedDirectory",
+    "VZSingleDirectoryShare",
+    "VZSocketDevice",
+    "VZSocketDeviceConfiguration",
+    "VZStorageDeviceAttachment",
+    "VZStorageDeviceConfiguration",
+    "VZVirtioBlockDeviceConfiguration",
+    "VZVirtioConsoleDeviceSerialPortConfiguration",
+    "VZVirtioEntropyDeviceConfiguration",
+    "VZVirtioFileSystemDeviceConfiguration",
+    "VZVirtioSocketConnection",
+    "VZVirtioSocketDevice",
+    "VZVirtioSocketDeviceConfiguration",
+    "VZVirtioSocketListener",
+    "VZVirtualMachine",
+    "VZVirtualMachineConfiguration",
+    "VZVirtualMachineDelegate",
+    "block2",
+    "dispatch2",
+    "std",
+] }
+block2 = "0.6"
+dispatch2 = { version = "0.3", features = ["objc2"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
