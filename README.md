@@ -35,7 +35,7 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 
 | Environment | How AXP reaches it |
 | ----------- | ------------------ |
-| Local processes | `command` jobs run under the OS sandbox: Landlock and seccomp on Linux, Seatbelt on macOS. |
+| Local processes | `command` jobs run under the OS sandbox: Landlock and seccomp on Linux, Seatbelt on macOS, AppContainer/LPAC, Job Object, and ConPTY on Windows (`process-token`). |
 | Native applications | The application embeds the runtime (`AxpRuntime`), registers its functions as capabilities (`InProcessProvider`), and publishes live state (`StateProvider`). |
 | External APIs | MCP servers and bridge programs mount as capabilities. See [MCP](#mcp). |
 | WebAssembly code | `code` jobs run WebAssembly components through `wasmtime`. |

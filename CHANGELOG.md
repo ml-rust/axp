@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Windows `process-token` sandbox using AppContainer (with LPAC probing when available), Win32 Job Object process-tree teardown (`proc.tree_teardown`) and CPU-time limits (`cpu_time_limit`), and ConPTY terminal channels.
+- LPAC-gated `fs.read_scope` and `fs.write_scope` guarantees on Windows, bounded AppContainer ACL grant walks (`max_grant_walk_objects`, default `1_000_000`), `windows_appcontainer_mode` configuration, and the `grant_acl_partial` audit event.
+- Windows command and path validation errors (`path_reserved`, `batch_program`, `command_multiline`, `command_too_long`, `program_not_found`).
+
+### Changed
+
+- Windows `dev-none` sessions now run `command` jobs under a Win32 Job Object and advertise `proc.tree_teardown`.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added
