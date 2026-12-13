@@ -2594,7 +2594,7 @@ mod win {
         let mut seen: HashSet<FileIdentity> = HashSet::new();
 
         // Helper to flush a removal batch under volume lock.
-        let flush_remove_batch = |vol: &str,
+        let mut flush_remove_batch = |vol: &str,
                                   batch: &mut Vec<(OwnedHandle, PathBuf, FileIdentity)>|
          -> Result<(), WindowsSandboxError> {
             if batch.is_empty() {
