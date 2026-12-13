@@ -910,10 +910,11 @@ impl AppState {
     /// Initialize the Windows sandbox startup probe and orphan sweep if needed.
     ///
     /// No-op on non-Windows hosts.
-    pub fn init_windows_sandbox_if_needed(&self) {
+    pub async fn init_windows_sandbox_if_needed(&self) {
         let restored = std::collections::BTreeSet::new();
         self.runtime
-            .init_windows_sandbox(self.policy.windows_appcontainer_mode, false, &restored);
+            .init_windows_sandbox(self.policy.windows_appcontainer_mode, false, &restored)
+            .await;
     }
 
     /// Attach a [`ServerPolicy`] to this application state without startup validation.
