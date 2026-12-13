@@ -454,7 +454,8 @@ mod win {
     };
     use crate::windows::process::strip_verbatim_drive_prefix;
     use crate::windows::profile::{
-        OwnedSid, WindowsAppContainerProfile, delete_tree_safe, path_to_wide_nul, to_wide_nul,
+        OwnedHandle, OwnedSid, WindowsAppContainerProfile, delete_tree_safe, path_to_wide_nul,
+        to_wide_nul,
     };
     use crate::windows::{
         GrantPartialCounts, WindowsGrantCause, WindowsProfileId, WindowsSandboxError,
