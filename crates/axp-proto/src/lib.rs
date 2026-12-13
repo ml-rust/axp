@@ -805,6 +805,8 @@ mod rkyv_tests {
             tier: EnforcementTier::KernelLsm,
             guarantees: vec!["network_isolated".into()],
             max_capabilities: vec![Capability("fs.read(/proj)".into())],
+            survives_restart: true,
+            shares_supported: true,
         };
         let env_template_bytes =
             rkyv::to_bytes::<Error>(&env_template).expect("serialize EnvironmentTemplateInfo");

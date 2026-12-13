@@ -467,15 +467,24 @@ impl TransportError {
                     field_path: None,
                     details: Some(serde_json::json!({ "reason": "environment_host_managed" })),
                 },
-                CoreError::EnvironmentBackendUnavailable { .. } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(
-                        serde_json::json!({ "reason": "environment_backend_unavailable" }),
-                    ),
-                },
+                CoreError::EnvironmentBackendUnavailable { cause, .. } => {
+                    let details = match cause {
+                        Some(c) => serde_json::json!({
+                            "reason": "environment_backend_unavailable",
+                            "cause": c,
+                        }),
+                        None => serde_json::json!({
+                            "reason": "environment_backend_unavailable",
+                        }),
+                    };
+                    ErrorDetail {
+                        kind: ErrorKind::Forbidden,
+                        retryable: false,
+                        retry_after_ms: None,
+                        field_path: None,
+                        details: Some(details),
+                    }
+                }
                 CoreError::EnvironmentNotReady { .. } => ErrorDetail {
                     kind: ErrorKind::Conflict,
                     retryable: false,
@@ -1252,10 +1261,23 @@ mod tests {
             (
                 CoreError::EnvironmentBackendUnavailable {
                     reason: "docker down".into(),
+                    cause: None,
                 },
                 DENIED,
                 ErrorKind::Forbidden,
                 serde_json::json!({ "reason": "environment_backend_unavailable" }),
+            ),
+            (
+                CoreError::EnvironmentBackendUnavailable {
+                    reason: "shares unsupported".into(),
+                    cause: Some("share_identity_unsupported".into()),
+                },
+                DENIED,
+                ErrorKind::Forbidden,
+                serde_json::json!({
+                    "reason": "environment_backend_unavailable",
+                    "cause": "share_identity_unsupported",
+                }),
             ),
             (
                 CoreError::EnvironmentNotReady {

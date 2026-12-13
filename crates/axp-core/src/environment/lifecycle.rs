@@ -173,8 +173,35 @@ impl EnvironmentRegistry {
         mut spec: EnvironmentSpec,
         generation: u64,
         cancel_create: Arc<Notify>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
         let env_id = spec.environment_id.clone();
+        let _permit = match permit {
+            Some(p) => p,
+            None => {
+                let sem = self.create_semaphore();
+                tokio::select! {
+                    biased;
+                    _ = cancel_create.notified() => {
+                        let mut envs = self
+                            .inner
+                            .environments
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(entry) = envs.get_mut(&env_id)
+                            && entry.generation == generation
+                        {
+                            entry.provider_released = true;
+                        }
+                        return;
+                    }
+                    res = sem.acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    },
+                }
+            }
+        };
         let (proxy, sock_path) = match self.setup_proxy_if_needed(
             &env_id,
             spec.has_network,
@@ -220,6 +247,7 @@ impl EnvironmentRegistry {
                 let inner = Arc::clone(&self.inner);
                 let eid = env_id.clone();
                 tokio::spawn(async move {
+                    let _held_permit = _permit;
                     if let Ok(Ok(handle)) = create_task.await {
                         let _ = handle.remove().await;
                     }
@@ -234,6 +262,7 @@ impl EnvironmentRegistry {
             }
             res = tokio::time::timeout(timeout_dur, &mut create_task) => res,
         };
+        drop(_permit);
 
         let handle = match create_outcome {
             Ok(Ok(Ok(h))) => h,
@@ -922,6 +951,7 @@ impl EnvironmentRegistry {
             let _ = (env_id, resolved_grants);
             Err(Error::EnvironmentBackendUnavailable {
                 reason: "environment egress proxy requires Unix domain sockets".to_owned(),
+                cause: None,
             })
         }
     }

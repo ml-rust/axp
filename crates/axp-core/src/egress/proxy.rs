@@ -494,6 +494,7 @@ pub struct EgressProxyHandle {
     auth_mode: ProxyAuthMode,
     grants: Arc<RwLock<Vec<NetConnectTarget>>>,
     policy: Arc<EgressPolicy>,
+    context: ProxyContext,
     shutdown_tx: watch::Sender<bool>,
     accept_handles: Vec<JoinHandle<()>>,
     in_flight: Arc<InFlightCounter>,
@@ -564,6 +565,7 @@ impl EgressProxyHandle {
             auth_mode,
             grants,
             policy: policy_arc,
+            context: ctx,
             shutdown_tx,
             accept_handles,
             in_flight,
@@ -625,7 +627,7 @@ impl EgressProxyHandle {
             shutdown_rx,
         };
 
-        let accept_handle = tokio::spawn(accept_loop_unix(listener, ctx));
+        let accept_handle = tokio::spawn(accept_loop_unix(listener, ctx.clone()));
 
         Ok(Self {
             password: String::new(),
@@ -634,11 +636,76 @@ impl EgressProxyHandle {
             auth_mode,
             grants,
             policy: policy_arc,
+            context: ctx,
             shutdown_tx,
             accept_handles: vec![accept_handle],
             in_flight,
             _fd_guard: fd_guard,
         })
+    }
+
+    /// Create an in-process shared-environment egress proxy with no TCP or Unix
+    /// listener (RFC 0008 §5, §13).
+    ///
+    /// Callers feed accepted streams (e.g. from a vsock/Hyper-V socket relay)
+    /// into [`Self::serve_stream`].
+    pub fn spawn_in_process(
+        grants: Vec<NetConnectTarget>,
+        policy: EgressPolicy,
+        runtime_state: EgressRuntimeState,
+        resolver: Arc<dyn DnsResolver>,
+        fd_guard: Option<FdBudgetGuard>,
+    ) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let grants = Arc::new(RwLock::new(grants));
+        let in_flight = Arc::new(InFlightCounter::new());
+        let shared_handshake_limiter =
+            Arc::new(Semaphore::new(policy.max_egress_handshakes.max(1)));
+        let auth_mode = ProxyAuthMode::Shared(Arc::new(RwLock::new(HashMap::new())));
+        let policy_arc = Arc::new(policy);
+
+        let context = ProxyContext {
+            auth_mode: auth_mode.clone(),
+            grants: Arc::clone(&grants),
+            next_tunnel_id: Arc::new(AtomicU64::new(1)),
+            policy: Arc::clone(&policy_arc),
+            runtime_state,
+            shared_handshake_limiter,
+            resolver,
+            in_flight: Arc::clone(&in_flight),
+            shutdown_rx,
+        };
+
+        Self {
+            password: String::new(),
+            local_addrs: Vec::new(),
+            #[cfg(unix)]
+            unix_socket_path: None,
+            auth_mode,
+            grants,
+            policy: policy_arc,
+            context,
+            shutdown_tx,
+            accept_handles: Vec::new(),
+            in_flight,
+            _fd_guard: fd_guard,
+        }
+    }
+
+    /// Serve one accepted stream through the proxy, enforcing the at-accept
+    /// handshake, total-connection, and 2-fd limits.
+    ///
+    /// Returns `false` if the proxy is shutting down or any at-accept limit
+    /// rejects the stream.
+    pub fn serve_stream<S>(&self, stream: S) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if *self.context.shutdown_rx.borrow() {
+            drop(stream);
+            return false;
+        }
+        spawn_accepted_client(stream, &self.context)
     }
 
     /// Register a new process tree on a shared environment proxy, returning a
@@ -879,22 +946,22 @@ async fn accept_loop_unix(listener: tokio::net::UnixListener, mut ctx: ProxyCont
     }
 }
 
-fn spawn_accepted_client<S>(stream: S, ctx: &ProxyContext)
+fn spawn_accepted_client<S>(stream: S, ctx: &ProxyContext) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     // At-accept limits: handshakes, total connections, and 2-fd budget.
     let Some(handshake_guard) = ctx.try_acquire_handshake() else {
         drop(stream);
-        return;
+        return false;
     };
     let Some(total_conn_guard) = ctx.runtime_state.try_acquire_total_connection() else {
         drop(stream);
-        return;
+        return false;
     };
     let Some(fd_guard) = ctx.runtime_state.try_reserve_connection_fds() else {
         drop(stream);
-        return;
+        return false;
     };
 
     let task_guard = ctx.in_flight.enter();
@@ -905,6 +972,7 @@ where
         let _fd_guard = fd_guard;
         handle_client(stream, conn_ctx, handshake_guard).await;
     });
+    true
 }
 
 #[cfg(unix)]
@@ -2667,6 +2735,86 @@ mod tests {
 
         proxy.shutdown().await;
         assert!(!sock_path.exists());
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn in_process_proxy_serves_duplex_and_enforces_at_accept_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = echo_listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let policy = EgressPolicy {
+            egress_private_hosts: vec![NetConnectTarget::parse("allowed.example").unwrap()],
+            max_egress_handshakes: 1,
+            max_egress_connections_total: 16,
+            ..EgressPolicy::default()
+        };
+        let state = EgressRuntimeState::with_soft_nofile(&policy, None);
+        let resolver = MockDns::fixed(vec![("allowed.example", "127.0.0.1".parse().unwrap())]);
+        let grants = vec![NetConnectTarget::parse(&format!("allowed.example:{port}")).unwrap()];
+        let proxy = EgressProxyHandle::spawn_in_process(grants, policy, state, resolver, None);
+
+        let sessions = SessionStore::new();
+        let sid = SessionId("s_inproc".into());
+        sessions
+            .open(
+                sid.clone(),
+                None,
+                EnforcementTier::Container,
+                CapabilitySet::default(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+        let (pw, guard) = proxy
+            .register_tree(EgressOwner::Job(JobId("j_inproc".into())), sid, sessions)
+            .unwrap();
+        let auth = basic_auth_header(&pw);
+
+        let (mut client, server) = tokio::io::duplex(8192);
+        assert!(proxy.serve_stream(server));
+        client
+            .write_all(
+                format!(
+                    "CONNECT allowed.example:{port} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let mut head = vec![0u8; 128];
+        let n = client.read(&mut head).await.unwrap();
+        let head_str = std::str::from_utf8(&head[..n]).unwrap();
+        assert!(head_str.starts_with("HTTP/1.1 200 "), "got: {head_str}");
+
+        client.write_all(b"ping").await.unwrap();
+        let mut echo_buf = [0u8; 4];
+        client.read_exact(&mut echo_buf).await.unwrap();
+        assert_eq!(&echo_buf, b"ping");
+
+        // Exhaust max_egress_handshakes (s2 holds the single handshake slot without sending bytes; s3 is rejected at accept)
+        let (_c2, s2) = tokio::io::duplex(1024);
+        assert!(proxy.serve_stream(s2));
+        let (_c3, s3) = tokio::io::duplex(1024);
+        assert!(!proxy.serve_stream(s3));
+
+        drop(client);
+        guard.finish().await;
+        proxy.shutdown().await;
         echo_task.abort();
     }
 }
