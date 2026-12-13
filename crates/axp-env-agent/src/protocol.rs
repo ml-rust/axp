@@ -19,6 +19,30 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 /// Heartbeat interval in seconds sent by the PID-1 agent while authenticated.
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 
+/// Maximum length-prefixed frame payload size before authentication (4 KiB).
+pub const MAX_UNAUTH_FRAME_BYTES: usize = 4 * 1024;
+
+/// Hypervisor vsock port for the VM control channel.
+pub const VSOCK_CONTROL_PORT: u32 = 0x41585001;
+
+/// Hypervisor vsock port for the VM egress proxy relay.
+pub const VSOCK_EGRESS_PORT: u32 = 0x41585002;
+
+/// Hypervisor vsock port for VM tree stdio/PTY stream connections.
+pub const VSOCK_STREAM_PORT: u32 = 0x41585003;
+
+/// Base Hyper-V socket port for HCS Plan 9 shares (`0x41586000 + n`).
+pub const HCS_PLAN9_PORT_BASE: u32 = 0x41586000;
+
+/// HMAC domain separator for VM tree stream authentication frames.
+pub const STREAM_MAC_DOMAIN: &[u8] = b"axp-env stream";
+
+/// Seconds without an authenticated control connection before a VM agent powers off.
+pub const VM_LOST_RUNTIME_POWEROFF_SECS: u64 = 60;
+
+/// Compiled crate version reported by the agent in [`AgentHello`].
+pub const AGENT_BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 const AGENT_MAC_DOMAIN: &[u8] = b"axp-env agent";
 const RUNTIME_MAC_DOMAIN: &[u8] = b"axp-env runtime";
 
@@ -81,6 +105,10 @@ pub struct AgentHello {
     pub version: u32,
     pub environment_id: String,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
 }
 
 /// Authentication frame sent by the runtime during the control handshake.
@@ -92,7 +120,11 @@ pub enum RuntimeAuthMessage {
     /// Challenge for subsequent connections carrying a 32-byte random runtime nonce.
     AuthChallenge { nonce_r_hex: String },
     /// Mutual-auth confirmation carrying the runtime HMAC-SHA256 tag.
-    AuthOk { mac_hex: String },
+    AuthOk {
+        mac_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utc_millis: Option<u64>,
+    },
 }
 
 /// Agent response to [`RuntimeAuthMessage::AuthChallenge`].
@@ -144,6 +176,20 @@ pub struct ValidationReport {
     pub tree_fds_clean: bool,
     pub landlock_active: bool,
     pub failed_check: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_modules_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_is_pid1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_dev_entries: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sys_empty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_proc_cmdline_empty: Option<bool>,
 }
 
 /// Portable process signal delivered by the per-tree init to the tree's process group.
@@ -205,6 +251,10 @@ pub enum AgentRequestOp {
         tree_id: String,
     },
     KillAllTrees,
+    HeartbeatAck {
+        utc_millis: u64,
+    },
+    Shutdown,
 }
 
 /// Control message emitted by the agent to the runtime.
@@ -240,8 +290,106 @@ pub enum AgentResponsePayload {
         tree_id: String,
         init_pid: i32,
         fd_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        streams: Vec<StreamNonceSpec>,
     },
     Ack,
+}
+
+/// Kind of tree stdio or PTY stream carried over `VSOCK_STREAM_PORT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    Pty,
+}
+
+impl StreamKind {
+    /// Canonical lowercase wire label used in stream MAC computation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdin => "stdin",
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::Pty => "pty",
+        }
+    }
+}
+
+/// Per-stream nonce returned in [`AgentResponsePayload::Spawned`] in VM mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamNonceSpec {
+    pub kind: StreamKind,
+    pub nonce_hex: String,
+}
+
+/// First frame written by the agent on a new `VSOCK_STREAM_PORT` connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamAuthFrame {
+    pub tree_id: String,
+    pub kind: StreamKind,
+    pub nonce_hex: String,
+    pub mac_hex: String,
+}
+
+/// Rootfs persistence mode in [`VmBootConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmRootfsMode {
+    Writable,
+    ReadOnly,
+}
+
+/// Guest sysfs locator for root and writable block devices.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmDiskLocator {
+    VirtioSerial(String),
+    ScsiLun(u32),
+}
+
+/// Transport backing a host share inside a VM guest.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmShareTransport {
+    VirtioFs { tag: String },
+    Plan9Vsock { port: u32 },
+}
+
+/// Share mount specification inside [`VmBootConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmShareMount {
+    pub guest_path: String,
+    pub read_only: bool,
+    pub transport: VmShareTransport,
+}
+
+/// Virtual device bus exposed by the hypervisor (`vz` = Virtio, `hcs` = Vmbus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmBusKind {
+    Virtio,
+    Vmbus,
+}
+
+/// Non-secret boot configuration written to `/axp-boot/config` for VM init.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmBootConfig {
+    pub environment_id: String,
+    pub generation: u64,
+    pub rootfs: VmRootfsMode,
+    pub pids: u32,
+    pub memory_bytes: u64,
+    pub root_disk: VmDiskLocator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_disk: Option<VmDiskLocator>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<VmShareMount>,
+    #[serde(default)]
+    pub has_egress: bool,
+    pub bus: VmBusKind,
 }
 
 /// Compute the agent's mutual-authentication HMAC-SHA256 tag:
@@ -324,6 +472,50 @@ pub fn verify_runtime_mac(
     mac.verify_slice(expected_mac).is_ok()
 }
 
+/// Compute the VM stream authentication HMAC-SHA256 tag:
+/// `HMAC(key, "axp-env stream" || environment_id || generation_be || tree_id || kind_str || nonce)`.
+pub fn compute_stream_mac(
+    key: &[u8; 32],
+    environment_id: &str,
+    generation: u64,
+    tree_id: &str,
+    kind: StreamKind,
+    nonce: &[u8; 16],
+) -> [u8; 32] {
+    let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+        return [0u8; 32];
+    };
+    mac.update(STREAM_MAC_DOMAIN);
+    mac.update(environment_id.as_bytes());
+    mac.update(&generation.to_be_bytes());
+    mac.update(tree_id.as_bytes());
+    mac.update(kind.as_str().as_bytes());
+    mac.update(nonce);
+    mac.finalize().into_bytes().into()
+}
+
+/// Verify the VM stream authentication HMAC-SHA256 tag in constant time via `Mac::verify_slice`.
+pub fn verify_stream_mac(
+    key: &[u8; 32],
+    environment_id: &str,
+    generation: u64,
+    tree_id: &str,
+    kind: StreamKind,
+    nonce: &[u8; 16],
+    expected_mac: &[u8; 32],
+) -> bool {
+    let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+        return false;
+    };
+    mac.update(STREAM_MAC_DOMAIN);
+    mac.update(environment_id.as_bytes());
+    mac.update(&generation.to_be_bytes());
+    mac.update(tree_id.as_bytes());
+    mac.update(kind.as_str().as_bytes());
+    mac.update(nonce);
+    mac.verify_slice(expected_mac).is_ok()
+}
+
 /// Encode `bytes` as lowercase hexadecimal.
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -351,6 +543,20 @@ pub fn hex_decode(hex: &str) -> Result<Vec<u8>, ProtocolError> {
         out.push((hi << 4) | lo);
     }
     Ok(out)
+}
+
+/// Decode a 32-character hexadecimal string into a fixed 16-byte array.
+pub fn hex_decode_16(hex: &str) -> Result<[u8; 16], ProtocolError> {
+    let bytes = hex_decode(hex)?;
+    if bytes.len() != 16 {
+        return Err(ProtocolError::InvalidHex(format!(
+            "expected 16 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(&bytes);
+    Ok(arr)
 }
 
 /// Decode a 64-character hexadecimal string into a fixed 32-byte array.
@@ -430,20 +636,48 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Resul
     writer.flush()
 }
 
-/// Read a length-prefixed JSON frame from `reader`, enforcing [`MAX_CONTROL_FRAME_BYTES`].
-pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
+/// Read a length-prefixed JSON frame from `reader`, enforcing `max_bytes`.
+pub fn read_frame_capped<R: Read, T: DeserializeOwned>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<T> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_CONTROL_FRAME_BYTES {
+    if len > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("control frame length {len} exceeds {MAX_CONTROL_FRAME_BYTES}"),
+            format!("control frame length {len} exceeds {max_bytes}"),
         ));
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload)?;
-    decode_frame(&payload).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    serde_json::from_slice(&payload).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Decode a control JSON payload, enforcing [`MAX_UNAUTH_FRAME_BYTES`] (4 KiB) before
+/// authentication or [`MAX_CONTROL_FRAME_BYTES`] (1 MiB) after authentication.
+pub fn decode_control_frame_capped(
+    payload: &[u8],
+    authenticated: bool,
+) -> Result<serde_json::Value, ProtocolError> {
+    let max = if authenticated {
+        MAX_CONTROL_FRAME_BYTES
+    } else {
+        MAX_UNAUTH_FRAME_BYTES
+    };
+    if payload.len() > max {
+        return Err(ProtocolError::FrameTooLarge {
+            len: payload.len(),
+            max,
+        });
+    }
+    Ok(serde_json::from_slice(payload)?)
+}
+
+/// Read a length-prefixed JSON frame from `reader`, enforcing [`MAX_CONTROL_FRAME_BYTES`].
+pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
+    read_frame_capped(reader, MAX_CONTROL_FRAME_BYTES)
 }
 
 #[cfg(target_os = "linux")]
@@ -812,6 +1046,8 @@ mod tests {
             version: CONTROL_PROTOCOL_VERSION,
             environment_id: "env_123".to_string(),
             generation: 3,
+            boot_id_hex: Some(hex_encode(&[0x55u8; 16])),
+            agent_version: Some(AGENT_BINARY_VERSION.to_string()),
         };
         let auth_msgs = vec![
             RuntimeAuthMessage::ProvisionKey {
@@ -822,6 +1058,7 @@ mod tests {
             },
             RuntimeAuthMessage::AuthOk {
                 mac_hex: hex_encode(&[3u8; 32]),
+                utc_millis: Some(1_700_000_000_000),
             },
         ];
         let auth_resp = AgentAuthResponse {
@@ -929,6 +1166,13 @@ mod tests {
                     tree_fds_clean: true,
                     landlock_active: false,
                     failed_check: None,
+                    devices: None,
+                    kernel_version: None,
+                    proc_modules_present: None,
+                    agent_is_pid1: None,
+                    tree_dev_entries: None,
+                    tree_sys_empty: None,
+                    tree_proc_cmdline_empty: None,
                 })),
                 error_reason: None,
                 error_message: None,
@@ -947,6 +1191,7 @@ mod tests {
                     tree_id: "tree_1".to_string(),
                     init_pid: 42,
                     fd_count: 3,
+                    streams: Vec::new(),
                 }),
                 error_reason: None,
                 error_message: None,
@@ -1099,5 +1344,151 @@ mod tests {
         // Excess fds must be rejected and closed without leaking.
         send_frame_with_fds(tx_sock.as_raw_fd(), b"x", &[pa_w.as_raw_fd()]).expect("send frame 3");
         assert!(recv_frame_with_fds(rx_sock.as_raw_fd(), 0).is_err());
+    }
+
+    #[test]
+    fn stream_mac_round_trip_and_tamper_rejection() {
+        let key = [0x5au8; 32];
+        let env_id = "env_vm_1";
+        let generation = 12;
+        let tree_id = "tree_9";
+        let nonce = [0x33u8; 16];
+
+        for kind in [
+            StreamKind::Stdin,
+            StreamKind::Stdout,
+            StreamKind::Stderr,
+            StreamKind::Pty,
+        ] {
+            let mac = compute_stream_mac(&key, env_id, generation, tree_id, kind, &nonce);
+            assert!(verify_stream_mac(
+                &key, env_id, generation, tree_id, kind, &nonce, &mac
+            ));
+
+            // Domain / kind separation.
+            let other_kind = match kind {
+                StreamKind::Stdin => StreamKind::Stdout,
+                StreamKind::Stdout => StreamKind::Stderr,
+                StreamKind::Stderr => StreamKind::Pty,
+                StreamKind::Pty => StreamKind::Stdin,
+            };
+            assert!(!verify_stream_mac(
+                &key, env_id, generation, tree_id, other_kind, &nonce, &mac
+            ));
+
+            // Tampered MAC / env / tree / generation / nonce / key.
+            let mut bad_mac = mac;
+            bad_mac[0] ^= 1;
+            assert!(!verify_stream_mac(
+                &key, env_id, generation, tree_id, kind, &nonce, &bad_mac
+            ));
+            assert!(!verify_stream_mac(
+                &key,
+                "env_other",
+                generation,
+                tree_id,
+                kind,
+                &nonce,
+                &mac
+            ));
+            assert!(!verify_stream_mac(
+                &key,
+                env_id,
+                generation + 1,
+                tree_id,
+                kind,
+                &nonce,
+                &mac
+            ));
+            assert!(!verify_stream_mac(
+                &key,
+                env_id,
+                generation,
+                "tree_other",
+                kind,
+                &nonce,
+                &mac
+            ));
+            let mut bad_nonce = nonce;
+            bad_nonce[15] ^= 0x80;
+            assert!(!verify_stream_mac(
+                &key, env_id, generation, tree_id, kind, &bad_nonce, &mac
+            ));
+            let mut bad_key = key;
+            bad_key[0] ^= 0xff;
+            assert!(!verify_stream_mac(
+                &bad_key, env_id, generation, tree_id, kind, &nonce, &mac
+            ));
+        }
+    }
+
+    #[test]
+    fn capped_frame_limits_pre_and_post_auth() {
+        let mut big_unauth = Vec::new();
+        big_unauth.extend_from_slice(&((MAX_UNAUTH_FRAME_BYTES as u32) + 1).to_be_bytes());
+        big_unauth.extend_from_slice(&vec![b' '; MAX_UNAUTH_FRAME_BYTES + 1]);
+        let mut cursor = Cursor::new(big_unauth);
+        assert!(
+            read_frame_capped::<_, serde_json::Value>(&mut cursor, MAX_UNAUTH_FRAME_BYTES).is_err()
+        );
+
+        // 4 KiB+1 payload rejected pre-auth, accepted post-auth.
+        let pad_len = MAX_UNAUTH_FRAME_BYTES + 64;
+        let mut json_bytes = Vec::with_capacity(pad_len + 16);
+        json_bytes.extend_from_slice(b"{\"pad\":\"");
+        json_bytes.extend(std::iter::repeat_n(b'a', pad_len));
+        json_bytes.extend_from_slice(b"\"}");
+        assert!(json_bytes.len() > MAX_UNAUTH_FRAME_BYTES);
+        assert!(json_bytes.len() <= MAX_CONTROL_FRAME_BYTES);
+
+        assert!(matches!(
+            decode_control_frame_capped(&json_bytes, false),
+            Err(ProtocolError::FrameTooLarge { .. })
+        ));
+        let parsed =
+            decode_control_frame_capped(&json_bytes, true).expect("post-auth accepts >4KiB");
+        assert!(parsed.get("pad").is_some());
+
+        // Over 1 MiB rejected even post-auth.
+        let huge = vec![b' '; MAX_CONTROL_FRAME_BYTES + 1];
+        assert!(matches!(
+            decode_control_frame_capped(&huge, true),
+            Err(ProtocolError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn vm_boot_config_serde_round_trip() {
+        let cfg = VmBootConfig {
+            environment_id: "env_vm_rt".to_string(),
+            generation: 5,
+            rootfs: VmRootfsMode::Writable,
+            pids: 256,
+            memory_bytes: 2 * 1024 * 1024 * 1024,
+            root_disk: VmDiskLocator::VirtioSerial("axp-root".to_string()),
+            writable_disk: Some(VmDiskLocator::ScsiLun(1)),
+            shares: vec![
+                VmShareMount {
+                    guest_path: "/workspace".to_string(),
+                    read_only: false,
+                    transport: VmShareTransport::VirtioFs {
+                        tag: "share0".to_string(),
+                    },
+                },
+                VmShareMount {
+                    guest_path: "/c/data".to_string(),
+                    read_only: true,
+                    transport: VmShareTransport::Plan9Vsock {
+                        port: HCS_PLAN9_PORT_BASE,
+                    },
+                },
+            ],
+            has_egress: true,
+            bus: VmBusKind::Virtio,
+        };
+
+        let json = serde_json::to_string(&cfg).expect("serialize VmBootConfig");
+        let decoded: VmBootConfig = serde_json::from_str(&json).expect("deserialize VmBootConfig");
+        assert_eq!(decoded, cfg);
     }
 }
