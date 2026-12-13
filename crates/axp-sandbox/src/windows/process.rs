@@ -234,14 +234,22 @@ pub fn build_windows_env_block(
     // `USERPROFILE` to be present in `lpEnvironment` (otherwise it fails with
     // `ERROR_ENVVAR_NOT_FOUND` / os error 203); Windows rewrites them for the
     // AppContainer token.
-    let local_app_data = Path::new(temp_dir)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
+    // Windows' `BasepAppContainerEnvironmentExtension` appends
+    // `\Packages\<profile>\AC\Temp` to `LOCALAPPDATA` when launching an
+    // AppContainer process, so `LOCALAPPDATA` must be the host's
+    // `%LOCALAPPDATA%` (Windows rewrites it before the child starts so the
+    // child only sees its own AppContainer storage path).
+    let local_app_data = std::env::var("LOCALAPPDATA")
+        .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| temp_dir.to_owned());
+    let user_profile = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| local_app_data.clone());
     for (key, default_val) in [
         ("LOCALAPPDATA", local_app_data.as_str()),
-        ("USERPROFILE", local_app_data.as_str()),
+        ("USERPROFILE", user_profile.as_str()),
     ] {
         let sort_key: Vec<u16> = key.encode_utf16().collect();
         map.entry(sort_key)
@@ -1212,8 +1220,10 @@ mod win {
                 }
             }
 
-            desktop_w = to_wide_nul(&ac.desktop_name);
-            si.StartupInfo.lpDesktop = desktop_w.as_mut_ptr() as PWSTR;
+            if spec.pseudoconsole.is_none() {
+                desktop_w = to_wide_nul(&ac.desktop_name);
+                si.StartupInfo.lpDesktop = desktop_w.as_mut_ptr() as PWSTR;
+            }
         }
 
         // 5. Child process restriction when `allow_proc_spawn` is false.
