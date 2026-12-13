@@ -234,7 +234,8 @@ mod tests {
     #[test]
     fn resolves_real_directory_and_formats_token() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let sub = dir.path().join("project");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let sub = root.join("project");
         std::fs::create_dir(&sub).expect("create_dir");
 
         let ident = resolve_share_dir(&sub).expect("real dir resolves");
@@ -253,11 +254,12 @@ mod tests {
     #[test]
     fn rejects_symlink_leaf_and_intermediate_component() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let real_dir = dir.path().join("real");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let real_dir = root.join("real");
         let real_sub = real_dir.join("sub");
         std::fs::create_dir_all(&real_sub).expect("create_dir_all");
 
-        let link = dir.path().join("link");
+        let link = root.join("link");
         std::os::unix::fs::symlink(&real_dir, &link).expect("symlink");
 
         assert!(matches!(
@@ -273,7 +275,8 @@ mod tests {
     #[test]
     fn rejects_missing_and_relative_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let missing = dir.path().join("does-not-exist");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let missing = root.join("does-not-exist");
         assert!(matches!(
             resolve_share_dir(&missing),
             Err(ShareResolveError::Missing)
@@ -287,7 +290,8 @@ mod tests {
     #[test]
     fn rejects_regular_file_as_not_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("file.txt");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let file = root.join("file.txt");
         std::fs::write(&file, b"hello").expect("write");
 
         assert!(matches!(
