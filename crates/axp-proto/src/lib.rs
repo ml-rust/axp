@@ -199,6 +199,12 @@ mod rkyv_tests {
         for kind in [
             SessionAuditEventKind::SessionOpened,
             SessionAuditEventKind::SessionClosed,
+            SessionAuditEventKind::GrantAclPartial {
+                grant: "fs.read(/proj)".into(),
+                skipped_hard_links: 1,
+                skipped_reparse_points: 2,
+                labelled: 5,
+            },
             SessionAuditEventKind::JobStarted {
                 job_id: JobId("j_2".into()),
             },

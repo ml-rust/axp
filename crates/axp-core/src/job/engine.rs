@@ -3306,6 +3306,17 @@ async fn drive_resolved_command(
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+#[allow(dead_code)]
+pub(crate) fn cpu_time_limit_error_detail() -> axp_proto::ErrorDetail {
+    axp_proto::ErrorDetail {
+        kind: axp_proto::ErrorKind::Timeout,
+        retryable: false,
+        retry_after_ms: None,
+        field_path: None,
+        details: Some(serde_json::json!({ "reason": "cpu_time_limit" })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6223,5 +6234,18 @@ mod tests {
             Err(other) => panic!("expected Error::JobSpawn, got {other:?}"),
             Ok(_) => panic!("expected spawn failure for nonexistent binary"),
         }
+    }
+
+    #[test]
+    fn cpu_time_limit_error_detail_has_timeout_kind_and_reason() {
+        let detail = cpu_time_limit_error_detail();
+        assert_eq!(detail.kind, axp_proto::ErrorKind::Timeout);
+        assert!(!detail.retryable);
+        assert_eq!(detail.retry_after_ms, None);
+        assert_eq!(detail.field_path, None);
+        assert_eq!(
+            detail.details,
+            Some(serde_json::json!({ "reason": "cpu_time_limit" }))
+        );
     }
 }

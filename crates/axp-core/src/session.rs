@@ -53,6 +53,17 @@ pub enum AuditEventKind {
     SessionOpened,
     /// The session was closed (capabilities revoked).
     SessionClosed,
+    /// A Windows AppContainer ACL grant walk skipped some non-regular entries.
+    GrantAclPartial {
+        /// The grant string that was partially applied.
+        grant: String,
+        /// Number of hard-linked files skipped during the walk.
+        skipped_hard_links: u64,
+        /// Number of reparse points (symlinks/junctions) skipped during the walk.
+        skipped_reparse_points: u64,
+        /// Number of entries successfully labelled with the AppContainer ACL.
+        labelled: u64,
+    },
     /// A job was started in this session.
     JobStarted {
         /// The id of the job that started.

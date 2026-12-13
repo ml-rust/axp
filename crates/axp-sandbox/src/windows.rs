@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 
 use crate::{SandboxError, SandboxPolicy};
 
+/// Windows AppContainer confinement mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowsAppContainerMode {
+    #[default]
+    Auto,
+    Standard,
+}
+
 /// Job Object limits derived from [`crate::ResourceLimits`] and
 /// [`SandboxPolicy::allow_proc_spawn`].
 #[derive(Debug, Clone, PartialEq, Eq)]
