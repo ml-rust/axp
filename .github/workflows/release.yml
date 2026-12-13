@@ -2,7 +2,7 @@
 # the tag and runs the full suite. Then run this workflow with that tag.
 #
 # Stages:
-#   publish_crate   -> crates.io: all 8 crates in topological order, waiting for
+#   publish_crate   -> crates.io: all 10 crates in topological order, waiting for
 #                      each crate in the sparse index before the next
 #   github_release  -> GitHub Release, with the changelog section as the body
 #
@@ -25,7 +25,7 @@ on:
         required: true
         type: string
       publish_crate:
-        description: "Publish all 8 axp crates to crates.io"
+        description: "Publish all 10 axp crates to crates.io"
         type: boolean
         default: true
       github_release:
