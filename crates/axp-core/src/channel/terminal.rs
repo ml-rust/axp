@@ -446,113 +446,65 @@ pub(crate) fn spawn_terminal_unsupported() -> Error {
 #[cfg(windows)]
 pub(crate) struct TerminalSource {
     io: Arc<axp_sandbox::windows::WindowsPtyIo>,
-    channel: std::sync::OnceLock<Arc<Channel>>,
 }
 
 #[cfg(windows)]
 impl TerminalSource {
     pub(crate) fn new(io: Arc<axp_sandbox::windows::WindowsPtyIo>) -> Self {
-        Self {
-            io,
-            channel: std::sync::OnceLock::new(),
-        }
+        Self { io }
     }
 }
 
 #[cfg(windows)]
 impl ChannelSource for TerminalSource {
-    fn attach_channel(&self, channel: Arc<Channel>) {
-        let _ = self.channel.set(channel);
+    fn write_all<'a>(&'a self, data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async move { self.io.write_all(data).await })
     }
 
-    fn write_up<'a>(
-        &'a self,
-        data: &'a [u8],
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    fn apply_control<'a>(&'a self, ctrl: TerminalControl) -> SourceFuture<'a, std::io::Result<()>> {
         Box::pin(async move {
-            self.io.write_all(data).await.map_err(|e| Error::ChannelIo {
-                reason: e.to_string(),
-            })
-        })
-    }
-
-    fn resize<'a>(
-        &'a self,
-        cols: u16,
-        rows: u16,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            self.io.resize(cols, rows).map_err(|e| Error::ChannelIo {
-                reason: e.to_string(),
-            })
-        })
-    }
-
-    fn signal<'a>(
-        &'a self,
-        signal: axp_proto::TerminalSignal,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            let action = axp_sandbox::windows::conpty::classify_terminal_signal(signal);
-            self.io.signal(signal).await.map_err(|e| Error::ChannelIo {
-                reason: e.to_string(),
-            })?;
-            if matches!(
-                action,
-                axp_sandbox::windows::conpty::WindowsTerminalSignalAction::CloseConpty
-            ) {
-                if let Some(ch) = self.channel.get() {
-                    let _ = ch.close(ChannelCloseReason::SourceEnded);
-                }
+            match ctrl {
+                TerminalControl::Resize { cols, rows } => self.io.resize(cols, rows),
+                TerminalControl::Signal(sig) => self.io.signal(sig).await,
             }
-            Ok(())
         })
     }
+
+    fn send_hup(&self) {}
 }
 
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_terminal_pty(
-    session_id: &SessionId,
-    _channel_id: &str,
     workspace: &Workspace,
-    effective_caps: &CapabilitySet,
     tier: EnforcementTier,
+    capabilities: &CapabilitySet,
+    is_v0_2: bool,
+    validated: &ValidatedTerminalParams,
     _egress_policy: &EgressPolicy,
-    _egress_state: &Arc<EgressRuntimeState>,
-    cols: u16,
-    rows: u16,
-    shell: Option<&str>,
-    args: &[String],
-    cwd: Option<&Path>,
-    env: &[(String, String)],
-    implicit_workspace_read: bool,
+    _egress_state: &EgressRuntimeState,
 ) -> Result<(
     Arc<dyn ChannelSource>,
     axp_sandbox::windows::WindowsPtyHandle,
     Option<axp_sandbox::windows::acl::WindowsProfileHandle>,
 )> {
-    let resolved_cwd = cwd.unwrap_or_else(|| workspace.root()).to_path_buf();
+    let implicit_workspace_read = !is_v0_2;
+    let resolved_cwd = validated
+        .cwd
+        .as_deref()
+        .unwrap_or_else(|| workspace.root())
+        .to_path_buf();
     let policy = crate::job::build_sandbox_policy(
         tier,
         Some(workspace),
-        effective_caps,
+        capabilities,
         implicit_workspace_read,
-    );
-    let (shell_prog, shell_args): (String, Vec<String>) = match shell {
-        Some(s) => (s.to_owned(), args.to_vec()),
-        None => {
-            let system_root =
-                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-            let cmd_exe = PathBuf::from(&system_root)
-                .join("System32")
-                .join("cmd.exe")
-                .to_string_lossy()
-                .into_owned();
-            let mut a = vec!["/d".to_owned()];
-            a.extend(args.iter().cloned());
-            (cmd_exe, a)
-        }
+    )
+    .with_tty(true);
+    let application_name = PathBuf::from(&validated.argv[0]);
+    let argv_opt = if validated.argv.len() > 1 {
+        Some(&validated.argv[1..])
+    } else {
+        None
     };
     let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
     let job_obj = Arc::new(
@@ -568,9 +520,11 @@ pub(crate) fn spawn_terminal_pty(
     let mut profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle> = None;
     if tier == EnforcementTier::ProcessToken {
         let journal = Arc::new(
-            axp_sandbox::windows::journal::AclJournal::open(&journal_dir).map_err(|e| {
-                crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e)
-            })?,
+            axp_sandbox::windows::journal::AclJournal::open(
+                journal_dir.clone(),
+                state_root.clone(),
+            )
+            .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?,
         );
         let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
         let mut grants = Vec::new();
@@ -588,35 +542,22 @@ pub(crate) fn spawn_terminal_pty(
         }
         let reserved = axp_sandbox::windows::acl::ReservedPathsConfig {
             state_root: state_root.clone(),
+            journal_dir: journal_dir.clone(),
             extra_dirs: Vec::new(),
+            skip_reserved_checks: false,
         };
         let handle = axp_sandbox::windows::acl::WindowsProfileHandle::create_and_apply(
-            journal,
-            &host_id,
-            session_id.as_str(),
-            None,
-            false,
-            None,
-            &grants,
-            &reserved,
-            1_000_000,
-            None,
+            journal, &host_id, "terminal", None, false, None, &grants, &reserved, 1_000_000, None,
         )
-        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
         profile = Some(handle);
     }
-    let application_name = PathBuf::from(&shell_prog);
-    let argv_opt = if shell.is_some() || !args.is_empty() {
-        Some(shell_args.as_slice())
-    } else {
-        None
-    };
     let command_line =
         axp_sandbox::windows::conpty::WindowsPtySpawnSpec::format_shell_command_line(
             &application_name,
             argv_opt,
         )
-        .map_err(|e| crate::job::engine::map_windows_sandbox_error("channel.open(terminal)", e))?;
+        .map_err(|e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e))?;
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
     let host_path = std::env::var("PATH").ok();
     let system_path = axp_sandbox::windows::process::build_windows_system_path(
@@ -625,7 +566,7 @@ pub(crate) fn spawn_terminal_pty(
     );
     let temp_dir = state_root.join("tmp").to_string_lossy().into_owned();
     let env_block = axp_sandbox::windows::process::build_windows_env_block(
-        env,
+        &validated.env,
         &system_root,
         &temp_dir,
         &system_path,
@@ -639,8 +580,8 @@ pub(crate) fn spawn_terminal_pty(
         command_line,
         current_dir: Some(resolved_cwd),
         env_block,
-        cols,
-        rows,
+        cols: validated.cols,
+        rows: validated.rows,
         allow_proc_spawn: limits.allow_proc_spawn,
         private_helper_exe,
     };
@@ -671,14 +612,14 @@ pub(crate) async fn run_terminal_pump(
             read_res = pty_io.read(&mut buf) => {
                 match read_res {
                     Ok(0) => {
-                        let _ = channel.close(ChannelCloseReason::SourceEnded);
+                        channel.transition_closed(ChannelCloseReason::SourceEnded, None);
                         break;
                     }
                     Ok(n) => {
-                        let _ = channel.push_down_chunk(buf[..n].to_vec());
+                        let _ = channel.push_down(buf[..n].to_vec());
                     }
                     Err(_) => {
-                        let _ = channel.close(ChannelCloseReason::SourceEnded);
+                        channel.transition_closed(ChannelCloseReason::SourceEnded, None);
                         break;
                     }
                 }
@@ -693,7 +634,7 @@ pub(crate) async fn run_terminal_pump(
         .shutdown(axp_sandbox::windows::DEFAULT_CONPTY_SHUTDOWN_GRACE)
         .await;
     if let Some(p) = profile {
-        let _ = p.teardown().await;
+        let _ = tokio::task::spawn_blocking(move || p.teardown()).await;
     }
 }
 

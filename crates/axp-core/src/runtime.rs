@@ -392,13 +392,18 @@ impl AxpRuntime {
                     Err(_) => return,
                 };
             let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
-            let _ = axp_sandbox::windows::init_windows_sandbox(
-                &state_root,
-                &host_id,
-                mode,
-                durable_host,
-                restored_session_ids,
-            );
+            let dirs = [state_root];
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let _ = tokio::task::block_in_place(|| {
+                    handle.block_on(axp_sandbox::windows::init_windows_sandbox(
+                        mode,
+                        &host_id,
+                        &dirs,
+                        durable_host,
+                        restored_session_ids,
+                    ))
+                });
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {

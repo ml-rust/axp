@@ -198,15 +198,16 @@ mod windows_live {
     async fn rfc0007_02_windows_probe_and_process_token_lifecycle() {
         let requested_mode = configured_mode();
         let runtime = AxpRuntime::new();
-        let mode = runtime.init_windows_sandbox(requested_mode, 1_000_000);
+        runtime.init_windows_sandbox(requested_mode, false, &std::collections::BTreeSet::new());
+        let mode = axp_sandbox::windows_probe_mode();
         if std::env::var("AXP_WINDOWS_SANDBOX_REQUIRED").as_deref() == Ok("1") {
             assert_ne!(
                 mode,
-                WindowsSandboxMode::Unavailable,
+                axp_sandbox::WindowsProbeMode::Unavailable,
                 "AXP_WINDOWS_SANDBOX_REQUIRED=1 but Windows sandbox probe returned Unavailable"
             );
         }
-        if mode == WindowsSandboxMode::Unavailable {
+        if mode == axp_sandbox::WindowsProbeMode::Unavailable {
             eprintln!("SKIPPED live Windows process-token test: sandbox mode Unavailable");
             return;
         }

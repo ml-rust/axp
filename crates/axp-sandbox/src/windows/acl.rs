@@ -2595,7 +2595,7 @@ mod win {
 
         // Helper to flush a removal batch under volume lock.
         let mut flush_remove_batch = |vol: &str,
-                                  batch: &mut Vec<(OwnedHandle, PathBuf, FileIdentity)>|
+                                      batch: &mut Vec<(OwnedHandle, PathBuf, FileIdentity)>|
          -> Result<(), WindowsSandboxError> {
             if batch.is_empty() {
                 return Ok(());

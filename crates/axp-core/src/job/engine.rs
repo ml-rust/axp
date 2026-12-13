@@ -682,9 +682,12 @@ impl JobEngine {
                         }
                         #[cfg(target_os = "windows")]
                         {
+                            let path_env = std::env::var("PATH").unwrap_or_default();
                             let resolved_prog =
                                 axp_sandbox::windows::process::resolve_windows_program(
                                     &resolved.program,
+                                    cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")),
+                                    &path_env,
                                 )
                                 .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
                             let cmd_line = axp_sandbox::windows::process::build_windows_argv_line(
@@ -3410,13 +3413,13 @@ impl JobEngine {
     #[allow(clippy::too_many_arguments)]
     async fn start_windows_process_job(
         &self,
-        req: JobRequest,
+        req: &JobStartRequest,
         cwd: PathBuf,
         program: PathBuf,
         command_line: String,
         policy: SandboxPolicy,
         tier: EnforcementTier,
-    ) -> Result<JobHandle> {
+    ) -> Result<JobId> {
         let session_id = req.session_id.clone();
         let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
         let job_obj = std::sync::Arc::new(
@@ -3430,8 +3433,11 @@ impl JobEngine {
         let mut profile: Option<axp_sandbox::windows::acl::WindowsProfileHandle> = None;
         if tier == EnforcementTier::ProcessToken {
             let journal = std::sync::Arc::new(
-                axp_sandbox::windows::journal::AclJournal::open(&journal_dir)
-                    .map_err(|e| map_windows_sandbox_error("fs.read", e))?,
+                axp_sandbox::windows::journal::AclJournal::open(
+                    journal_dir.clone(),
+                    state_root.clone(),
+                )
+                .map_err(|e| map_windows_sandbox_error("fs.read", e))?,
             );
             let host_id = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "axp-host".to_owned());
             let mut grants = Vec::new();
@@ -3449,7 +3455,9 @@ impl JobEngine {
             }
             let reserved = axp_sandbox::windows::acl::ReservedPathsConfig {
                 state_root: state_root.clone(),
+                journal_dir: journal_dir.clone(),
                 extra_dirs: self.reserved_extra_dirs.clone(),
+                skip_reserved_checks: false,
             };
             let handle = axp_sandbox::windows::acl::WindowsProfileHandle::create_and_apply(
                 journal,
@@ -3471,12 +3479,11 @@ impl JobEngine {
             {
                 let _ = self.sessions.record_audit_event(
                     &session_id,
-                    crate::audit::AuditEventKind::GrantAclPartial,
-                    serde_json::json!({
-                        "skipped_junctions": partial.skipped_junctions,
-                        "skipped_symlinks": partial.skipped_symlinks,
-                        "skipped_acl_errors": partial.skipped_acl_errors,
-                    }),
+                    crate::session::AuditEventKind::GrantAclPartial {
+                        skipped_junctions: partial.skipped_junctions,
+                        skipped_symlinks: partial.skipped_symlinks,
+                        skipped_acl_errors: partial.skipped_acl_errors,
+                    },
                 );
             }
             profile = Some(handle);
@@ -3517,63 +3524,65 @@ impl JobEngine {
         let spawned = axp_sandbox::windows::process::spawn_windows_process(spec)
             .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
 
-        let (task, mut cancel_rx) = self.register_running_job(req, cwd, None)?;
+        let (task, cancel_rx) = self.register_running_job(req, cwd, None)?;
         let id = task.job_id.clone();
-        let jobs = self.jobs.clone();
-        let sessions = self.sessions.clone();
-        let cancels = self.cancels.clone();
-        let active_tasks = self.active_tasks.clone();
+        let job_handle = task.job;
+        let engine = self.clone();
         let job_timeout = self.job_timeout;
 
         let handle_join = tokio::spawn(async move {
-            let mut job_obj = job_obj;
+            let mut cancelled = false;
             let exit_res = tokio::select! {
-                res = job_obj.wait_exit_async() => res,
-                _ = cancel_rx.changed() => {
-                    let _ = job_obj.terminate_and_drain_async().await;
+                res = spawned.wait() => res,
+                _ = cancel_rx => {
+                    cancelled = true;
+                    let _ = job_obj
+                        .terminate_and_drain_async(std::time::Duration::from_secs(30))
+                        .await;
                     Ok(axp_sandbox::windows::WindowsJobExit::Exited(-1))
                 }
             };
-            let _ = job_obj.terminate_and_drain_async().await;
+            let _ = job_obj
+                .terminate_and_drain_async(std::time::Duration::from_secs(30))
+                .await;
             if let Some(p) = profile {
-                let _ = p.teardown().await;
+                let _ = tokio::task::spawn_blocking(move || p.teardown()).await;
             }
-            match exit_res {
-                Ok(axp_sandbox::windows::WindowsJobExit::CpuTimeLimit) => {
-                    let detail = cpu_time_limit_error_detail();
-                    let _ = jobs.finish_failed(&id, Some(detail));
+            let final_status = if cancelled {
+                JobStatus::Killed
+            } else if job_obj.cpu_limit_hit() {
+                JobStatus::Failed {
+                    reason: "cpu time limit exceeded".to_owned(),
+                    detail: Some(cpu_time_limit_error_detail()),
                 }
-                Ok(axp_sandbox::windows::WindowsJobExit::Exited(code)) => {
-                    let _ = jobs.finish_exited(&id, code);
+            } else {
+                match exit_res {
+                    Ok(axp_sandbox::windows::WindowsJobExit::CpuTimeLimit) => JobStatus::Failed {
+                        reason: "cpu time limit exceeded".to_owned(),
+                        detail: Some(cpu_time_limit_error_detail()),
+                    },
+                    Ok(axp_sandbox::windows::WindowsJobExit::Exited(code)) => {
+                        JobStatus::Exited { code }
+                    }
+                    Err(err) => JobStatus::Failed {
+                        reason: err.to_string(),
+                        detail: Some(axp_proto::ErrorDetail {
+                            kind: axp_proto::ErrorKind::Internal,
+                            retryable: false,
+                            retry_after_ms: None,
+                            field_path: None,
+                            details: None,
+                        }),
+                    },
                 }
-                Err(err) => {
-                    let _ = jobs.finish_failed(
-                        &id,
-                        Some(axp_proto::ErrorDetail::new(
-                            axp_proto::ErrorKind::Internal,
-                            err.to_string(),
-                        )),
-                    );
-                }
-            }
+            };
             let _ = job_timeout;
-            let _ = spawned;
-            let _ = sessions;
-            cancels
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
-            if let Some(tx) = active_tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id)
-            {
-                let _ = tx.send(true);
-            }
+            drop(spawned);
+            engine.finish_job(id.clone(), session_id, job_handle, final_status);
         });
         drop(handle_join);
 
-        Ok(task)
+        Ok(id)
     }
 }
 
