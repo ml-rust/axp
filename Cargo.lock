@@ -295,7 +295,9 @@ name = "axp-transport"
 version = "0.6.0"
 dependencies = [
  "async-stream",
+ "axp-client",
  "axp-core",
+ "axp-env-oci",
  "axp-proto",
  "axum",
  "base64 0.22.1",

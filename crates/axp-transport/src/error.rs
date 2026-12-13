@@ -434,7 +434,7 @@ impl TransportError {
                     retryable: false,
                     retry_after_ms: None,
                     field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_not_found" })),
+                    details: Some(serde_json::json!({ "reason": "not_found" })),
                 },
                 _ => ErrorDetail {
                     kind: ErrorKind::Internal,
@@ -1190,7 +1190,7 @@ mod tests {
                 },
                 NOT_FOUND,
                 ErrorKind::InvalidParams,
-                serde_json::json!({ "reason": "environment_not_found" }),
+                serde_json::json!({ "reason": "not_found" }),
             ),
         ];
 
