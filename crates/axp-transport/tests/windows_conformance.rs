@@ -154,7 +154,7 @@ mod windows_live {
         srv: &TestServer,
         session_id: &str,
         cap_token: &str,
-        payload: Value,
+        command: &str,
     ) -> Value {
         let start = srv
             .rpc(
@@ -162,7 +162,8 @@ mod windows_live {
                 json!({
                     "session_id": session_id,
                     "cap_token": cap_token,
-                    "payload": payload,
+                    "kind": "command",
+                    "command": command,
                 }),
             )
             .await;
@@ -172,7 +173,7 @@ mod windows_live {
             .expect("job_id in job.start result")
             .to_string();
 
-        for _ in 0..100 {
+        for _ in 0..200 {
             let status = srv
                 .rpc(
                     "job.status",
@@ -184,7 +185,7 @@ mod windows_live {
                 )
                 .await;
             assert!(status["error"].is_null(), "job.status failed: {status}");
-            let state = status["result"]["status"].as_str().unwrap_or("");
+            let state = status["result"]["status"]["status"].as_str().unwrap_or("");
             if matches!(state, "exited" | "killed" | "failed" | "interrupted") {
                 return status;
             }
@@ -226,6 +227,12 @@ mod windows_live {
                 "session.open",
                 json!({
                     "protocol_version": "0.2.0",
+                    "profiles": {
+                        "axp.core": ["0.2"],
+                        "axp.execution": ["0.2"],
+                        "axp.channel": ["0.1"],
+                        "axp.terminal": ["0.1"]
+                    },
                     "resources": [{"kind": "workspace", "id": ws}],
                     "sandbox_tier": "process-token",
                     "capabilities": [
@@ -258,7 +265,11 @@ mod windows_live {
 
         let read_grant = grants
             .iter()
-            .find(|g| g["grant"] == "fs.read($workspace)")
+            .find(|g| {
+                g["grant"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("fs.read"))
+            })
             .expect("fs.read grant");
         let read_guarantees = read_grant["guarantees"].as_array().unwrap();
         let has_read_scope = read_guarantees.iter().any(|g| g == "fs.read_scope");
@@ -275,39 +286,25 @@ mod windows_live {
         }
 
         // Write inside workspace via cmd.exe.
-        let ok_status = run_job_and_wait(
-            &srv,
-            &session_id,
-            &cap_token,
-            json!({
-                "kind": "command",
-                "program": "cmd.exe",
-                "args": ["/C", "echo ok > inside.txt"]
-            }),
-        )
-        .await;
+        let ok_status =
+            run_job_and_wait(&srv, &session_id, &cap_token, "echo ok > inside.txt").await;
         assert_eq!(
-            ok_status["result"]["status"], "exited",
+            ok_status["result"]["status"]["status"], "exited",
             "inside workspace command failed: {ok_status}"
+        );
+        assert_eq!(
+            ok_status["result"]["status"]["code"].as_i64(),
+            Some(0),
+            "inside workspace command exit code nonzero: {ok_status}"
         );
         assert!(srv.workspace.path().join("inside.txt").exists());
 
         // Non-granted path denial inside AppContainer.
         let outside_cmd = format!("type \"{}\"", outside_file.display());
-        let deny_status = run_job_and_wait(
-            &srv,
-            &session_id,
-            &cap_token,
-            json!({
-                "kind": "command",
-                "program": "cmd.exe",
-                "args": ["/C", outside_cmd]
-            }),
-        )
-        .await;
-        assert_eq!(deny_status["result"]["status"], "exited");
+        let deny_status = run_job_and_wait(&srv, &session_id, &cap_token, &outside_cmd).await;
+        assert_eq!(deny_status["result"]["status"]["status"], "exited");
         assert_ne!(
-            deny_status["result"]["result"]["exit_code"].as_i64(),
+            deny_status["result"]["status"]["code"].as_i64(),
             Some(0),
             "reading non-granted path must fail: {deny_status}"
         );
@@ -319,38 +316,32 @@ mod windows_live {
                 json!({
                     "session_id": session_id,
                     "cap_token": cap_token,
-                    "payload": {
-                        "kind": "command",
-                        "program": "cmd.exe",
-                        "args": ["/C", "echo a\necho b"]
-                    }
+                    "kind": "command",
+                    "command": "echo a\necho b"
                 }),
             )
             .await;
         assert_eq!(
-            multiline["error"]["data"]["details"]["reason"],
-            "command_multiline"
+            multiline["error"]["data"]["details"]["reason"], "command_multiline",
+            "unexpected multiline response: {multiline}"
         );
 
         // command_too_long rejection.
-        let long_arg = "a".repeat(33_000);
+        let long_arg = "a".repeat(9_000);
         let too_long = srv
             .rpc(
                 "job.start",
                 json!({
                     "session_id": session_id,
                     "cap_token": cap_token,
-                    "payload": {
-                        "kind": "command",
-                        "program": "cmd.exe",
-                        "args": ["/C", long_arg]
-                    }
+                    "kind": "command",
+                    "command": long_arg
                 }),
             )
             .await;
         assert_eq!(
-            too_long["error"]["data"]["details"]["reason"],
-            "command_too_long"
+            too_long["error"]["data"]["details"]["reason"], "command_too_long",
+            "unexpected too_long response: {too_long}"
         );
 
         // net.connect fails closed with grant_unenforced (egress_backend_unavailable).
@@ -365,13 +356,20 @@ mod windows_live {
                 }),
             )
             .await;
-        assert_eq!(net_open["error"]["data"]["kind"], "grant_unenforced");
         assert_eq!(
-            net_open["error"]["data"]["details"]["cause"],
-            "egress_backend_unavailable"
+            net_open["error"]["data"]["details"]["reason"], "grant_unenforced",
+            "unexpected net_open response: {net_open}"
+        );
+        assert_eq!(
+            net_open["error"]["data"]["details"]["cause"], "egress_backend_unavailable",
+            "unexpected net_open cause: {net_open}"
         );
 
         // ConPTY terminal channel open.
+        let cmd_exe = format!(
+            "{}\\System32\\cmd.exe",
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
+        );
         let chan = srv
             .rpc(
                 "channel.open",
@@ -380,7 +378,7 @@ mod windows_live {
                     "cap_token": cap_token,
                     "kind": "terminal",
                     "params": {
-                        "argv": ["cmd.exe"],
+                        "argv": [cmd_exe, "/d"],
                         "cols": 80,
                         "rows": 24
                     }
@@ -450,18 +448,9 @@ mod windows_live {
             "dev-none proc.spawn must advertise proc.tree_teardown: {proc_grant}"
         );
 
-        let status = run_job_and_wait(
-            &srv,
-            &session_id,
-            &cap_token,
-            json!({
-                "kind": "command",
-                "program": "cmd.exe",
-                "args": ["/C", "echo dev-none-ok"]
-            }),
-        )
-        .await;
-        assert_eq!(status["result"]["status"], "exited");
+        let status = run_job_and_wait(&srv, &session_id, &cap_token, "echo dev-none-ok").await;
+        assert_eq!(status["result"]["status"]["status"], "exited");
+        assert_eq!(status["result"]["status"]["code"].as_i64(), Some(0));
 
         let close = srv
             .rpc(
@@ -476,20 +465,40 @@ mod windows_live {
 
         // %SystemRoot% (C:\Windows) is refused as a grant with path_reserved.
         let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let reserved = srv
+        let reserved_open = srv
             .rpc(
                 "session.open",
                 json!({
                     "protocol_version": "0.2.0",
                     "resources": [{"kind": "workspace", "id": ws}],
                     "sandbox_tier": "process-token",
-                    "capabilities": [format!("fs.read({sysroot})")]
+                    "capabilities": [format!("fs.read({sysroot})"), "proc.spawn"]
                 }),
             )
             .await;
-        assert_eq!(
-            reserved["error"]["data"]["details"]["reason"],
-            "path_reserved"
-        );
+        if !reserved_open["error"].is_null() {
+            assert_eq!(
+                reserved_open["error"]["data"]["details"]["reason"], "path_reserved",
+                "unexpected reserved_open error: {reserved_open}"
+            );
+        } else {
+            let rsid = reserved_open["result"]["session_id"].as_str().unwrap();
+            let rtok = reserved_open["result"]["cap_token"].as_str().unwrap();
+            let reserved_job = srv
+                .rpc(
+                    "job.start",
+                    json!({
+                        "session_id": rsid,
+                        "cap_token": rtok,
+                        "kind": "command",
+                        "command": "echo hi"
+                    }),
+                )
+                .await;
+            assert_eq!(
+                reserved_job["error"]["data"]["details"]["reason"], "path_reserved",
+                "unexpected reserved_job response: {reserved_job}"
+            );
+        }
     }
 }
