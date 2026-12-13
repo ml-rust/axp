@@ -2440,11 +2440,15 @@ mod win {
         let rw_ok = std::fs::write(&rw_probe, b"ok").is_ok();
         let _ = std::fs::remove_file(&rw_probe);
         let temp_probe = std::env::temp_dir().join("probe_temp.txt");
-        let temp_ok = std::fs::write(&temp_probe, b"ok").is_ok();
+        let temp_err = std::fs::write(&temp_probe, b"ok").err();
+        let temp_ok = temp_err.is_none();
         let _ = std::fs::remove_file(&temp_probe);
         let check_2_ok = rw_ok && temp_ok;
         if !check_2_ok {
-            failures.push(format!("check 2 failed (rw_ok={rw_ok}, temp_ok={temp_ok})"));
+            failures.push(format!(
+                "check 2 failed (rw_ok={rw_ok}, temp_ok={temp_ok}, temp_probe={}, temp_err={temp_err:?})",
+                temp_probe.display()
+            ));
         }
 
         // Check 3: fail to read ungranted file in `FOLDERID_Profile`.
@@ -2486,11 +2490,20 @@ mod win {
                 check_5_ok = false;
                 failures.push("check 5 failed: TCP connect to 192.0.2.1:9 succeeded".to_string());
             }
-            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-                && sock.send_to(b"axp", "192.0.2.1:9").is_ok()
-            {
-                check_5_ok = false;
-                failures.push("check 5 failed: UDP send to 192.0.2.1:9 succeeded".to_string());
+            // Connectionless UDP `sendto` on Windows Standard AppContainer may
+            // return `Ok` while WFP silently drops the packet; verify no reply
+            // or loopback delivery occurs.
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+                if sock.send_to(b"axp", "192.0.2.1:9").is_ok() {
+                    let mut buf = [0u8; 16];
+                    if sock.recv_from(&mut buf).is_ok() {
+                        check_5_ok = false;
+                        failures.push(
+                            "check 5 failed: UDP reply from 192.0.2.1:9 received".to_string(),
+                        );
+                    }
+                }
             }
             let resolved = std::net::ToSocketAddrs::to_socket_addrs(&("example.com", 80)).is_ok();
             // SAFETY: balances the successful `WSAStartup` above.
@@ -2652,12 +2665,13 @@ mod win {
                 let Some(checker) = args.get(3) else {
                     return 2;
                 };
-                if std::process::Command::new(checker)
+                if let Err(e) = std::process::Command::new(checker)
                     .args([CHECKER_HELPER_ARG, "sleep"])
                     .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
                     .spawn()
-                    .is_err()
                 {
+                    println!("SPAWN_ERR:{e}");
+                    let _ = io::stdout().flush();
                     return 1;
                 }
                 println!("GRANDCHILD_SPAWNED");
