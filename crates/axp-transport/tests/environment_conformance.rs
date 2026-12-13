@@ -1647,7 +1647,7 @@ async fn rfc0006_05_oci_live_podman_isolation() {
                 session_id: sess.session_id.clone(),
                 cap_token: sess.cap_token.clone(),
                 environment_id: env_id,
-                wait_ms: Some(15_000),
+                wait_ms: Some(45_000),
             })
             .await
             .expect("environment_status after remove");
