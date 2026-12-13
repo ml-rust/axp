@@ -492,8 +492,11 @@ mod win {
 
     async fn run_dev_none_checks() -> (bool, Vec<String>) {
         let mut notes = Vec::new();
+        // `CREATE_NO_WINDOW` spawns `conhost.exe` inside the Job Object; keep
+        // `CHILD_PROCESS_POLICY` restricted on `WindowsCommandSpec` while not
+        // capping `ActiveProcessLimit` to 1 (which causes `0xC0000142`).
         let limits = WindowsJobLimits {
-            allow_proc_spawn: false,
+            allow_proc_spawn: true,
             data_bytes: None,
             cpu_secs: None,
         };
@@ -566,7 +569,7 @@ mod win {
     async fn verify_helper_handshake(helper_exe: &Path) -> Result<(), String> {
         let _held = verify_private_helper_exe(helper_exe).map_err(|e| e.to_string())?;
         let limits = WindowsJobLimits {
-            allow_proc_spawn: false,
+            allow_proc_spawn: true,
             data_bytes: None,
             cpu_secs: None,
         };
@@ -1277,8 +1280,10 @@ mod win {
         temp_dir: &Path,
         ac_launch: &WindowsAppContainerLaunch,
     ) -> Result<(), String> {
+        // `CHILD_PROCESS_POLICY` blocks child process creation while allowing
+        // CSRSS's `conhost.exe` attached to `CREATE_NO_WINDOW`.
         let limits = WindowsJobLimits {
-            allow_proc_spawn: false,
+            allow_proc_spawn: true,
             data_bytes: None,
             cpu_secs: None,
         };
