@@ -217,6 +217,7 @@ dependencies = [
  "bytes",
  "getrandom 0.2.17",
  "psl",
+ "redb",
  "serde",
  "serde_json",
  "tempfile",
@@ -371,6 +372,7 @@ dependencies = [
  "axp-env-oci",
  "axp-env-vm",
  "axp-proto",
+ "axp-sandbox",
  "axum",
  "base64 0.22.1",
  "futures-util",
@@ -1917,6 +1919,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

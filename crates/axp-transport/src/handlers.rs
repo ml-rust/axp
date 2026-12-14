@@ -663,6 +663,17 @@ pub(crate) async fn open_session_with_policy(
     state: &AppState,
     req: &SessionOpenRequest,
 ) -> Result<SessionOpenResponse, TransportError> {
+    open_session_with_durability(state, req, true).await
+}
+
+/// Open a session. `durable` is `false` for a session that the server cannot
+/// resume after a restart, such as one bound to an MCP connection: it then
+/// ends at restart even on a durable host.
+pub(crate) async fn open_session_with_durability(
+    state: &AppState,
+    req: &SessionOpenRequest,
+    durable: bool,
+) -> Result<SessionOpenResponse, TransportError> {
     let effective_version = req
         .protocol_version
         .as_deref()
@@ -1036,7 +1047,7 @@ pub(crate) async fn open_session_with_policy(
             bound_ctx,
         )?;
 
-        let id = state.next_session_id();
+        let id = state.next_session_id()?;
         let cap_token = axp_core::CapToken::generate()?;
         let resp = SessionOpenResponse {
             session_id: id.clone(),
@@ -1049,7 +1060,7 @@ pub(crate) async fn open_session_with_policy(
             profiles: Some(negotiated_profiles.clone()),
             grants: Some(grants),
             lifecycle: Some(SessionLifecycle {
-                durable: false,
+                durable: durable && state.runtime.is_durable(),
                 idle_timeout_ms: state
                     .policy
                     .session_idle_timeout
@@ -1074,6 +1085,8 @@ pub(crate) async fn open_session_with_policy(
                 bound_environment: env_snap
                     .as_ref()
                     .map(|s| (s.environment_id.clone(), s.generation)),
+                ephemeral_workspace: stored_ephemeral_dir(&ephemeral_guard),
+                durable,
             },
         )?;
         finish_session_sandbox(state, &id, &mut ephemeral_guard).await?;
@@ -1147,7 +1160,7 @@ pub(crate) async fn open_session_with_policy(
     check_workspace_roots(&workspace)?;
 
     let negotiated_features = negotiate_features(&req.features);
-    let id = state.next_session_id();
+    let id = state.next_session_id()?;
     let cap_token = axp_core::CapToken::generate()?;
     let resp = SessionOpenResponse {
         cap_token: cap_token.expose().to_owned(),
@@ -1176,10 +1189,23 @@ pub(crate) async fn open_session_with_policy(
             idle_timeout: state.policy.session_idle_timeout,
             max_egress_audit_events: state.policy.max_egress_audit_events,
             bound_environment: None,
+            ephemeral_workspace: stored_ephemeral_dir(&ephemeral_guard),
+            durable,
         },
     )?;
     finish_session_sandbox(state, &id, &mut ephemeral_guard).await?;
     Ok(resp)
+}
+
+/// The per-session directory a durable host stores with the session, so the
+/// server removes it when the session ends after a restart. On Windows the
+/// session's AppContainer profile owns it instead (RFC 0007 §5).
+fn stored_ephemeral_dir(guard: &EphemeralDirGuard) -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        None
+    } else {
+        guard.0.clone()
+    }
 }
 
 struct EphemeralDirGuard(Option<PathBuf>);
@@ -3412,6 +3438,63 @@ mod tests {
         )
         .await;
         assert_eq!(missing["error"]["code"], NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn durable_host_reports_lifecycle_durable_and_keeps_the_token_across_a_restart() {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_state_dir(Some(state_dir.path().to_path_buf()));
+        let state = AppState::new()
+            .try_with_policy(policy.clone())
+            .expect("durable state");
+        let opened = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws.path().to_string_lossy() }],
+                "capabilities": ["proc.spawn"],
+                "profiles": { "axp.state": ["0.2"] }
+            }),
+        )
+        .await;
+        assert!(opened.get("error").is_none(), "unexpected error: {opened}");
+        let res = &opened["result"];
+        assert_eq!(res["lifecycle"]["durable"], true);
+        assert_eq!(res["lifecycle"]["reattach_running"], false);
+        let sid = res["session_id"].as_str().expect("sid").to_owned();
+        let tok = res["cap_token"].as_str().expect("tok").to_owned();
+        drop(state);
+
+        let state = AppState::new()
+            .try_with_policy(policy)
+            .expect("restarted durable state");
+        let restored = state.restored_state().expect("restored state");
+        assert!(restored.session_ids.contains(&SessionId(sid.clone())));
+        let listed = call(
+            &state,
+            "state.list",
+            json!({ "session_id": sid, "cap_token": tok }),
+        )
+        .await;
+        assert!(
+            listed.get("error").is_none(),
+            "token after restart: {listed}"
+        );
+        let wrong = call(
+            &state,
+            "state.list",
+            json!({ "session_id": sid, "cap_token": "not-the-token" }),
+        )
+        .await;
+        assert!(
+            wrong.get("error").is_some(),
+            "a wrong token is refused: {wrong}"
+        );
     }
 
     #[tokio::test]

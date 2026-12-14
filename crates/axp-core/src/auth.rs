@@ -112,21 +112,7 @@ impl CapToken {
     /// side-channel.  A length mismatch short-circuits to `false` (the lengths
     /// are not themselves secret).
     pub fn verify(&self, presented: &str) -> bool {
-        let stored = self.0.as_bytes();
-        let presented = presented.as_bytes();
-
-        if stored.len() != presented.len() {
-            return false;
-        }
-
-        // Fold the XOR of every byte pair into an accumulator; it stays zero
-        // iff all bytes matched. Touching every byte keeps the running time
-        // independent of the position of the first difference.
-        let mut acc = 0u8;
-        for (a, b) in stored.iter().zip(presented.iter()) {
-            acc |= a ^ b;
-        }
-        acc == 0
+        ct_eq(self.0.as_bytes(), presented.as_bytes())
     }
 }
 
@@ -137,10 +123,92 @@ impl std::fmt::Debug for CapToken {
     }
 }
 
+/// Constant-time equality of two byte strings of public length.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
+/// The SHA-256 digest of a [`CapToken`]: what a session keeps to check tokens.
+///
+/// A session never holds the raw token, in memory or on disk (RFC 0002 §5). A
+/// presented token is hashed and compared with the digest in constant time.
+#[derive(Clone)]
+pub struct TokenDigest(String);
+
+impl TokenDigest {
+    /// The digest of `token`.
+    pub fn of(token: &CapToken) -> Self {
+        Self(crate::artifact::sha256_hex(token.expose().as_bytes()))
+    }
+
+    /// A digest read back from storage: 64 lowercase hex characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidToken`] when `hex` is not 64 lowercase hex characters.
+    pub fn from_hex(hex: impl Into<String>) -> Result<Self, Error> {
+        let hex = hex.into();
+        if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Error::InvalidToken {
+                reason: "token digest must be 64 lowercase hex characters".to_owned(),
+            });
+        }
+        Ok(Self(hex))
+    }
+
+    /// The digest as 64 lowercase hex characters.
+    pub fn as_hex(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `presented` hashes to this digest. The comparison takes the same
+    /// time wherever the first differing byte is.
+    pub fn verify(&self, presented: &str) -> bool {
+        let presented = crate::artifact::sha256_hex(presented.as_bytes());
+        ct_eq(self.0.as_bytes(), presented.as_bytes())
+    }
+}
+
+impl std::fmt::Debug for TokenDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenDigest(…)")
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_digest_verifies_only_the_hashed_token() {
+        let token = CapToken::generate().expect("token");
+        let digest = TokenDigest::of(&token);
+        assert!(digest.verify(token.expose()));
+        assert!(!digest.verify("another-token"));
+        assert!(!digest.verify(""));
+        assert!(!digest.as_hex().contains(token.expose()));
+        assert!(
+            !format!("{digest:?}").contains(digest.as_hex()),
+            "Debug is redacted"
+        );
+
+        let back = TokenDigest::from_hex(digest.as_hex().to_owned()).expect("roundtrip");
+        assert!(back.verify(token.expose()));
+        assert!(TokenDigest::from_hex("ABC".to_owned()).is_err());
+        assert!(TokenDigest::from_hex("g".repeat(64)).is_err());
+        assert!(
+            TokenDigest::from_hex("A".repeat(64)).is_err(),
+            "uppercase is refused"
+        );
+    }
+
     use super::*;
 
     /// Expected token length: prefix + two hex chars per random byte.

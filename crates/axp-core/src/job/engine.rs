@@ -55,6 +55,7 @@ use axp_sandbox::SandboxError;
 use axp_sandbox::SandboxPolicy;
 
 use super::log::{AppendLogEvent, DEFAULT_LOG_BYTE_CAP, InMemoryJobReplayLog};
+use super::store::KeyedJobs;
 #[cfg(target_os = "windows")]
 use super::windows_profile;
 use crate::{
@@ -103,6 +104,45 @@ pub const DEFAULT_IN_PROCESS_CONCURRENCY: usize = 32;
 /// Fallback `PATH` used when the host `PATH` is unset or has no absolute entries.
 #[cfg(not(target_os = "windows"))]
 const DEFAULT_SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// A job admitted to the durable store before it starts (RFC 0002 §5).
+///
+/// Dropping it without [`Admission::keep`] removes the job record and its
+/// idempotency entry again, so a start that failed leaves nothing behind.
+struct Admission {
+    id: JobId,
+    store: Option<(Arc<crate::durable::DurableStore>, crate::durable::JobRecord)>,
+}
+
+impl Admission {
+    /// The job started: keep its record.
+    fn keep(mut self) {
+        self.store = None;
+    }
+
+    /// The spawn log for the job's process groups, on a durable host.
+    /// Windows has none: the job's Job Object ends the tree with the host.
+    #[cfg(not(target_os = "windows"))]
+    fn spawn_log(&self) -> Result<Option<axp_sandbox::SpawnLog>> {
+        match &self.store {
+            Some((store, _)) => store.spawn_log(self.id.as_str()),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Some((store, record)) = self.store.take() {
+            if let Err(err) = store.discard_admission(&record) {
+                crate::durable::log_line(&format!(
+                    "cannot undo the admission of job `{}`: {err}",
+                    record.id.as_str()
+                ));
+            }
+        }
+    }
+}
 
 /// The per-job identity handed to the drainer task: the bits it needs to push
 /// logs, record audit events, and clean up its cancellation entry.
@@ -218,6 +258,8 @@ pub struct JobEngine {
     sessions: SessionStore,
     jobs: JobStore,
     next_id: Arc<AtomicU64>,
+    /// Set when the host shuts down: jobs it kills then end as `interrupted`.
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
     cancels: Arc<Mutex<HashMap<JobId, CancelEntry>>>,
     /// Per-job replay-log byte cap. A job whose output exceeds this is killed and
     /// marked `Failed` (output is never silently dropped).
@@ -273,6 +315,7 @@ impl JobEngine {
             sessions,
             jobs,
             next_id: Arc::new(AtomicU64::new(1)),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             log_byte_cap: DEFAULT_LOG_BYTE_CAP,
             job_timeout: Some(DEFAULT_JOB_TIMEOUT),
@@ -396,12 +439,91 @@ impl JobEngine {
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn release_windows_session(&self, _session_id: &SessionId) {}
 
+    /// Make the next allocated job number at least `next`, so restored job ids
+    /// are never issued again.
+    pub(crate) fn raise_next_job_id(&self, next: u64) {
+        self.next_id.fetch_max(next, Ordering::Relaxed);
+    }
+
+    /// The configured per-job log byte cap.
+    pub(crate) fn log_byte_cap(&self) -> usize {
+        self.log_byte_cap
+    }
+
     /// Allocate the next monotonic [`JobId`] (`j_1`, `j_2`, …).
-    fn next_job_id(&self) -> JobId {
-        JobId(format!(
-            "j_{}",
-            self.next_id.fetch_add(1, Ordering::Relaxed)
-        ))
+    fn next_job_id(&self) -> Result<JobId> {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.sessions
+            .note_issued_id(crate::durable::IdKind::Job, n)?;
+        Ok(JobId(format!("j_{n}")))
+    }
+
+    /// Admit a job before it starts (RFC 0002 §5): on a durable host, store the
+    /// job and its idempotency entry in one commit. Dropping the returned
+    /// [`Admission`] without [`Admission::keep`] undoes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] when the commit fails. The job must not start.
+    fn admit(
+        &self,
+        req: &JobStartRequest,
+        cwd: &std::path::Path,
+        environment_binding: Option<(String, u64)>,
+    ) -> Result<Admission> {
+        let id = self.next_job_id()?;
+        let Some(store) = self.sessions.durable_for(&req.session_id) else {
+            return Ok(Admission { id, store: None });
+        };
+        let record = crate::durable::JobRecord {
+            id: id.clone(),
+            session_id: req.session_id.clone(),
+            payload: req.payload.clone(),
+            cwd: cwd.to_path_buf(),
+            created_at_ms: crate::durable::to_millis(SystemTime::now()),
+            environment_binding,
+            idempotency: req
+                .idempotency_key
+                .clone()
+                .map(|key| (key, crate::runtime::request_fingerprint(req))),
+            released_log_seq: None,
+        };
+        store.admit_job(&record)?;
+        Ok(Admission {
+            id,
+            store: Some((store, record)),
+        })
+    }
+
+    /// Build the job for an admission: with a log file and an event file when
+    /// the admission is durable, in memory otherwise.
+    fn new_job(&self, admission: &Admission, req: &JobStartRequest, cwd: PathBuf) -> Result<Job> {
+        let Some((store, _)) = &admission.store else {
+            let mut job = Job::new(
+                admission.id.clone(),
+                req.session_id.clone(),
+                req.payload.clone(),
+                cwd,
+                Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap)),
+            );
+            job.keyed = req.idempotency_key.is_some();
+            return Ok(job);
+        };
+        let log = crate::job::FileJobReplayLog::with_cap(
+            store.job_log_path(&admission.id)?,
+            self.log_byte_cap,
+        )?;
+        let events = crate::durable::JobEventFile::create(&store.job_events_path(&admission.id)?)?;
+        let mut job = Job::new(
+            admission.id.clone(),
+            req.session_id.clone(),
+            req.payload.clone(),
+            cwd,
+            Box::new(log),
+        );
+        job.event_file = Some(events);
+        job.keyed = req.idempotency_key.is_some();
+        Ok(job)
     }
 
     /// Acquire the cancellation table, recovering from a poisoned lock.
@@ -793,6 +915,8 @@ impl JobEngine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let admission = self.admit(req, &cwd.clone().unwrap_or_default(), None)?;
+        let spawn_log = admission.spawn_log()?;
         let (mut child, mut pg_guard, prepared_proxy) = spawn_sandboxed_command(
             cmd,
             workspace.as_ref(),
@@ -802,19 +926,21 @@ impl JobEngine {
             &effective_caps,
             &egress_policy,
             &self.egress_state,
+            spawn_log.as_ref(),
         )?;
 
         // 6. Register cancellation, insert the Running job, re-check session,
         //    and record the JobStarted audit event.
-        let (task, cancel_rx) = match self.register_running_job(req, cwd.unwrap_or_default(), None)
-        {
-            Ok(registered) => registered,
-            Err(err) => {
-                drop(prepared_proxy);
-                abort_child_tree(&mut child, &mut pg_guard).await;
-                return Err(err);
-            }
-        };
+        let (task, cancel_rx) =
+            match self.register_running_job(&admission, req, cwd.unwrap_or_default(), None) {
+                Ok(registered) => registered,
+                Err(err) => {
+                    drop(prepared_proxy);
+                    abort_child_tree(&mut child, &mut pg_guard).await;
+                    return Err(err);
+                }
+            };
+        admission.keep();
         let id = task.job_id.clone();
 
         let egress_proxy = prepared_proxy.map(|prep| {
@@ -857,33 +983,14 @@ impl JobEngine {
         Ok(id)
     }
 
-    #[cfg(target_os = "windows")]
-    fn register_running_job_with_id(
-        &self,
-        id: JobId,
-        req: &JobStartRequest,
-        cwd: std::path::PathBuf,
-        cancel_token: Option<CancellationToken>,
-    ) -> Result<(JobTask, oneshot::Receiver<()>)> {
-        self.register_running_entry_with_id(id, req, cwd, |signal| CancelEntry {
-            signal,
-            #[cfg(feature = "codemode")]
-            code_interrupt: None,
-            #[cfg(feature = "codemode")]
-            host_capability_cancel: None,
-            cancel_token,
-            environment_binding: None,
-            env_stop_mode: None,
-        })
-    }
-
     fn register_running_job(
         &self,
+        admission: &Admission,
         req: &JobStartRequest,
         cwd: std::path::PathBuf,
         cancel_token: Option<CancellationToken>,
     ) -> Result<(JobTask, oneshot::Receiver<()>)> {
-        self.register_running_entry(req, cwd, |signal| CancelEntry {
+        self.register_running_entry(admission, req, cwd, |signal| CancelEntry {
             signal,
             #[cfg(feature = "codemode")]
             code_interrupt: None,
@@ -903,7 +1010,9 @@ impl JobEngine {
         env_cwd: std::path::PathBuf,
         command: &str,
     ) -> Result<JobId> {
-        let id = self.next_job_id();
+        let binding = (env.environment_id.clone(), env.generation);
+        let admission = self.admit(req, &env_cwd, Some(binding.clone()))?;
+        let id = admission.id.clone();
         let mut env_vars = Vec::new();
         let (proxy_password, tree_guard) = if env.has_network {
             match env_reg.register_egress_tree(
@@ -946,7 +1055,16 @@ impl JobEngine {
             }
         };
 
-        let binding = (env.environment_id.clone(), env.generation);
+        let mut job = match self.new_job(&admission, req, env_cwd) {
+            Ok(job) => job,
+            Err(err) => {
+                let _ = proc.kill_tree().await;
+                if let Some(guard) = tree_guard {
+                    guard.finish().await;
+                }
+                return Err(err);
+            }
+        };
         let env_stop_mode = Arc::new(Mutex::new(None));
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancels().insert(
@@ -968,14 +1086,6 @@ impl JobEngine {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.clone(), done_tx);
 
-        let replay_log = Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap));
-        let mut job = Job::new(
-            id.clone(),
-            req.session_id.clone(),
-            req.payload.clone(),
-            env_cwd,
-            replay_log,
-        );
         job.status = JobStatus::Running;
         job.started_at = Some(SystemTime::now());
         job.environment_binding = Some(binding);
@@ -994,6 +1104,7 @@ impl JobEngine {
             }
             return Err(Error::SessionNotFound(req.session_id.clone()));
         }
+        admission.keep();
 
         self.record_session_audit(
             &req.session_id,
@@ -1030,21 +1141,16 @@ impl JobEngine {
 
     fn register_running_entry(
         &self,
+        admission: &Admission,
         req: &JobStartRequest,
         cwd: std::path::PathBuf,
         build_entry: impl FnOnce(oneshot::Sender<()>) -> CancelEntry,
     ) -> Result<(JobTask, oneshot::Receiver<()>)> {
-        let id = self.next_job_id();
-        self.register_running_entry_with_id(id, req, cwd, build_entry)
-    }
+        let id = admission.id.clone();
+        let mut job = self.new_job(admission, req, cwd)?;
+        job.status = JobStatus::Running;
+        job.started_at = Some(SystemTime::now());
 
-    fn register_running_entry_with_id(
-        &self,
-        id: JobId,
-        req: &JobStartRequest,
-        cwd: std::path::PathBuf,
-        build_entry: impl FnOnce(oneshot::Sender<()>) -> CancelEntry,
-    ) -> Result<(JobTask, oneshot::Receiver<()>)> {
         // Register the cancellation channel BEFORE inserting into
         // `self.jobs` so cancel_for_session never sees a job without a cancel entry.
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -1055,8 +1161,8 @@ impl JobEngine {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.clone(), done_tx);
 
-        // Create the job in the Running state and insert it.
-        let handle = self.insert_running_job(id.clone(), req, cwd);
+        // Insert the job in the Running state.
+        let handle = self.jobs.insert(job);
 
         // Re-check that the session is still open after registration.
         if !self.is_session_open(&req.session_id) {
@@ -1108,25 +1214,6 @@ impl JobEngine {
             }
         }
         Ok(CapabilitySet::new(attenuated))
-    }
-
-    fn insert_running_job(
-        &self,
-        id: JobId,
-        req: &JobStartRequest,
-        cwd: std::path::PathBuf,
-    ) -> Arc<RwLock<Job>> {
-        let replay_log = Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap));
-        let mut job = Job::new(
-            id,
-            req.session_id.clone(),
-            req.payload.clone(),
-            cwd,
-            replay_log,
-        );
-        job.status = JobStatus::Running;
-        job.started_at = Some(SystemTime::now());
-        self.jobs.insert(job)
     }
 
     #[cfg(feature = "codemode")]
@@ -1191,20 +1278,29 @@ impl JobEngine {
             },
         );
         let interrupt = runner.interrupt_handle();
-        let (task, cancel_rx) = match self.register_running_entry(req, cwd, |signal| CancelEntry {
-            signal,
-            code_interrupt: Some(interrupt.clone()),
-            host_capability_cancel: Some(host_cancel.clone()),
-            cancel_token: Some(cancel_token.clone()),
-            environment_binding: None,
-            env_stop_mode: None,
-        }) {
-            Ok(registered) => registered,
+        let admission = match self.admit(req, &cwd, None) {
+            Ok(admission) => admission,
             Err(err) => {
                 cancel_code_signals(&interrupt, &host_cancel, &cancel_token);
                 return Err(err);
             }
         };
+        let (task, cancel_rx) =
+            match self.register_running_entry(&admission, req, cwd, |signal| CancelEntry {
+                signal,
+                code_interrupt: Some(interrupt.clone()),
+                host_capability_cancel: Some(host_cancel.clone()),
+                cancel_token: Some(cancel_token.clone()),
+                environment_binding: None,
+                env_stop_mode: None,
+            }) {
+                Ok(registered) => registered,
+                Err(err) => {
+                    cancel_code_signals(&interrupt, &host_cancel, &cancel_token);
+                    return Err(err);
+                }
+            };
+        admission.keep();
         let id = task.job_id.clone();
         let _ = job_id_slot.set(id.clone());
 
@@ -1231,7 +1327,9 @@ impl JobEngine {
         cwd: std::path::PathBuf,
         planned: serde_json::Value,
     ) -> Result<JobId> {
-        let (task, _cancel_rx) = self.register_running_job(req, cwd, None)?;
+        let admission = self.admit(req, &cwd, None)?;
+        let (task, _cancel_rx) = self.register_running_job(&admission, req, cwd, None)?;
+        admission.keep();
         let id = task.job_id.clone();
         {
             let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
@@ -1260,11 +1358,14 @@ impl JobEngine {
         job: InProcessJobParams,
     ) -> Result<JobId> {
         let cancel_token = CancellationToken::new();
+        let admission = self.admit(req, &cwd.clone().unwrap_or_default(), None)?;
         let (task, cancel_rx) = self.register_running_job(
+            &admission,
             req,
             cwd.clone().unwrap_or_default(),
             Some(cancel_token.clone()),
         )?;
+        admission.keep();
         let id = task.job_id.clone();
         let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
         let emitter = JobEmitter::new(JobEmitterParts {
@@ -1413,13 +1514,11 @@ impl JobEngine {
                 undo_token,
             });
         }
-        if let Some((new_rev, session)) = output
-            .revision
-            .filter(|_| !dry_run)
-            .and_then(|rev| self.sessions.get(session_id).map(|s| (rev, s)))
-        {
-            let mut guard = session.write().unwrap_or_else(|p| p.into_inner());
-            guard.current_revision = Some(new_rev);
+        if let Some(new_rev) = output.revision.filter(|_| !dry_run) {
+            // A session that closed meanwhile keeps no revision.
+            let _ = self
+                .sessions
+                .set_current_revision(session_id, Some(new_rev));
         }
         Ok(())
     }
@@ -1911,7 +2010,27 @@ impl JobEngine {
         // it AFTER the terminal status is written so any `JobLogStream` waiting
         // on a quiet-then-finished job observes the terminal state and returns
         // `None` instead of hanging forever.
+        let final_status =
+            if final_status == JobStatus::Killed && self.shutting_down.load(Ordering::SeqCst) {
+                JobStatus::Interrupted
+            } else {
+                final_status
+            };
         let proto_status: JobStatusProto = final_status.clone().into();
+        // On a durable host the job's output reaches the disk before its
+        // terminal frame is written, so a stored terminal status always comes
+        // with the whole log. A read lock keeps readers unblocked meanwhile.
+        {
+            let job = handle.read().unwrap_or_else(|p| p.into_inner());
+            if job.event_file.is_some()
+                && let Err(err) = job.replay_log.flush_sync()
+            {
+                crate::durable::log_line(&format!(
+                    "cannot flush the log of job `{}`: {err}",
+                    job_id.as_str()
+                ));
+            }
+        }
         let (log_notify, structured_notify) = {
             let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
             job.status = final_status;
@@ -1923,6 +2042,17 @@ impl JobEngine {
                 ts_millis,
                 status: terminal_status,
             });
+            // The terminal frame reaches the disk before anyone learns that
+            // the job ended. When it cannot, a restart reports the job
+            // `interrupted`, because its outcome is not stored.
+            if let Some(file) = job.event_file.as_ref()
+                && let Err(err) = file.sync()
+            {
+                crate::durable::log_line(&format!(
+                    "cannot store the end of job `{}`: {err}; a restart reports it interrupted",
+                    job_id.as_str()
+                ));
+            }
             (
                 job.replay_log.subscribe(),
                 Arc::clone(&job.structured_notify),
@@ -1960,13 +2090,28 @@ impl JobEngine {
 
         // Enforce per-session terminal job retention cap (0 when session is already closed so
         // finishing cancelled jobs do not leak in JobStore).
-        let max_retained = if self.sessions.get(&session_id).is_some() {
-            self.max_retained_jobs_per_session
+        let (max_retained, keyed) = if self.sessions.get(&session_id).is_some() {
+            (self.max_retained_jobs_per_session, KeyedJobs::Release)
         } else {
-            0
+            (0, KeyedJobs::Remove)
         };
-        self.jobs
-            .evict_terminal_for_session(&session_id, max_retained);
+        let eviction = self
+            .jobs
+            .evict_terminal_ids_for_session(&session_id, max_retained, keyed);
+        if let Some(store) = self.sessions.durable() {
+            if let Err(err) = store.remove_jobs(&session_id, &eviction.removed) {
+                crate::durable::log_line(&format!(
+                    "cannot remove evicted jobs of session `{}`: {err}",
+                    session_id.as_str()
+                ));
+            }
+            if let Err(err) = store.release_job_outputs(&eviction.released) {
+                crate::durable::log_line(&format!(
+                    "cannot release the output of jobs of session `{}`: {err}",
+                    session_id.as_str()
+                ));
+            }
+        }
     }
 
     /// Send the cancellation signal for a job (best-effort SIGKILL via the drainer).
@@ -2094,6 +2239,15 @@ impl JobEngine {
             }
         }
         n
+    }
+
+    /// Kill every running job because the host shuts down. On a durable host
+    /// the jobs end as `interrupted`: their outcome is unknown, as after a crash.
+    pub fn shutdown_all(&self) -> usize {
+        if self.sessions.is_durable() {
+            self.shutting_down.store(true, Ordering::SeqCst);
+        }
+        self.cancel_all()
     }
 
     pub fn cancel_all(&self) -> usize {
@@ -2257,6 +2411,9 @@ impl JobEngine {
         let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
         let notify = {
             let j = handle.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(gap) = j.released_gap(req.from_offset, j.replay_log.next_seq()) {
+                return Err(gap);
+            }
             if req.from_offset > 0 {
                 let next_seq = j.replay_log.next_seq();
                 if next_seq == 0 {
@@ -2295,6 +2452,10 @@ impl JobEngine {
         let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
         let notify = {
             let j = handle.read().unwrap_or_else(|p| p.into_inner());
+            // Event `seq` starts at 1, so offset 0 asks for every frame.
+            if let Some(gap) = j.released_gap(req.from_offset.max(1), j.next_event_seq) {
+                return Err(gap);
+            }
             if req.from_offset > 0 {
                 let latest_seq = j.next_event_seq.saturating_sub(1);
                 let earliest_seq = j
@@ -2648,6 +2809,7 @@ fn spawn_sandboxed_command(
     capabilities: &CapabilitySet,
     egress_policy: &EgressPolicy,
     egress_state: &EgressRuntimeState,
+    spawn_log: Option<&axp_sandbox::SpawnLog>,
 ) -> Result<(
     tokio::process::Child,
     ProcessGroupGuard,
@@ -2674,6 +2836,13 @@ fn spawn_sandboxed_command(
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // Before the sandbox hooks: the child records its group, then sandboxes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(log) = spawn_log {
+        log.install(cmd.as_std_mut());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = spawn_log;
 
     let first_net_grant = capabilities
         .grants()
@@ -3552,6 +3721,10 @@ async fn run_resolved_command(
 
     let mut cmd = tokio::process::Command::new(&resolved.program);
     cmd.args(&resolved.args);
+    let spawn_log = match sessions.durable_for(session_id) {
+        Some(store) => store.spawn_log(job_id.as_str())?,
+        None => None,
+    };
     let (mut child, mut pg_guard, prepared_proxy) = spawn_sandboxed_command(
         cmd,
         Some(workspace),
@@ -3561,6 +3734,7 @@ async fn run_resolved_command(
         capabilities,
         &egress_policy,
         egress_state,
+        spawn_log.as_ref(),
     )?;
     let egress_proxy = prepared_proxy.map(|prep| {
         let resolver = egress_state.resolver();
@@ -3716,13 +3890,6 @@ pub(crate) struct WindowsTree {
     profile: Option<std::sync::Arc<windows_profile::SharedProfile>>,
     dev_none_tmp: Option<std::sync::Arc<windows_profile::DevNoneTmp>>,
 }
-
-/// The profile and temp directory a session holds.
-#[cfg(target_os = "windows")]
-type HeldSandbox = (
-    Option<std::sync::Arc<windows_profile::SharedProfile>>,
-    Option<std::sync::Arc<windows_profile::DevNoneTmp>>,
-);
 
 /// Read from an optional Windows pipe. A missing pipe never completes.
 #[cfg(target_os = "windows")]
@@ -3941,7 +4108,7 @@ impl JobEngine {
 
         // The session holds the sandbox. A session opened without
         // `prepare_windows_session` gets it here.
-        let mut sandbox = self.windows_sandbox_of(session_id);
+        let mut sandbox = self.windows_sandbox_of(session_id)?;
         if sandbox.is_none()
             && matches!(
                 tier,
@@ -3949,7 +4116,7 @@ impl JobEngine {
             )
         {
             self.prepare_windows_session(session_id, None, None).await?;
-            sandbox = self.windows_sandbox_of(session_id);
+            sandbox = self.windows_sandbox_of(session_id)?;
         }
         let (session_profile, dev_none_tmp) = sandbox.unwrap_or((None, None));
 
@@ -4046,7 +4213,8 @@ impl JobEngine {
         workspace_root: Option<PathBuf>,
     ) -> Result<JobId> {
         let session_id = req.session_id.clone();
-        let job_id = self.next_job_id();
+        let admission = self.admit(req, &cwd, None)?;
+        let job_id = admission.id.clone();
         let WindowsTree {
             child: mut spawned,
             job: job_obj,
@@ -4065,7 +4233,7 @@ impl JobEngine {
             )
             .await?;
 
-        let (task, cancel_rx) = match self.register_running_job_with_id(job_id, req, cwd, None) {
+        let (task, cancel_rx) = match self.register_running_job(&admission, req, cwd, None) {
             Ok(registered) => registered,
             Err(err) => {
                 let _ = job_obj.terminate(1);
@@ -4079,6 +4247,7 @@ impl JobEngine {
                 return Err(err);
             }
         };
+        admission.keep();
         let id = task.job_id.clone();
         let job_id_for_finish = task.job_id.clone();
         let job_handle = task.handle;
@@ -4286,12 +4455,127 @@ impl JobEngine {
         Ok(id)
     }
 
-    fn windows_sandbox_of(&self, session_id: &SessionId) -> Option<HeldSandbox> {
-        self.sandboxes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .map(|s| (s.profile.clone(), s.tmp.clone()))
+    fn windows_sandbox_of(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<windows_profile::HeldSandbox>> {
+        windows_profile::held_sandbox(&self.sandboxes, session_id)
+    }
+
+    /// Take over the session profiles that the startup sweep kept for
+    /// restored durable sessions (RFC 0007 §5). A parent's profile is taken
+    /// over before its children's, which hold it. A profile that fails its
+    /// checks fails every later tree of its session.
+    pub(crate) async fn adopt_restored_windows_sessions(
+        &self,
+        restored: Vec<axp_sandbox::windows::RestoredSessionProfile>,
+    ) {
+        let depth = |sid: &SessionId| {
+            let mut depth = 0usize;
+            let mut current = sid.clone();
+            while let Some(parent) = self.sessions.get(&current).and_then(|s| {
+                s.read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .parent_session_id
+                    .clone()
+            }) {
+                depth += 1;
+                current = parent;
+            }
+            depth
+        };
+        let mut restored: Vec<_> = restored
+            .into_iter()
+            .map(|r| (depth(&SessionId(r.session_id.clone())), r))
+            .collect();
+        restored.sort_by_key(|(d, _)| *d);
+
+        for (_, profile) in restored {
+            let session_id = SessionId(profile.session_id.clone());
+            let journal = match windows_profile::shared_journal() {
+                Ok(j) => j,
+                Err(err) => {
+                    axp_sandbox::windows::log_line(&format!(
+                        "cannot take over the profile of session `{}`: {err}",
+                        session_id.as_str()
+                    ));
+                    continue;
+                }
+            };
+            let handle = tokio::task::spawn_blocking(move || {
+                axp_sandbox::windows::WindowsProfileHandle::restore(journal, profile)
+            })
+            .await;
+            let handle = match handle {
+                Ok(Ok(handle)) => handle,
+                Ok(Err(err)) => {
+                    axp_sandbox::windows::log_line(&format!(
+                        "the restored profile of session `{}` failed its checks: {err}",
+                        session_id.as_str()
+                    ));
+                    self.sandboxes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            session_id,
+                            windows_profile::SessionSandbox {
+                                restore_failure: Some(windows_profile::RestoreFailure::new(&err)),
+                                ..windows_profile::SessionSandbox::default()
+                            },
+                        );
+                    continue;
+                }
+                Err(err) => {
+                    axp_sandbox::windows::log_line(&format!(
+                        "cannot take over the profile of session `{}`: {err}",
+                        session_id.as_str()
+                    ));
+                    continue;
+                }
+            };
+            let Some(session) = self.sessions.get(&session_id) else {
+                // The session ended meanwhile: its profile goes too.
+                windows_profile::SharedProfile::restored(handle, &[], &[], None, false)
+                    .release()
+                    .await;
+                continue;
+            };
+            let (workspace, caps, tier, is_v0_2, parent) = {
+                let s = session.read().unwrap_or_else(|p| p.into_inner());
+                (
+                    s.workspace.clone(),
+                    s.capabilities.clone(),
+                    s.tier,
+                    s.is_v0_2(),
+                    s.parent_session_id.clone(),
+                )
+            };
+            let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps, !is_v0_2);
+            let parent_profile = parent.and_then(|p| {
+                self.sandboxes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&p)
+                    .and_then(|s| s.profile.clone())
+            });
+            let shared = windows_profile::SharedProfile::restored(
+                handle,
+                &policy.fs_read,
+                &policy.fs_write,
+                parent_profile,
+                Self::windows_lpac(),
+            );
+            self.sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    session_id,
+                    windows_profile::SessionSandbox {
+                        profile: Some(shared),
+                        ..windows_profile::SessionSandbox::default()
+                    },
+                );
+        }
     }
 }
 
@@ -6078,6 +6362,70 @@ mod tests {
         assert!(h.engine.jobs().get(&id3).is_some());
     }
 
+    #[tokio::test]
+    async fn retention_keeps_a_keyed_job_and_releases_only_its_output() {
+        let mut h = harness();
+        h.engine = h.engine.with_max_retained_jobs_per_session(2);
+
+        let mut keyed_req = command_req(&h.session_id, "echo keyed");
+        keyed_req.idempotency_key = Some("k1".into());
+        let keyed = h.engine.start(&keyed_req).await.expect("start keyed");
+        poll_terminal(&h.engine, &keyed).await;
+        let mut unkeyed = Vec::new();
+        for n in 0..3 {
+            let id = h
+                .engine
+                .start(&command_req(&h.session_id, &format!("echo {n}")))
+                .await
+                .expect("start");
+            poll_terminal(&h.engine, &id).await;
+            unkeyed.push(id);
+        }
+
+        let job = h.engine.jobs().get(&keyed).expect("the keyed job stays");
+        {
+            let j = job.read().expect("job");
+            assert!(j.released, "its output went");
+            assert!(j.status.is_terminal());
+            assert!(
+                j.structured_events
+                    .iter()
+                    .any(|f| matches!(f, JobEventFrame::Terminal { .. })),
+                "its outcome stays"
+            );
+        }
+        let status = h
+            .engine
+            .status(&axp_proto::JobStatusRequest {
+                session_id: h.session_id.clone(),
+                cap_token: "ct_test".into(),
+                job_id: keyed.clone(),
+            })
+            .expect("status");
+        assert!(
+            matches!(status.status, JobStatusProto::Exited { code: 0 }),
+            "{status:?}"
+        );
+        assert!(matches!(
+            h.engine.attach(&attach_req(&h.session_id, &keyed, 0)),
+            Err(Error::ReplayGap { .. })
+        ));
+        assert!(matches!(
+            h.engine
+                .attach_events(&attach_req(&h.session_id, &keyed, 0)),
+            Err(Error::ReplayGap { .. })
+        ));
+
+        // Released output does not count: two unkeyed jobs keep theirs.
+        assert!(h.engine.jobs().get(&unkeyed[0]).is_none());
+        assert!(h.engine.jobs().get(&unkeyed[1]).is_some());
+        assert!(h.engine.jobs().get(&unkeyed[2]).is_some());
+
+        // At the session's end, the keyed job goes as well.
+        h.engine.jobs().evict_terminal_for_session(&h.session_id, 0);
+        assert!(h.engine.jobs().get(&keyed).is_none());
+    }
+
     fn insert_synthetic_terminal_job(h: &Harness, job_id: &str, chunks: Vec<Bytes>) -> JobId {
         use crate::job::JobReplayLog as _;
 
@@ -7241,6 +7589,7 @@ mod tests {
             &caps,
             &egress_policy,
             &egress_state,
+            None,
         );
         match res {
             Err(Error::JobSpawn { reason }) => {

@@ -35,6 +35,12 @@ pub trait StateProvider: Send + Sync {
     fn read(&self, uri: &str) -> Option<StateEntry>;
 }
 
+/// How many state-event sequence numbers a durable host reserves at a time.
+pub(crate) const STATE_SEQ_RESERVE: u64 = 1 << 20;
+
+/// Stores a new reservation bound. Returns `false` when it could not.
+pub(crate) type SeqReserveHook = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
 struct StateStoreInner {
     entries: BTreeMap<String, StateEntry>,
     providers: Vec<(String, Arc<dyn StateProvider>)>,
@@ -42,6 +48,10 @@ struct StateStoreInner {
     event_capacity: usize,
     next_seq: u64,
     closed: bool,
+    /// The first `seq` not yet reserved in the durable store.
+    reserved_until: u64,
+    /// Reserves more sequence numbers on a durable host.
+    reserve_hook: Option<SeqReserveHook>,
 }
 
 impl StateStoreInner {
@@ -53,6 +63,8 @@ impl StateStoreInner {
             event_capacity: event_capacity.max(1),
             next_seq: 1,
             closed: false,
+            reserved_until: u64::MAX,
+            reserve_hook: None,
         }
     }
 
@@ -65,6 +77,14 @@ impl StateStoreInner {
     ) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
+        if self.next_seq >= self.reserved_until {
+            if let Some(hook) = &self.reserve_hook {
+                let target = self.next_seq.saturating_add(STATE_SEQ_RESERVE);
+                if hook(target) {
+                    self.reserved_until = target;
+                }
+            }
+        }
         let ts_millis = now_millis();
         if self.events.len() >= self.event_capacity {
             self.events.pop_front();
@@ -138,6 +158,22 @@ impl HostStateStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Continue the event sequence of a durable host (RFC 0002 §5). Events
+    /// start at `floor`, above every `seq` an earlier boot issued, so a
+    /// `Last-Event-ID` from before the restart fails with `replay_gap`.
+    /// `reserved_until` is the bound already stored. `hook` stores the next one.
+    pub(crate) fn continue_durable_seq(
+        &self,
+        floor: u64,
+        reserved_until: u64,
+        hook: SeqReserveHook,
+    ) {
+        let mut inner = self.write_inner();
+        inner.next_seq = inner.next_seq.max(floor);
+        inner.reserved_until = reserved_until;
+        inner.reserve_hook = Some(hook);
     }
 
     /// Create a new, empty [`HostStateStore`] retaining up to `event_capacity` change events.

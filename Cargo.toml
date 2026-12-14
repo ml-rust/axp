@@ -40,6 +40,7 @@ sonic-rs = "0.5"
 vt100 = "0.15"
 sha2 = "0.10"
 hmac = "0.12"
+redb = "2.6"
 
 # Internal
 axp-proto = { path = "crates/axp-proto", version = "0.8.0" }

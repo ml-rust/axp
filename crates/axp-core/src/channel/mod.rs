@@ -269,6 +269,25 @@ pub(crate) trait ChannelSource: Send + Sync {
     fn send_hup(&self);
 }
 
+/// The source of a channel restored after a restart: its process ended with
+/// the previous host, so every write fails.
+struct EndedSource;
+
+impl ChannelSource for EndedSource {
+    fn write_all<'a>(&'a self, _data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async { Err(std::io::Error::other("the channel ended at a host restart")) })
+    }
+
+    fn apply_control<'a>(
+        &'a self,
+        _ctrl: TerminalControl,
+    ) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async { Err(std::io::Error::other("the channel ended at a host restart")) })
+    }
+
+    fn send_hup(&self) {}
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BackpressureAction {
     Proceed,
@@ -745,14 +764,23 @@ impl Channel {
             .is_ok()
     }
 
-    pub(crate) fn alloc_lease_id(&self) -> LeaseId {
+    /// Claim the next lease id before taking the state lock. On a durable
+    /// host the id is reserved in the store first, so the code under the lock
+    /// never writes to disk. An unused claim leaves a gap in the numbers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] when the reservation cannot be written.
+    pub(crate) fn claim_lease_id(&self) -> Result<LeaseId> {
         let counter = self
             .next_lease_id
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let n = counter.fetch_add(1, Ordering::Relaxed);
-        LeaseId(format!("l_{n}"))
+        self.sessions
+            .note_issued_id(crate::durable::IdKind::Lease, n)?;
+        Ok(LeaseId(format!("l_{n}")))
     }
 
     pub(crate) fn notify_lease_state_changed(&self, revision: u64) {
@@ -1194,6 +1222,7 @@ impl Channel {
         };
 
         if let Some(actions) = post_actions {
+            self.persist_close();
             self.down_wake.notify_waiters();
             self.up_wake.notify_waiters();
             self.emit_post_actions(actions);
@@ -1201,6 +1230,119 @@ impl Channel {
         } else {
             false
         }
+    }
+
+    /// On a durable host, record how the channel closed, so a restart reports
+    /// the same close reason (RFC 0003 host restart).
+    pub(crate) fn persist_close(&self) {
+        let Some(store) = self.sessions.durable_for(&self.owner_session_id) else {
+            return;
+        };
+        let (reason, detail, down_seq, up_seq) = {
+            let st = self.lock_state();
+            let Some(reason) = st.close_reason else {
+                return;
+            };
+            (
+                reason,
+                st.detail.clone(),
+                st.ring.next_seq(),
+                st.up_next_seq,
+            )
+        };
+        if let Err(e) = store.close_channel(&self.channel_id, reason, detail, down_seq, up_seq) {
+            crate::durable::log_line(&format!(
+                "cannot record the close of channel `{}`: {e}",
+                self.channel_id
+            ));
+        }
+    }
+
+    /// Rebuild a channel from its durable record after a restart. The channel
+    /// is closed, has no source and holds no replay history. A channel that was
+    /// open when the host stopped reports `close_reason: "interrupted"`.
+    pub(crate) fn restored(
+        record: crate::durable::ChannelRecord,
+        base_limits: &ChannelLimitsPolicy,
+        sessions: SessionStore,
+    ) -> Arc<Self> {
+        let wire = &record.open.limits;
+        let lease_managed = wire.max_lease_ttl_ms.is_some();
+        let limits = ChannelLimitsPolicy {
+            max_frame_bytes: wire.max_frame_bytes,
+            window_bytes: wire.window_bytes,
+            max_up_frames: wire.max_up_frames,
+            replay_bytes: wire.replay_bytes,
+            max_observers: wire.max_observers,
+            controller_stall_ms: wire.controller_stall_ms,
+            ping_interval_ms: wire.ping_interval_ms,
+            max_lease_ttl_ms: wire
+                .max_lease_ttl_ms
+                .unwrap_or(base_limits.max_lease_ttl_ms),
+            max_lease_depth: wire.max_lease_depth.unwrap_or(base_limits.max_lease_depth),
+            max_lease_requests: wire
+                .max_lease_requests
+                .unwrap_or(base_limits.max_lease_requests),
+            lease_request_timeout_ms: wire
+                .lease_request_timeout_ms
+                .unwrap_or(base_limits.lease_request_timeout_ms),
+            max_takeovers_per_minute: wire
+                .max_takeovers_per_minute
+                .unwrap_or(base_limits.max_takeovers_per_minute),
+            ..base_limits.clone()
+        };
+        let (shutdown_tx, _) = watch::channel(None);
+        let close_reason = record
+            .close_reason
+            .unwrap_or(ChannelCloseReason::Interrupted);
+        let detail = if record.close_reason.is_some() {
+            record.detail
+        } else {
+            None
+        };
+        Arc::new(Self {
+            channel_id: record.open.channel_id,
+            kind: record.open.kind,
+            owner_session_id: record.owner_session_id,
+            resource: record.resource,
+            directions: record.open.directions,
+            binding: record.open.binding,
+            limits,
+            state: Mutex::new(ChannelStateInner {
+                state: ChannelState::Closed,
+                close_reason: Some(close_reason),
+                detail,
+                ring: ChannelRingBuffer::restored(record.down_seq),
+                up_next_seq: record.up_seq,
+                last_applied_seq: None,
+                in_flight_up_seq: None,
+                up_queued_bytes: 0,
+                up_queued_frames: 0,
+                up_queue: VecDeque::new(),
+                controller: None,
+                observers: HashMap::new(),
+                next_attachment_id: 1,
+                next_unstack_seq: 1,
+                lease: LeaseTable::new(lease_managed),
+            }),
+            down_wake: Arc::new(Notify::new()),
+            source_resume_notify: Arc::new(Notify::new()),
+            up_wake: Arc::new(Notify::new()),
+            up_drain_notify: Arc::new(Notify::new()),
+            lease_timer_wake: Arc::new(Notify::new()),
+            source: Arc::new(EndedSource),
+            sessions,
+            down_chunk_hook: RwLock::new(None),
+            resize_hook: RwLock::new(None),
+            state_store: RwLock::new(None),
+            next_lease_id: RwLock::new(Arc::new(AtomicU64::new(1))),
+            lease_index: RwLock::new(Arc::new(RwLock::new(HashMap::new()))),
+            shutdown_tx,
+            source_finished: AtomicBool::new(true),
+            closed_notify: Arc::new(Notify::new()),
+            environment_binding: record.environment_binding,
+            environments: RwLock::new(None),
+        })
     }
 
     pub(crate) fn mark_source_finished(&self) {
@@ -1324,6 +1466,11 @@ impl Channel {
         prior_control_epoch: Option<u64>,
     ) -> Result<ChannelAttachment> {
         let attached_at_millis = now_millis();
+        let claimed_lease = if role == ChannelRole::Control {
+            Some(self.claim_lease_id()?)
+        } else {
+            None
+        };
         let (
             id,
             initial_down_next_seq,
@@ -1436,7 +1583,11 @@ impl Channel {
                         LeaseEndReason::Cancelled,
                         &mut actions,
                     );
-                    let lease_id = self.alloc_lease_id();
+                    let Some(lease_id) = claimed_lease.clone() else {
+                        return Err(Error::LeaseUnsupported {
+                            channel_id: self.channel_id.clone(),
+                        });
+                    };
                     actions.added_leases.push(lease_id.clone());
                     st.lease.held = Some(HeldLease {
                         lease_id: lease_id.clone(),

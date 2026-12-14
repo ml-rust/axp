@@ -1293,10 +1293,10 @@ mod win {
         if actual_start != expected_start_time {
             return false;
         }
-
-        // SAFETY: `handle` is a valid process handle; non-blocking poll checks exit state.
-        let wait = unsafe { WaitForSingleObject(handle.as_raw(), 0) };
-        wait != WAIT_OBJECT_0
+        // An exited process stays openable while any handle to it is open.
+        // Its exit time is then set. `PROCESS_QUERY_LIMITED_INFORMATION`
+        // carries no `SYNCHRONIZE` right, so a wait on the handle would fail.
+        exit.dwHighDateTime == 0 && exit.dwLowDateTime == 0
     }
 
     fn open_shared_file_std(path: &Path, write: bool) -> Result<File, WindowsSandboxError> {
@@ -1985,6 +1985,54 @@ pub use win::{
 mod tests {
     use super::*;
     use crate::windows::acl::{FILE_READ_GRANT_MASK, FILE_WRITE_GRANT_MASK};
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_exited_owner_is_dead_while_a_handle_keeps_it_openable() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "set /p x="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn cmd.exe");
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `child` keeps its process handle open for this call.
+        let ok = unsafe {
+            GetProcessTimes(
+                child.as_raw_handle() as _,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        assert_ne!(ok, 0, "GetProcessTimes on the child");
+        let start = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        let pid = child.id();
+        assert!(is_owner_process_alive(pid, start), "a running owner");
+        assert!(!is_owner_process_alive(pid, start + 1), "a reused pid");
+
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(b"x\r\n")
+            .expect("answer set /p");
+        child.wait().expect("wait for cmd.exe");
+        // `child` still holds its process handle, so the process stays openable.
+        assert!(
+            !is_owner_process_alive(pid, start),
+            "an exited owner counts as dead"
+        );
+    }
 
     fn sample_profile(host_id: &str, session_id: &str, durable: bool) -> ProfileJournalRecord {
         ProfileJournalRecord {

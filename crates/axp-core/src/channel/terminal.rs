@@ -286,6 +286,7 @@ pub(crate) struct PreparedTerminalProxy {
 
 /// Spawn a sandboxed PTY process for a `"terminal"` channel on Unix.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_terminal_pty(
     workspace: &Workspace,
     tier: EnforcementTier,
@@ -294,6 +295,7 @@ pub(crate) fn spawn_terminal_pty(
     validated: &ValidatedTerminalParams,
     egress_policy: &EgressPolicy,
     egress_state: &EgressRuntimeState,
+    spawn_log: Option<&axp_sandbox::SpawnLog>,
 ) -> Result<(
     Arc<dyn ChannelSource>,
     PtyHandle,
@@ -333,11 +335,12 @@ pub(crate) fn spawn_terminal_pty(
         cmd.env(k, v);
     }
 
-    let (handle, handoff) = PtyHandle::spawn_with_handoff_env(
+    let (handle, handoff) = PtyHandle::spawn_recorded(
         cmd,
         &policy,
         validated.cols,
         validated.rows,
+        spawn_log,
         |cmd, handoff| {
             if use_egress
                 && let (Some(port), Some(pw)) = (handoff.proxy_port(), password.as_deref())
@@ -557,11 +560,7 @@ pub(crate) async fn spawn_terminal_pty(
         .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))?
     };
 
-    let held = sandboxes
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(session_id)
-        .map(|s| (s.profile.clone(), s.tmp.clone()));
+    let held = crate::job::held_sandbox(sandboxes, session_id)?;
     let lpac = axp_sandbox::windows_probe_mode() == axp_sandbox::WindowsProbeMode::Lpac;
     let (session_profile, tmp) = held.unwrap_or((None, None));
     let mut profile: Option<Arc<crate::job::SharedProfile>> = None;

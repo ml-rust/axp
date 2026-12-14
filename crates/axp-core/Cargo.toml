@@ -24,6 +24,7 @@ tokio = { workspace = true }
 getrandom = { workspace = true }
 vt100 = { workspace = true }
 psl = { workspace = true }
+redb = { workspace = true }
 
 [features]
 default = ["codemode"]

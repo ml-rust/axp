@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `axp serve --state-dir <PATH>` keeps sessions, cap tokens (as SHA-256 digests), jobs with their logs, idempotency keys, channel records and artifacts across a server restart, and `session.open` then reports `lifecycle.durable: true`. A job that had not finished reports `interrupted` and never runs again, an open terminal channel reports `closed` with `interrupted`, and session, job, channel and lease ids are never reused. On Linux and macOS, the next start kills job and terminal processes that a crash left running.
+- `ServerPolicy::with_state_dir`, `AxpRuntime::enable_durable`, `DurableStore` and `RestoredState` for embedders.
+- On Windows, a restored `process-token` session keeps its AppContainer profile and file grants across a restart. A grant root that was replaced while the server was down makes the session's jobs and terminals fail with `grant_unenforced`.
+
+### Changed
+
+- `AxpRuntime::next_session_id` and `AppState::next_session_id` return a `Result`. On a durable host they fail when the id cannot be reserved in the store. Add `?` at each call.
+- A clean shutdown of a durable server reports running jobs as `interrupted` instead of `killed`.
+- `AxpRuntime::with_artifacts` keeps the job engine's configuration and shared state instead of building a new engine.
+- The per-session job retention cap no longer removes a finished job that started with an `idempotency_key`. It keeps the job's status, result and artifacts, and drops its output. `job.attach` and event stream reads of that output fail with `replay_gap`. A retry under the key returns the job for the whole session, as RFC 0002 requires.
+
+### Fixed
+
+- A dropped `AxpRuntime` is now freed. Before, the environment hooks held the job engine and channel registry in a reference cycle.
+- The Windows startup cleanup now removes the AppContainer profiles and file grants of a crashed server while another process still holds a handle to it. Before, they stayed until that handle closed.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added

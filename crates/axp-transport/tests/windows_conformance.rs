@@ -10,6 +10,8 @@
 //!    `command_multiline` / `command_too_long` rejections, `net.connect`
 //!    `grant_unenforced` (`egress_backend_unavailable`), ConPTY `channel.open`,
 //!    and clean session close.
+//! 3. Windows durable restart: a restored `process-token` session keeps its
+//!    AppContainer profile, and the profile's records name the new process.
 //! 3. Windows-only `dev-none` Job Object `proc.tree_teardown` and `%SystemRoot%`
 //!    `path_reserved` rejection.
 
@@ -84,11 +86,15 @@ mod windows_live {
 
     impl TestServer {
         async fn start(runtime: AxpRuntime, policy: ServerPolicy) -> Self {
-            let workspace = tempfile::tempdir().expect("create temp workspace");
-            let jobs = runtime.engine().jobs().clone();
             let state = AppState::with_runtime(runtime)
                 .try_with_policy(policy)
                 .expect("valid test ServerPolicy");
+            Self::serve(state).await
+        }
+
+        async fn serve(state: AppState) -> Self {
+            let workspace = tempfile::tempdir().expect("create temp workspace");
+            let jobs = state.runtime.engine().jobs().clone();
             let router = build_router(state);
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -1110,5 +1116,169 @@ mod windows_live {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("every profile folder must be gone after session.close");
+    }
+
+    const RESTART_PHASE_ENV: &str = "AXP_TEST_DURABLE_RESTART_PHASE";
+    const RESTART_DIR_ENV: &str = "AXP_TEST_DURABLE_RESTART_DIR";
+    const RESTART_HOST_ENV: &str = "AXP_TEST_DURABLE_RESTART_HOST";
+    const RESTART_TEST: &str =
+        "windows_live::rfc0007_11_windows_durable_restart_keeps_the_session_profile";
+
+    /// The profile records of `host_id`'s session `sid` in the ACL journal.
+    fn session_profiles(host_id: &str, sid: &str) -> Vec<axp_sandbox::ProfileJournalRecord> {
+        let journal = axp_sandbox::AclJournal::open_default().expect("open the ACL journal");
+        journal
+            .read_replay()
+            .expect("read the ACL journal")
+            .profiles
+            .into_values()
+            .filter(|r| r.host_id == host_id && r.session_id == sid)
+            .collect()
+    }
+
+    /// Start a durable server on `dir` and run the Windows startup probe.
+    /// `None` when the host cannot run `process-token`.
+    async fn durable_server(dir: &std::path::Path, host_id: &str) -> Option<TestServer> {
+        let policy = ServerPolicy::default()
+            .with_windows_appcontainer_mode(configured_mode())
+            .with_host_id(host_id)
+            .with_state_dir(Some(dir.join("state")));
+        let state = AppState::new()
+            .try_with_policy(policy)
+            .expect("durable ServerPolicy");
+        state.init_windows_sandbox_if_needed().await;
+        if matches!(
+            axp_core::windows_probe_mode(),
+            axp_core::WindowsProbeMode::Unavailable { .. }
+        ) {
+            assert!(
+                std::env::var("AXP_WINDOWS_SANDBOX_REQUIRED").as_deref() != Ok("1"),
+                "AXP_WINDOWS_SANDBOX_REQUIRED=1 but the sandbox is unavailable"
+            );
+            return None;
+        }
+        Some(TestServer::serve(state).await)
+    }
+
+    /// First boot, in a child process: open a session, run a job, then end
+    /// the process without a shutdown, as a crash does.
+    async fn durable_restart_first_boot(dir: std::path::PathBuf, host_id: String) {
+        let Some(srv) = durable_server(&dir, &host_id).await else {
+            println!("RESTART_SKIPPED");
+            std::process::exit(0);
+        };
+        let ws = dir.join("workspace");
+        let open = srv
+            .rpc(
+                "session.open",
+                json!({
+                    "protocol_version": "0.2.0",
+                    "resources": [{"kind": "workspace", "id": ws}],
+                    "sandbox_tier": "process-token",
+                    "capabilities": ["fs.read($workspace)", "fs.write($workspace)", "proc.spawn"]
+                }),
+            )
+            .await;
+        assert!(open["error"].is_null(), "session.open failed: {open}");
+        assert_eq!(open["result"]["lifecycle"]["durable"], true, "{open}");
+        let sid = open["result"]["session_id"].as_str().unwrap().to_owned();
+        let tok = open["result"]["cap_token"].as_str().unwrap().to_owned();
+        let status = run_job_and_wait(&srv, &sid, &tok, "echo one> first.txt").await;
+        assert_eq!(status["result"]["status"]["code"], 0, "{status}");
+        std::fs::write(
+            dir.join("handoff.json"),
+            json!({"session_id": sid, "cap_token": tok}).to_string(),
+        )
+        .expect("write the handoff file");
+        std::process::exit(0);
+    }
+
+    #[tokio::test]
+    async fn rfc0007_11_windows_durable_restart_keeps_the_session_profile() {
+        if std::env::var(RESTART_PHASE_ENV).as_deref() == Ok("first") {
+            let dir = std::env::var(RESTART_DIR_ENV).expect("restart dir");
+            let host = std::env::var(RESTART_HOST_ENV).expect("restart host id");
+            durable_restart_first_boot(dir.into(), host).await;
+            unreachable!("the first boot ends its process");
+        }
+
+        // The sweep restores a profile only when its owner process is gone,
+        // so the first boot runs in a child process.
+        let dir = tempfile::tempdir().expect("restart dir");
+        std::fs::create_dir(dir.path().join("workspace")).expect("workspace");
+        let host_id = format!("durable-restart-{}", std::process::id());
+        let child = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([RESTART_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(RESTART_PHASE_ENV, "first")
+            .env(RESTART_DIR_ENV, dir.path())
+            .env(RESTART_HOST_ENV, &host_id)
+            .output()
+            .expect("run the first boot");
+        let child_out = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success(),
+            "first boot failed: {child_out}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        if child_out.contains("RESTART_SKIPPED") {
+            return;
+        }
+        let handoff: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("handoff.json")).expect("read the handoff file"),
+        )
+        .expect("parse the handoff file");
+        let sid = handoff["session_id"].as_str().unwrap().to_owned();
+        let tok = handoff["cap_token"].as_str().unwrap().to_owned();
+        let before = session_profiles(&host_id, &sid);
+        assert_eq!(before.len(), 1, "one session profile: {before:?}");
+        assert_ne!(before[0].owner_pid, std::process::id());
+
+        let srv = durable_server(dir.path(), &host_id)
+            .await
+            .expect("the sandbox ran in the first boot");
+        let after = session_profiles(&host_id, &sid);
+        assert_eq!(after.len(), 1, "the profile stays: {after:?}");
+        assert_eq!(after[0].profile_name, before[0].profile_name);
+        assert_eq!(
+            after[0].owner_pid,
+            std::process::id(),
+            "the record names the new runtime: {after:?}"
+        );
+
+        let (status, job_id) =
+            run_job(&srv, &sid, &tok, "type first.txt & echo two> second.txt").await;
+        assert_eq!(status["result"]["status"]["status"], "exited", "{status}");
+        assert_eq!(status["result"]["status"]["code"], 0, "{status}");
+        assert!(
+            srv.job_output(&job_id).contains("one"),
+            "the restored session reads its workspace: {}",
+            srv.job_output(&job_id)
+        );
+        assert!(
+            dir.path().join("workspace").join("second.txt").exists(),
+            "the restored session writes its workspace"
+        );
+        let during = session_profiles(&host_id, &sid);
+        assert_eq!(
+            during.len(),
+            1,
+            "the job used the restored profile: {during:?}"
+        );
+        assert_eq!(during[0].profile_name, before[0].profile_name);
+
+        let close = srv
+            .rpc(
+                "session.close",
+                json!({"session_id": sid, "cap_token": tok}),
+            )
+            .await;
+        assert!(close["error"].is_null(), "session.close failed: {close}");
+        for _ in 0..100 {
+            if session_profiles(&host_id, &sid).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("session.close must remove the restored profile");
     }
 }

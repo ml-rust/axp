@@ -55,6 +55,19 @@ When `AXP_BOOTSTRAP_TOKEN` or `--bootstrap-token-file` is set, `session.open` re
 
 An unknown session, expired or closing session, and wrong token return the same `UNAUTHORIZED` error. The error does not reveal whether a session exists.
 
+## Server restarts
+
+`session.open` returns `lifecycle.durable`. It is `true` when the server runs with `--state-dir`, except for MCP auto-sessions. A durable session keeps its id and `cap_token` across a server restart. The server stores only a SHA-256 digest of the token.
+
+After a restart:
+
+- `job.status` of a job that had finished returns its status, and `job/attach` replays its logs.
+- A job that had not finished returns `interrupted`. The server never runs it again.
+- `job.start` with a known `idempotency_key` and the same request returns the recorded job. A different request returns `conflict` (`-32005`) with reason `idempotency_conflict`.
+- `channel.status` of a channel that was open returns `closed` with `close_reason: "interrupted"`. A retried `channel.open` with its `idempotency_key` returns that channel and starts nothing.
+- `state/subscribe` event numbers continue above every number issued before the restart.
+- `lifecycle.reattach_running` is `false`: no job or terminal continues running.
+
 ## Methods
 
 | Method | Params | Result |
@@ -186,6 +199,8 @@ Non-browser clients stream via `POST <base>/job/attach` with `Authorization: Bea
 | `format` | No | `log` (default) for `LogEventFrame`, or `structured` for `JobEventFrame`. |
 
 When `Last-Event-ID` parses as a `u64`, the stream resumes at `id + 1` instead of `from_offset`. If the requested sequence falls outside the retained buffer, the endpoint returns `409 Conflict` (`-32005` `replay_gap` with `earliest_seq` and `latest_seq`).
+
+A session keeps the output of its most recent finished jobs, 128 by default. An older finished job without an `idempotency_key` is removed. An older job with a key keeps its status, result and artifacts, and loses its log and event stream: every read of them returns `replay_gap`.
 
 Each SSE event sets `id` to the sequence `seq`. By default (`format=log`), `data` holds `LogEventFrame` JSON (`job_id`, `seq`, `stream`, byte-array `data`, `ts_millis`).
 

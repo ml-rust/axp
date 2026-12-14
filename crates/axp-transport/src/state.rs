@@ -198,6 +198,11 @@ pub struct ServerPolicy {
     pub reserved_state_root: Option<std::path::PathBuf>,
     /// Config/token directories reserved against all environment shares.
     pub reserved_config_dirs: Vec<std::path::PathBuf>,
+    /// Directory of the durable host state (RFC 0002 §5). When set, sessions,
+    /// jobs, job logs and idempotency entries survive a restart, and
+    /// `session.open` reports `lifecycle.durable: true`. `None` keeps all
+    /// state in memory.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for ServerPolicy {
@@ -264,6 +269,7 @@ impl Default for ServerPolicy {
             environment_allow_create: true,
             reserved_state_root: None,
             reserved_config_dirs: Vec::new(),
+            state_dir: None,
         }
     }
 }
@@ -447,6 +453,14 @@ impl ServerPolicy {
     /// Configure the host identifier reported on `session.open` and resolved onto resources.
     pub fn with_host_id(mut self, host_id: impl Into<String>) -> Self {
         self.host_id = host_id.into();
+        self
+    }
+
+    /// Keep durable host state in `dir` (RFC 0002 §5), or keep all state in
+    /// memory with `None`.
+    #[must_use]
+    pub fn with_state_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.state_dir = dir;
         self
     }
 
@@ -777,12 +791,55 @@ impl ServerPolicy {
         }
     }
 
+    /// Refuse a durable state directory that is relative or lies inside a
+    /// workspace root: a job there could read every session's logs.
+    fn validate_state_dir(&self) -> Result<(), String> {
+        let Some(dir) = &self.state_dir else {
+            return Ok(());
+        };
+        if !dir.is_absolute() {
+            return Err(format!(
+                "state_dir `{}` must be an absolute path",
+                dir.display()
+            ));
+        }
+        if dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "state_dir `{}` must not contain `..`; name the directory directly",
+                dir.display()
+            ));
+        }
+        let resolved = resolve_existing_prefix(dir);
+        let mut roots: Vec<&PathBuf> = self.allowed_workspace_roots.iter().collect();
+        match &self.default_workspace {
+            Some(DefaultWorkspace::PerSessionSubdir(root) | DefaultWorkspace::Shared(root)) => {
+                roots.push(root);
+            }
+            Some(DefaultWorkspace::Empty) | None => {}
+        }
+        for root in roots {
+            let root_resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if resolved.starts_with(&root_resolved) {
+                return Err(format!(
+                    "state_dir `{}` lies inside workspace root `{}`; choose a directory outside every workspace root",
+                    dir.display(),
+                    root.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate startup invariants before serving requests.
     ///
     /// When the server allows sandboxed tiers, rejects any `Legacy` `net.connect`
     /// grant in `default_capabilities` or `max_capabilities`, and verifies that
     /// `egress_private_hosts` entries are valid strict DNS names or IP literals.
     pub fn validate_startup(&self) -> Result<(), String> {
+        self.validate_state_dir()?;
         // Sandboxed tiers are always permitted by ServerPolicy (dev-none is opt-in).
         for (field_name, cap_set) in [
             ("default_capabilities", self.default_capabilities.as_ref()),
@@ -817,6 +874,30 @@ impl ServerPolicy {
             .validate()
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+/// Resolve `path` through its deepest existing ancestor, so a symlink in
+/// that ancestor resolves even when the rest does not exist yet. The rest
+/// is appended as written.
+fn resolve_existing_prefix(path: &std::path::Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(existing) {
+            let mut out = resolved;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
     }
 }
 
@@ -883,6 +964,9 @@ pub struct AppState {
 
     /// Single-use, short-lived SSE attach tickets keyed by SHA-256 hex digest.
     pub(crate) attach_tickets: Arc<Mutex<HashMap<String, AttachTicketEntry>>>,
+
+    /// What a durable host restored at startup (RFC 0002 §5).
+    restored: Arc<std::sync::OnceLock<axp_core::RestoredState>>,
 }
 
 /// Entry stored for a single-use `job.attach_ticket`.
@@ -930,6 +1014,7 @@ impl AppState {
             windows_sandbox_init: Arc::new(tokio::sync::OnceCell::new()),
             mcp_sessions: Arc::new(RwLock::new(HashMap::new())),
             attach_tickets: Arc::new(Mutex::new(HashMap::new())),
+            restored: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -959,9 +1044,21 @@ impl AppState {
     pub async fn init_windows_sandbox_if_needed(&self) {
         self.windows_sandbox_init
             .get_or_init(|| async {
-                let restored = std::collections::BTreeSet::new();
+                let restored: std::collections::BTreeSet<String> = self
+                    .restored_state()
+                    .map(|r| {
+                        r.session_ids
+                            .iter()
+                            .map(|s| s.as_str().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 self.runtime
-                    .init_windows_sandbox(self.policy.windows_appcontainer_mode, false, &restored)
+                    .init_windows_sandbox(
+                        self.policy.windows_appcontainer_mode,
+                        self.runtime.is_durable(),
+                        &restored,
+                    )
                     .await;
             })
             .await;
@@ -979,7 +1076,68 @@ impl AppState {
     /// Validate `policy` via [`ServerPolicy::validate_startup`] and attach it to this state.
     pub fn try_with_policy(self, policy: ServerPolicy) -> Result<Self, String> {
         policy.validate_startup()?;
-        Ok(self.apply_policy_unchecked(policy))
+        let state = self.apply_policy_unchecked(policy);
+        match state.policy.state_dir.clone() {
+            Some(dir) => state.enable_durable(&dir),
+            None => Ok(state),
+        }
+    }
+
+    /// Turn on durable host state in `dir` and restore what it holds
+    /// (RFC 0002 §5). An in-memory artifact store is replaced by one under
+    /// `<dir>/artifacts`, because artifacts must survive a restart too.
+    fn enable_durable(mut self, dir: &std::path::Path) -> Result<Self, String> {
+        let store = axp_core::durable::DurableStore::open(dir, &self.policy.host_id)
+            .map_err(|e| e.to_string())?;
+        if !self.runtime.artifacts().is_persistent() {
+            let artifacts = axp_core::ArtifactStore::on_disk(
+                dir.join("artifacts"),
+                axp_core::DEFAULT_ARTIFACT_MAX_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+            self.runtime = self.runtime.with_artifacts(artifacts);
+            self.engine = self.runtime.engine().clone();
+        }
+        let restored = self
+            .runtime
+            .enable_durable(store)
+            .map_err(|e| e.to_string())?;
+        for (sid, ephemeral) in &restored.ephemeral_workspaces {
+            self.register_ephemeral_workspace(sid.clone(), ephemeral.clone());
+        }
+        for dir in &restored.ended_ephemeral_workspaces {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!(
+                    "[axp-durable] cannot remove the directory `{}` of a session that ended at restart: {e}",
+                    dir.display()
+                ),
+            }
+        }
+        axp_core::configure_windows_host(&self.policy.host_id, true);
+        // The state directory holds token digests and every session's job
+        // logs: no environment share and no Windows grant may cover it.
+        let state_dir = dir.to_path_buf();
+        if !self.policy.reserved_config_dirs.contains(&state_dir) {
+            self.policy.reserved_config_dirs.push(state_dir.clone());
+            self.runtime
+                .environments()
+                .set_policy(self.policy.environment_policy());
+        }
+        axp_core::update_windows_host_config(|cfg| {
+            if !cfg.reserved_extra_dirs.contains(&state_dir) {
+                cfg.reserved_extra_dirs.push(state_dir);
+            }
+        });
+        let _ = self.restored.set(restored);
+        Ok(self)
+    }
+
+    /// What this durable host restored at startup, or `None` when the host
+    /// keeps its state in memory.
+    pub fn restored_state(&self) -> Option<&axp_core::RestoredState> {
+        self.restored.get()
     }
 
     pub(crate) fn register_ephemeral_workspace(&self, sid: SessionId, path: PathBuf) {
@@ -1011,12 +1169,29 @@ impl AppState {
     }
 
     pub(crate) fn cleanup_all_ephemeral_workspaces(&self) {
+        // A durable session keeps its directory across the restart. The
+        // server removes it when the session ends.
+        let keeps = |sid: &SessionId| {
+            self.sessions
+                .get(sid)
+                .is_some_and(|s| s.read().unwrap_or_else(|p| p.into_inner()).durable)
+                && self.runtime.is_durable()
+        };
         let dirs: Vec<PathBuf> = {
             let mut map = self
                 .ephemeral_workspaces
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            map.drain().map(|(_, p)| p).collect()
+            let mut removed = Vec::new();
+            map.retain(|sid, dir| {
+                if keeps(sid) {
+                    true
+                } else {
+                    removed.push(dir.clone());
+                    false
+                }
+            });
+            removed
         };
         for dir in dirs {
             #[cfg(target_os = "windows")]
@@ -1272,7 +1447,12 @@ impl AppState {
     ///
     /// Uses `Relaxed` ordering — the returned id is unique within this process
     /// but no cross-thread synchronization of other state is implied.
-    pub fn next_session_id(&self) -> SessionId {
+    ///
+    /// # Errors
+    ///
+    /// On a durable host, returns [`axp_core::Error::DurableState`] when the
+    /// id cannot be reserved in the store.
+    pub fn next_session_id(&self) -> axp_core::Result<SessionId> {
         self.runtime.next_session_id()
     }
 }
@@ -1293,8 +1473,8 @@ mod tests {
     #[test]
     fn next_session_id_is_unique_and_prefixed() {
         let state = AppState::new();
-        let id1 = state.next_session_id();
-        let id2 = state.next_session_id();
+        let id1 = state.next_session_id().expect("session id");
+        let id2 = state.next_session_id().expect("session id");
         assert!(
             id1.as_str().starts_with("s_"),
             "expected s_ prefix: {}",
@@ -1306,7 +1486,7 @@ mod tests {
     #[test]
     fn next_session_id_starts_at_one() {
         let state = AppState::new();
-        let id = state.next_session_id();
+        let id = state.next_session_id().expect("session id");
         assert_eq!(id.as_str(), "s_1");
     }
 
@@ -1314,8 +1494,8 @@ mod tests {
     fn clone_shares_counter() {
         let state = AppState::new();
         let clone = state.clone();
-        let _id1 = state.next_session_id(); // consumes 1
-        let id2 = clone.next_session_id(); // should consume 2
+        let _id1 = state.next_session_id().expect("session id"); // consumes 1
+        let id2 = clone.next_session_id().expect("session id"); // should consume 2
         assert_eq!(id2.as_str(), "s_2");
     }
 
@@ -1349,7 +1529,7 @@ mod tests {
             .index()
             .expect("registry index");
         assert!(index.entries.iter().any(|entry| entry.name == "search"));
-        assert_eq!(state.next_session_id().as_str(), "s_1");
+        assert_eq!(state.next_session_id().expect("session id").as_str(), "s_1");
     }
 
     #[test]
@@ -1503,8 +1683,15 @@ mod tests {
 
         let state = AppState::with_runtime(runtime);
         assert!(state.sessions.get(&sid).is_some());
-        assert_eq!(state.next_session_id().as_str(), "s_2");
-        assert_eq!(state.runtime.next_session_id().as_str(), "s_3");
+        assert_eq!(state.next_session_id().expect("session id").as_str(), "s_2");
+        assert_eq!(
+            state
+                .runtime
+                .next_session_id()
+                .expect("session id")
+                .as_str(),
+            "s_3"
+        );
     }
 
     #[test]
@@ -1613,7 +1800,7 @@ mod tests {
             )
             .expect("open parent session");
 
-        let child_id = state.next_session_id();
+        let child_id = state.next_session_id().expect("session id");
         let child_token = CapToken::generate().expect("child token");
         state
             .sessions
@@ -1658,6 +1845,55 @@ mod tests {
                 .is_empty(),
             "closing parent session must immediately purge cascaded child attach tickets"
         );
+    }
+
+    #[test]
+    fn validate_startup_refuses_a_relative_or_workspace_state_dir() {
+        let relative = ServerPolicy::default()
+            .with_state_dir(Some(PathBuf::from("state")))
+            .validate_startup()
+            .expect_err("a relative state_dir is refused");
+        assert!(relative.contains("absolute"), "err={relative}");
+
+        let root = tempfile::tempdir().expect("root");
+        let inside = ServerPolicy::default()
+            .with_workspace_roots(&[root.path().to_path_buf()])
+            .expect("roots")
+            .with_state_dir(Some(root.path().join("axp-state")))
+            .validate_startup()
+            .expect_err("a state_dir inside a workspace root is refused");
+        assert!(inside.contains("inside workspace root"), "err={inside}");
+
+        let outside = tempfile::tempdir().expect("outside");
+        ServerPolicy::default()
+            .with_workspace_roots(&[root.path().to_path_buf()])
+            .expect("roots")
+            .with_state_dir(Some(outside.path().to_path_buf()))
+            .validate_startup()
+            .expect("a state_dir outside every root is accepted");
+
+        let dotdot = ServerPolicy::default()
+            .with_workspace_roots(&[root.path().to_path_buf()])
+            .expect("roots")
+            .with_state_dir(Some(outside.path().join("..").join("state")))
+            .validate_startup()
+            .expect_err("a state_dir with `..` is refused");
+        assert!(dotdot.contains(".."), "err={dotdot}");
+
+        // A symlink to the workspace root, with a state_dir below it that does
+        // not exist yet, resolves through the link.
+        #[cfg(unix)]
+        {
+            let link = outside.path().join("link");
+            std::os::unix::fs::symlink(root.path(), &link).expect("symlink");
+            let linked = ServerPolicy::default()
+                .with_workspace_roots(&[root.path().to_path_buf()])
+                .expect("roots")
+                .with_state_dir(Some(link.join("new").join("state")))
+                .validate_startup()
+                .expect_err("a state_dir behind a link into a root is refused");
+            assert!(linked.contains("inside workspace root"), "err={linked}");
+        }
     }
 
     #[test]

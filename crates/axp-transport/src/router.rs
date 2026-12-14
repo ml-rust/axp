@@ -68,8 +68,11 @@ where
             .environments()
             .startup_reconcile(
                 &state.policy.host_id,
-                false,
-                &std::collections::HashSet::new(),
+                state.runtime.is_durable(),
+                &state
+                    .restored_state()
+                    .map(|r| r.session_ids.clone())
+                    .unwrap_or_default(),
             )
             .await;
     }

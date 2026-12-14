@@ -176,6 +176,27 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 | `--mcp-bridge <program>` | None | Program that runs the tool. |
 | `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
 | `--env-config <path>` | None | JSON file configuring execution environment providers (requires `--features env-oci`, `env-vz`, or `env-hcs`). |
+| `--state-dir <PATH>` | None | Keep sessions, jobs and artifacts across a restart. Must lie outside every workspace root. |
+
+### Keeping sessions across a restart
+
+Without `--state-dir`, a restart ends every session and job. With it, `session.open` reports `lifecycle.durable: true`, and after a restart:
+
+| Before the restart | After the restart |
+| ------------------ | ----------------- |
+| Open session | Continues with the same id and token. |
+| Closed, expired or idle-timed-out session | Stays ended. Its token fails. |
+| Finished job | Keeps its status and logs. |
+| Running or waiting job | Reports `interrupted`. It never runs again. |
+| `job.start` with a known `idempotency_key` | Returns the recorded job. A changed request under the same key fails with `idempotency_conflict`. |
+| Open terminal channel | Reports `closed` with `close_reason: "interrupted"`. |
+| Artifact | Readable by id. |
+
+Session, job and channel ids are never issued twice. MCP sessions end at a restart. Time the server is down counts toward a session's idle timeout.
+
+On Linux and macOS, a crash can leave the processes of a job or terminal running. The next start kills them. Each process records itself in the state directory before it runs any command, so a crash at any moment leaves no process unrecorded. On Windows, a job's processes end with the server.
+
+A clean shutdown also marks running jobs `interrupted`. A second server on the same state directory stops with an error. So does a server whose host id differs from the one the directory was created with. On Unix, the server sets the state directory to mode `0700` and its files to `0600`.
 
 ## Sandbox tiers
 
@@ -238,7 +259,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 ## Not available yet
 
 - Non-terminal interactive channel profiles are not specified yet (interactive terminal channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1` on Linux, macOS, and Windows).
-- Sessions that survive a server restart. A restart ends all sessions and jobs.
+- Running jobs and terminals that continue across a server restart (`lifecycle.reattach_running` is always `false`).
 - Client libraries in languages other than Rust.
 
 ## Versions
