@@ -9,6 +9,7 @@ pub mod link;
 pub mod protocol;
 pub mod records;
 pub mod tail_reader;
+pub mod terminal_runner;
 
 pub use crate::job::log::JobLogAppender;
 

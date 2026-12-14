@@ -344,6 +344,18 @@ pub struct KeeperSpawnSpec {
     pub windows_app_container: Option<axp_sandbox::WindowsAppContainerSpec>,
 }
 
+impl KeeperSpawnSpec {
+    /// Return whether this spawn spec supervises a terminal or a job.
+    #[must_use]
+    pub const fn kind(&self) -> KeeperKind {
+        if self.tty || (self.log_path.is_none() && self.terminal_retention_bytes.is_some()) {
+            KeeperKind::Terminal
+        } else {
+            KeeperKind::Job
+        }
+    }
+}
+
 /// Control messages exchanged over `FrameKind::Control` on the keeper link
 /// (RFC 0009 §§5–13).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +451,11 @@ pub enum KeeperControl {
         seq: u64,
         /// Base64-encoded output/control bytes.
         data_b64: String,
+    },
+    /// Server confirmation of received downstream terminal frames up to `seq`.
+    TerminalDownAck {
+        /// Highest confirmed downstream sequence number.
+        seq: u64,
     },
     /// Terminal window resize request.
     TerminalResize {
@@ -666,6 +683,7 @@ mod tests {
                 seq: 1,
                 data_b64: "aGk=".to_owned(),
             },
+            KeeperControl::TerminalDownAck { seq: 1 },
             KeeperControl::TerminalResize {
                 cols: 120,
                 rows: 40,
@@ -701,5 +719,9 @@ mod tests {
             let back: KeeperControl = serde_json::from_slice(&json).expect("deserialize");
             assert_eq!(back, msg);
         }
+        assert_eq!(
+            KeeperControl::TerminalDownAck { seq: 7 },
+            KeeperControl::TerminalDownAck { seq: 7 }
+        );
     }
 }

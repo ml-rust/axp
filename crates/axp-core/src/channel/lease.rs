@@ -17,6 +17,7 @@ use axp_proto::{
     LeaseRoleReason, LeaseState, LeaseStateView, LeaseStatus, PendingLeaseView, SessionId,
     StateEntry, StateSummary,
 };
+use serde::{Deserialize, Serialize};
 
 use super::{
     AttachmentCommand, AttachmentState, CHANNEL_STATE_URI_PREFIX, Channel, ChannelControlFrame,
@@ -96,6 +97,92 @@ pub(crate) struct PendingRequest {
 pub(crate) struct PendingDrainFinish {
     pub(crate) attachment_id: Option<u64>,
     pub(crate) demoted_lease_aware: bool,
+}
+
+/// Serializable snapshot of an active held lease (RFC 0009 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldLeaseSnapshot {
+    /// Active lease identifier.
+    pub lease_id: LeaseId,
+    /// Holding session identifier.
+    pub session_id: SessionId,
+    /// Explicit or implicit origin.
+    pub origin: LeaseOrigin,
+    /// Optional actor classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<LeaseActor>,
+    /// Optional holder note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Lease TTL in milliseconds.
+    pub ttl_ms: u64,
+    /// Wall-clock acquisition time in Unix milliseconds.
+    pub acquired_at_millis: u64,
+    /// Wall-clock expiration deadline in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_millis: Option<u64>,
+}
+
+/// Serializable snapshot of a displaced return-stack entry (RFC 0009 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnStackEntrySnapshot {
+    /// Prior holder session identifier.
+    pub session_id: SessionId,
+    /// Explicit or implicit origin.
+    pub origin: LeaseOrigin,
+    /// Optional actor classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<LeaseActor>,
+    /// Optional holder note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Lease TTL in milliseconds.
+    pub ttl_ms: u64,
+}
+
+/// Serializable snapshot of a pending control-lease request (RFC 0009 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRequestSnapshot {
+    /// Pending request lease identifier.
+    pub lease_id: LeaseId,
+    /// Requesting session identifier.
+    pub session_id: SessionId,
+    /// Optional actor classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<LeaseActor>,
+    /// Optional request note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Requested lease TTL in milliseconds.
+    pub ttl_ms: u64,
+    /// Wall-clock request expiration time in Unix milliseconds.
+    pub expires_at_millis: u64,
+}
+
+/// Serializable snapshot of a channel's [`LeaseTable`] stored in a terminal
+/// keeper across server restarts (RFC 0009 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseTableSnapshot {
+    /// Whether lease management is enabled on the channel.
+    pub enabled: bool,
+    /// Current monotonic control epoch.
+    pub control_epoch: u64,
+    /// Bounded `(control_epoch, epoch_end_seq)` history ring (max 16 entries).
+    #[serde(default)]
+    pub epoch_history: Vec<(u64, u64)>,
+    /// Currently held lease, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldLeaseSnapshot>,
+    /// Displaced holder return stack (bottom to top).
+    #[serde(default)]
+    pub return_stack: Vec<ReturnStackEntrySnapshot>,
+    /// Pending lease requests in FIFO order.
+    #[serde(default)]
+    pub pending: Vec<PendingRequestSnapshot>,
+    /// Monotonic lease state revision counter.
+    pub state_revision: u64,
+    /// First upstream `seq` belonging to `control_epoch`.
+    pub current_epoch_start_seq: u64,
 }
 
 /// Per-channel control-lease state machine stored inside `ChannelStateInner`.
@@ -214,6 +301,49 @@ impl LeaseTable {
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
+        }
+    }
+
+    pub(crate) fn to_snapshot(&self) -> LeaseTableSnapshot {
+        LeaseTableSnapshot {
+            enabled: self.enabled,
+            control_epoch: self.control_epoch,
+            epoch_history: self.epoch_history.iter().copied().collect(),
+            held: self.held.as_ref().map(|h| HeldLeaseSnapshot {
+                lease_id: h.lease_id.clone(),
+                session_id: h.session_id.clone(),
+                origin: h.origin,
+                actor: h.actor,
+                note: h.note.clone(),
+                ttl_ms: h.ttl_ms,
+                acquired_at_millis: h.acquired_at_millis,
+                expires_at_millis: h.expires_at_millis,
+            }),
+            return_stack: self
+                .return_stack
+                .iter()
+                .map(|e| ReturnStackEntrySnapshot {
+                    session_id: e.session_id.clone(),
+                    origin: e.origin,
+                    actor: e.actor,
+                    note: e.note.clone(),
+                    ttl_ms: e.ttl_ms,
+                })
+                .collect(),
+            pending: self
+                .pending
+                .iter()
+                .map(|p| PendingRequestSnapshot {
+                    lease_id: p.lease_id.clone(),
+                    session_id: p.session_id.clone(),
+                    actor: p.actor,
+                    note: p.note.clone(),
+                    ttl_ms: p.ttl_ms,
+                    expires_at_millis: p.expires_at_millis,
+                })
+                .collect(),
+            state_revision: self.state_revision,
+            current_epoch_start_seq: self.current_epoch_start_seq,
         }
     }
 }
@@ -1715,5 +1845,514 @@ impl Channel {
 
         self.emit_post_actions(actions);
         Ok(resp)
+    }
+
+    /// Serialize the channel's lease table as JSON for atomic commit to a
+    /// terminal keeper (`LeaseCommit`, RFC 0009 §9).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ExecutionFailed`] if JSON serialization fails.
+    pub fn export_lease_table_json(&self) -> Result<String> {
+        let snap = {
+            let st = self.lock_state();
+            st.lease.to_snapshot()
+        };
+        serde_json::to_string(&snap).map_err(|e| Error::ExecutionFailed {
+            reason: format!("serialize lease table snapshot failed: {e}"),
+        })
+    }
+
+    /// Restore the channel's lease table from `StatusResp.lease_table_json`
+    /// after a host restart, ending implicit leases and expiring past-deadline
+    /// explicit leases and pending requests (RFC 0009 §9).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] if `json` is malformed or
+    /// [`Error::ChannelClosed`] if the channel is already closed.
+    pub fn import_lease_table_json(&self, json: &str) -> Result<()> {
+        self.import_lease_table_json_at(json, now_millis())
+    }
+
+    pub(crate) fn import_lease_table_json_at(&self, json: &str, now: u64) -> Result<()> {
+        let snap: LeaseTableSnapshot =
+            serde_json::from_str(json).map_err(|e| Error::InvalidParams {
+                reason: format!("invalid lease table snapshot JSON: {e}"),
+            })?;
+
+        let mut max_lease_num: Option<u64> = None;
+        for id in snap
+            .held
+            .iter()
+            .map(|h| &h.lease_id)
+            .chain(snap.pending.iter().map(|p| &p.lease_id))
+        {
+            if let Some(n) = id.0.strip_prefix("l_").and_then(|s| s.parse::<u64>().ok()) {
+                max_lease_num = Some(max_lease_num.map_or(n, |cur| cur.max(n)));
+            }
+        }
+        if let Some(max_n) = max_lease_num {
+            self.raise_lease_id_floor(max_n.saturating_add(1));
+        }
+
+        let actions = {
+            let mut st = self.lock_state();
+            if st.state == ChannelState::Closed {
+                return Err(Error::ChannelClosed {
+                    channel_id: self.channel_id.clone(),
+                });
+            }
+
+            let mut actions = LeasePostActions::default();
+            if let Some(prev) = st.lease.held.take() {
+                actions.removed_leases.push(prev.lease_id);
+            }
+            while let Some(prev) = st.lease.pending.pop_front() {
+                actions.removed_leases.push(prev.lease_id);
+            }
+
+            st.lease.enabled = snap.enabled;
+            st.lease.control_epoch = snap.control_epoch;
+            st.lease.epoch_history.clear();
+            let hist_skip = snap.epoch_history.len().saturating_sub(EPOCH_HISTORY_CAP);
+            for (ep, end_seq) in snap.epoch_history.into_iter().skip(hist_skip) {
+                st.lease.epoch_history.push_back((ep, end_seq));
+            }
+            st.lease.state_revision = snap.state_revision.max(1);
+            st.lease.current_epoch_start_seq = snap.current_epoch_start_seq;
+            st.lease.draining_free_epoch = None;
+            st.lease.draining_free_session = None;
+            st.lease.draining_finish = None;
+
+            let mut state_changed = false;
+
+            // Control attachments drop at restart, so implicit return-stack entries end.
+            st.lease.return_stack.clear();
+            for entry in snap.return_stack {
+                if entry.origin == LeaseOrigin::Explicit {
+                    st.lease.return_stack.push(ReturnStackEntry {
+                        session_id: entry.session_id,
+                        origin: LeaseOrigin::Explicit,
+                        actor: entry.actor,
+                        note: entry.note,
+                        ttl_ms: entry.ttl_ms,
+                        demoted_attachment_id: None,
+                    });
+                } else {
+                    state_changed = true;
+                }
+            }
+
+            // Restore pending requests, expiring any whose deadline elapsed.
+            st.lease.pending.clear();
+            for req in snap.pending {
+                if req.expires_at_millis <= now {
+                    state_changed = true;
+                    actions.audits.push((
+                        req.session_id,
+                        AuditEventKind::LeaseEnded {
+                            channel_id: self.channel_id.clone(),
+                            lease_id: req.lease_id,
+                            end_reason: LeaseEndReason::Expired,
+                        },
+                    ));
+                } else {
+                    st.lease.pending.push_back(PendingRequest {
+                        lease_id: req.lease_id,
+                        session_id: req.session_id,
+                        actor: req.actor,
+                        note: req.note,
+                        ttl_ms: req.ttl_ms,
+                        expires_at_millis: req.expires_at_millis,
+                    });
+                }
+            }
+
+            // Restore held lease; end implicit leases and past-deadline explicit leases.
+            match snap.held {
+                None => {}
+                Some(held) if held.origin == LeaseOrigin::Implicit => {
+                    state_changed = true;
+                    actions.audits.push((
+                        held.session_id.clone(),
+                        AuditEventKind::LeaseEnded {
+                            channel_id: self.channel_id.clone(),
+                            lease_id: held.lease_id,
+                            end_reason: LeaseEndReason::Released,
+                        },
+                    ));
+                    st.lease.return_stack.clear();
+                    if let Some(next_req) = self.pop_live_pending_locked(&mut st) {
+                        Self::end_epoch_handover_locked(&mut st);
+                        self.install_granted_request_locked(
+                            &mut st,
+                            next_req,
+                            &held.session_id,
+                            now,
+                            &mut actions,
+                        );
+                    } else {
+                        let old_epoch = st.lease.control_epoch;
+                        let epoch_end_seq = Self::compute_epoch_end_seq(&st);
+                        st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+                        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                        st.lease.current_epoch_start_seq = st.up_next_seq;
+                    }
+                }
+                Some(held) => {
+                    if held.expires_at_millis.is_some_and(|exp| exp <= now) {
+                        state_changed = true;
+                        actions.audits.push((
+                            held.session_id.clone(),
+                            AuditEventKind::LeaseEnded {
+                                channel_id: self.channel_id.clone(),
+                                lease_id: held.lease_id,
+                                end_reason: LeaseEndReason::Expired,
+                            },
+                        ));
+                        st.lease.return_stack.clear();
+                        if let Some(next_req) = self.pop_live_pending_locked(&mut st) {
+                            Self::end_epoch_handover_locked(&mut st);
+                            self.install_granted_request_locked(
+                                &mut st,
+                                next_req,
+                                &held.session_id,
+                                now,
+                                &mut actions,
+                            );
+                        } else {
+                            let old_epoch = st.lease.control_epoch;
+                            let epoch_end_seq = Self::compute_epoch_end_seq(&st);
+                            st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+                            st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                            st.lease.current_epoch_start_seq = st.up_next_seq;
+                        }
+                    } else {
+                        st.lease.held = Some(HeldLease {
+                            lease_id: held.lease_id,
+                            session_id: held.session_id,
+                            origin: LeaseOrigin::Explicit,
+                            actor: held.actor,
+                            note: held.note,
+                            ttl_ms: held.ttl_ms,
+                            acquired_at_millis: held.acquired_at_millis,
+                            expires_at_millis: held.expires_at_millis,
+                            implicit_attachment_id: None,
+                        });
+                    }
+                }
+            }
+
+            if let Some(held) = st.lease.held.as_ref() {
+                actions.added_leases.push(held.lease_id.clone());
+            }
+            for req in &st.lease.pending {
+                actions.added_leases.push(req.lease_id.clone());
+            }
+
+            if st.lease.enabled && (st.lease.held.is_some() || !st.lease.pending.is_empty()) {
+                actions.wake_lease_timer = true;
+            }
+            if state_changed {
+                st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+            }
+            if st.lease.enabled {
+                actions.notify_state_rev = Some(st.lease.state_revision);
+            }
+            actions
+        };
+
+        self.emit_post_actions(actions);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+
+    use axp_proto::{ChannelBindingSpec, ChannelDirectionSpec, ChannelDirections, DeliveryClass};
+
+    use super::*;
+    use crate::channel::{ChannelLimitsPolicy, ChannelSource, SourceFuture, TerminalControl};
+    use crate::{CapabilitySet, SessionOptions, SessionStore};
+
+    struct NoopSource;
+
+    impl ChannelSource for NoopSource {
+        fn write_all<'a>(&'a self, _data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn apply_control<'a>(
+            &'a self,
+            _ctrl: TerminalControl,
+        ) -> SourceFuture<'a, std::io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_hup(&self) {}
+    }
+
+    fn open_test_session(sessions: &SessionStore, id: &SessionId) {
+        let token = crate::CapToken::generate().expect("token");
+        sessions
+            .open_with_options(
+                id.clone(),
+                None,
+                axp_proto::EnforcementTier::DevNone,
+                CapabilitySet::new(vec![crate::RuntimeCapability::ChannelControl {
+                    kind: "terminal".to_owned(),
+                    channel_id: None,
+                }]),
+                token,
+                SessionOptions {
+                    protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                    negotiated_profiles: BTreeMap::new(),
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open session");
+    }
+
+    fn make_lease_channel(
+        sessions: &SessionStore,
+        lease_index: &Arc<RwLock<HashMap<LeaseId, ChannelId>>>,
+        next_lease_id: &Arc<AtomicU64>,
+        owner: &SessionId,
+        id: &str,
+    ) -> Arc<Channel> {
+        let (ch, _) = Channel::new(
+            ChannelId(id.to_owned()),
+            "terminal".to_owned(),
+            owner.clone(),
+            None,
+            ChannelDirections {
+                down: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+                up: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+            },
+            ChannelBindingSpec::ws(),
+            ChannelLimitsPolicy::default(),
+            Arc::new(NoopSource),
+            sessions.clone(),
+            None,
+            None,
+            false,
+            true,
+        )
+        .expect("create channel");
+        ch.set_lease_context(Arc::clone(next_lease_id), None, Arc::clone(lease_index));
+        ch
+    }
+
+    #[tokio::test]
+    async fn lease_table_snapshot_round_trip_preserves_explicit_lease_and_expires_on_restart() {
+        let sessions = SessionStore::new();
+        let owner = SessionId("s_owner".to_owned());
+        let human = SessionId("s_human".to_owned());
+        open_test_session(&sessions, &owner);
+        open_test_session(&sessions, &human);
+
+        let lease_index1 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id1 = Arc::new(AtomicU64::new(1));
+        let ch1 = make_lease_channel(&sessions, &lease_index1, &next_id1, &owner, "c_1");
+
+        let (acq, _) = ch1
+            .lease_acquire(
+                &human,
+                LeaseMode::IfFree,
+                Some(60_000),
+                Some(LeaseActor::Human),
+                Some("operator".to_owned()),
+            )
+            .expect("acquire explicit lease");
+        let (req, _) = ch1
+            .lease_acquire(&owner, LeaseMode::Request, Some(60_000), None, None)
+            .expect("queue pending request");
+        assert_eq!(req.state, LeaseState::Pending);
+
+        let json = ch1.export_lease_table_json().expect("export json");
+
+        // Restart into a fresh Channel instance while deadline is still in the future.
+        let lease_index2 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id2 = Arc::new(AtomicU64::new(1));
+        let ch2 = make_lease_channel(&sessions, &lease_index2, &next_id2, &owner, "c_1");
+        let before_expiry = acq.expires_at_millis.expect("exp").saturating_sub(1_000);
+        ch2.import_lease_table_json_at(&json, before_expiry)
+            .expect("import before expiry");
+
+        let view = ch2.status_snapshot(&human).lease.expect("lease view");
+        assert_eq!(view.status, LeaseStatus::Held);
+        assert_eq!(view.control_epoch, acq.control_epoch);
+        assert_eq!(view.holder, Some(LeaseHolderRelation::SelfHolder));
+        assert_eq!(view.origin, Some(LeaseOrigin::Explicit));
+        assert_eq!(view.actor, Some(LeaseActor::Human));
+        assert_eq!(view.note.as_deref(), Some("operator"));
+        assert_eq!(view.pending.len(), 1);
+        assert_eq!(
+            lease_index2
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&acq.lease_id),
+            Some(&ChannelId("c_1".to_owned()))
+        );
+
+        // Renewing restored lease works and next claimed lease id does not collide.
+        ch2.lease_renew(&human, &acq.lease_id, Some(60_000))
+            .expect("renew restored lease");
+        assert!(next_id2.load(std::sync::atomic::Ordering::SeqCst) > 2);
+
+        // Restart after deadline elapsed expires both the explicit held lease and pending request.
+        let lease_index3 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id3 = Arc::new(AtomicU64::new(1));
+        let ch3 = make_lease_channel(&sessions, &lease_index3, &next_id3, &owner, "c_1");
+        let after_expiry = acq
+            .expires_at_millis
+            .expect("exp")
+            .max(req.expires_at_millis.expect("req exp"))
+            .saturating_add(1);
+        ch3.import_lease_table_json_at(&json, after_expiry)
+            .expect("import after expiry");
+
+        let expired_view = ch3.status_snapshot(&human).lease.expect("lease view");
+        assert_eq!(expired_view.status, LeaseStatus::Free);
+        assert_eq!(expired_view.holder, None);
+        assert!(expired_view.pending.is_empty());
+        assert_eq!(expired_view.control_epoch, acq.control_epoch + 1);
+        assert!(
+            lease_index3
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        );
+
+        let human_handle = sessions.get(&human).expect("human session");
+        let human_audits = human_handle
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .audit_events()
+            .clone();
+        assert!(human_audits.iter().any(|ev| matches!(
+            &ev.kind,
+            AuditEventKind::LeaseEnded {
+                lease_id,
+                end_reason: LeaseEndReason::Expired,
+                ..
+            } if *lease_id == acq.lease_id
+        )));
+    }
+
+    #[tokio::test]
+    async fn lease_table_snapshot_ends_implicit_leases_and_implicit_stack_on_restart() {
+        let sessions = SessionStore::new();
+        let owner = SessionId("s_owner".to_owned());
+        let taker = SessionId("s_taker".to_owned());
+        open_test_session(&sessions, &owner);
+        open_test_session(&sessions, &taker);
+
+        let lease_index1 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id1 = Arc::new(AtomicU64::new(1));
+        let ch1 = make_lease_channel(&sessions, &lease_index1, &next_id1, &owner, "c_imp");
+
+        // Implicit lease established by control attachment.
+        let att = ch1
+            .attach(owner.clone(), ChannelRole::Control, None, true, None)
+            .expect("implicit attach");
+        let implicit_json = ch1.export_lease_table_json().expect("export implicit");
+
+        let lease_index2 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id2 = Arc::new(AtomicU64::new(1));
+        let ch2 = make_lease_channel(&sessions, &lease_index2, &next_id2, &owner, "c_imp");
+        ch2.import_lease_table_json(&implicit_json)
+            .expect("import implicit");
+        let view = ch2.status_snapshot(&owner).lease.expect("lease view");
+        assert_eq!(view.status, LeaseStatus::Free);
+        assert_eq!(view.control_epoch, 2);
+
+        // Takeover over implicit lease places an implicit entry on return_stack;
+        // on restart, explicit holder survives and implicit stack entry is pruned.
+        let (takeover_resp, _) = ch1
+            .lease_acquire(
+                &taker,
+                LeaseMode::Takeover,
+                Some(60_000),
+                Some(LeaseActor::Human),
+                None,
+            )
+            .expect("takeover");
+        let stack_json = ch1.export_lease_table_json().expect("export with stack");
+
+        let lease_index3 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id3 = Arc::new(AtomicU64::new(1));
+        let ch3 = make_lease_channel(&sessions, &lease_index3, &next_id3, &owner, "c_imp");
+        ch3.import_lease_table_json(&stack_json)
+            .expect("import with stack");
+        let stack_view = ch3.status_snapshot(&taker).lease.expect("view");
+        assert_eq!(stack_view.status, LeaseStatus::Held);
+        assert_eq!(stack_view.holder, Some(LeaseHolderRelation::SelfHolder));
+        assert_eq!(stack_view.control_epoch, takeover_resp.control_epoch);
+        assert_eq!(stack_view.depth, 1);
+
+        drop(att);
+    }
+
+    #[tokio::test]
+    async fn lease_table_snapshot_promotes_live_pending_when_held_expires_on_restart() {
+        let sessions = SessionStore::new();
+        let owner = SessionId("s_owner".to_owned());
+        let waiter = SessionId("s_waiter".to_owned());
+        open_test_session(&sessions, &owner);
+        open_test_session(&sessions, &waiter);
+
+        let lease_index1 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id1 = Arc::new(AtomicU64::new(1));
+        let ch1 = make_lease_channel(&sessions, &lease_index1, &next_id1, &owner, "c_prom");
+
+        let (held, _) = ch1
+            .lease_acquire(&owner, LeaseMode::IfFree, Some(45_000), None, None)
+            .expect("owner held");
+        let (pending, _) = ch1
+            .lease_acquire(
+                &waiter,
+                LeaseMode::Request,
+                Some(60_000),
+                Some(LeaseActor::Agent),
+                None,
+            )
+            .expect("waiter request");
+
+        let json = ch1.export_lease_table_json().expect("export");
+        // Pick a timestamp strictly after held expiry (45s) and before request expiry (60s).
+        let held_exp = held.expires_at_millis.expect("held exp");
+        let req_exp = pending.expires_at_millis.expect("req exp");
+        assert!(held_exp < req_exp);
+        let mid_now = held_exp + 1;
+
+        let lease_index2 = Arc::new(RwLock::new(HashMap::new()));
+        let next_id2 = Arc::new(AtomicU64::new(1));
+        let ch2 = make_lease_channel(&sessions, &lease_index2, &next_id2, &owner, "c_prom");
+        ch2.import_lease_table_json_at(&json, mid_now)
+            .expect("import mid_now");
+
+        let waiter_view = ch2.status_snapshot(&waiter).lease.expect("waiter view");
+        assert_eq!(waiter_view.status, LeaseStatus::Held);
+        assert_eq!(waiter_view.holder, Some(LeaseHolderRelation::SelfHolder));
+        assert_eq!(waiter_view.origin, Some(LeaseOrigin::Explicit));
+        assert_eq!(waiter_view.actor, Some(LeaseActor::Agent));
+        assert_eq!(waiter_view.control_epoch, held.control_epoch + 1);
+        assert!(waiter_view.pending.is_empty());
+        assert_eq!(
+            lease_index2
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&pending.lease_id),
+            Some(&ChannelId("c_prom".to_owned()))
+        );
     }
 }

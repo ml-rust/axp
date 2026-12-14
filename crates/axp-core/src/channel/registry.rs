@@ -1,6 +1,7 @@
 //! Thread-safe channel registry, session reachability, and slot reservation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicU64};
 use std::time::Duration;
@@ -92,6 +93,23 @@ impl Drop for OpenSlotGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ReattachConfig {
+    reattach_window: Duration,
+    max_keepers: usize,
+    keeper_exe: Option<PathBuf>,
+}
+
+impl Default for ReattachConfig {
+    fn default() -> Self {
+        Self {
+            reattach_window: Duration::ZERO,
+            max_keepers: crate::keeper::DEFAULT_MAX_KEEPERS,
+            keeper_exe: None,
+        }
+    }
+}
+
 /// Thread-safe registry of live and retained-closed [`Channel`] instances.
 ///
 /// Cheap to clone — all clones share the same underlying map, policy, and hooks.
@@ -115,6 +133,7 @@ pub struct ChannelRegistry {
     #[cfg_attr(not(unix), allow(dead_code))]
     egress_state: Arc<RwLock<Arc<EgressRuntimeState>>>,
     environments: Arc<RwLock<Option<EnvironmentRegistry>>>,
+    reattach: Arc<RwLock<ReattachConfig>>,
     /// Windows sandbox of each session, shared with the job engine.
     #[cfg(windows)]
     sandboxes: Arc<RwLock<crate::job::SessionSandboxes>>,
@@ -157,9 +176,59 @@ impl ChannelRegistry {
             )))),
             egress_policy: Arc::new(RwLock::new(default_egress)),
             environments: Arc::new(RwLock::new(None)),
+            reattach: Arc::new(RwLock::new(ReattachConfig::default())),
             #[cfg(windows)]
             sandboxes: Arc::new(RwLock::new(Arc::new(Mutex::new(HashMap::new())))),
         }
+    }
+
+    /// Configure reattach-running keeper supervision for terminal channels
+    /// (RFC 0009 §§3, 8).
+    pub fn set_reattach_config(&self, window: Duration, max_keepers: usize, keeper_exe: PathBuf) {
+        let mut cfg = self.reattach.write().unwrap_or_else(|p| p.into_inner());
+        cfg.reattach_window = window;
+        cfg.max_keepers = max_keepers;
+        cfg.keeper_exe = Some(keeper_exe);
+    }
+
+    /// Builder variant of [`Self::set_reattach_config`].
+    #[must_use]
+    pub fn with_reattach_config(
+        self,
+        window: Duration,
+        max_keepers: usize,
+        keeper_exe: PathBuf,
+    ) -> Self {
+        self.set_reattach_config(window, max_keepers, keeper_exe);
+        self
+    }
+
+    /// Configured reattach window (`Duration::ZERO` when disabled).
+    #[must_use]
+    pub fn reattach_window(&self) -> Duration {
+        self.reattach
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .reattach_window
+    }
+
+    /// Configured maximum concurrent keeper count.
+    #[must_use]
+    pub fn max_keepers(&self) -> usize {
+        self.reattach
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .max_keepers
+    }
+
+    /// Configured staged keeper executable path, if set.
+    #[must_use]
+    pub fn keeper_exe(&self) -> Option<PathBuf> {
+        self.reattach
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keeper_exe
+            .clone()
     }
 
     /// Share the job engine's per-session Windows sandboxes with terminals.
