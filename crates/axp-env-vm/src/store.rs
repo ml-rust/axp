@@ -17,16 +17,10 @@ use crate::sys::{
 };
 
 /// Compiled SHA-256 of `SHA256SUMS` for the `x86_64` guest kit.
-pub const COMPILED_KIT_SHA256_X86_64: &str = match option_env!("AXP_VM_KIT_SHA256_X86_64") {
-    Some(v) => v,
-    None => "0000000000000000000000000000000000000000000000000000000000000000",
-};
+pub const COMPILED_KIT_SHA256_X86_64: Option<&str> = option_env!("AXP_VM_KIT_SHA256_X86_64");
 
 /// Compiled SHA-256 of `SHA256SUMS` for the `aarch64` guest kit.
-pub const COMPILED_KIT_SHA256_AARCH64: &str = match option_env!("AXP_VM_KIT_SHA256_AARCH64") {
-    Some(v) => v,
-    None => "0000000000000000000000000000000000000000000000000000000000000000",
-};
+pub const COMPILED_KIT_SHA256_AARCH64: Option<&str> = option_env!("AXP_VM_KIT_SHA256_AARCH64");
 
 const IO_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
@@ -87,6 +81,29 @@ pub fn active_kit_sha256(override_sha256: Option<&str>) -> Result<String> {
     active_kit_sha256_for_arch(arch, override_sha256)
 }
 
+/// Return the compiled-in `SHA256SUMS` hash for an explicit `arch`, or `None`
+/// when unset or all-zeros.
+pub fn compiled_kit_sha256_for_arch(arch: &str) -> Result<Option<&'static str>> {
+    let raw = match arch {
+        "x86_64" => COMPILED_KIT_SHA256_X86_64,
+        "aarch64" => COMPILED_KIT_SHA256_AARCH64,
+        other => {
+            return Err(Error::EnvironmentBackendUnavailable {
+                reason: format!("unsupported VM kit architecture `{other}`"),
+                cause: None,
+            });
+        }
+    };
+    Ok(raw.filter(|s| !s.is_empty() && !s.bytes().all(|b| b == b'0')))
+}
+
+/// Return the compiled-in `SHA256SUMS` hash for the current host architecture,
+/// or `None` when unset or all-zeros.
+pub fn compiled_kit_sha256() -> Result<Option<&'static str>> {
+    let arch = host_kit_arch()?;
+    compiled_kit_sha256_for_arch(arch)
+}
+
 /// Resolve the active `SHA256SUMS` hash for an explicit `arch`.
 pub fn active_kit_sha256_for_arch(arch: &str, override_sha256: Option<&str>) -> Result<String> {
     if let Some(ov) = override_sha256 {
@@ -94,14 +111,21 @@ pub fn active_kit_sha256_for_arch(arch: &str, override_sha256: Option<&str>) -> 
             reason: format!("invalid vm_kit_override_sha256 `{ov}`: expected 64 hex chars"),
         });
     }
-    match arch {
-        "x86_64" => Ok(COMPILED_KIT_SHA256_X86_64.to_owned()),
-        "aarch64" => Ok(COMPILED_KIT_SHA256_AARCH64.to_owned()),
-        other => Err(Error::EnvironmentBackendUnavailable {
-            reason: format!("unsupported VM kit architecture `{other}`"),
-            cause: None,
-        }),
+    if let Some(compiled) = compiled_kit_sha256_for_arch(arch)? {
+        return normalize_sha256_hex(compiled).ok_or_else(|| {
+            Error::EnvironmentBackendUnavailable {
+                reason: format!(
+                    "compiled AXP_VM_KIT_SHA256_{} `{compiled}` is not 64 hex chars",
+                    arch.to_uppercase()
+                ),
+                cause: None,
+            }
+        });
     }
+    Err(Error::EnvironmentBackendUnavailable {
+        reason: "binary was built without a pinned guest kit hash (build with AXP_VM_KIT_SHA256_* or set vm_kit_override_sha256 in --env-config)".to_owned(),
+        cause: None,
+    })
 }
 
 /// Manages `<state_root>/store/{images,kits/<arch>}` (RFC 0008 §§3–4).
@@ -1392,5 +1416,23 @@ mod tests {
         dup_bytes.extend(std::iter::repeat_n(0u8, 1024));
         std::fs::write(&dup_tar, dup_bytes).unwrap();
         assert!(store.add_kit(&dup_tar, &sums_hash).is_err());
+    }
+
+    #[test]
+    fn active_kit_sha256_rejects_unset_compiled_hash_and_validates_override() {
+        if compiled_kit_sha256().unwrap().is_none() {
+            let err = active_kit_sha256(None).unwrap_err();
+            assert!(
+                matches!(err, Error::EnvironmentBackendUnavailable { .. }),
+                "expected EnvironmentBackendUnavailable, got {err:?}"
+            );
+        }
+
+        let valid = "a".repeat(64);
+        assert_eq!(active_kit_sha256(Some(&valid)).unwrap(), valid);
+        assert!(matches!(
+            active_kit_sha256(Some("not-hex")).unwrap_err(),
+            Error::InvalidParams { .. }
+        ));
     }
 }

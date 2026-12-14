@@ -13,6 +13,7 @@ PROC_VERSION=""
 AGENT_BIN=""
 MKE2FS_BIN="${MKE2FS_BIN:-}"
 MKE2FS_VERSION=""
+GPL_SOURCES_DIR=""
 OUTPUT_DIR="${REPO_ROOT}/dist/guest-kit"
 VERIFY_REPRODUCIBLE=0
 
@@ -30,6 +31,7 @@ Options:
   --agent <path>              Prebuilt static musl axp-env-agent binary
   --mke2fs <path>             Prebuilt static mke2fs binary
   --mke2fs-version <ver>      mke2fs version string for SPDX SBOM
+  --gpl-sources-dir <dir>     Directory of pinned GPL-2.0 source archives to stage
   --output-dir <dir>          Output directory (default: dist/guest-kit)
   --verify-reproducible       Run two independent passes and verify byte-identical output
   -h, --help                  Show this help
@@ -47,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --agent) AGENT_BIN="$2"; shift 2 ;;
     --mke2fs) MKE2FS_BIN="$2"; shift 2 ;;
     --mke2fs-version) MKE2FS_VERSION="$2"; shift 2 ;;
+    --gpl-sources-dir) GPL_SOURCES_DIR="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --verify-reproducible) VERIFY_REPRODUCIBLE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -140,10 +143,17 @@ build_kernel_from_src() {
   export KBUILD_BUILD_HOST="reproducible"
   export KBUILD_BUILD_VERSION="1"
 
-  make -C "$src_dir" O="$build_dir" ARCH="$KARCH" defconfig
+  local -a kmake_args=("ARCH=${KARCH}")
+  if [[ "$ARCH" == "aarch64" && "$(uname -m)" != "aarch64" ]]; then
+    kmake_args+=("CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}")
+  elif [[ -n "${CROSS_COMPILE:-}" ]]; then
+    kmake_args+=("CROSS_COMPILE=${CROSS_COMPILE}")
+  fi
+
+  make -C "$src_dir" O="$build_dir" "${kmake_args[@]}" defconfig
   "${src_dir}/scripts/kconfig/merge_config.sh" -m -O "$build_dir" "${build_dir}/.config" "$KERNEL_CONFIG"
-  make -C "$src_dir" O="$build_dir" ARCH="$KARCH" olddefconfig
-  make -C "$src_dir" O="$build_dir" ARCH="$KARCH" -j"$(nproc 2>/dev/null || echo 4)"
+  make -C "$src_dir" O="$build_dir" "${kmake_args[@]}" olddefconfig
+  make -C "$src_dir" O="$build_dir" "${kmake_args[@]}" -j"$(nproc 2>/dev/null || echo 4)"
 
   KERNEL_BIN="${build_dir}/${KERNEL_IMAGE_REL}"
   if [[ -z "$KERNEL_VERSION" && -f "${build_dir}/include/config/kernel.release" ]]; then
@@ -307,4 +317,25 @@ fi
 cp "${PASS1}/${TAR_NAME}" "${OUTPUT_DIR}/${TAR_NAME}"
 cp "${PASS1}/${SBOM_NAME}" "${OUTPUT_DIR}/${SBOM_NAME}"
 cp "${PASS1}/kit/SHA256SUMS" "${OUTPUT_DIR}/SHA256SUMS"
+cp "$KERNEL_CONFIG" "${OUTPUT_DIR}/${KERNEL_CONFIG##*/}"
+
+if [[ -n "$GPL_SOURCES_DIR" ]]; then
+  if [[ ! -d "$GPL_SOURCES_DIR" ]]; then
+    echo "GPL sources directory not found: ${GPL_SOURCES_DIR}" >&2
+    exit 1
+  fi
+  mkdir -p "${OUTPUT_DIR}/gpl-sources"
+  shopt -s nullglob
+  gpl_files=("${GPL_SOURCES_DIR}"/*)
+  shopt -u nullglob
+  if [[ "${#gpl_files[@]}" -eq 0 ]]; then
+    echo "GPL sources directory is empty: ${GPL_SOURCES_DIR}" >&2
+    exit 1
+  fi
+  for f in "${gpl_files[@]}"; do
+    if [[ -f "$f" ]]; then
+      cp "$f" "${OUTPUT_DIR}/gpl-sources/$(basename "$f")"
+    fi
+  done
+fi
 echo "Built ${OUTPUT_DIR}/${TAR_NAME}"

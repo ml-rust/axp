@@ -107,6 +107,53 @@ jobs:
           echo "Podman OCI test image ready: docker.io/library/alpine@${DIGEST}"
       - name: Run live OCI Podman conformance test
         run: cargo nextest run -p axp-transport --test environment_conformance --no-capture -E 'test(rfc0006_05_oci_live_podman_isolation)'
+      - name: Cache minimal QEMU guest kernel
+        id: qemu-kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/axp-qemu-kernel
+            /tmp/axp-qemu-kernel.version
+          key: axp-qemu-kernel-x86_64-${{ hashFiles('guest-kit/config/kernel-x86_64.config') }}
+      - name: Build minimal QEMU guest kernel
+        if: steps.qemu-kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          KERNEL_VER=6.12.121
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex gcc libelf-dev libssl-dev make xz-utils curl binutils
+          KWORK="$(mktemp -d)"
+          trap 'rm -rf "$KWORK"' EXIT
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VER}.tar.xz" -o "${KWORK}/linux.tar.xz"
+          tar -xf "${KWORK}/linux.tar.xz" -C "$KWORK"
+          KSRC="${KWORK}/linux-${KERNEL_VER}"
+          make -C "$KSRC" defconfig
+          "${KSRC}/scripts/kconfig/merge_config.sh" -m -O "$KSRC" "${KSRC}/.config" "$PWD/guest-kit/config/kernel-x86_64.config"
+          make -C "$KSRC" olddefconfig
+          grep -q '^CONFIG_VIRTIO_BLK=y$' "${KSRC}/.config"
+          grep -q '^CONFIG_VIRTIO_VSOCKETS=y$' "${KSRC}/.config"
+          grep -q '^CONFIG_OVERLAY_FS=y$' "${KSRC}/.config"
+          grep -q '^# CONFIG_MODULES is not set$' "${KSRC}/.config"
+          make -C "$KSRC" -j"$(nproc)" bzImage vmlinux
+          cp "${KSRC}/arch/x86/boot/bzImage" /tmp/axp-qemu-kernel
+          chmod 644 /tmp/axp-qemu-kernel
+          strings "${KSRC}/vmlinux" | awk '/^Linux version / { line = $0 } END { if (!line) exit 1; print line }' > /tmp/axp-qemu-kernel.version
+          chmod 644 /tmp/axp-qemu-kernel.version
+      - name: Run live QEMU VM conformance test
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 e2fsprogs busybox-static
+          sudo modprobe vhost_vsock
+          sudo chmod 666 /dev/vhost-vsock
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+          fi
+          cargo build --release -p axp-env-agent --target x86_64-unknown-linux-musl
+          AXP_VM_QEMU_REQUIRED=1 \
+          AXP_VM_QEMU_KERNEL=/tmp/axp-qemu-kernel \
+          AXP_VM_QEMU_AGENT="$PWD/target/x86_64-unknown-linux-musl/release/axp-env-agent" \
+            cargo nextest run -p axp-env-vm --test qemu_live --no-capture
       - name: Run tests
         run: cargo nextest run --workspace
       - name: Run tests (feature matrix)
@@ -148,13 +195,13 @@ jobs:
         run: |
           cargo check -p axp-env-vz --all-targets
           cargo check -p axp-cli --features env-vz
-          cargo test -p axp-env-vz
+          cargo nextest run -p axp-env-vz
       - name: Check and test hcs provider (Windows)
         if: matrix.os == 'windows-latest'
         run: |
           cargo check -p axp-env-hcs --all-targets
           cargo check -p axp-cli --features env-hcs
-          cargo test -p axp-env-hcs
+          cargo nextest run -p axp-env-hcs
       - name: Build axp-cli helper for Windows conformance
         if: matrix.os == 'windows-latest'
         run: cargo build -p axp-cli

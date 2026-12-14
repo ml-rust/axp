@@ -2,8 +2,10 @@
 # the tag and runs the full suite. Then run this workflow with that tag.
 #
 # Stages:
-#   publish_crate   -> crates.io: all 10 crates in topological order, waiting for
-#                      each crate in the sparse index before the next
+#   build-guest-kit -> Reproducible guest kits (x86_64 + aarch64), cosign + SLSA provenance
+#   live-vz/hcs     -> Self-hosted live VM conformance gates against the built kits
+#   publish_crate   -> crates.io: crates in topological order, waiting for each in the
+#                      sparse index before the next
 #   github_release  -> GitHub Release, with the changelog section as the body
 #
 # Each stage is idempotent and independently selectable: an already-indexed
@@ -25,13 +27,17 @@ on:
         required: true
         type: string
       publish_crate:
-        description: "Publish all 10 axp crates to crates.io"
+        description: "Publish axp crates to crates.io"
         type: boolean
         default: true
       github_release:
         description: "Create the GitHub Release"
         type: boolean
         default: true
+      ship_vm_providers:
+        description: "Build guest kit, run self-hosted live vz/hcs jobs, and ship env-vz/env-hcs binaries & crates"
+        type: boolean
+        default: false
 
 concurrency:
   group: release
@@ -51,14 +57,248 @@ jobs:
     with:
       ref: ${{ inputs.tag }}
 
+  # ── Guest Kit ───────────────────────────────────────────────────────────────
+  build-guest-kit:
+    name: Build Guest Kits (x86_64 + aarch64)
+    needs: validate-version
+    if: inputs.ship_vm_providers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      kit_sha256_x86_64: ${{ steps.build-kit.outputs.kit_sha256_x86_64 }}
+      kit_sha256_aarch64: ${{ steps.build-kit.outputs.kit_sha256_aarch64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Set version from tag
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Build guest kit builder container
+        run: docker build -t axp-guest-kit-builder guest-kit
+
+      - name: Build static axp-env-agent binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p axp-env-agent --target x86_64-unknown-linux-musl
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+            cargo build --release --locked -p axp-env-agent --target aarch64-unknown-linux-musl
+
+      - name: Build reproducible guest kits and stage GPL-2.0 sources
+        id: build-kit
+        env:
+          KIT_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          KERNEL_VERSION="7.3.8"
+          E2FSPROGS_VERSION="1.47.4"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+
+          mkdir -p dist/gpl-sources dist/guest-kit/x86_64 dist/guest-kit/aarch64 dist/guest-kit-release
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz" \
+            -o "dist/gpl-sources/linux-${KERNEL_VERSION}.tar.xz"
+          curl -fsSL "https://github.com/tytso/e2fsprogs/archive/refs/tags/v${E2FSPROGS_VERSION}.tar.gz" \
+            -o "dist/gpl-sources/e2fsprogs-${E2FSPROGS_VERSION}.tar.gz"
+
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -e SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+            axp-guest-kit-builder \
+            bash -euo pipefail -c "
+              mkdir -p /tmp/src /tmp/mke2fs-x86_64 /tmp/mke2fs-aarch64
+              tar -xf /workspace/dist/gpl-sources/linux-${KERNEL_VERSION}.tar.xz -C /tmp/src
+              tar -xf /workspace/dist/gpl-sources/e2fsprogs-${E2FSPROGS_VERSION}.tar.gz -C /tmp/src
+
+              E2_SRC=/tmp/src/e2fsprogs-${E2FSPROGS_VERSION}
+              cp -a \"\$E2_SRC\" /tmp/e2-x86_64
+              (
+                cd /tmp/e2-x86_64
+                CC=musl-gcc LDFLAGS='-static' ./configure --disable-nls --disable-defrag --disable-uuidd --disable-fsck --disable-e2initrd-helper
+                make -j\"\$(nproc)\" libs
+                make -j\"\$(nproc)\" -C misc mke2fs
+                cp misc/mke2fs /tmp/mke2fs-x86_64/mke2fs
+              )
+
+              cp -a \"\$E2_SRC\" /tmp/e2-aarch64
+              (
+                cd /tmp/e2-aarch64
+                CC=aarch64-linux-gnu-gcc LDFLAGS='-static' ./configure --host=aarch64-linux-gnu --disable-nls --disable-defrag --disable-uuidd --disable-fsck --disable-e2initrd-helper
+                make -j\"\$(nproc)\" libs
+                make -j\"\$(nproc)\" -C misc mke2fs
+                cp misc/mke2fs /tmp/mke2fs-aarch64/mke2fs
+              )
+
+              KSRC=/tmp/src/linux-${KERNEL_VERSION}
+              /workspace/guest-kit/build-kit.sh \
+                --arch x86_64 \
+                --version '${KIT_VERSION}' \
+                --kernel-src \"\$KSRC\" \
+                --kernel-version '${KERNEL_VERSION}' \
+                --agent /workspace/target/x86_64-unknown-linux-musl/release/axp-env-agent \
+                --mke2fs /tmp/mke2fs-x86_64/mke2fs \
+                --mke2fs-version '${E2FSPROGS_VERSION}' \
+                --gpl-sources-dir /workspace/dist/gpl-sources \
+                --output-dir /workspace/dist/guest-kit/x86_64 \
+                --verify-reproducible
+
+              /workspace/guest-kit/build-kit.sh \
+                --arch aarch64 \
+                --version '${KIT_VERSION}' \
+                --kernel-src \"\$KSRC\" \
+                --kernel-version '${KERNEL_VERSION}' \
+                --agent /workspace/target/aarch64-unknown-linux-musl/release/axp-env-agent \
+                --mke2fs /tmp/mke2fs-aarch64/mke2fs \
+                --mke2fs-version '${E2FSPROGS_VERSION}' \
+                --gpl-sources-dir /workspace/dist/gpl-sources \
+                --output-dir /workspace/dist/guest-kit/aarch64 \
+                --verify-reproducible
+            "
+
+          cp "dist/guest-kit/x86_64/axp-env-guest-${KIT_VERSION}-x86_64.tar" dist/guest-kit-release/
+          cp "dist/guest-kit/x86_64/axp-env-guest-${KIT_VERSION}-x86_64.spdx.json" dist/guest-kit-release/
+          cp "dist/guest-kit/x86_64/SHA256SUMS" dist/guest-kit-release/SHA256SUMS-x86_64
+          cp "dist/guest-kit/x86_64/kernel-x86_64.config" dist/guest-kit-release/
+
+          cp "dist/guest-kit/aarch64/axp-env-guest-${KIT_VERSION}-aarch64.tar" dist/guest-kit-release/
+          cp "dist/guest-kit/aarch64/axp-env-guest-${KIT_VERSION}-aarch64.spdx.json" dist/guest-kit-release/
+          cp "dist/guest-kit/aarch64/SHA256SUMS" dist/guest-kit-release/SHA256SUMS-aarch64
+          cp "dist/guest-kit/aarch64/kernel-aarch64.config" dist/guest-kit-release/
+
+          cp -r dist/gpl-sources dist/guest-kit-release/gpl-sources
+
+          (
+            cd dist/guest-kit-release
+            sha256sum \
+              "axp-env-guest-${KIT_VERSION}-x86_64.tar" \
+              "axp-env-guest-${KIT_VERSION}-x86_64.spdx.json" \
+              "SHA256SUMS-x86_64" \
+              "kernel-x86_64.config" \
+              "axp-env-guest-${KIT_VERSION}-aarch64.tar" \
+              "axp-env-guest-${KIT_VERSION}-aarch64.spdx.json" \
+              "SHA256SUMS-aarch64" \
+              "kernel-aarch64.config" \
+              gpl-sources/* > SHA256SUMS
+          )
+
+          cosign sign-blob --yes --bundle dist/guest-kit-release/SHA256SUMS.sigstore.json dist/guest-kit-release/SHA256SUMS
+          cosign sign-blob --yes --bundle dist/guest-kit-release/SHA256SUMS-x86_64.sigstore.json dist/guest-kit-release/SHA256SUMS-x86_64
+          cosign sign-blob --yes --bundle dist/guest-kit-release/SHA256SUMS-aarch64.sigstore.json dist/guest-kit-release/SHA256SUMS-aarch64
+
+          KIT_SHA256_X86_64="$(sha256sum dist/guest-kit-release/SHA256SUMS-x86_64 | awk '{print $1}')"
+          KIT_SHA256_AARCH64="$(sha256sum dist/guest-kit-release/SHA256SUMS-aarch64 | awk '{print $1}')"
+          echo "kit_sha256_x86_64=${KIT_SHA256_X86_64}" >> "$GITHUB_OUTPUT"
+          echo "kit_sha256_aarch64=${KIT_SHA256_AARCH64}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest guest kit build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/guest-kit-release/axp-env-guest-*.tar
+            dist/guest-kit-release/SHA256SUMS*
+
+      - name: Upload guest kit artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-kit
+          path: dist/guest-kit-release/**/*
+
+  # ── Self-hosted Live VM Conformance Gates ───────────────────────────────────
+  live-vz:
+    name: Live VM Conformance (vz / macOS)
+    needs: [validate-version, build-guest-kit]
+    if: inputs.ship_vm_providers
+    runs-on: [self-hosted, axp-vz]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Download guest kit
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-kit
+          path: dist/guest-kit-release
+
+      - name: Run live vz conformance tests
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+          AXP_VM_KIT_SHA256_X86_64: ${{ needs.build-guest-kit.outputs.kit_sha256_x86_64 }}
+          AXP_VM_KIT_SHA256_AARCH64: ${{ needs.build-guest-kit.outputs.kit_sha256_aarch64 }}
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          if [[ "$ARCH" == "arm64" || "$ARCH" == "aarch64" ]]; then
+            KIT_TAR="dist/guest-kit-release/axp-env-guest-${VERSION}-aarch64.tar"
+          else
+            KIT_TAR="dist/guest-kit-release/axp-env-guest-${VERSION}-x86_64.tar"
+          fi
+          AXP_VZ_LIVE_REQUIRED=1 AXP_VZ_LIVE_KIT="$KIT_TAR" \
+            cargo nextest run -p axp-env-vz --test vz_live --no-capture
+
+  live-hcs:
+    name: Live VM Conformance (hcs / Windows)
+    needs: [validate-version, build-guest-kit]
+    if: inputs.ship_vm_providers
+    runs-on: [self-hosted, axp-hcs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Download guest kit
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-kit
+          path: dist/guest-kit-release
+
+      - name: Run live hcs conformance tests
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+          AXP_VM_KIT_SHA256_X86_64: ${{ needs.build-guest-kit.outputs.kit_sha256_x86_64 }}
+          AXP_VM_KIT_SHA256_AARCH64: ${{ needs.build-guest-kit.outputs.kit_sha256_aarch64 }}
+        run: |
+          set -euo pipefail
+          AXP_HCS_LIVE_REQUIRED=1 \
+          AXP_HCS_LIVE_KIT="dist/guest-kit-release/axp-env-guest-${VERSION}-x86_64.tar" \
+            cargo nextest run -p axp-env-hcs --test hcs_live --no-capture
+
   # ── crates.io ───────────────────────────────────────────────────────────────
   # A verifying publish (no `--no-verify`) is the strongest available guarantee
   # that the uploaded tarball builds from a clean checkout — the failure mode
   # where a file is missing from the package but present in git.
   publish-crate:
     name: Publish to crates.io
-    needs: validate-version
-    if: inputs.publish_crate
+    needs: [validate-version, build-guest-kit, live-vz, live-hcs]
+    if: always() && inputs.publish_crate && needs.validate-version.result == 'success' && (!inputs.ship_vm_providers || (needs.build-guest-kit.result == 'success' && needs.live-vz.result == 'success' && needs.live-hcs.result == 'success'))
     runs-on: ubuntu-latest
     environment: crates-io
     steps:
@@ -74,13 +314,28 @@ jobs:
 
       # Each crate is skipped when its version is already published, so a
       # partial run resumes cleanly at the first unpublished crate.
-      - name: Publish all 8 crates in topological order
+      - name: Publish crates in topological order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          SHIP_VM_PROVIDERS: ${{ inputs.ship_vm_providers }}
+          KIT_SHA256_X86_64: ${{ needs.build-guest-kit.outputs.kit_sha256_x86_64 }}
+          KIT_SHA256_AARCH64: ${{ needs.build-guest-kit.outputs.kit_sha256_aarch64 }}
         run: |
           set -euo pipefail
           VERSION=$(cargo metadata --no-deps --format-version=1 \
             | jq -r '.packages[] | select(.name == "axp-proto") | .version')
+
+          if [[ "$SHIP_VM_PROVIDERS" == "true" ]]; then
+            if [[ ! "$KIT_SHA256_X86_64" =~ ^[0-9a-fA-F]{64}$ || ! "$KIT_SHA256_AARCH64" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "::error::Invalid guest kit hashes when ship_vm_providers=true"
+              exit 1
+            fi
+            export AXP_VM_KIT_SHA256_X86_64="$KIT_SHA256_X86_64"
+            export AXP_VM_KIT_SHA256_AARCH64="$KIT_SHA256_AARCH64"
+            CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-env-vz axp-env-hcs axp-transport axp-studio axp-client axp-cli)
+          else
+            CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-transport axp-studio axp-client axp-cli)
+          fi
 
           is_published() {
             curl -sf \
@@ -131,8 +386,6 @@ jobs:
             done
           }
 
-          CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-env-vz axp-env-hcs axp-transport axp-studio axp-client axp-cli)
-
           for crate in "${CRATES[@]}"; do
             if is_published "$crate" "$VERSION"; then
               echo "${crate}@${VERSION} already published — skipping"
@@ -158,22 +411,25 @@ jobs:
   # ── Release Binaries ────────────────────────────────────────────────────────
   build-binaries:
     name: Build Release Binaries (${{ matrix.os }})
-    needs: validate-version
-    if: inputs.github_release
+    needs: [validate-version, build-guest-kit, live-vz, live-hcs]
+    if: always() && inputs.github_release && needs.validate-version.result == 'success' && (!inputs.ship_vm_providers || (needs.build-guest-kit.result == 'success' && needs.live-vz.result == 'success' && needs.live-hcs.result == 'success'))
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            features: env-oci
+            base_features: env-oci
+            vm_feature: ""
             bin_name: axp
             artifact_name: axp-linux-x86_64
           - os: macos-latest
-            features: env-vz
+            base_features: ""
+            vm_feature: env-vz
             bin_name: axp
             artifact_name: axp-macos-aarch64
           - os: windows-latest
-            features: env-hcs
+            base_features: ""
+            vm_feature: env-hcs
             bin_name: axp.exe
             artifact_name: axp-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
@@ -191,10 +447,39 @@ jobs:
 
       - name: Build axp-cli release binary
         shell: bash
-        run: cargo build --release -p axp-cli --features "${{ matrix.features }}"
+        env:
+          SHIP_VM_PROVIDERS: ${{ inputs.ship_vm_providers }}
+          BASE_FEATURES: ${{ matrix.base_features }}
+          VM_FEATURE: ${{ matrix.vm_feature }}
+          KIT_SHA256_X86_64: ${{ needs.build-guest-kit.outputs.kit_sha256_x86_64 }}
+          KIT_SHA256_AARCH64: ${{ needs.build-guest-kit.outputs.kit_sha256_aarch64 }}
+        run: |
+          set -euo pipefail
+          FEATURES="${BASE_FEATURES}"
+          if [[ "$SHIP_VM_PROVIDERS" == "true" ]]; then
+            if [[ ! "$KIT_SHA256_X86_64" =~ ^[0-9a-fA-F]{64}$ || ! "$KIT_SHA256_AARCH64" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "::error::AXP_VM_KIT_SHA256_X86_64 and AXP_VM_KIT_SHA256_AARCH64 must be 64-char hex when ship_vm_providers=true"
+              exit 1
+            fi
+            export AXP_VM_KIT_SHA256_X86_64="$KIT_SHA256_X86_64"
+            export AXP_VM_KIT_SHA256_AARCH64="$KIT_SHA256_AARCH64"
+            if [[ -n "$VM_FEATURE" ]]; then
+              if [[ -n "$FEATURES" ]]; then
+                FEATURES="${FEATURES},${VM_FEATURE}"
+              else
+                FEATURES="${VM_FEATURE}"
+              fi
+            fi
+          fi
+
+          if [[ -n "$FEATURES" ]]; then
+            cargo build --release -p axp-cli --features "$FEATURES"
+          else
+            cargo build --release -p axp-cli
+          fi
 
       - name: Sign macOS binary with virtualization entitlement
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-latest' && inputs.ship_vm_providers
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
@@ -229,8 +514,8 @@ jobs:
   # release, and re-running this stage alone is the fix for a bad release body.
   github-release:
     name: Create GitHub Release
-    needs: [validate-version, build-binaries]
-    if: inputs.github_release
+    needs: [validate-version, build-binaries, build-guest-kit]
+    if: always() && inputs.github_release && needs.validate-version.result == 'success' && needs.build-binaries.result == 'success' && (!inputs.ship_vm_providers || needs.build-guest-kit.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -240,7 +525,7 @@ jobs:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
 
-      - name: Download release binary artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts

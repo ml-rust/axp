@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use axp_core::environment::ShareSpec;
 use axp_core::{Error, Result};
 
-use crate::unicode_nfd::nfd;
+use unicode_normalization::UnicodeNormalization;
 
 /// Maximum number of host shares permitted on a single VM environment (RFC 0008 §8).
 pub const MAX_VM_SHARES: usize = 16;
@@ -202,7 +202,11 @@ fn normalize_component(comp: &str, case_insensitive: bool, nfd_normalize: bool) 
     } else {
         comp
     };
-    if nfd_normalize { nfd(s) } else { s.to_owned() }
+    if nfd_normalize {
+        s.nfd().collect::<String>()
+    } else {
+        s.to_owned()
+    }
 }
 
 fn path_form_err(path: &Path) -> Error {

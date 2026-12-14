@@ -18,6 +18,4 @@ pub mod state;
 #[forbid(unsafe_code)]
 pub mod store;
 #[forbid(unsafe_code)]
-mod unicode_nfd;
-#[forbid(unsafe_code)]
 pub mod validation;
