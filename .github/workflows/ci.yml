@@ -124,7 +124,7 @@ jobs:
           sudo apt-get install -y -qq bc bison flex gcc libelf-dev libssl-dev make xz-utils curl binutils
           KWORK="$(mktemp -d)"
           trap 'rm -rf "$KWORK"' EXIT
-          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VER}.tar.xz" -o "${KWORK}/linux.tar.xz"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VER}.tar.xz" -o "${KWORK}/linux.tar.xz"
           tar -xf "${KWORK}/linux.tar.xz" -C "$KWORK"
           KSRC="${KWORK}/linux-${KERNEL_VER}"
           make -C "$KSRC" defconfig
@@ -152,8 +152,8 @@ jobs:
           E2FSPROGS_VERSION=1.47.2
           EWORK="$(mktemp -d)"
           trap 'rm -rf "$EWORK"' EXIT
-          curl -fsSL "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz" -o "${EWORK}/e2fsprogs.tar.xz"
-          tar -xf "${EWORK}/e2fsprogs.tar.xz" -C "$EWORK"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "https://github.com/tytso/e2fsprogs/archive/refs/tags/v${E2FSPROGS_VERSION}.tar.gz" -o "${EWORK}/e2fsprogs.tar.gz"
+          tar -xf "${EWORK}/e2fsprogs.tar.gz" -C "$EWORK"
           mkdir "${EWORK}/e2fsprogs-${E2FSPROGS_VERSION}/build"
           cd "${EWORK}/e2fsprogs-${E2FSPROGS_VERSION}/build"
           ../configure --disable-nls --disable-fuse2fs --disable-defrag --disable-imager --disable-uuidd LDFLAGS=-static
