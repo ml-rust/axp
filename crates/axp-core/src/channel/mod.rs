@@ -47,7 +47,10 @@ pub use attachment::{
     HelloSnapshot, UpApplyOutcome, UpEnqueueOutcome, UpFrameError,
 };
 use lease::{HeldLease, LEASE_STATE_CONTENT_TYPE, LeaseTable};
-pub use lease::{lease_uri, parse_lease_uri};
+pub use lease::{
+    HeldLeaseSnapshot, LeaseTableSnapshot, PendingRequestSnapshot, ReturnStackEntrySnapshot,
+    lease_uri, parse_lease_uri,
+};
 pub use registry::{ChannelRegistry, is_session_reachable};
 pub use ring::{ChannelRingBuffer, DownFrame};
 pub use snapshot::{
@@ -781,6 +784,13 @@ impl Channel {
         self.sessions
             .note_issued_id(crate::durable::IdKind::Lease, n)?;
         Ok(LeaseId(format!("l_{n}")))
+    }
+
+    pub(crate) fn raise_lease_id_floor(&self, min_next: u64) {
+        self.next_lease_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .fetch_max(min_next, Ordering::SeqCst);
     }
 
     pub(crate) fn notify_lease_state_changed(&self, revision: u64) {

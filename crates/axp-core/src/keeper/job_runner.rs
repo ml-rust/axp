@@ -269,13 +269,18 @@ where
 pub async fn spawn_keeper_job(req: KeeperSpawnRequest) -> Result<KeeperJobConnection> {
     #[cfg(unix)]
     {
-        unix_runner::spawn_keeper_job(req).await
+        unix_runner::spawn_keeper_process(req).await
     }
     #[cfg(not(unix))]
     {
         let _ = req;
         Err(Error::NotImplemented("windows keeper job runner"))
     }
+}
+
+#[cfg(unix)]
+pub(super) async fn spawn_keeper_process(req: KeeperSpawnRequest) -> Result<KeeperJobConnection> {
+    unix_runner::spawn_keeper_process(req).await
 }
 
 #[cfg(unix)]
@@ -317,7 +322,7 @@ mod unix_runner {
     const MAX_HANDSHAKE_EGRESS_FDS: usize = 4;
     const EXIT_NOTIFY_FLUSH_BUDGET: Duration = Duration::from_millis(50);
 
-    struct KeeperLog {
+    pub(crate) struct KeeperLog {
         file: Option<File>,
         written: u64,
     }
@@ -347,7 +352,7 @@ mod unix_runner {
             self.file.as_ref().map(AsRawFd::as_raw_fd)
         }
 
-        fn log(&mut self, msg: &str) {
+        pub(crate) fn log(&mut self, msg: &str) {
             let Some(file) = self.file.as_mut() else {
                 return;
             };
@@ -493,7 +498,7 @@ mod unix_runner {
         }
     }
 
-    fn sandbox_err_to_spawn_failed(err: SandboxError) -> KeeperControl {
+    pub(crate) fn sandbox_err_to_spawn_failed(err: SandboxError) -> KeeperControl {
         match err {
             SandboxError::EgressSetup { reason } => KeeperControl::SpawnFailed {
                 error: reason,
@@ -541,7 +546,7 @@ mod unix_runner {
         }
     }
 
-    fn send_fds_retry(stream: &StdUnixStream, fds: &[RawFd]) -> std::io::Result<()> {
+    pub(crate) fn send_fds_retry(stream: &StdUnixStream, fds: &[RawFd]) -> std::io::Result<()> {
         let mut attempts = 0usize;
         loop {
             match axp_sandbox::send_fds_unix(stream, fds) {
@@ -605,7 +610,9 @@ mod unix_runner {
         }
     }
 
-    pub(super) async fn spawn_keeper_job(req: KeeperSpawnRequest) -> Result<KeeperJobConnection> {
+    pub(super) async fn spawn_keeper_process(
+        req: KeeperSpawnRequest,
+    ) -> Result<KeeperJobConnection> {
         let (parent_sock, child_sock) = StdUnixStream::pair().map_err(|e| Error::JobSpawn {
             reason: format!("failed creating keeper control socketpair: {e}"),
         })?;
@@ -897,6 +904,13 @@ mod unix_runner {
             wrote_spawn_log = true;
         }
         let _ = wrote_spawn_log;
+
+        if spec.kind() == KeeperKind::Terminal {
+            return crate::keeper::terminal_runner::run_terminal_keeper_loop(
+                keeper_dir, owner, key, first_link, spec, klog, sigterm,
+            )
+            .await;
+        }
 
         let Some(log_path) = &spec.log_path else {
             let _ = send_control_async(
@@ -1473,7 +1487,10 @@ mod unix_runner {
         0
     }
 
-    async fn flush_controller_bounded(ctrl: &mut ControllerLink, budget: Duration) -> bool {
+    pub(crate) async fn flush_controller_bounded(
+        ctrl: &mut ControllerLink,
+        budget: Duration,
+    ) -> bool {
         let deadline = Instant::now() + budget;
         loop {
             match ctrl.try_flush_write() {
@@ -1489,7 +1506,7 @@ mod unix_runner {
         }
     }
 
-    fn clone_controller_async(pool: &mut PendingPool) -> Option<AsyncFd<OwnedFd>> {
+    pub(crate) fn clone_controller_async(pool: &mut PendingPool) -> Option<AsyncFd<OwnedFd>> {
         let ctrl = pool.controller_mut()?;
         let owned = ctrl.stream().as_fd().try_clone_to_owned().ok()?;
         AsyncFd::new(owned).ok()
@@ -1647,7 +1664,7 @@ mod unix_runner {
         }
     }
 
-    async fn wait_controller_readable(
+    pub(crate) async fn wait_controller_readable(
         opt: &Option<AsyncFd<OwnedFd>>,
     ) -> std::io::Result<tokio::io::unix::AsyncFdReadyGuard<'_, OwnedFd>> {
         match opt.as_ref() {
@@ -1656,7 +1673,7 @@ mod unix_runner {
         }
     }
 
-    async fn wait_controller_writable(
+    pub(crate) async fn wait_controller_writable(
         opt: &Option<AsyncFd<OwnedFd>>,
     ) -> std::io::Result<tokio::io::unix::AsyncFdReadyGuard<'_, OwnedFd>> {
         match opt.as_ref() {
@@ -1665,7 +1682,7 @@ mod unix_runner {
         }
     }
 
-    async fn sleep_opt(opt: Option<Duration>) {
+    pub(crate) async fn sleep_opt(opt: Option<Duration>) {
         match opt {
             Some(d) => tokio::time::sleep(d).await,
             None => std::future::pending().await,
@@ -1674,7 +1691,11 @@ mod unix_runner {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_runner::{recv_control_buffered, send_control_async};
+pub(crate) use unix_runner::{
+    KeeperLog, clone_controller_async, flush_controller_bounded, recv_control_buffered,
+    sandbox_err_to_spawn_failed, send_control_async, send_fds_retry, sleep_opt,
+    wait_controller_readable, wait_controller_writable,
+};
 
 #[cfg(all(test, unix))]
 pub(crate) fn write_test_keeper_wrapper(dir: &std::path::Path) -> PathBuf {
