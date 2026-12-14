@@ -3228,6 +3228,7 @@ mod win {
         acls_removed: bool,
         attempted: bool,
         finished: bool,
+        keep_on_drop: bool,
     }
 
     impl WindowsProfileHandle {
@@ -3394,6 +3395,7 @@ mod win {
                 acls_removed: false,
                 attempted: false,
                 finished: false,
+                keep_on_drop: false,
             })
         }
 
@@ -3424,7 +3426,20 @@ mod win {
                 acls_removed: false,
                 attempted: false,
                 finished: false,
+                keep_on_drop: false,
             })
+        }
+
+        /// Control whether [`Drop`] leaves the profile, ACL grants, ephemeral
+        /// workspace, and journal record intact on disk (for durable sessions).
+        pub fn set_keep_on_drop(&mut self, keep: bool) {
+            self.keep_on_drop = keep;
+        }
+
+        /// Whether [`Drop`] will leave the profile intact on disk.
+        #[must_use]
+        pub fn keep_on_drop(&self) -> bool {
+            self.keep_on_drop
         }
 
         /// Underlying AppContainer profile.
@@ -3513,7 +3528,7 @@ mod win {
 
     impl Drop for WindowsProfileHandle {
         fn drop(&mut self) {
-            if self.finished || self.attempted {
+            if self.finished || self.attempted || self.keep_on_drop {
                 return;
             }
             if let Err(err) = self.teardown() {

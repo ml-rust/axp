@@ -4024,6 +4024,9 @@ impl JobEngine {
                     Self::windows_lpac(),
                 )
                 .await?;
+                if self.sessions.durable_for(session_id).is_some() {
+                    profile.set_keep_on_drop(true);
+                }
                 self.audit_windows_partials(session_id, &profile);
                 sandbox.profile = Some(profile);
             }
@@ -4073,7 +4076,10 @@ impl JobEngine {
                 Ok(rt) => {
                     rt.spawn(profile.release());
                 }
-                Err(_) => drop(profile),
+                Err(_) => {
+                    profile.set_keep_on_drop(false);
+                    drop(profile);
+                }
             }
         }
     }

@@ -407,6 +407,25 @@ impl FileJobReplayLog {
             .append(true)
             .open(&path)
             .map_err(|source| io_err(&path, source))?;
+        let len = file
+            .metadata()
+            .map_err(|source| io_err(&path, source))?
+            .len();
+        if len < FILE_LOG_HEADER_LEN {
+            file.set_len(0)
+                .and_then(|()| file.write_all(FILE_LOG_MAGIC))
+                .and_then(|()| file.sync_all())
+                .map_err(|source| io_err(&path, source))?;
+            return Ok(Self {
+                path,
+                file,
+                file_len: FILE_LOG_HEADER_LEN,
+                events: Vec::new(),
+                byte_total: 0,
+                byte_cap,
+                notify: Arc::new(tokio::sync::Notify::new()),
+            });
+        }
         let prefix = {
             let mut reader = BufReader::new(&mut file);
             decode_file_log_prefix(&path, &mut reader, byte_cap)?
@@ -1476,5 +1495,38 @@ mod tests {
         let replay = reopened.replay_from(0);
         assert_eq!(replay.events().len(), 1);
         assert_eq!(replay.events()[0].data.as_ref(), b"persisted-line");
+    }
+
+    #[test]
+    fn open_recovering_recovers_empty_and_truncated_header_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 0-byte file (crash right after file creation)
+        let empty_path = dir.path().join("empty.log");
+        std::fs::write(&empty_path, b"").unwrap();
+        let mut log = FileJobReplayLog::open_recovering(&empty_path, 1024).unwrap();
+        assert!(log.since(0).is_empty());
+        append_chunk(&mut log, b"after-empty").unwrap();
+        drop(log);
+        let reopened = FileJobReplayLog::open(&empty_path).unwrap();
+        assert_eq!(reopened.since(0).len(), 1);
+        assert_eq!(reopened.since(0)[0].data.as_ref(), b"after-empty");
+
+        // Truncated header (< FILE_LOG_MAGIC.len())
+        let trunc_path = dir.path().join("trunc.log");
+        std::fs::write(&trunc_path, &FILE_LOG_MAGIC[..3]).unwrap();
+        let mut log = FileJobReplayLog::open_recovering(&trunc_path, 1024).unwrap();
+        assert!(log.since(0).is_empty());
+        append_chunk(&mut log, b"after-trunc").unwrap();
+        drop(log);
+        let reopened = FileJobReplayLog::open(&trunc_path).unwrap();
+        assert_eq!(reopened.since(0).len(), 1);
+        assert_eq!(reopened.since(0)[0].data.as_ref(), b"after-trunc");
+
+        // Wrong full-length magic header must still fail with ReplayLogCorrupt
+        let bad_path = dir.path().join("bad.log");
+        std::fs::write(&bad_path, vec![b'X'; FILE_LOG_MAGIC.len()]).unwrap();
+        let err = FileJobReplayLog::open_recovering(&bad_path, 1024).unwrap_err();
+        assert!(matches!(err, Error::ReplayLogCorrupt { .. }));
     }
 }

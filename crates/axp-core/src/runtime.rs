@@ -991,7 +991,7 @@ impl AxpRuntime {
                         .duration_since(std::time::SystemTime::now())
                         .unwrap_or_default();
                     tokio::time::sleep(delay).await;
-                    let _ = runtime_clone.close_session(&child_id_clone);
+                    let _ = runtime_clone.close_session_async(&child_id_clone).await;
                 });
             }
         }
@@ -1136,6 +1136,29 @@ impl AxpRuntime {
     /// Returns the number of expired sessions closed.
     pub fn reap_expired_sessions(&self) -> usize {
         self.reap_expired_session_ids().len()
+    }
+
+    /// Scan live sessions and close any whose `expires_at` or `idle_timeout` has elapsed,
+    /// awaiting child process shutdown before removing durable session state.
+    ///
+    /// Returns the identifiers of the expired sessions that were closed.
+    pub async fn reap_expired_session_ids_async(&self) -> Vec<SessionId> {
+        let expired = self.sessions.expired_session_ids();
+        let mut closed = Vec::new();
+        for sid in expired {
+            if self.close_session_async(&sid).await.is_ok() {
+                closed.push(sid);
+            }
+        }
+        closed
+    }
+
+    /// Scan live sessions and close any whose `expires_at` or `idle_timeout` has elapsed,
+    /// awaiting child process shutdown before removing durable session state.
+    ///
+    /// Returns the number of expired sessions closed.
+    pub async fn reap_expired_sessions_async(&self) -> usize {
+        self.reap_expired_session_ids_async().await.len()
     }
 
     fn purge_idempotency_for_session(&self, session_id: &SessionId) {

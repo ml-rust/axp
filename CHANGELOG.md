@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - `AxpRuntime::next_session_id` and `AppState::next_session_id` return a `Result`. On a durable host they fail when the id cannot be reserved in the store. Add `?` at each call.
+- `SessionOptions` gained `ephemeral_workspace` and `durable`, `ServerPolicy` gained `state_dir`, and `AuditEventKind` gained `SessionRestored`; update struct literals or exhaustive `match` arms if constructing or matching them directly.
 - A clean shutdown of a durable server reports running jobs as `interrupted` instead of `killed`.
 - `AxpRuntime::with_artifacts` keeps the job engine's configuration and shared state instead of building a new engine.
 - The per-session job retention cap no longer removes a finished job that started with an `idempotency_key`. It keeps the job's status, result and artifacts, and drops its output. `job.attach` and event stream reads of that output fail with `replay_gap`. A retry under the key returns the job for the whole session, as RFC 0002 requires.

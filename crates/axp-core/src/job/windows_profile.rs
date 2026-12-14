@@ -67,12 +67,13 @@ impl SharedProfile {
     /// durable restart (RFC 0007 §5). `read` and `write` are the session's fs
     /// set, which its grants cover.
     pub(crate) fn restored(
-        handle: WindowsProfileHandle,
+        mut handle: WindowsProfileHandle,
         read: &[PathBuf],
         write: &[PathBuf],
         parent: Option<Arc<SharedProfile>>,
         lpac: bool,
     ) -> Arc<Self> {
+        handle.set_keep_on_drop(true);
         let launch = WindowsAppContainerLaunch::from_profile(handle.profile(), lpac);
         let temp_dir = handle.temp_dir().to_string_lossy().into_owned();
         let partial_counts = handle.partial_counts().to_vec();
@@ -114,6 +115,17 @@ impl SharedProfile {
         }
     }
 
+    pub(crate) fn set_keep_on_drop(&self, keep: bool) {
+        if let Some(handle) = self
+            .handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            handle.set_keep_on_drop(keep);
+        }
+    }
+
     fn take_handle(&mut self) -> Option<WindowsProfileHandle> {
         self.handle
             .get_mut()
@@ -127,6 +139,10 @@ impl Drop for SharedProfile {
         // A holder that is not `release`d (an early return) lands here. The
         // teardown blocks, so it runs on its own thread.
         if let Some(handle) = self.take_handle() {
+            if handle.keep_on_drop() {
+                drop(handle);
+                return;
+            }
             let spawned = std::thread::Builder::new()
                 .name("axp-profile-teardown".to_owned())
                 .spawn(move || drop(handle));
