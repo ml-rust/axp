@@ -362,7 +362,7 @@ mod macos_impl {
     const PROBE_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
     const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(10);
 
-    struct ValidatedVzShare {
+    pub(super) struct ValidatedVzShare {
         spec: ShareSpec,
         held_fd: OwnedFd,
         dev: u64,

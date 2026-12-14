@@ -61,7 +61,7 @@ pub struct VzMachineConfig {
     pub egress_tx: Option<mpsc::Sender<BoxedVmStream>>,
 }
 
-struct SendConnection(Retained<VZVirtioSocketConnection>);
+struct SendConnection(#[allow(dead_code)] Retained<VZVirtioSocketConnection>);
 
 // SAFETY: `SendConnection` is created on the VM's serial `DispatchQueue` and only ever
 // dropped on that same serial `DispatchQueue` via `queue.exec_async`.
@@ -529,12 +529,10 @@ fn build_and_bind_vm(
             VZVirtioBlockDeviceConfiguration::alloc(),
             &root_att.into_super(),
         );
-        let can_set_root_id: bool = unsafe {
-            objc2::msg_send![
-                &*root_blk,
-                respondsToSelector: objc2::sel!(setBlockDeviceIdentifier:)
-            ]
-        };
+        let can_set_root_id: bool = objc2::msg_send![
+            &*root_blk,
+            respondsToSelector: objc2::sel!(setBlockDeviceIdentifier:)
+        ];
         if can_set_root_id {
             root_blk.setBlockDeviceIdentifier(&NSString::from_str("axp-root"));
         }
@@ -557,12 +555,10 @@ fn build_and_bind_vm(
                 VZVirtioBlockDeviceConfiguration::alloc(),
                 &rw_att.into_super(),
             );
-            let can_set_rw_id: bool = unsafe {
-                objc2::msg_send![
-                    &*rw_blk,
-                    respondsToSelector: objc2::sel!(setBlockDeviceIdentifier:)
-                ]
-            };
+            let can_set_rw_id: bool = objc2::msg_send![
+                &*rw_blk,
+                respondsToSelector: objc2::sel!(setBlockDeviceIdentifier:)
+            ];
             if can_set_rw_id {
                 rw_blk.setBlockDeviceIdentifier(&NSString::from_str("axp-data"));
             }
