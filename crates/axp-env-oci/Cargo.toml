@@ -13,7 +13,6 @@ categories.workspace = true
 
 [dependencies]
 axp-core = { workspace = true }
-axp-env-agent = { workspace = true }
 axp-proto = { workspace = true }
 axp-sandbox = { workspace = true }
 getrandom = { workspace = true }
@@ -22,6 +21,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+axp-env-agent = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]

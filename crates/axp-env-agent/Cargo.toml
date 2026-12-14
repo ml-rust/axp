@@ -13,7 +13,6 @@ categories.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
-getrandom = { workspace = true }
 hmac = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -21,6 +20,7 @@ sha2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 axp-sandbox = { workspace = true }
+getrandom = { workspace = true }
 libc = { workspace = true }
 
 [lints.rust]
