@@ -144,51 +144,51 @@ pub(crate) enum ChannelAttachAuth<'a> {
 
 #[derive(Debug)]
 enum ChannelStream {
-    Tcp(WebSocketStream<TcpStream>),
+    Tcp(Box<WebSocketStream<TcpStream>>),
     #[cfg(feature = "tls")]
     Tls(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
     #[cfg(unix)]
-    Unix(WebSocketStream<tokio::net::UnixStream>),
+    Unix(Box<WebSocketStream<tokio::net::UnixStream>>),
 }
 
 impl ChannelStream {
     async fn next_message(&mut self) -> Option<std::result::Result<Message, WsError>> {
         match self {
-            Self::Tcp(ws) => ws.next().await,
+            Self::Tcp(ws) => ws.as_mut().next().await,
             #[cfg(feature = "tls")]
             Self::Tls(ws) => ws.as_mut().next().await,
             #[cfg(unix)]
-            Self::Unix(ws) => ws.next().await,
+            Self::Unix(ws) => ws.as_mut().next().await,
         }
     }
 
     async fn send_message(&mut self, msg: Message) -> std::result::Result<(), WsError> {
         match self {
-            Self::Tcp(ws) => ws.send(msg).await,
+            Self::Tcp(ws) => ws.as_mut().send(msg).await,
             #[cfg(feature = "tls")]
             Self::Tls(ws) => ws.as_mut().send(msg).await,
             #[cfg(unix)]
-            Self::Unix(ws) => ws.send(msg).await,
+            Self::Unix(ws) => ws.as_mut().send(msg).await,
         }
     }
 
     async fn flush(&mut self) -> std::result::Result<(), WsError> {
         match self {
-            Self::Tcp(ws) => ws.flush().await,
+            Self::Tcp(ws) => ws.as_mut().flush().await,
             #[cfg(feature = "tls")]
             Self::Tls(ws) => ws.as_mut().flush().await,
             #[cfg(unix)]
-            Self::Unix(ws) => ws.flush().await,
+            Self::Unix(ws) => ws.as_mut().flush().await,
         }
     }
 
     async fn close_ws(&mut self) -> std::result::Result<(), WsError> {
         match self {
-            Self::Tcp(ws) => ws.close(None).await,
+            Self::Tcp(ws) => ws.as_mut().close(None).await,
             #[cfg(feature = "tls")]
             Self::Tls(ws) => ws.as_mut().close(None).await,
             #[cfg(unix)]
-            Self::Unix(ws) => ws.close(None).await,
+            Self::Unix(ws) => ws.as_mut().close(None).await,
         }
     }
 }
@@ -469,7 +469,7 @@ pub(crate) async fn connect(
         let (ws, _) = tokio_tungstenite::client_async(request, stream)
             .await
             .map_err(map_ws_error)?;
-        return ChannelConnection::from_stream(ChannelStream::Unix(ws), role).await;
+        return ChannelConnection::from_stream(ChannelStream::Unix(Box::new(ws)), role).await;
     }
 
     #[cfg(not(unix))]
@@ -496,7 +496,7 @@ pub(crate) async fn connect(
             let (ws, _) = tokio_tungstenite::client_async(request, stream)
                 .await
                 .map_err(map_ws_error)?;
-            ChannelConnection::from_stream(ChannelStream::Tcp(ws), role).await
+            ChannelConnection::from_stream(ChannelStream::Tcp(Box::new(ws)), role).await
         }
         "wss" => {
             #[cfg(feature = "tls")]
