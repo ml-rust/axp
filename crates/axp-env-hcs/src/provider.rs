@@ -201,8 +201,10 @@ impl EnvironmentProvider for HcsEnvironmentProvider {
         axp_env_vm::shares::check_vm_share_overlaps(&vm_paths, true, false)?;
         #[cfg(target_os = "windows")]
         {
-            let _ =
-                win_impl::validate_and_pin_hcs_shares(shares, self.config.max_grant_walk_objects)?;
+            let _ = crate::shares_win::validate_and_pin_hcs_shares(
+                shares,
+                self.config.max_grant_walk_objects,
+            )?;
         }
         Ok(())
     }
@@ -330,6 +332,7 @@ mod win_impl {
     use axp_env_vm::validation::{ExpectedVmShare, ShareIdentityExpectation};
     use axp_proto::EnforcementTier;
 
+    use crate::HCS_MIN_MEMORY_BYTES;
     use crate::config::{
         HcsComputeSystemConfig, HcsPlan9ShareConfig, build_hcs_compute_system_id,
         build_hcs_compute_system_json, build_hcs_kernel_cmdline, create_dynamic_vhdx,
