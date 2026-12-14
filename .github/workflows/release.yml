@@ -35,7 +35,7 @@ on:
         type: boolean
         default: true
       ship_vm_providers:
-        description: "Build guest kit, run self-hosted live vz/hcs jobs, and ship env-vz/env-hcs binaries & crates"
+        description: "Build guest kit, run self-hosted live vz/hcs jobs, and enable env-vz/env-hcs in release binaries"
         type: boolean
         default: false
 
@@ -332,10 +332,11 @@ jobs:
             fi
             export AXP_VM_KIT_SHA256_X86_64="$KIT_SHA256_X86_64"
             export AXP_VM_KIT_SHA256_AARCH64="$KIT_SHA256_AARCH64"
-            CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-env-vz axp-env-hcs axp-transport axp-studio axp-client axp-cli)
-          else
-            CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-transport axp-studio axp-client axp-cli)
           fi
+          # axp-cli declares optional dependencies on axp-env-vz and axp-env-hcs,
+          # so crates.io requires all 13 workspace crates to be published before axp-cli
+          # even when ship_vm_providers is false.
+          CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-env-vz axp-env-hcs axp-transport axp-studio axp-client axp-cli)
 
           is_published() {
             curl -sf \

@@ -6,18 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-14
+
 ### Added
 
-- VM environment providers for macOS (`vz` via Virtualization.framework) and Windows (`hcs` via Host Compute Service), advertising `env.kernel_isolation` alongside the four `env.*` guarantees.
+- VM environment providers for macOS (`vz` via Virtualization.framework) and Windows (`hcs` via Host Compute Service), advertising `env.kernel_isolation` alongside the four `env.*` guarantees and `proc.tree_teardown`.
+- Reproducible Linux guest kit builder and VM guest agent mode with host-to-guest socket transport, shared directories, and in-process network egress relay.
 - `axp env image add` and `axp env kit add` CLI commands for installing and verifying content-addressed VM disk images and kernel/initramfs kits, plus `vm_kit_override_sha256` and `max_environments_creating` server configuration.
 - Windows `process-token` sandbox using AppContainer (with LPAC probing when available), Win32 Job Object process-tree teardown (`proc.tree_teardown`) that ends every process of a tree when its first process exits, CPU-time limits (`cpu_time_limit`), and ConPTY terminal channels. Commands that code-mode capabilities run use the same sandbox.
 - LPAC-gated `fs.read_scope` and `fs.write_scope` guarantees on Windows, bounded AppContainer ACL grant walks (`max_grant_walk_objects`, default `1_000_000`), `windows_appcontainer_mode` configuration, and the `grant_acl_partial` audit event.
-- Windows command and path validation errors (`path_reserved`, `batch_program`, `command_multiline`, `command_too_long`, `program_not_found`).
+- Windows command and path validation errors (`path_reserved`, `batch_program`, `command_multiline`, `command_too_long`, `program_not_found`) and Windows absolute path support in capability grants.
 
 ### Changed
 
 - Windows `dev-none` sessions now run `command` jobs and the commands of code-mode capabilities under a Win32 Job Object, and advertise `proc.tree_teardown`.
 - `environment.list` template entries now report `survives_restart` and `shares_supported`, and reserved-path checks use filesystem identity rather than lexical path matching.
+
+### Fixed
+
+- VM lifecycle timing on macOS now uses a sleep-aware monotonic clock (`CLOCK_UPTIME_RAW`) so host sleep does not skew timeouts.
+- Windows startup handle-leak checks now compare kernel objects rather than raw handle values, avoiding false positives when an unrelated handle reuses the same numeric value.
 
 ## [0.7.0] - 2026-12-13
 
@@ -147,3 +155,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
+
+[Unreleased]: https://github.com/ml-rust/axp/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/ml-rust/axp/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/ml-rust/axp/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/ml-rust/axp/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/ml-rust/axp/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/ml-rust/axp/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/ml-rust/axp/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/ml-rust/axp/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/ml-rust/axp/releases/tag/v0.1.0

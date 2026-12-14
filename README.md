@@ -175,7 +175,7 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 | `--mcp-desc <text>` | None | Description for one static MCP tool. |
 | `--mcp-bridge <program>` | None | Program that runs the tool. |
 | `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
-| `--env-config <path>` | None | JSON file configuring execution environment providers (requires `--features env-oci`). |
+| `--env-config <path>` | None | JSON file configuring execution environment providers (requires `--features env-oci`, `env-vz`, or `env-hcs`). |
 
 ## Sandbox tiers
 
@@ -184,19 +184,19 @@ Each session declares a sandbox tier. A job stops with an error when the host ca
 | Tier | Enforcement | Platforms |
 | ---- | ----------- | --------- |
 | `kernel-lsm` | Landlock limits file access, `rlimit` caps resources, and seccomp-bpf blocks `ptrace`, `process_vm_readv`, `process_vm_writev` and io_uring calls. | Linux with Landlock. Other systems stop job start with an error. |
-| `process-token` | Seatbelt (`sandbox_init`) and `rlimit` (best effort). | macOS. Windows and Linux stop job start with an error. |
-| `dev-none` | None. | All systems. Requires `--allow-dev-none`. |
-| `container` | OCI container isolation via `axp-env-oci` and `axp-env-agent` (when bound to an `environment` resource). | Linux hosts with rootless Podman (`--features env-oci`). Unbound sessions stop with `environment_required`. |
+| `process-token` | Seatbelt (`sandbox_init`) and `rlimit` (best effort) on macOS; AppContainer/LPAC, Win32 Job Object, and ConPTY on Windows. | macOS and Windows. Linux stops job start with an error. |
+| `dev-none` | None (Win32 Job Object process-tree teardown on Windows). | All systems. Requires `--allow-dev-none`. |
+| `container` | OCI container or VM isolation via `axp-env-oci`, `axp-env-vz`, or `axp-env-hcs` (when bound to an `environment` resource). | Linux (`env-oci`), macOS (`env-vz`), Windows (`env-hcs`). Unbound sessions stop with `environment_required`. |
 
 | Grant | Enforced by | Notes |
 | ----- | ----------- | ----- |
-| `fs.read(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | Protocol `0.2.0` requires an explicit `fs.read($workspace)` to read the workspace. |
-| `fs.write(<path>)` | Landlock (`kernel-lsm`) or Seatbelt (`process-token`) | The workspace is read-only unless a write grant covers it. |
-| `proc.spawn` | AXP runtime | Required for `command` jobs. The seccomp filter does not block `execve`. |
+| `fs.read(<path>)` | Landlock (`kernel-lsm`), Seatbelt (macOS `process-token`), or LPAC AppContainer ACLs (Windows `process-token`) | Protocol `0.2.0` requires an explicit `fs.read($workspace)` to read the workspace. |
+| `fs.write(<path>)` | Landlock (`kernel-lsm`), Seatbelt (macOS `process-token`), or LPAC AppContainer ACLs (Windows `process-token`) | The workspace is read-only unless a write grant covers it. |
+| `proc.spawn` | AXP runtime (+ Win32 Job Object on Windows) | Required for `command` jobs. The seccomp filter does not block `execve`. |
 | `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. |
 | `artifact.read(<sha256>\|*)` | Transport check | Checked on `GET <base>/artifacts/{id}` and MCP `artifact://` reads. |
 | `net.connect(<host>[:<port>])` | Egress proxy + OS sandbox (`kernel-lsm`, `process-token`) | Enforces `net.egress_scope` via a per-tree HTTP/SOCKS5 proxy and OS network confinement; fails closed (`grant_unenforced`) when unavailable. |
-| `pty.open` | AXP runtime + OS sandbox (Linux/macOS) | Expands to terminal channel grants when `axp.terminal` `0.1` is negotiated on Linux/macOS; stops `session.open` with `grant_unimplemented` without `axp.terminal` or on Windows. |
+| `pty.open` | AXP runtime + OS sandbox (Linux/macOS/Windows) | Expands to terminal channel grants when `axp.terminal` `0.1` is negotiated on Linux, macOS, or Windows; stops `session.open` with `grant_unimplemented` without `axp.terminal`. |
 
 Paths in grants can use `$workspace` and `$workspace/<relpath>`. A job can request only grants its session holds.
 
@@ -237,9 +237,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 
 ## Not available yet
 
-- Interactive terminals on Windows (ConPTY); Linux and macOS interactive PTY channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1`. Non-terminal interactive channel profiles are not specified yet.
-
-- Sandboxing on Windows, and VM environment providers.
+- Non-terminal interactive channel profiles are not specified yet (interactive terminal channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1` on Linux, macOS, and Windows).
 - Sessions that survive a server restart. A restart ends all sessions and jobs.
 - Client libraries in languages other than Rust.
 
@@ -247,7 +245,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 
 | Version | Meaning |
 | ------- | ------- |
-| Release `0.7.0` | The crates and the CLI. |
+| Release `0.8.0` | The crates and the CLI. |
 | Protocol `0.2.0` | The wire contract a client sends as `protocol_version` in `session.open`. A `0.2.0` server also accepts `0.1.0` clients. |
 | Profile `0.2` | One protocol profile, such as `axp.core` or `axp.execution`. Each profile has its own version. |
 
