@@ -11,7 +11,14 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 /// Current control protocol version sent in [`AgentHello`].
-pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 2;
+
+/// Minimum control protocol version accepted by the runtime during handshake.
+pub const MIN_CONTROL_PROTOCOL_VERSION: u32 = 1;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// Maximum length-prefixed control frame payload size (1 MiB).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
@@ -240,6 +247,27 @@ pub enum AgentRequestOp {
         uid: u32,
         gid: u32,
         has_shares: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reattach: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_expires_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_idle_deadline_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_timeout_ms: Option<u64>,
+    },
+    Deadlines {
+        tree_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_expires_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_idle_deadline_ms: Option<u64>,
+    },
+    Trees,
+    AckExit {
+        tree_id: String,
     },
     Resize {
         tree_id: String,
@@ -300,7 +328,27 @@ pub enum AgentResponsePayload {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         streams: Vec<StreamNonceSpec>,
     },
+    Trees(TreesResponse),
     Ack,
+}
+
+/// Status record for a kept reattachable tree returned by [`AgentRequestOp::Trees`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptTreeInfo {
+    pub tree_id: String,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<String>,
+}
+
+/// Response payload for [`AgentRequestOp::Trees`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreesResponse {
+    pub trees: Vec<KeptTreeInfo>,
 }
 
 /// Kind of tree stdio or PTY stream carried over `VSOCK_STREAM_PORT`.
@@ -1121,6 +1169,11 @@ mod tests {
                     uid: 1000,
                     gid: 1000,
                     has_shares: true,
+                    reattach: false,
+                    window_secs: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    job_timeout_ms: None,
                 },
             },
             AgentRequest {
@@ -1507,5 +1560,134 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize VmBootConfig");
         let decoded: VmBootConfig = serde_json::from_str(&json).expect("deserialize VmBootConfig");
         assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn spawn_v1_v2_serde_backward_compatibility() {
+        let v1_json = r#"{
+            "id": 9,
+            "op": "spawn",
+            "tree_id": "tree_v1",
+            "argv": ["/bin/sh"],
+            "env": [],
+            "cwd": "/workspace",
+            "tty": false,
+            "terminal_size": null,
+            "stdin": false,
+            "uid": 1000,
+            "gid": 1000,
+            "has_shares": false
+        }"#;
+        let decoded: AgentRequest = serde_json::from_str(v1_json).expect("decode v1 Spawn");
+        assert_eq!(decoded.id, 9);
+        match &decoded.op {
+            AgentRequestOp::Spawn {
+                tree_id,
+                reattach,
+                window_secs,
+                session_expires_at_ms,
+                session_idle_deadline_ms,
+                job_timeout_ms,
+                ..
+            } => {
+                assert_eq!(tree_id, "tree_v1");
+                assert!(!reattach);
+                assert_eq!(*window_secs, None);
+                assert_eq!(*session_expires_at_ms, None);
+                assert_eq!(*session_idle_deadline_ms, None);
+                assert_eq!(*job_timeout_ms, None);
+            }
+            other => panic!("expected Spawn, got {other:?}"),
+        }
+
+        // Default v1-compatible Spawn omits optional v2 fields on the wire.
+        let v1_val = serde_json::to_value(&decoded).expect("serialize default Spawn");
+        assert!(v1_val.get("reattach").is_none());
+        assert!(v1_val.get("window_secs").is_none());
+        assert!(v1_val.get("job_timeout_ms").is_none());
+
+        // v2 Spawn with reattach + deadlines round-trips cleanly.
+        let v2_req = AgentRequest {
+            id: 10,
+            op: AgentRequestOp::Spawn {
+                tree_id: "tree_v2".to_string(),
+                argv: vec!["/bin/sh".to_string()],
+                env: Vec::new(),
+                cwd: "/workspace".to_string(),
+                tty: true,
+                terminal_size: Some((80, 24)),
+                stdin: true,
+                uid: 1000,
+                gid: 1000,
+                has_shares: true,
+                reattach: true,
+                window_secs: Some(600),
+                session_expires_at_ms: Some(1_700_000_100_000),
+                session_idle_deadline_ms: Some(1_700_000_060_000),
+                job_timeout_ms: Some(30_000),
+            },
+        };
+        let v2_json = serde_json::to_string(&v2_req).expect("serialize v2 Spawn");
+        let v2_roundtrip: AgentRequest = serde_json::from_str(&v2_json).expect("decode v2 Spawn");
+        assert_eq!(v2_roundtrip, v2_req);
+    }
+
+    #[test]
+    fn deadlines_trees_and_ack_exit_serde_round_trips() {
+        let requests = vec![
+            AgentRequest {
+                id: 11,
+                op: AgentRequestOp::Deadlines {
+                    tree_id: "tree_2".to_string(),
+                    session_expires_at_ms: Some(1_800_000_000_000),
+                    session_idle_deadline_ms: Some(1_800_000_030_000),
+                },
+            },
+            AgentRequest {
+                id: 12,
+                op: AgentRequestOp::Trees,
+            },
+            AgentRequest {
+                id: 13,
+                op: AgentRequestOp::AckExit {
+                    tree_id: "tree_2".to_string(),
+                },
+            },
+        ];
+
+        for req in &requests {
+            let json = serde_json::to_string(req).expect("serialize request");
+            let decoded: AgentRequest = serde_json::from_str(&json).expect("deserialize request");
+            assert_eq!(&decoded, req);
+        }
+
+        let trees_msg = AgentMessage::Response {
+            id: 12,
+            ok: true,
+            payload: Some(AgentResponsePayload::Trees(TreesResponse {
+                trees: vec![
+                    KeptTreeInfo {
+                        tree_id: "tree_running".to_string(),
+                        running: true,
+                        exit_code: None,
+                        signal: None,
+                        exit_reason: None,
+                    },
+                    KeptTreeInfo {
+                        tree_id: "tree_timed_out".to_string(),
+                        running: false,
+                        exit_code: None,
+                        signal: Some(9),
+                        exit_reason: Some("timed_out".to_string()),
+                    },
+                ],
+            })),
+            error_reason: None,
+            error_message: None,
+        };
+        let msg_json = serde_json::to_string(&trees_msg).expect("serialize Trees response");
+        let msg_decoded: AgentMessage =
+            serde_json::from_str(&msg_json).expect("deserialize Trees response");
+        assert_eq!(msg_decoded, trees_msg);
     }
 }

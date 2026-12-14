@@ -17,10 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axp_env_agent::protocol::{
     AGENT_BINARY_VERSION, AgentAuthResponse, AgentHello, AgentMessage, AgentRequest,
     AgentRequestOp, AgentResponsePayload, AgentSignal, CONTROL_PROTOCOL_VERSION,
-    HEARTBEAT_INTERVAL_SECS, MAX_UNAUTH_FRAME_BYTES, ObservedShare, RuntimeAuthMessage,
-    ShareCheckSpec, ValidationReport, VmBusKind, compute_agent_mac, decode_frame, encode_payload,
-    hex_decode_32, hex_encode, read_frame_capped, recv_frame_with_fds, send_frame_with_fds,
-    verify_runtime_mac, write_frame,
+    HEARTBEAT_INTERVAL_SECS, KeptTreeInfo, MAX_UNAUTH_FRAME_BYTES, ObservedShare,
+    RuntimeAuthMessage, ShareCheckSpec, TreesResponse, ValidationReport, VmBusKind,
+    compute_agent_mac, decode_frame, encode_payload, hex_decode_32, hex_encode, read_frame_capped,
+    recv_frame_with_fds, send_frame_with_fds, verify_runtime_mac, write_frame,
 };
 use axp_sandbox::{
     EnvTreeSeccompFilter, LINUX_PROXY_PORT, ResolveUnixSupport, build_env_tree_seccomp,
@@ -148,10 +148,302 @@ struct SelfCheckVmViewOutput {
     proc_cmdline_empty: bool,
 }
 
+#[derive(Debug, Clone)]
+struct TreeDeadlines {
+    reattach: bool,
+    window_secs: Option<u64>,
+    spawned_at: Instant,
+    job_timeout: Option<Duration>,
+    session_expires_at_ms: Option<u64>,
+    session_idle_deadline_ms: Option<u64>,
+    control_lost_at: Option<Instant>,
+}
+
+impl TreeDeadlines {
+    fn earliest_remaining(
+        &self,
+        now_mono: Instant,
+        now_wall_ms: u64,
+    ) -> Option<(Duration, &'static str)> {
+        let mut best: Option<(Duration, &'static str)> = None;
+        let mut consider = |rem: Duration, reason: &'static str| match best {
+            None => best = Some((rem, reason)),
+            Some((best_rem, _)) if rem < best_rem => best = Some((rem, reason)),
+            _ => {}
+        };
+
+        if let (Some(lost_at), Some(secs)) = (self.control_lost_at, self.window_secs) {
+            let deadline = lost_at + Duration::from_secs(secs);
+            consider(deadline.saturating_duration_since(now_mono), "interrupted");
+        }
+        if let Some(job_timeout) = self.job_timeout {
+            let deadline = self.spawned_at + job_timeout;
+            consider(deadline.saturating_duration_since(now_mono), "timed_out");
+        }
+        if let Some(exp_ms) = self.session_expires_at_ms {
+            let rem_ms = exp_ms.saturating_sub(now_wall_ms);
+            consider(Duration::from_millis(rem_ms), "session_expired");
+        }
+        if let Some(idle_ms) = self.session_idle_deadline_ms {
+            let rem_ms = idle_ms.saturating_sub(now_wall_ms);
+            consider(Duration::from_millis(rem_ms), "session_expired");
+        }
+        best
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeptTreeExit {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    exit_reason: Option<String>,
+}
+
 struct ActiveTree {
     init_pid: libc::pid_t,
     init_ctl_fd: OwnedFd,
     pty_master: Option<OwnedFd>,
+    deadlines: TreeDeadlines,
+}
+
+pub(crate) struct AgentTreeState {
+    active_trees: HashMap<String, ActiveTree>,
+    kept_exits: HashMap<String, KeptTreeExit>,
+}
+
+impl AgentTreeState {
+    pub(crate) fn new() -> Self {
+        Self {
+            active_trees: HashMap::new(),
+            kept_exits: HashMap::new(),
+        }
+    }
+
+    fn on_reconnected(&mut self) {
+        for tree in self.active_trees.values_mut() {
+            tree.deadlines.control_lost_at = None;
+        }
+    }
+
+    fn on_control_lost(&mut self) {
+        let now = Instant::now();
+        let mut to_remove = Vec::new();
+        for (tree_id, tree) in &mut self.active_trees {
+            if tree.deadlines.reattach {
+                tree.deadlines.control_lost_at = Some(now);
+            } else {
+                to_remove.push(tree_id.clone());
+            }
+        }
+        for tree_id in to_remove {
+            if let Some(tree) = self.active_trees.remove(&tree_id)
+                && tree.init_pid > 1
+            {
+                // SAFETY: `tree.init_pid` is a validated positive child init PID.
+                unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
+            }
+        }
+        let _ = self.enforce_deadlines(None);
+    }
+
+    fn kill_all_and_clear(&mut self) {
+        for (_, tree) in self.active_trees.drain() {
+            if tree.init_pid > 1 {
+                // SAFETY: `tree.init_pid` is a validated positive child init PID.
+                unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
+            }
+        }
+        self.kept_exits.clear();
+    }
+
+    fn earliest_deadline_timeout(&self, now_mono: Instant, now_wall_ms: u64) -> Option<Duration> {
+        self.active_trees
+            .values()
+            .filter_map(|tree| {
+                tree.deadlines
+                    .earliest_remaining(now_mono, now_wall_ms)
+                    .map(|(rem, _)| rem)
+            })
+            .min()
+    }
+
+    fn enforce_deadlines(&mut self, ctrl_fd: Option<RawFd>) -> io::Result<()> {
+        let now_mono = Instant::now();
+        let now_wall_ms = now_millis();
+        let mut expired: Vec<(String, &'static str)> = self
+            .active_trees
+            .iter()
+            .filter_map(|(tree_id, tree)| {
+                tree.deadlines
+                    .earliest_remaining(now_mono, now_wall_ms)
+                    .and_then(|(rem, reason)| {
+                        if rem.is_zero() {
+                            Some((tree_id.clone(), reason))
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .collect();
+        expired.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (tree_id, reason) in expired {
+            let Some(tree) = self.active_trees.remove(&tree_id) else {
+                continue;
+            };
+            if tree.init_pid > 1 {
+                // SAFETY: `tree.init_pid` is a validated positive child init PID.
+                unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
+            }
+            if tree.deadlines.reattach {
+                self.kept_exits.insert(
+                    tree_id.clone(),
+                    KeptTreeExit {
+                        exit_code: None,
+                        signal: Some(libc::SIGKILL),
+                        exit_reason: Some(reason.to_string()),
+                    },
+                );
+            }
+            if let Some(fd) = ctrl_fd {
+                let msg = AgentMessage::TreeExited {
+                    tree_id,
+                    code: None,
+                    signal: Some("SIGKILL".to_string()),
+                };
+                send_control_message(fd, &msg, &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_tree_exit(&mut self, tree_id: &str, ctrl_fd: Option<RawFd>) -> io::Result<()> {
+        let Some(tree) = self.active_trees.remove(tree_id) else {
+            return Ok(());
+        };
+        let (code, signal) = match recv_frame_with_fds(tree.init_ctl_fd.as_raw_fd(), 0) {
+            Ok((bytes, _)) => match decode_frame::<InitEventMsg>(&bytes) {
+                Ok(InitEventMsg::Exited { code, signal }) => (code, signal),
+                Err(_) => (None, Some("SIGKILL".to_string())),
+            },
+            Err(_) => (None, Some("SIGKILL".to_string())),
+        };
+        if tree.deadlines.reattach {
+            let sig_num = signal.as_deref().and_then(parse_signal_number);
+            self.kept_exits.insert(
+                tree_id.to_string(),
+                KeptTreeExit {
+                    exit_code: code,
+                    signal: sig_num,
+                    exit_reason: None,
+                },
+            );
+        }
+        if let Some(fd) = ctrl_fd {
+            let msg = AgentMessage::TreeExited {
+                tree_id: tree_id.to_string(),
+                code,
+                signal,
+            };
+            send_control_message(fd, &msg, &[])?;
+        }
+        Ok(())
+    }
+
+    fn list_kept_trees(&self) -> Vec<KeptTreeInfo> {
+        let mut trees = Vec::new();
+        for (tree_id, tree) in &self.active_trees {
+            if tree.deadlines.reattach {
+                trees.push(KeptTreeInfo {
+                    tree_id: tree_id.clone(),
+                    running: true,
+                    exit_code: None,
+                    signal: None,
+                    exit_reason: None,
+                });
+            }
+        }
+        for (tree_id, exit) in &self.kept_exits {
+            trees.push(KeptTreeInfo {
+                tree_id: tree_id.clone(),
+                running: false,
+                exit_code: exit.exit_code,
+                signal: exit.signal,
+                exit_reason: exit.exit_reason.clone(),
+            });
+        }
+        trees.sort_by(|a, b| a.tree_id.cmp(&b.tree_id));
+        trees
+    }
+
+    fn poll_while_disconnected(
+        &mut self,
+        spawner_pid: libc::pid_t,
+        sigchld_r_fd: RawFd,
+        max_wait: Duration,
+    ) {
+        let stop_at = Instant::now() + max_wait;
+        loop {
+            reap_zombies(spawner_pid);
+            drain_pipe(sigchld_r_fd);
+            let _ = self.enforce_deadlines(None);
+
+            let now = Instant::now();
+            if now >= stop_at {
+                break;
+            }
+            let wait_rem = stop_at.saturating_duration_since(now);
+            let deadline_rem = self
+                .earliest_deadline_timeout(now, now_millis())
+                .unwrap_or(wait_rem);
+            let timeout_ms =
+                wait_rem.min(deadline_rem).as_millis().min(i32::MAX as u128) as libc::c_int;
+
+            let mut tree_keys: Vec<String> = self.active_trees.keys().cloned().collect();
+            tree_keys.sort();
+
+            let mut pollfds = Vec::with_capacity(1 + tree_keys.len());
+            pollfds.push(libc::pollfd {
+                fd: sigchld_r_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for key in &tree_keys {
+                if let Some(tree) = self.active_trees.get(key) {
+                    pollfds.push(libc::pollfd {
+                        fd: tree.init_ctl_fd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+            }
+
+            // SAFETY: `pollfds` points to valid `pollfd` entries for `pollfds.len()`.
+            let rc = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len() as libc::nfds_t,
+                    timeout_ms,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (pollfds[0].revents & libc::POLLIN) != 0 {
+                drain_pipe(sigchld_r_fd);
+                reap_zombies(spawner_pid);
+            }
+            for (idx, tree_id) in tree_keys.iter().enumerate() {
+                if pollfds[1 + idx].revents != 0 {
+                    let _ = self.handle_tree_exit(tree_id, None);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct AgentConfig {
@@ -181,15 +473,21 @@ pub fn run() -> io::Result<()> {
     }
 
     let mut agent_key: Option<[u8; 32]> = None;
+    let mut tree_state = AgentTreeState::new();
 
     loop {
         reap_zombies(spawner_pid);
         drain_pipe(sigchld_r.as_raw_fd());
+        let _ = tree_state.enforce_deadlines(None);
 
         let stream = match UnixStream::connect(&config.control_sock) {
             Ok(s) => s,
             Err(_) => {
-                std::thread::sleep(RECONNECT_BACKOFF);
+                tree_state.poll_while_disconnected(
+                    spawner_pid,
+                    sigchld_r.as_raw_fd(),
+                    RECONNECT_BACKOFF,
+                );
                 continue;
             }
         };
@@ -205,10 +503,15 @@ pub fn run() -> io::Result<()> {
                     spawner_fd.as_raw_fd(),
                     spawner_pid,
                     sigchld_r.as_raw_fd(),
+                    &mut tree_state,
                 );
             }
             Err(_) => {
-                std::thread::sleep(RECONNECT_BACKOFF);
+                tree_state.poll_while_disconnected(
+                    spawner_pid,
+                    sigchld_r.as_raw_fd(),
+                    RECONNECT_BACKOFF,
+                );
             }
         }
     }
@@ -618,14 +921,18 @@ pub(crate) fn run_control_loop(
     spawner_fd: RawFd,
     spawner_pid: libc::pid_t,
     sigchld_r_fd: RawFd,
+    tree_state: &mut AgentTreeState,
 ) {
-    let mut active_trees: HashMap<String, ActiveTree> = HashMap::new();
+    tree_state.on_reconnected();
     let hb_interval = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
     let mut next_heartbeat = Instant::now() + hb_interval;
 
     loop {
         reap_zombies(spawner_pid);
         drain_pipe(sigchld_r_fd);
+        if tree_state.enforce_deadlines(Some(ctrl_fd)).is_err() {
+            break;
+        }
 
         let now = Instant::now();
         if now >= next_heartbeat {
@@ -638,10 +945,14 @@ pub(crate) fn run_control_loop(
             next_heartbeat = now + hb_interval;
         }
 
-        let remaining = next_heartbeat.saturating_duration_since(Instant::now());
+        let hb_remaining = next_heartbeat.saturating_duration_since(Instant::now());
+        let deadline_remaining = tree_state
+            .earliest_deadline_timeout(Instant::now(), now_millis())
+            .unwrap_or(hb_remaining);
+        let remaining = hb_remaining.min(deadline_remaining);
         let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
 
-        let mut tree_keys: Vec<String> = active_trees.keys().cloned().collect();
+        let mut tree_keys: Vec<String> = tree_state.active_trees.keys().cloned().collect();
         tree_keys.sort();
 
         let mut pollfds = Vec::with_capacity(2 + tree_keys.len());
@@ -656,7 +967,7 @@ pub(crate) fn run_control_loop(
             revents: 0,
         });
         for key in &tree_keys {
-            if let Some(tree) = active_trees.get(key) {
+            if let Some(tree) = tree_state.active_trees.get(key) {
                 pollfds.push(libc::pollfd {
                     fd: tree.init_ctl_fd.as_raw_fd(),
                     events: libc::POLLIN,
@@ -692,31 +1003,8 @@ pub(crate) fn run_control_loop(
             if revents == 0 {
                 continue;
             }
-            let Some(tree) = active_trees.get(tree_id) else {
-                continue;
-            };
-            let exited_msg = match recv_frame_with_fds(tree.init_ctl_fd.as_raw_fd(), 0) {
-                Ok((bytes, _)) => match decode_frame::<InitEventMsg>(&bytes) {
-                    Ok(InitEventMsg::Exited { code, signal }) => AgentMessage::TreeExited {
-                        tree_id: tree_id.clone(),
-                        code,
-                        signal,
-                    },
-                    Err(_) => AgentMessage::TreeExited {
-                        tree_id: tree_id.clone(),
-                        code: None,
-                        signal: Some("SIGKILL".to_string()),
-                    },
-                },
-                Err(_) => AgentMessage::TreeExited {
-                    tree_id: tree_id.clone(),
-                    code: None,
-                    signal: Some("SIGKILL".to_string()),
-                },
-            };
-            active_trees.remove(tree_id);
-            if send_control_message(ctrl_fd, &exited_msg, &[]).is_err() {
-                kill_all_active_trees(&mut active_trees);
+            if tree_state.handle_tree_exit(tree_id, Some(ctrl_fd)).is_err() {
+                tree_state.on_control_lost();
                 return;
             }
         }
@@ -741,7 +1029,7 @@ pub(crate) fn run_control_loop(
                 spawner_pid,
                 config,
                 vm_state,
-                &mut active_trees,
+                tree_state,
                 req,
             )
             .is_err()
@@ -751,16 +1039,7 @@ pub(crate) fn run_control_loop(
         }
     }
 
-    kill_all_active_trees(&mut active_trees);
-}
-
-fn kill_all_active_trees(active_trees: &mut HashMap<String, ActiveTree>) {
-    for (_, tree) in active_trees.drain() {
-        if tree.init_pid > 1 {
-            // SAFETY: `tree.init_pid` is a validated positive child init PID.
-            unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
-        }
-    }
+    tree_state.on_control_lost();
 }
 
 fn send_control_message(ctrl_fd: RawFd, msg: &AgentMessage, fds: &[RawFd]) -> io::Result<()> {
@@ -790,7 +1069,7 @@ fn handle_request(
     spawner_pid: libc::pid_t,
     config: &AgentConfig,
     vm_state: Option<&VmBootState>,
-    active_trees: &mut HashMap<String, ActiveTree>,
+    tree_state: &mut AgentTreeState,
     req: AgentRequest,
 ) -> io::Result<()> {
     let id = req.id;
@@ -855,8 +1134,15 @@ fn handle_request(
             uid,
             gid,
             has_shares,
+            reattach,
+            window_secs,
+            session_expires_at_ms,
+            session_idle_deadline_ms,
+            job_timeout_ms,
         } => {
-            if active_trees.contains_key(&tree_id) {
+            if tree_state.active_trees.contains_key(&tree_id)
+                || tree_state.kept_exits.contains_key(&tree_id)
+            {
                 return send_error_response(
                     ctrl_fd,
                     id,
@@ -864,6 +1150,15 @@ fn handle_request(
                     format!("tree_id {tree_id} already active"),
                 );
             }
+            let deadlines = TreeDeadlines {
+                reattach,
+                window_secs,
+                spawned_at: Instant::now(),
+                job_timeout: job_timeout_ms.map(Duration::from_millis),
+                session_expires_at_ms,
+                session_idle_deadline_ms,
+                control_lost_at: None,
+            };
             let spec = SpawnJobSpec {
                 argv,
                 env,
@@ -925,12 +1220,13 @@ fn handle_request(
                             error_reason: None,
                             error_message: None,
                         };
-                        active_trees.insert(
+                        tree_state.active_trees.insert(
                             tree_id,
                             ActiveTree {
                                 init_pid,
                                 init_ctl_fd,
                                 pty_master,
+                                deadlines,
                             },
                         );
                         send_control_message(ctrl_fd, &msg, &[])
@@ -950,12 +1246,13 @@ fn handle_request(
                             error_reason: None,
                             error_message: None,
                         };
-                        active_trees.insert(
+                        tree_state.active_trees.insert(
                             tree_id,
                             ActiveTree {
                                 init_pid,
                                 init_ctl_fd,
                                 pty_master,
+                                deadlines,
                             },
                         );
                         send_control_message(ctrl_fd, &msg, &raw_fds)
@@ -964,12 +1261,59 @@ fn handle_request(
                 Err((reason, message)) => send_error_response(ctrl_fd, id, &reason, message),
             }
         }
+        AgentRequestOp::Deadlines {
+            tree_id,
+            session_expires_at_ms,
+            session_idle_deadline_ms,
+        } => {
+            if let Some(tree) = tree_state.active_trees.get_mut(&tree_id) {
+                tree.deadlines.session_expires_at_ms = session_expires_at_ms;
+                tree.deadlines.session_idle_deadline_ms = session_idle_deadline_ms;
+            } else if !tree_state.kept_exits.contains_key(&tree_id) {
+                return send_error_response(
+                    ctrl_fd,
+                    id,
+                    "not_found",
+                    format!("unknown tree_id {tree_id}"),
+                );
+            }
+            let msg = AgentMessage::Response {
+                id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            };
+            send_control_message(ctrl_fd, &msg, &[])
+        }
+        AgentRequestOp::Trees => {
+            let trees = tree_state.list_kept_trees();
+            let msg = AgentMessage::Response {
+                id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Trees(TreesResponse { trees })),
+                error_reason: None,
+                error_message: None,
+            };
+            send_control_message(ctrl_fd, &msg, &[])
+        }
+        AgentRequestOp::AckExit { tree_id } => {
+            tree_state.kept_exits.remove(&tree_id);
+            let msg = AgentMessage::Response {
+                id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            };
+            send_control_message(ctrl_fd, &msg, &[])
+        }
         AgentRequestOp::Resize {
             tree_id,
             cols,
             rows,
         } => {
-            let Some(tree) = active_trees.get(&tree_id) else {
+            let Some(tree) = tree_state.active_trees.get(&tree_id) else {
                 return send_error_response(
                     ctrl_fd,
                     id,
@@ -1006,7 +1350,7 @@ fn handle_request(
             send_control_message(ctrl_fd, &msg, &[])
         }
         AgentRequestOp::Signal { tree_id, signal } => {
-            let Some(tree) = active_trees.get(&tree_id) else {
+            let Some(tree) = tree_state.active_trees.get(&tree_id) else {
                 return send_error_response(
                     ctrl_fd,
                     id,
@@ -1027,7 +1371,7 @@ fn handle_request(
             send_control_message(ctrl_fd, &msg, &[])
         }
         AgentRequestOp::KillTree { tree_id } => {
-            if let Some(tree) = active_trees.get(&tree_id)
+            if let Some(tree) = tree_state.active_trees.get(&tree_id)
                 && tree.init_pid > 1
             {
                 // SAFETY: `tree.init_pid` is a valid child init PID.
@@ -1043,7 +1387,7 @@ fn handle_request(
             send_control_message(ctrl_fd, &msg, &[])
         }
         AgentRequestOp::KillAllTrees => {
-            for tree in active_trees.values() {
+            for tree in tree_state.active_trees.values() {
                 if tree.init_pid > 1 {
                     // SAFETY: `tree.init_pid` is a valid child init PID.
                     unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
@@ -1063,7 +1407,7 @@ fn handle_request(
             Ok(())
         }
         AgentRequestOp::Shutdown => {
-            kill_all_active_trees(active_trees);
+            tree_state.kill_all_and_clear();
             let msg = AgentMessage::Response {
                 id,
                 ok: true,
@@ -2870,6 +3214,32 @@ fn signal_name(sig: libc::c_int) -> String {
     }
 }
 
+fn parse_signal_number(name: &str) -> Option<i32> {
+    match name {
+        "SIGHUP" => Some(libc::SIGHUP),
+        "SIGINT" => Some(libc::SIGINT),
+        "SIGQUIT" => Some(libc::SIGQUIT),
+        "SIGILL" => Some(libc::SIGILL),
+        "SIGABRT" => Some(libc::SIGABRT),
+        "SIGFPE" => Some(libc::SIGFPE),
+        "SIGKILL" => Some(libc::SIGKILL),
+        "SIGSEGV" => Some(libc::SIGSEGV),
+        "SIGPIPE" => Some(libc::SIGPIPE),
+        "SIGALRM" => Some(libc::SIGALRM),
+        "SIGTERM" => Some(libc::SIGTERM),
+        "SIGUSR1" => Some(libc::SIGUSR1),
+        "SIGUSR2" => Some(libc::SIGUSR2),
+        "SIGSTOP" => Some(libc::SIGSTOP),
+        "SIGTSTP" => Some(libc::SIGTSTP),
+        "SIGCONT" => Some(libc::SIGCONT),
+        "SIGWINCH" => Some(libc::SIGWINCH),
+        other => other
+            .strip_prefix("SIG(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|num| num.parse::<i32>().ok()),
+    }
+}
+
 fn setup_tree_proc(empty_dir: Option<&CStr>, vm_mode: bool) -> io::Result<()> {
     let root = c"/";
     // Private propagation inside the new mount namespace.
@@ -3575,5 +3945,295 @@ mod tests {
         );
         assert_eq!(normalize_bus_device_class(" \n"), None);
         assert_eq!(normalize_bus_device_class("{}"), None);
+    }
+
+    fn make_socketpair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1i32; 2];
+        // SAFETY: 2-element fd array for `socketpair`.
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        // SAFETY: `socketpair` returned valid descriptors.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn dummy_config() -> AgentConfig {
+        AgentConfig {
+            environment_id: "env_test".to_string(),
+            generation: 1,
+            control_sock: String::new(),
+            egress_sock: String::new(),
+            self_exe: String::new(),
+            vm_mode: false,
+            vm_bus: None,
+        }
+    }
+
+    #[test]
+    fn tree_deadlines_pick_earliest_source() {
+        let now = Instant::now();
+        let deadlines = TreeDeadlines {
+            reattach: true,
+            window_secs: Some(30),
+            spawned_at: now,
+            job_timeout: Some(Duration::from_secs(10)),
+            session_expires_at_ms: Some(5_000),
+            session_idle_deadline_ms: Some(2_000),
+            control_lost_at: Some(now),
+        };
+        assert_eq!(
+            deadlines.earliest_remaining(now, 1_500),
+            Some((Duration::from_millis(500), "session_expired"))
+        );
+
+        let deadlines_job = TreeDeadlines {
+            reattach: true,
+            window_secs: Some(30),
+            spawned_at: now,
+            job_timeout: Some(Duration::from_secs(5)),
+            session_expires_at_ms: Some(20_000),
+            session_idle_deadline_ms: None,
+            control_lost_at: Some(now),
+        };
+        assert_eq!(
+            deadlines_job.earliest_remaining(now, 1_000),
+            Some((Duration::from_secs(5), "timed_out"))
+        );
+
+        let deadlines_window = TreeDeadlines {
+            reattach: true,
+            window_secs: Some(2),
+            spawned_at: now,
+            job_timeout: Some(Duration::from_secs(60)),
+            session_expires_at_ms: None,
+            session_idle_deadline_ms: None,
+            control_lost_at: Some(now),
+        };
+        assert_eq!(
+            deadlines_window.earliest_remaining(now, 1_000),
+            Some((Duration::from_secs(2), "interrupted"))
+        );
+    }
+
+    #[test]
+    fn control_loss_keeps_marked_trees_and_retains_exit_until_ack() {
+        let (unmarked_agent_fd, unmarked_init_fd) = make_socketpair();
+        let (marked_agent_fd, marked_init_fd) = make_socketpair();
+        let (sigchld_r, _sigchld_w) = create_pipe().expect("pipe");
+        // SAFETY: `sigchld_r` is a valid pipe fd owned by this test.
+        unsafe {
+            let flags = libc::fcntl(sigchld_r.as_raw_fd(), libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(
+                    sigchld_r.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK
+                ),
+                0
+            );
+        }
+        let (spawner_fd, _spawner_peer) = make_socketpair();
+        let cfg = dummy_config();
+
+        let mut state = AgentTreeState::new();
+        state.active_trees.insert(
+            "unmarked".to_string(),
+            ActiveTree {
+                init_pid: 0,
+                init_ctl_fd: unmarked_agent_fd,
+                pty_master: None,
+                deadlines: TreeDeadlines {
+                    reattach: false,
+                    window_secs: None,
+                    spawned_at: Instant::now(),
+                    job_timeout: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    control_lost_at: None,
+                },
+            },
+        );
+        state.active_trees.insert(
+            "marked".to_string(),
+            ActiveTree {
+                init_pid: 0,
+                init_ctl_fd: marked_agent_fd,
+                pty_master: None,
+                deadlines: TreeDeadlines {
+                    reattach: true,
+                    window_secs: Some(60),
+                    spawned_at: Instant::now(),
+                    job_timeout: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    control_lost_at: None,
+                },
+            },
+        );
+
+        // First control connection: verify both active, then drop control link.
+        let (ctrl1_agent, ctrl1_rt) = make_socketpair();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                run_control_loop(
+                    ctrl1_agent.as_raw_fd(),
+                    &cfg,
+                    None,
+                    spawner_fd.as_raw_fd(),
+                    0,
+                    sigchld_r.as_raw_fd(),
+                    &mut state,
+                );
+            });
+            drop(ctrl1_rt);
+            h.join().expect("first loop exits on EOF");
+        });
+
+        // Unmarked tree was torn down; marked tree stayed active with control_lost_at armed.
+        assert!(!state.active_trees.contains_key("unmarked"));
+        let mut buf = [0u8; 1];
+        // SAFETY: `unmarked_init_fd` sees EOF when `unmarked_agent_fd` is dropped.
+        assert_eq!(
+            unsafe { libc::read(unmarked_init_fd.as_raw_fd(), buf.as_mut_ptr().cast(), 1) },
+            0
+        );
+        let kept = state.active_trees.get("marked").expect("marked tree kept");
+        assert!(kept.deadlines.control_lost_at.is_some());
+
+        // Marked tree exits while control link is down.
+        let exit_payload = encode_payload(&InitEventMsg::Exited {
+            code: Some(42),
+            signal: None,
+        })
+        .expect("encode exit");
+        send_frame_with_fds(marked_init_fd.as_raw_fd(), &exit_payload, &[]).expect("send exit");
+        state.poll_while_disconnected(0, sigchld_r.as_raw_fd(), Duration::from_millis(20));
+
+        assert!(!state.active_trees.contains_key("marked"));
+        assert_eq!(
+            state.list_kept_trees(),
+            vec![KeptTreeInfo {
+                tree_id: "marked".to_string(),
+                running: false,
+                exit_code: Some(42),
+                signal: None,
+                exit_reason: None,
+            }]
+        );
+
+        // Reconnect: Trees returns retained exit, AckExit clears it.
+        let (ctrl2_agent, ctrl2_rt) = make_socketpair();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                run_control_loop(
+                    ctrl2_agent.as_raw_fd(),
+                    &cfg,
+                    None,
+                    spawner_fd.as_raw_fd(),
+                    0,
+                    sigchld_r.as_raw_fd(),
+                    &mut state,
+                );
+            });
+
+            let trees_req = encode_payload(&AgentRequest {
+                id: 1,
+                op: AgentRequestOp::Trees,
+            })
+            .expect("encode Trees");
+            send_frame_with_fds(ctrl2_rt.as_raw_fd(), &trees_req, &[]).expect("send Trees");
+            let (resp_bytes, _) = recv_frame_with_fds(ctrl2_rt.as_raw_fd(), 0).expect("recv Trees");
+            let msg: AgentMessage = decode_frame(&resp_bytes).expect("decode Trees");
+            assert_eq!(
+                msg,
+                AgentMessage::Response {
+                    id: 1,
+                    ok: true,
+                    payload: Some(AgentResponsePayload::Trees(TreesResponse {
+                        trees: vec![KeptTreeInfo {
+                            tree_id: "marked".to_string(),
+                            running: false,
+                            exit_code: Some(42),
+                            signal: None,
+                            exit_reason: None,
+                        }],
+                    })),
+                    error_reason: None,
+                    error_message: None,
+                }
+            );
+
+            let ack_req = encode_payload(&AgentRequest {
+                id: 2,
+                op: AgentRequestOp::AckExit {
+                    tree_id: "marked".to_string(),
+                },
+            })
+            .expect("encode AckExit");
+            send_frame_with_fds(ctrl2_rt.as_raw_fd(), &ack_req, &[]).expect("send AckExit");
+            let (ack_bytes, _) = recv_frame_with_fds(ctrl2_rt.as_raw_fd(), 0).expect("recv Ack");
+            let ack_msg: AgentMessage = decode_frame(&ack_bytes).expect("decode Ack");
+            assert_eq!(
+                ack_msg,
+                AgentMessage::Response {
+                    id: 2,
+                    ok: true,
+                    payload: Some(AgentResponsePayload::Ack),
+                    error_reason: None,
+                    error_message: None,
+                }
+            );
+
+            drop(ctrl2_rt);
+            h.join().expect("second loop exits on EOF");
+        });
+
+        assert!(state.list_kept_trees().is_empty());
+    }
+
+    #[test]
+    fn expired_window_deadline_on_control_loss_records_interrupted_exit() {
+        let (marked_agent_fd, _marked_init_fd) = make_socketpair();
+        let mut state = AgentTreeState::new();
+        state.active_trees.insert(
+            "marked_window".to_string(),
+            ActiveTree {
+                init_pid: 0,
+                init_ctl_fd: marked_agent_fd,
+                pty_master: None,
+                deadlines: TreeDeadlines {
+                    reattach: true,
+                    window_secs: Some(0),
+                    spawned_at: Instant::now(),
+                    job_timeout: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    control_lost_at: None,
+                },
+            },
+        );
+
+        state.on_control_lost();
+
+        assert!(state.active_trees.is_empty());
+        assert_eq!(
+            state.list_kept_trees(),
+            vec![KeptTreeInfo {
+                tree_id: "marked_window".to_string(),
+                running: false,
+                exit_code: None,
+                signal: Some(libc::SIGKILL),
+                exit_reason: Some("interrupted".to_string()),
+            }]
+        );
     }
 }

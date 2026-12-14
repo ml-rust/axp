@@ -3,6 +3,8 @@
 //! Uses rootless Podman 4.3+ on Linux. On non-Linux targets, `probe()` reports
 //! unavailable and lifecycle operations return [`Error::EnvironmentBackendUnavailable`].
 
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[cfg(not(target_os = "linux"))]
@@ -72,6 +74,26 @@ impl OciEnvironmentProvider {
     pub fn config(&self) -> &OciProviderConfig {
         &self.config
     }
+
+    /// Adopt an existing environment while preserving kept reattach trees whose IDs appear
+    /// in `restored_tree_ids`, killing and acknowledging all other kept trees.
+    #[cfg(target_os = "linux")]
+    pub async fn adopt_with_restored_trees(
+        &self,
+        record: &EnvironmentRecord,
+        restored_tree_ids: &HashSet<String>,
+    ) -> Result<AdoptedOciEnvironment> {
+        linux_impl::adopt(&self.config, record, restored_tree_ids).await
+    }
+}
+
+/// Result of adopting an existing OCI environment with RFC 0009 kept-tree reconciliation.
+#[cfg(target_os = "linux")]
+pub struct AdoptedOciEnvironment {
+    /// Adopted environment handle.
+    pub handle: OciEnvironmentHandle,
+    /// Kept trees (running or unacknowledged exit) retained on the agent whose IDs were restored.
+    pub kept_trees: Vec<axp_env_agent::protocol::KeptTreeInfo>,
 }
 
 impl Default for OciEnvironmentProvider {
@@ -137,7 +159,10 @@ impl EnvironmentProvider for OciEnvironmentProvider {
     ) -> BoxFuture<'a, Result<Box<dyn EnvironmentHandle>>> {
         #[cfg(target_os = "linux")]
         {
-            Box::pin(linux_impl::adopt(&self.config, record))
+            Box::pin(async move {
+                let adopted = linux_impl::adopt(&self.config, record, &HashSet::new()).await?;
+                Ok(Box::new(adopted.handle) as Box<dyn EnvironmentHandle>)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -175,6 +200,88 @@ pub struct OciEnvironmentHandle {
     inner: linux_impl::LinuxHandle,
     #[cfg(not(target_os = "linux"))]
     validation: InstanceValidation,
+}
+
+impl OciEnvironmentHandle {
+    /// Return the negotiated agent control protocol version (`1` or `2`).
+    pub fn agent_protocol_version(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.control.agent_protocol_version()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            1
+        }
+    }
+
+    /// Return `true` when the connected agent speaks control protocol `2` or newer.
+    pub fn supports_reattach_trees(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.control.supports_reattach_trees()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Spawn a process tree inside the environment with explicit RFC 0009 reattach options.
+    #[cfg(target_os = "linux")]
+    pub async fn spawn_with_reattach(
+        &self,
+        spec: EnvironmentExec,
+        reattach: crate::control::TreeReattachOptions,
+    ) -> Result<Box<dyn EnvironmentProcess>> {
+        self.inner.spawn_with_reattach(spec, reattach).await
+    }
+
+    /// Update stop deadlines on a running marked tree inside the container.
+    pub async fn update_tree_deadlines(
+        &self,
+        tree_id: String,
+        session_expires_at_ms: Option<u64>,
+        session_idle_deadline_ms: Option<u64>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .control
+                .update_tree_deadlines(tree_id, session_expires_at_ms, session_idle_deadline_ms)
+                .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (tree_id, session_expires_at_ms, session_idle_deadline_ms);
+            Err(Error::EnvironmentBackendUnavailable {
+                reason: "oci provider requires Linux".to_owned(),
+                cause: None,
+            })
+        }
+    }
+
+    /// List kept reattachable trees and unacknowledged exit records from the agent.
+    #[cfg(target_os = "linux")]
+    pub async fn list_kept_trees(&self) -> Result<Vec<axp_env_agent::protocol::KeptTreeInfo>> {
+        self.inner.control.list_kept_trees().await
+    }
+
+    /// Acknowledge a retained exit record for `tree_id`.
+    pub async fn ack_tree_exit(&self, tree_id: String) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.control.ack_tree_exit(tree_id).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = tree_id;
+            Err(Error::EnvironmentBackendUnavailable {
+                reason: "oci provider requires Linux".to_owned(),
+                cause: None,
+            })
+        }
+    }
 }
 
 impl EnvironmentHandle for OciEnvironmentHandle {
@@ -324,6 +431,7 @@ impl EnvironmentProcess for OciEnvironmentProcess {
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
+    use std::collections::HashSet;
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -351,8 +459,11 @@ mod linux_impl {
     use tokio::task::JoinHandle;
 
     use crate::control::{
-        ControlHandle, KeyProvisionMode, TreeExitOutcome, WatchConfig, validate_shares_observation,
+        ControlHandle, KeyProvisionMode, TreeExitOutcome, TreeReattachOptions, WatchConfig,
+        validate_shares_observation,
     };
+
+    use super::AdoptedOciEnvironment;
     use crate::podman::{
         PodmanInfo, PodmanRunParams, PodmanVersion, build_inspect_pid_args, build_ps_args,
         build_rm_force_args, build_run_args, container_name_for, parse_image_inspect,
@@ -471,7 +582,7 @@ mod linux_impl {
         uid: u32,
         gid: u32,
         has_shares: bool,
-        control: Arc<ControlHandle>,
+        pub(super) control: Arc<ControlHandle>,
         egress_task: Mutex<Option<JoinHandle<()>>>,
         dir_lock: Mutex<Option<DirLock>>,
         tree_seq: AtomicU64,
@@ -482,6 +593,15 @@ mod linux_impl {
         pub(super) async fn spawn(
             &self,
             exec: EnvironmentExec,
+        ) -> Result<Box<dyn EnvironmentProcess>> {
+            self.spawn_with_reattach(exec, TreeReattachOptions::default())
+                .await
+        }
+
+        pub(super) async fn spawn_with_reattach(
+            &self,
+            exec: EnvironmentExec,
+            reattach: TreeReattachOptions,
         ) -> Result<Box<dyn EnvironmentProcess>> {
             if self.removed.load(Ordering::Acquire) {
                 return Err(Error::ExecutionFailed {
@@ -496,7 +616,7 @@ mod linux_impl {
             let term_size = exec.terminal_size.map(|s| (s.cols, s.rows));
             let (_init_pid, mut fds, exit_rx) = self
                 .control
-                .spawn_tree(
+                .spawn_tree_with_reattach(
                     tree_id.clone(),
                     exec.argv,
                     exec.env,
@@ -507,6 +627,7 @@ mod linux_impl {
                     self.uid,
                     self.gid,
                     self.has_shares,
+                    reattach,
                 )
                 .await?;
 
@@ -1129,7 +1250,8 @@ mod linux_impl {
     pub(super) async fn adopt(
         config: &OciProviderConfig,
         record: &EnvironmentRecord,
-    ) -> Result<Box<dyn EnvironmentHandle>> {
+        restored_tree_ids: &HashSet<String>,
+    ) -> Result<AdoptedOciEnvironment> {
         let state_base = config.state_root.join("state");
         let state_dir = state_base.join(sanitize_dir_component(&record.environment_id));
         if !state_dir.is_dir() {
@@ -1307,19 +1429,22 @@ mod linux_impl {
             return Err(err);
         }
 
-        // Step 3: Kill any remaining trees from before restart.
-        if let Err(err) = control.kill_all_trees().await {
-            cleanup_failed_create(
-                &config.podman_bin,
-                &persisted.container_name,
-                &control,
-                egress_task,
-                &persisted.axp_dir,
-                &state_dir,
-            )
-            .await;
-            return Err(err);
-        }
+        // Step 3: Reconcile kept trees on protocol 2+ or kill all trees on protocol 1.
+        let kept_trees = match control.reconcile_kept_trees(restored_tree_ids).await {
+            Ok(trees) => trees,
+            Err(err) => {
+                cleanup_failed_create(
+                    &config.podman_bin,
+                    &persisted.container_name,
+                    &control,
+                    egress_task,
+                    &persisted.axp_dir,
+                    &state_dir,
+                )
+                .await;
+                return Err(err);
+            }
+        };
 
         // Step 4: Run instance validation again.
         let validation = match run_instance_validation(
@@ -1348,23 +1473,26 @@ mod linux_impl {
 
         control.start_watchers();
 
-        Ok(Box::new(OciEnvironmentHandle {
-            inner: LinuxHandle {
-                validation,
-                podman_bin: config.podman_bin.clone(),
-                container_name: persisted.container_name,
-                state_dir,
-                axp_dir: persisted.axp_dir,
-                uid: persisted.uid,
-                gid: persisted.gid,
-                has_shares: !shares.is_empty(),
-                control,
-                egress_task: Mutex::new(egress_task),
-                dir_lock: Mutex::new(Some(lock)),
-                tree_seq: AtomicU64::new(1),
-                removed: AtomicBool::new(false),
+        Ok(AdoptedOciEnvironment {
+            handle: OciEnvironmentHandle {
+                inner: LinuxHandle {
+                    validation,
+                    podman_bin: config.podman_bin.clone(),
+                    container_name: persisted.container_name,
+                    state_dir,
+                    axp_dir: persisted.axp_dir,
+                    uid: persisted.uid,
+                    gid: persisted.gid,
+                    has_shares: !shares.is_empty(),
+                    control,
+                    egress_task: Mutex::new(egress_task),
+                    dir_lock: Mutex::new(Some(lock)),
+                    tree_seq: AtomicU64::new(1),
+                    removed: AtomicBool::new(false),
+                },
             },
-        }))
+            kept_trees,
+        })
     }
 
     pub(super) async fn remove_unadopted(
