@@ -16,9 +16,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use axp_core::{
     AuditEventKind, AxpRuntime, CapToken, CapabilitySet, DnsResolver, EgressAvailability,
@@ -39,11 +42,14 @@ use tokio::task::JoinHandle;
 
 /// How long a wait helper polls before it fails the test. A loaded test host can
 /// delay a child process by seconds, so the bound is generous: a passing run
-/// never waits for it.
+/// never waits for it. The helpers serve the Linux-only spawn test.
+#[cfg(target_os = "linux")]
 const WAIT_DEADLINE: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
 const WAIT_POLL: Duration = Duration::from_millis(25);
 
 /// Polls until `path` exists, or fails the test at `WAIT_DEADLINE`.
+#[cfg(target_os = "linux")]
 async fn wait_for_file(path: &Path) {
     let deadline = Instant::now() + WAIT_DEADLINE;
     while !path.exists() {
@@ -115,6 +121,7 @@ impl TestHttpServer {
     }
 
     /// Polls `job.status` until the job ends, or fails the test at `WAIT_DEADLINE`.
+    #[cfg(target_os = "linux")]
     async fn wait_job_terminal(&self, sid: &str, tok: &str, jid: &str) {
         let deadline = Instant::now() + WAIT_DEADLINE;
         loop {
@@ -140,6 +147,7 @@ impl TestHttpServer {
 
     /// Polls `session.audit` until `done` accepts its events, or fails the test at
     /// `WAIT_DEADLINE`. Returns the accepted events.
+    #[cfg(target_os = "linux")]
     async fn wait_audit(
         &self,
         sid: &str,

@@ -77,7 +77,7 @@ pub fn inspect_share_volume(fd: RawFd) -> io::Result<ShareVolumeInfo> {
 
 /// Extract `(dev, ino)` from a `libc::stat` without negative `dev_t` sign extension.
 pub fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
-    (u64::from(st.st_dev as u32), st.st_ino as u64)
+    (u64::from(st.st_dev as u32), st.st_ino)
 }
 
 /// Open an absolute directory path component-by-component with `O_NOFOLLOW_ANY` so any

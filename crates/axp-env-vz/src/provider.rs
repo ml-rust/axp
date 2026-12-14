@@ -932,7 +932,7 @@ mod macos_impl {
                 return;
             }
             let vm = self.vm.take();
-            let relays: Vec<JoinHandle<()>> = self.egress_relays.drain(..).collect();
+            let relays: Vec<JoinHandle<()>> = std::mem::take(&mut self.egress_relays);
             let srv = self.control_server.take();
             let fds = std::mem::take(&mut self.held_share_fds);
             let rw = self.writable_disk_path.take();
