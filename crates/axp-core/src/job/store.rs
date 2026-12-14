@@ -54,6 +54,8 @@ pub struct Job {
     /// Retention released the output of this finished keyed job: its log and
     /// structured frames are gone, its status and sequence numbers stay.
     pub(crate) released: bool,
+    /// Whether a keeper process supervises this job across a host restart.
+    pub reattachable: bool,
 }
 
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
@@ -94,6 +96,7 @@ impl Job {
             event_file: None,
             keyed: false,
             released: false,
+            reattachable: false,
         }
     }
 

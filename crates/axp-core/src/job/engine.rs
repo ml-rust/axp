@@ -31,7 +31,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, SystemTime};
 
@@ -150,6 +150,52 @@ struct JobTask {
     job_id: JobId,
     session_id: SessionId,
     handle: Arc<RwLock<Job>>,
+}
+
+#[derive(Debug, Clone)]
+struct ReattachConfig {
+    reattach_window: Duration,
+    max_keepers: usize,
+    keeper_exe: Option<PathBuf>,
+}
+
+impl Default for ReattachConfig {
+    fn default() -> Self {
+        Self {
+            reattach_window: Duration::ZERO,
+            max_keepers: crate::keeper::DEFAULT_MAX_KEEPERS,
+            keeper_exe: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct KeeperSlotGuard(Arc<AtomicUsize>);
+
+#[cfg(unix)]
+impl Drop for KeeperSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(unix)]
+struct KeeperDirGuard(Option<PathBuf>);
+
+#[cfg(unix)]
+impl KeeperDirGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for KeeperDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 struct CancelEntry {
@@ -293,6 +339,12 @@ pub struct JobEngine {
     max_grant_walk_objects: usize,
     /// Additional reserved directories checked during Windows AppContainer ACL grants.
     reserved_extra_dirs: Vec<PathBuf>,
+    /// Reattach-running keeper configuration (RFC 0009 §3, §5).
+    reattach: Arc<RwLock<ReattachConfig>>,
+    /// Number of currently running keeper-supervised jobs.
+    active_keepers: Arc<AtomicUsize>,
+    /// Clean-shutdown detach signals for keeper-supervised jobs.
+    detach_senders: Arc<Mutex<HashMap<JobId, oneshot::Sender<()>>>>,
     /// Windows sandbox of each session: its AppContainer profile or `dev-none` temp directory.
     #[cfg(target_os = "windows")]
     sandboxes: super::windows_profile::SessionSandboxes,
@@ -334,8 +386,70 @@ impl JobEngine {
             environments: Arc::new(RwLock::new(None)),
             max_grant_walk_objects: 1_000_000,
             reserved_extra_dirs: Vec::new(),
+            reattach: Arc::new(RwLock::new(ReattachConfig::default())),
+            active_keepers: Arc::new(AtomicUsize::new(0)),
+            detach_senders: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(target_os = "windows")]
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Configure reattach-running keeper supervision (RFC 0009 §3).
+    pub fn set_reattach_config(&self, window: Duration, max_keepers: usize, keeper_exe: PathBuf) {
+        let mut cfg = self.reattach.write().unwrap_or_else(|p| p.into_inner());
+        cfg.reattach_window = window;
+        cfg.max_keepers = max_keepers;
+        cfg.keeper_exe = Some(keeper_exe);
+    }
+
+    /// Builder variant of [`Self::set_reattach_config`].
+    pub fn with_reattach_config(
+        self,
+        window: Duration,
+        max_keepers: usize,
+        keeper_exe: PathBuf,
+    ) -> Self {
+        self.set_reattach_config(window, max_keepers, keeper_exe);
+        self
+    }
+
+    /// Configured reattach window (`Duration::ZERO` when disabled).
+    pub fn reattach_window(&self) -> Duration {
+        self.reattach
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .reattach_window
+    }
+
+    /// Configured maximum concurrent keeper count.
+    pub fn max_keepers(&self) -> usize {
+        self.reattach
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .max_keepers
+    }
+
+    /// Current number of active keeper-supervised jobs.
+    pub fn active_keepers(&self) -> usize {
+        self.active_keepers.load(Ordering::Acquire)
+    }
+
+    #[cfg(unix)]
+    fn try_acquire_keeper_slot(&self, max_keepers: usize) -> Option<KeeperSlotGuard> {
+        let mut cur = self.active_keepers.load(Ordering::Acquire);
+        loop {
+            if cur >= max_keepers {
+                return None;
+            }
+            match self.active_keepers.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(KeeperSlotGuard(Arc::clone(&self.active_keepers))),
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -917,6 +1031,36 @@ impl JobEngine {
         cwd: Option<PathBuf>,
         effective_caps: CapabilitySet,
     ) -> Result<JobId> {
+        #[cfg(unix)]
+        {
+            let reattach_cfg = self
+                .reattach
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if !reattach_cfg.reattach_window.is_zero()
+                && policy.tier != EnforcementTier::Container
+                && let Some(keeper_exe) = reattach_cfg.keeper_exe
+                && let Some(store) = self.sessions.durable_for(&req.session_id)
+                && let Some(slot_guard) = self.try_acquire_keeper_slot(reattach_cfg.max_keepers)
+            {
+                return self
+                    .spawn_host_job_via_keeper(
+                        req,
+                        cmd,
+                        policy,
+                        workspace,
+                        cwd,
+                        effective_caps,
+                        store,
+                        keeper_exe,
+                        reattach_cfg.reattach_window,
+                        slot_guard,
+                    )
+                    .await;
+            }
+        }
+
         // 5. Configure env/stdio/process-group, apply sandbox, and spawn.
         //    Only after a successful spawn do we create a Job.
         let egress_policy = self
@@ -990,6 +1134,517 @@ impl JobEngine {
 
         // 9. Return the new job id.
         Ok(id)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_host_job_via_keeper(
+        &self,
+        req: &JobStartRequest,
+        cmd: tokio::process::Command,
+        policy: SandboxPolicy,
+        workspace: Option<Workspace>,
+        cwd: Option<PathBuf>,
+        effective_caps: CapabilitySet,
+        store: Arc<crate::durable::DurableStore>,
+        keeper_exe: PathBuf,
+        reattach_window: Duration,
+        slot_guard: KeeperSlotGuard,
+    ) -> Result<JobId> {
+        use crate::keeper::job_runner::{
+            KeeperJobConnection, KeeperSpawnRequest, spawn_keeper_job,
+        };
+        use crate::keeper::protocol::{KeeperControl, KeeperSpawnSpec};
+        use crate::keeper::records::{
+            KeeperExitReason, KeeperRef, create_keeper_dir, generate_keeper_key, sha256_hex,
+            write_key_file,
+        };
+
+        let egress_policy = self
+            .egress_policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let use_egress = policy.egress_proxy && policy.tier != EnforcementTier::DevNone;
+        let (fd_guard, password) = if use_egress {
+            let fd_guard = self
+                .egress_state
+                .try_reserve_tree(3)
+                .ok_or_else(|| Error::grant_unenforced_with_cause("net.connect", "egress_limit"))?;
+            let password = generate_proxy_password()?;
+            (Some(fd_guard), Some(password))
+        } else {
+            (None, None)
+        };
+
+        let first_net_grant = effective_caps
+            .grants()
+            .iter()
+            .find_map(|g| match g {
+                RuntimeCapability::NetConnect(t) => Some(format!("net.connect({t})")),
+                _ => None,
+            })
+            .unwrap_or_else(|| "net.connect".to_owned());
+
+        let job_id = self.next_job_id()?;
+        let owner = job_id.as_str().to_owned();
+        let key = generate_keeper_key()?;
+        let key_sha256 = sha256_hex(&key);
+        let keeper_dir = create_keeper_dir(store.dir(), &owner)?;
+        let mut keeper_dir_guard = KeeperDirGuard(Some(keeper_dir.clone()));
+        write_key_file(&keeper_dir, &key)?;
+
+        let cwd_path = cwd.clone().unwrap_or_default();
+        let record = crate::durable::JobRecord {
+            id: job_id.clone(),
+            session_id: req.session_id.clone(),
+            payload: req.payload.clone(),
+            cwd: cwd_path.clone(),
+            created_at_ms: crate::durable::to_millis(SystemTime::now()),
+            environment_binding: None,
+            idempotency: req
+                .idempotency_key
+                .clone()
+                .map(|k| (k, crate::runtime::request_fingerprint(req))),
+            released_log_seq: None,
+            keeper: Some(KeeperRef {
+                owner: owner.clone(),
+                dir: keeper_dir.clone(),
+                key_sha256,
+                pipe_name: None,
+            }),
+        };
+        store.admit_job(&record)?;
+        let admission = Admission {
+            id: job_id.clone(),
+            store: Some((Arc::clone(&store), record)),
+        };
+
+        let log_path = store.job_log_path(&job_id)?;
+        drop(crate::job::FileJobReplayLog::with_cap(
+            &log_path,
+            self.log_byte_cap,
+        )?);
+        let events = crate::durable::JobEventFile::create(&store.job_events_path(&job_id)?)?;
+
+        let mut argv = vec![cmd.as_std().get_program().to_string_lossy().into_owned()];
+        argv.extend(
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned()),
+        );
+        let env = sanitized_env_pairs(workspace.as_ref());
+        let spawn_log_path = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            Some(store.dir().join("spawn").join(&owner))
+        } else {
+            None
+        };
+        let (session_expires_at_ms, session_idle_deadline_ms) =
+            self.session_deadline_snapshot(&req.session_id);
+
+        let spec = KeeperSpawnSpec {
+            argv,
+            env,
+            cwd: cwd_path.clone(),
+            policy,
+            tty: false,
+            cols: 80,
+            rows: 24,
+            log_path: Some(log_path.clone()),
+            log_cap_bytes: Some(self.log_byte_cap),
+            spawn_log_path,
+            terminal_retention_bytes: None,
+            terminal_window_bytes: None,
+            terminal_max_frame_bytes: None,
+            terminal_snapshot: false,
+            reattach_window_ms: u64::try_from(reattach_window.as_millis()).unwrap_or(u64::MAX),
+            job_timeout_ms: self
+                .job_timeout
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            session_expires_at_ms,
+            session_idle_deadline_ms,
+            egress_proxy: use_egress,
+            egress_credential: password.clone(),
+            windows_app_container: None,
+        };
+
+        let mut conn: KeeperJobConnection = spawn_keeper_job(KeeperSpawnRequest {
+            keeper_exe,
+            keeper_dir: keeper_dir.clone(),
+            owner: owner.clone(),
+            spec,
+            first_net_grant: first_net_grant.clone(),
+        })
+        .await?;
+
+        let egress_proxy = if use_egress {
+            let mut tokio_listeners = Vec::with_capacity(conn.egress_listeners.len());
+            for std_listener in conn.egress_listeners.drain(..) {
+                let Ok(l) = tokio::net::TcpListener::from_std(std_listener) else {
+                    let _ = crate::keeper::job_runner::send_control_async(
+                        &mut conn.link,
+                        &KeeperControl::Kill {
+                            reason: KeeperExitReason::Killed,
+                        },
+                    )
+                    .await;
+                    let _ = conn.keeper_child.wait();
+                    return Err(Error::grant_unenforced_with_cause(
+                        &first_net_grant,
+                        "egress_setup_failed",
+                    ));
+                };
+                tokio_listeners.push(l);
+            }
+            let grants = effective_caps
+                .grants()
+                .iter()
+                .filter_map(|g| match g {
+                    RuntimeCapability::NetConnect(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            let resolver = self.egress_state.resolver();
+            Some(EgressProxyHandle::spawn(
+                tokio_listeners,
+                EgressOwner::Job(job_id.clone()),
+                req.session_id.clone(),
+                self.sessions.clone(),
+                grants,
+                password.unwrap_or_default(),
+                egress_policy,
+                (*self.egress_state).clone(),
+                resolver,
+                fd_guard,
+            ))
+        } else {
+            None
+        };
+
+        let mut job = Job::new(
+            job_id.clone(),
+            req.session_id.clone(),
+            req.payload.clone(),
+            cwd_path,
+            Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap)),
+        );
+        job.event_file = Some(events);
+        job.keyed = req.idempotency_key.is_some();
+        job.reattachable = true;
+        job.status = JobStatus::Running;
+        job.started_at = Some(SystemTime::now());
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.cancels().insert(
+            job_id.clone(),
+            CancelEntry {
+                signal: cancel_tx,
+                #[cfg(feature = "codemode")]
+                code_interrupt: None,
+                #[cfg(feature = "codemode")]
+                host_capability_cancel: None,
+                cancel_token: None,
+                environment_binding: None,
+                env_stop_mode: None,
+            },
+        );
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id.clone(), done_tx);
+        let (detach_tx, detach_rx) = oneshot::channel();
+        self.detach_senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id.clone(), detach_tx);
+
+        let handle = self.jobs.insert(job);
+        if !self.is_session_open(&req.session_id) {
+            self.cancels().remove(&job_id);
+            self.active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id);
+            self.detach_senders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id);
+            self.jobs.remove(&job_id);
+            let _ = crate::keeper::job_runner::send_control_async(
+                &mut conn.link,
+                &KeeperControl::Kill {
+                    reason: KeeperExitReason::Killed,
+                },
+            )
+            .await;
+            if let Some(proxy) = egress_proxy {
+                proxy.shutdown().await;
+            }
+            let _ = conn.keeper_child.wait();
+            return Err(Error::SessionNotFound(req.session_id.clone()));
+        }
+
+        admission.keep();
+        keeper_dir_guard.disarm();
+        self.record_session_audit(
+            &req.session_id,
+            AuditEventKind::JobStarted {
+                job_id: job_id.clone(),
+            },
+        );
+
+        let engine = self.clone();
+        let task = JobTask {
+            job_id: job_id.clone(),
+            session_id: req.session_id.clone(),
+            handle,
+        };
+        tokio::spawn(async move {
+            engine
+                .run_keeper_job_to_completion(
+                    task,
+                    conn,
+                    keeper_dir,
+                    key,
+                    log_path,
+                    (session_expires_at_ms, session_idle_deadline_ms),
+                    cancel_rx,
+                    detach_rx,
+                    egress_proxy,
+                    slot_guard,
+                )
+                .await;
+        });
+
+        Ok(job_id)
+    }
+
+    #[cfg(unix)]
+    fn session_deadline_snapshot(&self, session_id: &SessionId) -> (Option<u64>, Option<u64>) {
+        use crate::keeper::job_runner::system_time_to_unix_ms;
+
+        let Some(session_handle) = self.sessions.get(session_id) else {
+            return (None, None);
+        };
+        let s = session_handle.read().unwrap_or_else(|p| p.into_inner());
+        let exp_ms = s.expires_at.map(system_time_to_unix_ms);
+        let idle_ms = s.idle_timeout.and_then(|_| {
+            s.remaining_lifetime().map(|rem| {
+                system_time_to_unix_ms(SystemTime::now() + rem + Duration::from_secs(30))
+            })
+        });
+        (exp_ms, idle_ms)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_keeper_job_to_completion(
+        &self,
+        task: JobTask,
+        mut conn: crate::keeper::job_runner::KeeperJobConnection,
+        keeper_dir: PathBuf,
+        key: [u8; 32],
+        log_path: PathBuf,
+        mut last_deadlines: (Option<u64>, Option<u64>),
+        mut cancel_rx: oneshot::Receiver<()>,
+        mut detach_rx: oneshot::Receiver<()>,
+        egress_proxy: Option<EgressProxyHandle>,
+        slot_guard: KeeperSlotGuard,
+    ) {
+        use crate::keeper::job_runner::{
+            exit_record_to_job_status, recv_control_buffered, send_control_async,
+        };
+        use crate::keeper::protocol::KeeperControl;
+        use crate::keeper::records::{KeeperExitReason, KeeperExitRecord, read_and_verify_exit};
+        use crate::keeper::tail_reader::JobLogTailReader;
+
+        let JobTask {
+            job_id,
+            session_id,
+            handle,
+        } = task;
+        let owner = job_id.as_str().to_owned();
+
+        let mut tail_reader = match JobLogTailReader::open(&log_path, self.log_byte_cap) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                crate::durable::log_line(&format!(
+                    "cannot open tail reader for job `{}`: {err}",
+                    job_id.as_str()
+                ));
+                None
+            }
+        };
+
+        let mut read_buf = Vec::new();
+        let mut cancel_sent: Option<KeeperExitReason> = None;
+        let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let mut detached = false;
+        let mut final_status: Option<JobStatus> = None;
+        let mut deadline_tick = tokio::time::interval(Duration::from_secs(15));
+        deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let _ = deadline_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                _ = &mut detach_rx => {
+                    let _ = send_control_async(&mut conn.link, &KeeperControl::Detach).await;
+                    detached = true;
+                    break;
+                }
+
+                _ = &mut cancel_rx, if cancel_sent.is_none() => {
+                    let reason = if self.shutting_down.load(Ordering::SeqCst) {
+                        KeeperExitReason::Interrupted
+                    } else {
+                        KeeperExitReason::Killed
+                    };
+                    cancel_sent = Some(reason);
+                    if send_control_async(&mut conn.link, &KeeperControl::Kill { reason })
+                        .await
+                        .is_err()
+                    {
+                        final_status = Some(if reason == KeeperExitReason::Interrupted {
+                            JobStatus::Interrupted
+                        } else {
+                            JobStatus::Killed
+                        });
+                        break;
+                    }
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(
+                        WAIT_TIMEOUT + Duration::from_secs(1),
+                    )));
+                }
+
+                _ = sleep_or_pending(&mut cancel_deadline), if cancel_deadline.is_some() => {
+                    let _ = conn.keeper_child.kill();
+                    final_status = Some(match cancel_sent {
+                        Some(KeeperExitReason::Interrupted) => JobStatus::Interrupted,
+                        _ => JobStatus::Killed,
+                    });
+                    break;
+                }
+
+                msg = recv_control_buffered(&mut conn.link, &mut read_buf) => {
+                    match msg {
+                        Ok(KeeperControl::Appended { .. }) => {
+                            if let Some(reader) = tail_reader.as_mut() {
+                                let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+                                if let Err(err) = reader.sync_into_job(&mut job) {
+                                    crate::durable::log_line(&format!(
+                                        "tail reader error on job `{}`: {err}",
+                                        job_id.as_str()
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(KeeperControl::Exited {
+                            reason,
+                            exit_code,
+                            signal,
+                        }) => {
+                            if let Some(reader) = tail_reader.as_mut() {
+                                let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+                                let _ = reader.sync_into_job(&mut job);
+                            }
+                            let record = match read_and_verify_exit(&keeper_dir, &key, &owner) {
+                                Ok(Some(rec)) => rec,
+                                _ => KeeperExitRecord {
+                                    owner: owner.clone(),
+                                    exit_code,
+                                    signal,
+                                    reason,
+                                    retained_frames: Vec::new(),
+                                    hmac_hex: String::new(),
+                                },
+                            };
+                            final_status = Some(exit_record_to_job_status(&record));
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            let reap_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                            while tokio::time::Instant::now() < reap_deadline {
+                                if matches!(conn.keeper_child.try_wait(), Ok(Some(_))) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            if let Some(reader) = tail_reader.as_mut() {
+                                let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+                                let _ = reader.sync_into_job(&mut job);
+                            }
+                            final_status = Some(match read_and_verify_exit(&keeper_dir, &key, &owner) {
+                                Ok(Some(rec)) => exit_record_to_job_status(&rec),
+                                _ => match cancel_sent {
+                                    Some(KeeperExitReason::Killed) => JobStatus::Killed,
+                                    _ => JobStatus::Interrupted,
+                                },
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                _ = deadline_tick.tick() => {
+                    let current = self.session_deadline_snapshot(&session_id);
+                    if current != last_deadlines {
+                        last_deadlines = current;
+                        let _ = send_control_async(
+                            &mut conn.link,
+                            &KeeperControl::Deadlines {
+                                session_expires_at_ms: current.0,
+                                session_idle_deadline_ms: current.1,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        self.detach_senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id);
+
+        if detached {
+            drop(conn.link);
+            if let Some(proxy) = egress_proxy {
+                proxy.shutdown().await;
+            }
+            self.cancels().remove(&job_id);
+            if let Some(done_tx) = self
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id)
+            {
+                let _ = done_tx.send(true);
+            }
+            drop(slot_guard);
+            return;
+        }
+
+        if let Some(proxy) = egress_proxy {
+            proxy.shutdown().await;
+        }
+
+        // Reap the exited keeper process cleanly without killing it on drop.
+        let reap_deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+        while tokio::time::Instant::now() < reap_deadline {
+            match conn.keeper_child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+
+        let status = final_status.unwrap_or(JobStatus::Interrupted);
+        self.finish_job(job_id, session_id, handle, status);
+        drop(slot_guard);
     }
 
     fn register_running_job(
@@ -2250,6 +2905,34 @@ impl JobEngine {
         n
     }
 
+    /// Detach every running keeper-supervised job cleanly so a server restart
+    /// with `reattach_window > 0` leaves supervised process trees running
+    /// (RFC 0009 §12).
+    pub async fn detach_all(&self) -> usize {
+        let senders: Vec<(JobId, oneshot::Sender<()>)> = {
+            let mut map = self
+                .detach_senders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.drain().collect()
+        };
+        let rxs: Vec<tokio::sync::watch::Receiver<bool>> = {
+            let tasks = self.active_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            senders
+                .iter()
+                .filter_map(|(id, _)| tasks.get(id).map(tokio::sync::watch::Sender::subscribe))
+                .collect()
+        };
+        let count = senders.len();
+        for (_, tx) in senders {
+            let _ = tx.send(());
+        }
+        for mut rx in rxs {
+            let _ = rx.wait_for(|&done| done).await;
+        }
+        count
+    }
+
     /// Kill every running job because the host shuts down. On a durable host
     /// the jobs end as `interrupted`: their outcome is unknown, as after a crash.
     pub fn shutdown_all(&self) -> usize {
@@ -2303,6 +2986,7 @@ impl JobEngine {
         &self,
         req: &axp_proto::JobStatusRequest,
     ) -> Result<axp_proto::JobStatusResponse> {
+        let reattach_enabled = !self.reattach_window().is_zero();
         let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
         let j = handle.read().unwrap_or_else(|p| p.into_inner());
         Ok(axp_proto::JobStatusResponse {
@@ -2312,7 +2996,7 @@ impl JobEngine {
                 .replay_log
                 .next_seq()
                 .max(j.next_event_seq.saturating_sub(1)),
-            reattachable: None,
+            reattachable: reattach_enabled.then_some(j.reattachable),
         })
     }
 
@@ -2959,12 +3643,9 @@ fn spawn_sandboxed_command(
     }
 }
 
-/// Clear the child's environment and repopulate only sanitized `PATH`, `TERM`, and optional `HOME`.
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<&Workspace>) {
-    cmd.env_clear();
-
-    let safe_path = std::env::var_os("PATH")
+fn sanitized_path_os() -> std::ffi::OsString {
+    std::env::var_os("PATH")
         .and_then(|raw| {
             let abs: Vec<std::path::PathBuf> = std::env::split_paths(&raw)
                 .filter(|p| p.is_absolute())
@@ -2975,9 +3656,29 @@ pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<
                 std::env::join_paths(abs).ok()
             }
         })
-        .unwrap_or_else(|| std::ffi::OsString::from(DEFAULT_SAFE_PATH));
+        .unwrap_or_else(|| std::ffi::OsString::from(DEFAULT_SAFE_PATH))
+}
 
-    cmd.env("PATH", safe_path).env("TERM", "dumb");
+#[cfg(unix)]
+fn sanitized_env_pairs(workspace: Option<&Workspace>) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            "PATH".to_owned(),
+            sanitized_path_os().to_string_lossy().into_owned(),
+        ),
+        ("TERM".to_owned(), "dumb".to_owned()),
+    ];
+    if let Some(ws) = workspace {
+        env.push(("HOME".to_owned(), ws.root().to_string_lossy().into_owned()));
+    }
+    env
+}
+
+/// Clear the child's environment and repopulate only sanitized `PATH`, `TERM`, and optional `HOME`.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<&Workspace>) {
+    cmd.env_clear();
+    cmd.env("PATH", sanitized_path_os()).env("TERM", "dumb");
     if let Some(ws) = workspace {
         cmd.env("HOME", ws.root());
     }
@@ -7630,6 +8331,155 @@ mod tests {
             detail.details,
             Some(serde_json::json!({ "reason": "cpu_time_limit" }))
         );
+    }
+
+    #[tokio::test]
+    async fn reattach_disabled_omits_reattachable_from_status() {
+        let h = harness();
+        assert_eq!(h.engine.reattach_window(), Duration::ZERO);
+        let id = h
+            .engine
+            .start(&command_req(&h.session_id, "echo plain"))
+            .await
+            .expect("start");
+        let st = h
+            .engine
+            .status(&status_req(&h.session_id, &id))
+            .expect("status");
+        assert_eq!(st.reattachable, None);
+        let json = serde_json::to_string(&st).expect("json");
+        assert!(!json.contains("reattachable"), "json={json}");
+        poll_terminal(&h.engine, &id).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reattach_enabled_keeper_job_streams_resumes_and_falls_back_beyond_max_keepers() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state_dir = root.path().join("state");
+        let ws_dir = root.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).expect("ws dir");
+
+        let store = Arc::new(
+            crate::durable::DurableStore::open(&state_dir, "test-host").expect("durable store"),
+        );
+        let sessions = SessionStore::new();
+        assert!(sessions.set_durable(Arc::clone(&store)));
+        let session_id = SessionId("s_keeper_eng".to_owned());
+        sessions
+            .open(
+                session_id.clone(),
+                Some(Workspace::new(&ws_dir).expect("ws")),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+            )
+            .expect("open durable session");
+
+        let wrapper = crate::keeper::job_runner::write_test_keeper_wrapper(root.path());
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        )
+        .with_reattach_config(Duration::from_secs(30), 1, wrapper);
+
+        // Start job 1 -> runs via keeper (active_keepers becomes 1).
+        let id1 = engine
+            .start(&command_req(
+                &session_id,
+                "echo first-line; sleep 0.35; echo second-line",
+            ))
+            .await
+            .expect("start keeper job");
+        let st1 = engine
+            .status(&status_req(&session_id, &id1))
+            .expect("status 1");
+        assert_eq!(st1.reattachable, Some(true));
+        assert_eq!(engine.active_keepers(), 1);
+
+        // While job 1 holds the single keeper slot, job 2 exceeds max_keepers=1
+        // and falls back to direct spawn with `reattachable: Some(false)`.
+        let id2 = engine
+            .start(&command_req(&session_id, "echo direct-fallback"))
+            .await
+            .expect("start fallback job");
+        let st2 = engine
+            .status(&status_req(&session_id, &id2))
+            .expect("status 2");
+        assert_eq!(st2.reattachable, Some(false));
+        assert_eq!(
+            poll_terminal(&engine, &id2).await,
+            JobStatus::Exited { code: 0 }
+        );
+
+        // Wait until first-line is synced into job 1's log, then attach with Last-Event-ID=1.
+        let wait_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if engine
+                .status(&status_req(&session_id, &id1))
+                .expect("st")
+                .seq
+                >= 1
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_dl,
+                "timed out waiting for seq 1"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut resumed = engine
+            .attach(&attach_req(&session_id, &id1, 1))
+            .expect("attach resume");
+        let mut resumed_frames = Vec::new();
+        while let Some(frame) = resumed.next().await {
+            resumed_frames.push(frame);
+        }
+        assert_eq!(
+            poll_terminal(&engine, &id1).await,
+            JobStatus::Exited { code: 0 }
+        );
+        assert!(
+            resumed_frames.iter().all(|f| f.seq >= 1),
+            "resumed stream must skip seq 0"
+        );
+        let resumed_bytes = stdout_of(&resumed_frames);
+        assert!(
+            String::from_utf8_lossy(&resumed_bytes).contains("second-line"),
+            "resumed stream must receive second-line: {:?}",
+            String::from_utf8_lossy(&resumed_bytes)
+        );
+
+        // Wait briefly for keeper slot cleanup after job finish.
+        let slot_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while engine.active_keepers() != 0 {
+            assert!(tokio::time::Instant::now() < slot_dl);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Start job 3 and cancel it -> keeper runs teardown and records Killed.
+        let id3 = engine
+            .start(&command_req(&session_id, "sleep 30"))
+            .await
+            .expect("start cancel job");
+        assert_eq!(
+            engine
+                .status(&status_req(&session_id, &id3))
+                .expect("st3")
+                .reattachable,
+            Some(true)
+        );
+        let cancel_resp = engine
+            .cancel(&axp_proto::JobCancelRequest {
+                session_id: session_id.clone(),
+                cap_token: "ct_test".into(),
+                job_id: id3.clone(),
+            })
+            .expect("cancel");
+        assert!(cancel_resp.ok);
+        assert_eq!(poll_terminal(&engine, &id3).await, JobStatus::Killed);
     }
 
     #[test]

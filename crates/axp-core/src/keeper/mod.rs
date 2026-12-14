@@ -4,9 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod job_runner;
 pub mod link;
 pub mod protocol;
 pub mod records;
+pub mod tail_reader;
+
+pub use crate::job::log::JobLogAppender;
 
 use crate::error::{Error, Result};
 
@@ -39,8 +43,7 @@ pub fn run_helper_if_requested() {
             std::process::exit(0);
         }
         if arg == KEEPER_RUN_ARG {
-            eprintln!("keeper mode (`{KEEPER_RUN_ARG}`) is not yet wired");
-            std::process::exit(1);
+            std::process::exit(job_runner::run_keeper_main());
         }
     }
     axp_sandbox::run_helper_if_requested();

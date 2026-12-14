@@ -135,9 +135,22 @@ mod unix_link {
     pub struct ControllerLink {
         stream: UnixStream,
         read_buf: Vec<u8>,
+        write_buf: Vec<u8>,
+        write_offset: usize,
     }
 
     impl ControllerLink {
+        /// Wrap an existing nonblocking `UnixStream` as an active controller link.
+        #[must_use]
+        pub fn new(stream: UnixStream) -> Self {
+            Self {
+                stream,
+                read_buf: Vec::new(),
+                write_buf: Vec::new(),
+                write_offset: 0,
+            }
+        }
+
         /// Borrow the underlying `UnixStream`.
         #[must_use]
         pub fn stream(&self) -> &UnixStream {
@@ -149,12 +162,79 @@ mod unix_link {
             &mut self.stream
         }
 
+        /// Whether buffered outgoing bytes remain to be flushed.
+        #[must_use]
+        pub fn has_pending_write(&self) -> bool {
+            self.write_offset < self.write_buf.len()
+        }
+
+        /// Encode and queue an outgoing frame into the nonblocking write buffer.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] if frame bounds are violated.
+        pub fn queue_frame(&mut self, kind: FrameKind, payload: &[u8]) -> Result<()> {
+            let encoded = encode_frame(kind, payload)?;
+            self.write_buf.extend_from_slice(&encoded);
+            Ok(())
+        }
+
+        /// Serialize and queue a [`KeeperControl`] frame into the nonblocking write
+        /// buffer.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] if serialization or frame bounds fail.
+        pub fn queue_control(&mut self, msg: &KeeperControl) -> Result<()> {
+            let json = serde_json::to_vec(msg).map_err(|e| Error::ExecutionFailed {
+                reason: format!("failed serializing keeper control frame: {e}"),
+            })?;
+            self.queue_frame(FrameKind::Control, &json)
+        }
+
+        /// Attempt a nonblocking flush of queued outgoing bytes.
+        ///
+        /// Returns `Ok(true)` once all queued bytes have been written to the kernel,
+        /// `Ok(false)` when `WouldBlock` occurred with bytes still pending, or `Err`
+        /// when the link broke.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on peer closure or fatal write error.
+        pub fn try_flush_write(&mut self) -> Result<bool> {
+            while self.write_offset < self.write_buf.len() {
+                match self.stream.write(&self.write_buf[self.write_offset..]) {
+                    Ok(0) => {
+                        return Err(Error::ExecutionFailed {
+                            reason: "keeper controller write zero (link closed)".to_owned(),
+                        });
+                    }
+                    Ok(n) => self.write_offset += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(Error::ExecutionFailed {
+                            reason: format!("failed writing to keeper controller: {e}"),
+                        });
+                    }
+                }
+            }
+            self.write_buf.clear();
+            self.write_offset = 0;
+            Ok(true)
+        }
+
         /// Send a framed payload to the authenticated server.
         ///
         /// # Errors
         ///
         /// Returns [`Error::ExecutionFailed`] on framing or I/O failure.
         pub fn send_frame(&mut self, kind: FrameKind, payload: &[u8]) -> Result<()> {
+            if self.has_pending_write() {
+                self.queue_frame(kind, payload)?;
+                let _ = self.try_flush_write()?;
+                return Ok(());
+            }
             write_frame(&mut self.stream, kind, payload)
         }
 
@@ -272,6 +352,12 @@ mod unix_link {
             self.controller.take()
         }
 
+        /// Install `controller` as the active authenticated controller, closing
+        /// any previous controller.
+        pub fn set_controller(&mut self, controller: ControllerLink) {
+            self.controller = Some(controller);
+        }
+
         /// Close the active authenticated controller, if any.
         pub fn close_controller(&mut self) {
             self.controller = None;
@@ -310,6 +396,8 @@ mod unix_link {
                         self.controller = Some(ControllerLink {
                             stream: conn.stream,
                             read_buf: conn.buf,
+                            write_buf: Vec::new(),
+                            write_offset: 0,
                         });
                         stats.authenticated = true;
                     }
