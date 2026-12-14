@@ -423,16 +423,60 @@ impl VmControlServer {
     /// Run full VM instance validation (V1–V4, share identity, RFC 0006 checks 2, 3, 6–10)
     /// against the connected guest agent.
     pub async fn validate_instance(&self) -> Result<InstanceValidation> {
-        let share_checks: Vec<ShareCheckSpec> = self
-            .inner
-            .shares
+        let report = self.fetch_validation_report().await?;
+        self.validate_report(&report, &[])
+    }
+
+    /// Run [`Self::validate_instance`] on a probe VM, first recording each reported device
+    /// class outside `allowed_device_classes` that `may_record` accepts.
+    ///
+    /// RFC 0008 §10 V1: the allow-list holds the configured classes plus any class the
+    /// probe records on a test VM as one the hypervisor adds and AXP cannot remove. A class
+    /// `may_record` refuses still fails V1. Returns the validation result and the recorded
+    /// classes, sorted and deduplicated. The classes are returned when another check fails,
+    /// and are `None` only when the guest sent no report.
+    pub async fn validate_probe_instance(
+        &self,
+        may_record: impl Fn(&str) -> bool,
+    ) -> (Result<InstanceValidation>, Option<Vec<String>>) {
+        let report = match self.fetch_validation_report().await {
+            Ok(report) => report,
+            Err(err) => return (Err(err), None),
+        };
+        let mut recorded: Vec<String> = report
+            .devices
             .iter()
-            .map(|s| ShareCheckSpec {
-                container_path: s.container_path.to_string_lossy().into_owned(),
-                writable: s.writable,
-                expected_identity: Some(s.identity_token.clone()),
+            .flatten()
+            .filter(|dev| {
+                !self.inner.allowed_device_classes.contains(dev) && may_record(dev.as_str())
             })
+            .cloned()
             .collect();
+        recorded.sort();
+        recorded.dedup();
+        (self.validate_report(&report, &recorded), Some(recorded))
+    }
+
+    fn validate_report(
+        &self,
+        report: &ValidationReport,
+        extra_device_classes: &[String],
+    ) -> Result<InstanceValidation> {
+        let mut allowed = self.inner.allowed_device_classes.clone();
+        allowed.extend_from_slice(extra_device_classes);
+        let expectations = VmValidationExpectations::new(
+            &self.inner.expected_proc_version,
+            allowed,
+            self.inner.share_identities.clone(),
+            self.inner.has_network,
+            false,
+        );
+        validate_vm_instance_detailed(report, &expectations)
+            .map_err(|(check, reason)| Error::EnvironmentValidationFailed { check, reason })
+    }
+
+    async fn fetch_validation_report(&self) -> Result<ValidationReport> {
+        let share_checks = vm_share_check_specs(&self.inner.shares);
 
         let reply = self
             .send_request(
@@ -449,25 +493,12 @@ impl VmControlServer {
             )
             .await?;
 
-        let report = match reply {
-            ReplyOutcome::Validation(r) => r,
-            _ => {
-                return Err(Error::EnvironmentAgentProtocol {
-                    reason: "unexpected reply kind for Validate".to_owned(),
-                });
-            }
-        };
-
-        let expectations = VmValidationExpectations::new(
-            &self.inner.expected_proc_version,
-            self.inner.allowed_device_classes.clone(),
-            self.inner.share_identities.clone(),
-            self.inner.has_network,
-            false,
-        );
-
-        validate_vm_instance_detailed(&report, &expectations)
-            .map_err(|(check, reason)| Error::EnvironmentValidationFailed { check, reason })
+        match reply {
+            ReplyOutcome::Validation(r) => Ok(r),
+            _ => Err(Error::EnvironmentAgentProtocol {
+                reason: "unexpected reply kind for Validate".to_owned(),
+            }),
+        }
     }
 
     /// Wrap this validated control server in a [`VmEnvironmentHandle`] implementing
@@ -1048,6 +1079,22 @@ impl EnvironmentProcess for VmProcess {
             }
         })
     }
+}
+
+/// Build the agent's share checks for a VM guest.
+///
+/// The agent only checks mount presence, flags and submounts. Share identity is checked
+/// on the host by [`validate_vm_shares_observation`] from the guest inode, because a guest
+/// `st_dev` never equals a host volume id (RFC 0008 §8).
+fn vm_share_check_specs(shares: &[ShareSpec]) -> Vec<ShareCheckSpec> {
+    shares
+        .iter()
+        .map(|s| ShareCheckSpec {
+            container_path: s.container_path.to_string_lossy().into_owned(),
+            writable: s.writable,
+            expected_identity: None,
+        })
+        .collect()
 }
 
 async fn send_request_inner(
@@ -1657,15 +1704,7 @@ async fn watcher_loop(inner: Arc<Inner>) {
     mount_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     mount_tick.tick().await;
 
-    let share_checks: Vec<ShareCheckSpec> = inner
-        .shares
-        .iter()
-        .map(|s| ShareCheckSpec {
-            container_path: s.container_path.to_string_lossy().into_owned(),
-            writable: s.writable,
-            expected_identity: Some(s.identity_token.clone()),
-        })
-        .collect();
+    let share_checks = vm_share_check_specs(&inner.shares);
 
     loop {
         tokio::select! {

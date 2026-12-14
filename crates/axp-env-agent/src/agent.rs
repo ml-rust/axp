@@ -1275,21 +1275,43 @@ fn run_validation(
     }
 }
 
+/// List the class of every device on the VM bus (RFC 0008 §10 V1).
+///
+/// A device directory name is a per-boot instance id, so the class comes from a sysfs
+/// attribute: `class_id` (the VMBus interface type GUID, which for a Hyper-V socket is the
+/// service GUID of its port) or `device` (the virtio device id, such as `0x0002` for a
+/// block device). A device whose class cannot be read is reported as
+/// `unreadable:<instance>`, which no allow-list holds.
 fn list_vm_bus_devices(bus: Option<VmBusKind>) -> Vec<String> {
-    let dir = match bus {
-        Some(VmBusKind::Vmbus) => "/sys/bus/vmbus/devices",
-        Some(VmBusKind::Virtio) | None => "/sys/bus/virtio/devices",
+    let (dir, attr) = match bus {
+        Some(VmBusKind::Vmbus) => ("/sys/bus/vmbus/devices", "class_id"),
+        Some(VmBusKind::Virtio) | None => ("/sys/bus/virtio/devices", "device"),
     };
     let mut devices = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                devices.push(name.to_string());
-            }
+            let class = fs::read_to_string(entry.path().join(attr))
+                .ok()
+                .and_then(|raw| normalize_bus_device_class(&raw));
+            devices.push(
+                class.unwrap_or_else(|| {
+                    format!("unreadable:{}", entry.file_name().to_string_lossy())
+                }),
+            );
         }
     }
     devices.sort();
     devices
+}
+
+/// Normalize a sysfs device class: trim, strip GUID braces, lowercase.
+fn normalize_bus_device_class(raw: &str) -> Option<String> {
+    let class = raw
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .to_ascii_lowercase();
+    (!class.is_empty()).then_some(class)
 }
 
 fn run_self_check_vm_view(
@@ -3535,4 +3557,23 @@ fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bus_device_class_normalization() {
+        assert_eq!(
+            normalize_bus_device_class("{BA6163D9-04A1-4D29-B605-72E2FFB1DC7F}\n").as_deref(),
+            Some("ba6163d9-04a1-4d29-b605-72e2ffb1dc7f")
+        );
+        assert_eq!(
+            normalize_bus_device_class("0x0013\n").as_deref(),
+            Some("0x0013")
+        );
+        assert_eq!(normalize_bus_device_class(" \n"), None);
+        assert_eq!(normalize_bus_device_class("{}"), None);
+    }
 }

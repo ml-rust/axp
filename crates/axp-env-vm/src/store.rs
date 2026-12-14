@@ -1330,26 +1330,11 @@ mod tests {
         assert_eq!(&vhd_bytes[1024..1032], b"conectix");
 
         // Tamper with raw store file and verify verify_and_open_image fails with StartFailed.
+        // The store seals the file (read-only mode, `UF_IMMUTABLE` on macOS, a read-only
+        // DACL on Windows), so the tamperer clears the seal before writing.
         let raw_path = stored.raw_path.clone();
-        #[cfg(target_os = "macos")]
-        {
-            clear_immutable_and_remove(&raw_path).unwrap();
-            std::fs::write(&raw_path, vec![0xCDu8; 700]).unwrap();
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let mut perms = std::fs::metadata(&raw_path).unwrap().permissions();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                perms.set_mode(0o600);
-            }
-            #[cfg(not(unix))]
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            std::fs::set_permissions(&raw_path, perms).unwrap();
-            std::fs::write(&raw_path, vec![0xCDu8; 700]).unwrap();
-        }
+        clear_immutable_and_remove(&raw_path).unwrap();
+        std::fs::write(&raw_path, vec![0xCDu8; 700]).unwrap();
         let err = store
             .verify_and_open_image(&stored.image_ref, false)
             .unwrap_err();

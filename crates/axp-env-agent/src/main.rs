@@ -39,7 +39,11 @@ fn main() {
             agent::run()
         };
         if let Err(err) = res {
-            eprintln!("axp-env-agent fatal error: {err}");
+            let msg = format!("axp-env-agent fatal error: {err}");
+            eprintln!("{msg}");
+            if is_vm {
+                vm_init::write_kmsg(&msg);
+            }
             std::process::exit(1);
         }
     }

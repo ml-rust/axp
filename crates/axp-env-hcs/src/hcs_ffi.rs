@@ -6,7 +6,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::RawHandle;
 use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, LazyLock, Mutex};

@@ -16,8 +16,9 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axp_core::{
     AuditEventKind, AxpRuntime, CapToken, CapabilitySet, DnsResolver, EgressAvailability,
@@ -35,6 +36,25 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
+
+/// How long a wait helper polls before it fails the test. A loaded test host can
+/// delay a child process by seconds, so the bound is generous: a passing run
+/// never waits for it.
+const WAIT_DEADLINE: Duration = Duration::from_secs(60);
+const WAIT_POLL: Duration = Duration::from_millis(25);
+
+/// Polls until `path` exists, or fails the test at `WAIT_DEADLINE`.
+async fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + WAIT_DEADLINE;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "`{}` did not appear within {WAIT_DEADLINE:?}",
+            path.display()
+        );
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
 
 struct TestHttpServer {
     base: String,
@@ -92,6 +112,61 @@ impl TestHttpServer {
             .json::<Value>()
             .await
             .unwrap_or_else(|e| panic!("rpc JSON decode `{method}`: {e}"))
+    }
+
+    /// Polls `job.status` until the job ends, or fails the test at `WAIT_DEADLINE`.
+    async fn wait_job_terminal(&self, sid: &str, tok: &str, jid: &str) {
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        loop {
+            let st = self
+                .rpc(
+                    "job.status",
+                    json!({"session_id": sid, "cap_token": tok, "job_id": jid}),
+                )
+                .await;
+            if matches!(
+                st["result"]["status"]["status"].as_str(),
+                Some("exited" | "killed" | "failed")
+            ) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "job `{jid}` did not end within {WAIT_DEADLINE:?}: {st}"
+            );
+            tokio::time::sleep(WAIT_POLL).await;
+        }
+    }
+
+    /// Polls `session.audit` until `done` accepts its events, or fails the test at
+    /// `WAIT_DEADLINE`. Returns the accepted events.
+    async fn wait_audit(
+        &self,
+        sid: &str,
+        tok: &str,
+        done: impl Fn(&[Value]) -> bool,
+    ) -> Vec<Value> {
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        loop {
+            let resp = self
+                .rpc(
+                    "session.audit",
+                    json!({"session_id": sid, "cap_token": tok}),
+                )
+                .await;
+            let events = resp["result"]["events"]
+                .as_array()
+                .unwrap_or_else(|| panic!("session.audit returned no events: {resp}"))
+                .clone();
+            if done(&events) {
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "audit condition not met within {WAIT_DEADLINE:?}: {resp}"
+            );
+            tokio::time::sleep(WAIT_POLL).await;
+        }
     }
 }
 
@@ -1472,21 +1547,7 @@ fi
     assert!(job_resp.get("error").is_none(), "job.start: {job_resp}");
     let jid = job_resp["result"]["job_id"].as_str().unwrap().to_owned();
 
-    for _ in 0..100 {
-        let st = srv
-            .rpc(
-                "job.status",
-                json!({"session_id": sid, "cap_token": tok, "job_id": jid}),
-            )
-            .await;
-        if matches!(
-            st["result"]["status"]["status"].as_str(),
-            Some("exited" | "killed" | "failed")
-        ) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    srv.wait_job_terminal(&sid, &tok, &jid).await;
 
     let job_env = std::fs::read_to_string(srv.workspace.path().join("job_env.txt"))
         .expect("read job_env.txt");
@@ -1530,28 +1591,19 @@ fi
     }
 
     // Verify terminal channel env dropped user HTTPS_PROXY and no_proxy
-    for _ in 0..40 {
-        if srv.workspace.path().join("ch_env.txt").exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_for_file(&srv.workspace.path().join("ch_env.txt")).await;
     let ch_env =
         std::fs::read_to_string(srv.workspace.path().join("ch_env.txt")).expect("read ch_env.txt");
     assert!(!ch_env.contains("attacker.invalid"));
     assert!(ch_env.contains("HTTPS_PROXY=http://axp:"));
     assert!(ch_env.contains("no_proxy=\n"));
 
-    // Wait briefly for channel to exit cleanly so its EgressSummary lands, then check audit
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // The job's EgressSummary lands after the job ends. Wait for it, then check its order.
     if has_python3 {
-        let audit_resp = srv
-            .rpc(
-                "session.audit",
-                json!({"session_id": sid, "cap_token": tok}),
-            )
+        let is_summary = |e: &Value| e["event"] == "egress_summary" && e["job_id"] == jid;
+        let events = srv
+            .wait_audit(&sid, &tok, |events| events.iter().any(is_summary))
             .await;
-        let events = audit_resp["result"]["events"].as_array().unwrap();
         let denied_idx = events
             .iter()
             .position(|e| e["event"] == "egress_denied" && e["job_id"] == jid)
@@ -1620,21 +1672,7 @@ fi
         )
         .await;
     let dev_jid = dev_job["result"]["job_id"].as_str().unwrap().to_owned();
-    for _ in 0..100 {
-        let st = srv
-            .rpc(
-                "job.status",
-                json!({"session_id": dev_sid, "cap_token": dev_tok, "job_id": dev_jid}),
-            )
-            .await;
-        if matches!(
-            st["result"]["status"]["status"].as_str(),
-            Some("exited" | "killed" | "failed")
-        ) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    srv.wait_job_terminal(&dev_sid, &dev_tok, &dev_jid).await;
     let dev_env = std::fs::read_to_string(srv.workspace.path().join("dev_env.txt"))
         .expect("read dev_env.txt");
     assert!(!dev_env.contains("HTTP_PROXY=http://axp:"));
@@ -1670,21 +1708,7 @@ fi
         )
         .await;
     let v01_jid = v01_job["result"]["job_id"].as_str().unwrap().to_owned();
-    for _ in 0..100 {
-        let st = srv
-            .rpc(
-                "job.status",
-                json!({"session_id": v01_sid, "cap_token": v01_tok, "job_id": v01_jid}),
-            )
-            .await;
-        if matches!(
-            st["result"]["status"]["status"].as_str(),
-            Some("exited" | "killed" | "failed")
-        ) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    srv.wait_job_terminal(&v01_sid, &v01_tok, &v01_jid).await;
     let v01_env = std::fs::read_to_string(srv.workspace.path().join("v01_env.txt"))
         .expect("read v01_env.txt");
     assert!(v01_env.contains("HTTP_PROXY=http://axp:"));
@@ -1734,12 +1758,7 @@ time.sleep(30)
                 }),
             )
             .await;
-        for _ in 0..100 {
-            if srv.workspace.path().join("ready.txt").exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        wait_for_file(&srv.workspace.path().join("ready.txt")).await;
         let sess_handle = srv
             .runtime
             .sessions()

@@ -1,20 +1,15 @@
 name: VM Live Conformance
 
+# Builds a guest kit and a root image for each architecture from the checked-out ref,
+# then runs the vz and hcs live tests against them on self-hosted runners labeled
+# `axp-vz` (macOS) and `axp-hcs` (Windows). Each test binary is compiled with the
+# built kit's hash, so the kit, the image and the runtime all come from the same ref.
+
 on:
   workflow_dispatch:
     inputs:
       ref:
         description: "Git ref to check out"
-        required: false
-        type: string
-        default: ""
-      kit_sha256_x86_64:
-        description: "SHA-256 of the x86_64 guest kit SHA256SUMS"
-        required: false
-        type: string
-        default: ""
-      kit_sha256_aarch64:
-        description: "SHA-256 of the aarch64 guest kit SHA256SUMS"
         required: false
         type: string
         default: ""
@@ -25,23 +20,100 @@ on:
         required: false
         type: string
         default: ""
-      kit_sha256_x86_64:
-        description: "SHA-256 of the x86_64 guest kit SHA256SUMS"
-        required: false
-        type: string
-        default: ""
-      kit_sha256_aarch64:
-        description: "SHA-256 of the aarch64 guest kit SHA256SUMS"
-        required: false
-        type: string
-        default: ""
 
 env:
   CARGO_TERM_COLOR: always
+  KERNEL_VERSION: "7.3.8"
+  E2FSPROGS_VERSION: "1.47.2"
+  ALPINE_BRANCH: "v3.21"
+  ALPINE_VERSION: "3.21.3"
 
 jobs:
+  live-inputs:
+    name: Build guest kits and root images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libelf-dev libssl-dev make xz-utils cpio \
+            binutils gcc-aarch64-linux-gnu musl-tools e2fsprogs
+      - name: Build guest agents
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p axp-env-agent --target x86_64-unknown-linux-musl
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+            cargo build --release --locked -p axp-env-agent --target aarch64-unknown-linux-musl
+      - name: Build static mke2fs, guest kits and root images
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          OUT="$PWD/dist/vm-live"
+          mkdir -p "$OUT"
+
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz" \
+            -o "${WORK}/linux.tar.xz"
+          tar -xf "${WORK}/linux.tar.xz" -C "$WORK"
+          curl -fsSL "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz" \
+            -o "${WORK}/e2fsprogs.tar.xz"
+          tar -xf "${WORK}/e2fsprogs.tar.xz" -C "$WORK"
+
+          for arch in x86_64 aarch64; do
+            e2build="${WORK}/e2fs-${arch}"
+            mkdir -p "$e2build"
+            host_args=()
+            if [[ "$arch" == "aarch64" ]]; then
+              host_args=(--host=aarch64-linux-gnu CC=aarch64-linux-gnu-gcc)
+            fi
+            (
+              cd "$e2build"
+              "${WORK}/e2fsprogs-${E2FSPROGS_VERSION}/configure" "${host_args[@]}" \
+                --disable-nls --disable-fuse2fs --disable-defrag --disable-imager --disable-uuidd \
+                LDFLAGS=-static
+              make -j"$(nproc)" libs
+              make -j"$(nproc)" -C misc mke2fs
+            )
+
+            guest-kit/build-kit.sh \
+              --arch "$arch" \
+              --version live \
+              --kernel-src "${WORK}/linux-${KERNEL_VERSION}" \
+              --agent "$PWD/target/${arch}-unknown-linux-musl/release/axp-env-agent" \
+              --mke2fs "${e2build}/misc/mke2fs" \
+              --mke2fs-version "${E2FSPROGS_VERSION}" \
+              --output-dir "${WORK}/kit-${arch}"
+            cp "${WORK}/kit-${arch}/axp-env-guest-live-${arch}.tar" "${OUT}/kit-${arch}.tar"
+            sha256sum "${WORK}/kit-${arch}/SHA256SUMS" | awk '{print $1}' > "${OUT}/kit-${arch}.sha256"
+
+            # Root image: Alpine minirootfs (static busybox) plus the uid/gid 1000 user
+            # the live tests run as, as an ext4 image the store accepts.
+            rootfs="${WORK}/rootfs-${arch}"
+            sudo mkdir -p "$rootfs"
+            curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/${arch}/alpine-minirootfs-${ALPINE_VERSION}-${arch}.tar.gz" \
+              -o "${WORK}/alpine-${arch}.tar.gz"
+            sudo tar -xpf "${WORK}/alpine-${arch}.tar.gz" -C "$rootfs"
+            echo 'agent:x:1000:1000:agent:/tmp:/bin/sh' | sudo tee -a "${rootfs}/etc/passwd" >/dev/null
+            echo 'agent:x:1000:' | sudo tee -a "${rootfs}/etc/group" >/dev/null
+            sudo mke2fs -q -t ext4 -d "$rootfs" -F "${OUT}/root-${arch}.img" 64M
+            sudo chown "$(id -u):$(id -g)" "${OUT}/root-${arch}.img"
+          done
+          ls -l "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vm-live-inputs
+          path: dist/vm-live/
+          retention-days: 3
+
   live-vz:
     name: Live VM Conformance (vz / macOS)
+    needs: live-inputs
     runs-on: [self-hosted, axp-vz]
     steps:
       - uses: actions/checkout@v4
@@ -51,22 +123,27 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-live-inputs
+          path: vm-live-inputs
       - name: Run live vz conformance tests
-        env:
-          INPUT_KIT_X86_64: ${{ inputs.kit_sha256_x86_64 }}
-          INPUT_KIT_AARCH64: ${{ inputs.kit_sha256_aarch64 }}
         run: |
           set -euo pipefail
-          if [[ -n "${INPUT_KIT_X86_64}" ]]; then
-            export AXP_VM_KIT_SHA256_X86_64="${INPUT_KIT_X86_64}"
-          fi
-          if [[ -n "${INPUT_KIT_AARCH64}" ]]; then
-            export AXP_VM_KIT_SHA256_AARCH64="${INPUT_KIT_AARCH64}"
-          fi
+          case "$(uname -m)" in
+            arm64) arch=aarch64; hash_var=AXP_VM_KIT_SHA256_AARCH64 ;;
+            x86_64) arch=x86_64; hash_var=AXP_VM_KIT_SHA256_X86_64 ;;
+            *) echo "unsupported vz host architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          inputs="$PWD/vm-live-inputs"
+          export "${hash_var}=$(cat "${inputs}/kit-${arch}.sha256")"
+          export AXP_VZ_LIVE_KIT="${inputs}/kit-${arch}.tar"
+          export AXP_VZ_LIVE_IMAGE="${inputs}/root-${arch}.img"
           AXP_VZ_LIVE_REQUIRED=1 cargo nextest run -p axp-env-vz --test vz_live --no-capture
 
   live-hcs:
     name: Live VM Conformance (hcs / Windows)
+    needs: live-inputs
     runs-on: [self-hosted, axp-hcs]
     steps:
       - uses: actions/checkout@v4
@@ -76,13 +153,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-live-inputs
+          path: vm-live-inputs
       - name: Run live hcs conformance tests
         shell: bash
-        env:
-          INPUT_KIT_X86_64: ${{ inputs.kit_sha256_x86_64 }}
         run: |
           set -euo pipefail
-          if [[ -n "${INPUT_KIT_X86_64}" ]]; then
-            export AXP_VM_KIT_SHA256_X86_64="${INPUT_KIT_X86_64}"
-          fi
+          inputs="$(cygpath -w "$PWD/vm-live-inputs")"
+          export AXP_VM_KIT_SHA256_X86_64="$(cat vm-live-inputs/kit-x86_64.sha256)"
+          export AXP_HCS_LIVE_KIT="${inputs}\\kit-x86_64.tar"
+          export AXP_HCS_LIVE_IMAGE="${inputs}\\root-x86_64.img"
           AXP_HCS_LIVE_REQUIRED=1 cargo nextest run -p axp-env-hcs --test hcs_live --no-capture

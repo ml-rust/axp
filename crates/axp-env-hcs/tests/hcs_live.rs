@@ -1,7 +1,12 @@
 //! Live Windows Host Compute Service (`hcs`) provider integration test.
 //!
-//! Gated on `AXP_HCS_LIVE_REQUIRED=1` (set on `self-hosted, axp-hcs` runners).
-//! On runners without nested virtualization, the test returns early cleanly.
+//! Runs only when `AXP_HCS_LIVE_REQUIRED=1`, and returns early otherwise. When it runs,
+//! every step must pass, so a host where the provider is unavailable fails the test.
+//!
+//! - `AXP_HCS_LIVE_IMAGE`: root filesystem image file (erofs or ext4) holding
+//!   `/bin/sh`, `uname` and `cat`, added to a temporary image store.
+//! - `AXP_HCS_LIVE_KIT`: guest kit tar whose `SHA256SUMS` hash is the compiled
+//!   `AXP_VM_KIT_SHA256_<ARCH>` or `AXP_HCS_LIVE_KIT_OVERRIDE_SHA256`.
 
 use std::path::PathBuf;
 
@@ -92,7 +97,7 @@ async fn hcs_live_environment_lifecycle() {
         image: stored_image.image_ref.clone(),
         allow_mutable_image: false,
         pull: ImagePullPolicy::Never,
-        user: "0:0".to_owned(),
+        user: "1000:1000".to_owned(),
         workdir: PathBuf::from("/"),
         rootfs: RootfsMode::Writable,
         cpus: 1,
@@ -119,6 +124,15 @@ async fn hcs_live_environment_lifecycle() {
     std::fs::create_dir_all(&rw_dir).unwrap();
     std::fs::write(ro_dir.join("hello.txt"), b"from-host-ro").unwrap();
 
+    // A share appears at the same path inside, mapped per RFC 0008 §8: `C:\x\ro` at `/c/x/ro`.
+    let guest_path = |dir: &std::path::Path| {
+        axp_env_vm::shares::normalize_windows_share_path(&dir.to_string_lossy())
+            .expect("map share path")
+            .guest_path
+    };
+    let ro_guest = guest_path(&ro_dir);
+    let rw_guest = guest_path(&rw_dir);
+
     let spec = EnvironmentSpec {
         host_id: "hcs-live-host".to_owned(),
         environment_id: "env_hcs_live_test".to_owned(),
@@ -130,13 +144,13 @@ async fn hcs_live_environment_lifecycle() {
         shares: vec![
             ShareSpec {
                 host_path: ro_dir.clone(),
-                container_path: PathBuf::from("/mnt/ro"),
+                container_path: ro_dir.clone(),
                 writable: false,
                 identity_token: String::new(),
             },
             ShareSpec {
                 host_path: rw_dir.clone(),
-                container_path: PathBuf::from("/mnt/rw"),
+                container_path: rw_dir.clone(),
                 writable: true,
                 identity_token: String::new(),
             },
@@ -157,16 +171,16 @@ async fn hcs_live_environment_lifecycle() {
     assert!(!stdout.trim().is_empty(), "uname -r must be non-empty");
 
     // Verify read/write share isolation: writing to rw succeeds, writing to ro fails.
-    let (rw_code, rw_stdout, _rw_stderr) = run_exec(
+    let (rw_code, rw_stdout, rw_stderr) = run_exec(
         handle.as_ref(),
         vec![
             "/bin/sh".to_owned(),
             "-c".to_owned(),
-            "echo ok > /mnt/rw/out.txt && cat /mnt/ro/hello.txt".to_owned(),
+            format!("echo ok > {rw_guest}/out.txt && cat {ro_guest}/hello.txt"),
         ],
     )
     .await;
-    assert_eq!(rw_code, Some(0));
+    assert_eq!(rw_code, Some(0), "share write/read failed: {rw_stderr}");
     assert_eq!(rw_stdout.trim(), "from-host-ro");
     assert_eq!(
         std::fs::read_to_string(rw_dir.join("out.txt"))
@@ -180,7 +194,7 @@ async fn hcs_live_environment_lifecycle() {
         vec![
             "/bin/sh".to_owned(),
             "-c".to_owned(),
-            "echo fail > /mnt/ro/fail.txt".to_owned(),
+            format!("echo fail > {ro_guest}/fail.txt"),
         ],
     )
     .await;

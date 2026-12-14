@@ -139,6 +139,28 @@ jobs:
           chmod 644 /tmp/axp-qemu-kernel
           strings "${KSRC}/vmlinux" | awk '/^Linux version / { line = $0 } END { if (!line) exit 1; print line }' > /tmp/axp-qemu-kernel.version
           chmod 644 /tmp/axp-qemu-kernel.version
+      - name: Cache static mke2fs
+        id: mke2fs-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/axp-mke2fs-static
+          key: axp-mke2fs-static-x86_64-1.47.2
+      - name: Build static mke2fs
+        if: steps.mke2fs-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          E2FSPROGS_VERSION=1.47.2
+          EWORK="$(mktemp -d)"
+          trap 'rm -rf "$EWORK"' EXIT
+          curl -fsSL "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz" -o "${EWORK}/e2fsprogs.tar.xz"
+          tar -xf "${EWORK}/e2fsprogs.tar.xz" -C "$EWORK"
+          mkdir "${EWORK}/e2fsprogs-${E2FSPROGS_VERSION}/build"
+          cd "${EWORK}/e2fsprogs-${E2FSPROGS_VERSION}/build"
+          ../configure --disable-nls --disable-fuse2fs --disable-defrag --disable-imager --disable-uuidd LDFLAGS=-static
+          make -j"$(nproc)" libs
+          make -j"$(nproc)" -C misc mke2fs
+          cp misc/mke2fs /tmp/axp-mke2fs-static
+          chmod 755 /tmp/axp-mke2fs-static
       - name: Run live QEMU VM conformance test
         run: |
           set -euo pipefail
@@ -153,6 +175,7 @@ jobs:
           AXP_VM_QEMU_REQUIRED=1 \
           AXP_VM_QEMU_KERNEL=/tmp/axp-qemu-kernel \
           AXP_VM_QEMU_AGENT="$PWD/target/x86_64-unknown-linux-musl/release/axp-env-agent" \
+          AXP_VM_QEMU_MKE2FS=/tmp/axp-mke2fs-static \
             cargo nextest run -p axp-env-vm --test qemu_live --no-capture
       - name: Run tests
         run: cargo nextest run --workspace

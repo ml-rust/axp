@@ -5,7 +5,6 @@
 
 use std::io;
 use std::mem::size_of;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -408,7 +407,7 @@ impl SharedSocket {
         if !self.closed.swap(true, Ordering::AcqRel) {
             // SAFETY: `self.sock` is valid until `Drop`.
             unsafe {
-                let _ = shutdown(self.sock, SD_BOTH as i32);
+                let _ = shutdown(self.sock, SD_BOTH);
             }
         }
     }

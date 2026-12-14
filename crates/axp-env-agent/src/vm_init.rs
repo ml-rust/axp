@@ -3,9 +3,9 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -228,12 +228,31 @@ pub fn sync_and_poweroff() -> ! {
     }
 }
 
+/// Write `msg` to the kernel log at error level.
+///
+/// PID 1 exiting panics the guest kernel. The `hcs` compute system crash report carries
+/// the kernel log and not the console output, so a fatal guest error is written here as
+/// well as to stderr.
+pub fn write_kmsg(msg: &str) {
+    if let Ok(mut kmsg) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+        let _ = kmsg.write_all(format!("<3>{msg}\n").as_bytes());
+    }
+}
+
+/// Prefix an I/O error with the boot step that failed, keeping its kind.
+///
+/// The guest prints a fatal error to its console and kernel log, and an OS error alone,
+/// such as `os error 2`, does not say which file or mount failed.
+fn ctx(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
 /// Execute the RFC 0008 §7 guest `/init` boot sequence.
 pub fn boot_guest() -> io::Result<VmBootState> {
     // Step 1: Read `/axp-boot/{key,seed,config}` into memory and remove them immediately.
-    let key_raw = fs::read(BOOT_KEY_PATH)?;
+    let key_raw = fs::read(BOOT_KEY_PATH).map_err(ctx(format!("read {BOOT_KEY_PATH}")))?;
     let key = parse_boot_key(&key_raw)?;
-    let seed_raw = fs::read(BOOT_SEED_PATH)?;
+    let seed_raw = fs::read(BOOT_SEED_PATH).map_err(ctx(format!("read {BOOT_SEED_PATH}")))?;
     if seed_raw.len() != 32 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -242,9 +261,13 @@ pub fn boot_guest() -> io::Result<VmBootState> {
     }
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&seed_raw);
-    let config_raw = fs::read(BOOT_CONFIG_PATH)?;
-    let config: VmBootConfig = serde_json::from_slice(&config_raw)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let config_raw = fs::read(BOOT_CONFIG_PATH).map_err(ctx(format!("read {BOOT_CONFIG_PATH}")))?;
+    let config: VmBootConfig = serde_json::from_slice(&config_raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("parse {BOOT_CONFIG_PATH}: {e}"),
+        )
+    })?;
 
     let _ = fs::remove_file(BOOT_KEY_PATH);
     let _ = fs::remove_file(BOOT_SEED_PATH);
@@ -280,12 +303,13 @@ pub fn boot_guest() -> io::Result<VmBootState> {
         None,
     )?;
 
-    add_entropy(&seed)?;
-    bring_lo_up()?;
+    add_entropy(&seed).map_err(ctx("seed /dev/random"))?;
+    bring_lo_up().map_err(ctx("bring up lo"))?;
 
     // Step 3 & 4: Locate root & writable disks; format writable disk if no ext4 superblock.
     let sys_block = Path::new("/sys/block");
-    let root_dev = find_block_device_in_sysfs(sys_block, &config.root_disk)?;
+    let root_dev = find_block_device_in_sysfs(sys_block, &config.root_disk)
+        .map_err(ctx(format!("find root disk {:?}", config.root_disk)))?;
 
     if config.rootfs == VmRootfsMode::Writable {
         let writable_loc = config.writable_disk.as_ref().ok_or_else(|| {
@@ -294,14 +318,15 @@ pub fn boot_guest() -> io::Result<VmBootState> {
                 "writable rootfs requires writable_disk in boot config",
             )
         })?;
-        let rw_dev = find_block_device_in_sysfs(sys_block, writable_loc)?;
-        ensure_ext4_formatted(&rw_dev)?;
+        let rw_dev = find_block_device_in_sysfs(sys_block, writable_loc)
+            .map_err(ctx(format!("find writable disk {writable_loc:?}")))?;
+        ensure_ext4_formatted(&rw_dev).map_err(ctx(format!("format {rw_dev}")))?;
 
         // Step 5 (writable): mount root RO, writable RW, overlay at /newroot.
         mount_root_ro(&root_dev, "/mnt/ro")?;
         mount_fs(&rw_dev, "/mnt/rw", "ext4", 0, None)?;
-        fs::create_dir_all("/mnt/rw/upper")?;
-        fs::create_dir_all("/mnt/rw/work")?;
+        create_dir("/mnt/rw/upper")?;
+        create_dir("/mnt/rw/work")?;
         mount_fs(
             "overlay",
             "/newroot",
@@ -319,8 +344,8 @@ pub fn boot_guest() -> io::Result<VmBootState> {
             libc::MS_NOSUID | libc::MS_NODEV,
             Some("size=1m"),
         )?;
-        fs::create_dir_all("/mnt/rw/upper")?;
-        fs::create_dir_all("/mnt/rw/work")?;
+        create_dir("/mnt/rw/upper")?;
+        create_dir("/mnt/rw/work")?;
         mount_fs(
             "overlay",
             "/newroot",
@@ -332,7 +357,7 @@ pub fn boot_guest() -> io::Result<VmBootState> {
 
     // Step 6: Mount shares under `/newroot` and tmpfs dirs for read-only mode.
     for share in &config.shares {
-        mount_vm_share(share)?;
+        mount_vm_share(share).map_err(ctx(format!("mount share {}", share.guest_path)))?;
     }
 
     if config.rootfs == VmRootfsMode::ReadOnly {
@@ -348,15 +373,16 @@ pub fn boot_guest() -> io::Result<VmBootState> {
                 Some(&tmpfs_opts),
             )?;
         }
-        remount_ro("/newroot")?;
+        remount_ro("/newroot").map_err(ctx("remount /newroot read-only"))?;
     }
 
     // Step 7: Keep own binary open across `switch_root`.
-    let exe_fd = open_self_exe()?;
-    switch_root("/newroot")?;
+    let exe_fd = open_self_exe().map_err(ctx("open /proc/self/exe"))?;
+    switch_root("/newroot").map_err(ctx("switch root to /newroot"))?;
 
     // Step 8: Configure cgroup v2 `/sys/fs/cgroup/axp-trees` and `oom_score_adj = -1000`.
-    configure_vm_cgroup(config.pids, config.memory_bytes)?;
+    configure_vm_cgroup(config.pids, config.memory_bytes)
+        .map_err(ctx("configure cgroup /sys/fs/cgroup/axp-trees"))?;
     let _ = fs::write("/proc/self/oom_score_adj", b"-1000");
 
     Ok(VmBootState {
@@ -368,6 +394,21 @@ pub fn boot_guest() -> io::Result<VmBootState> {
 }
 
 fn mount_fs(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: libc::c_ulong,
+    data: Option<&str>,
+) -> io::Result<()> {
+    mount_fs_inner(source, target, fstype, flags, data)
+        .map_err(ctx(format!("mount {fstype} {source} on {target}")))
+}
+
+fn create_dir(path: &str) -> io::Result<()> {
+    fs::create_dir_all(path).map_err(ctx(format!("create {path}")))
+}
+
+fn mount_fs_inner(
     source: &str,
     target: &str,
     fstype: &str,
@@ -441,13 +482,37 @@ fn mount_vm_share(share: &axp_env_agent::protocol::VmShareMount) -> io::Result<(
 
     match &share.transport {
         VmShareTransport::VirtioFs { tag } => mount_fs(tag, &target, "virtiofs", flags, None),
-        VmShareTransport::Plan9Vsock { port } => {
-            let sock = connect_vsock(VMADDR_CID_HOST, *port)?;
-            let fd = sock.as_raw_fd();
-            let opts = format!("trans=fd,rfdno={fd},wfdno={fd},version=9p2000.L,cache=none");
+        VmShareTransport::Plan9Vsock { port, aname } => {
+            let sock = connect_vsock(VMADDR_CID_HOST, *port).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("connect Plan 9 share port {port:#x} for {target}: {e}"),
+                )
+            })?;
+            let opts = plan9_mount_options(sock.as_raw_fd(), aname)?;
             mount_fs("axp9p", &target, "9p", flags, Some(&opts))
         }
     }
+}
+
+/// Build `9p` mount data for an HCS Plan 9 share on connected socket `fd`.
+///
+/// `aname` comes from the boot config and lands inside comma-separated mount data, so
+/// only `[A-Za-z0-9._-]` is accepted.
+pub fn plan9_mount_options(fd: RawFd, aname: &str) -> io::Result<String> {
+    if aname.is_empty()
+        || !aname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Plan 9 share aname `{aname}` must be non-empty [A-Za-z0-9._-]"),
+        ));
+    }
+    Ok(format!(
+        "trans=fd,rfdno={fd},wfdno={fd},version=9p2000.L,cache=none,aname={aname}"
+    ))
 }
 
 fn add_entropy(seed: &[u8; 32]) -> io::Result<()> {
@@ -953,6 +1018,17 @@ pub fn run_vm_agent() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan9_mount_options_carry_aname_and_refuse_injection() {
+        assert_eq!(
+            plan9_mount_options(7, "axp-share-1").unwrap(),
+            "trans=fd,rfdno=7,wfdno=7,version=9p2000.L,cache=none,aname=axp-share-1"
+        );
+        for bad in ["", "a,b", "a b", "a=b", "../x", "x\0"] {
+            assert!(plan9_mount_options(7, bad).is_err(), "{bad:?} accepted");
+        }
+    }
 
     #[test]
     fn ext4_superblock_magic_detection() {
