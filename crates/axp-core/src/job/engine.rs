@@ -50,7 +50,9 @@ use axp_proto::{
     JobEventFrame, JobId, JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest,
     JobStartResponse, JobStatusProto, SessionId,
 };
-use axp_sandbox::{SandboxError, SandboxPolicy};
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+use axp_sandbox::SandboxError;
+use axp_sandbox::SandboxPolicy;
 
 use super::log::{AppendLogEvent, DEFAULT_LOG_BYTE_CAP, InMemoryJobReplayLog};
 #[cfg(target_os = "windows")]
@@ -58,11 +60,8 @@ use super::windows_profile;
 use crate::{
     ArtifactStore, Error, Result,
     builtins::validate_read_file_path,
-    capability::{CapabilitySet, NetConnectTarget, RuntimeCapability},
-    egress::{
-        EgressOwner, EgressPolicy, EgressProxyHandle, EgressRuntimeState, EnvironmentTreeGuard,
-        FdBudgetGuard, generate_proxy_password, proxy_env_vars,
-    },
+    capability::{CapabilitySet, RuntimeCapability},
+    egress::{EgressOwner, EgressPolicy, EgressRuntimeState, EnvironmentTreeGuard, proxy_env_vars},
     environment::{
         BoundEnvironmentInfo, EnvironmentExec, EnvironmentJobStopMode, EnvironmentProcess,
         EnvironmentRegistry, ProcessOutput, resolve_environment_cwd,
@@ -76,6 +75,11 @@ use crate::{
     schema::validate_schema,
     session::{AuditEventKind, SessionStore},
     workspace::Workspace,
+};
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+use crate::{
+    capability::NetConnectTarget,
+    egress::{EgressProxyHandle, FdBudgetGuard, generate_proxy_password},
 };
 
 /// Read buffer size for draining a child's stdout/stderr pipes.
@@ -97,6 +101,7 @@ pub const DEFAULT_MAX_RETAINED_JOBS_PER_SESSION: usize = 128;
 pub const DEFAULT_IN_PROCESS_CONCURRENCY: usize = 32;
 
 /// Fallback `PATH` used when the host `PATH` is unset or has no absolute entries.
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 const DEFAULT_SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The per-job identity handed to the drainer task: the bits it needs to push
@@ -2610,6 +2615,7 @@ impl JobEventStream {
     }
 }
 
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 struct PreparedEgressProxy {
     listeners: Vec<tokio::net::TcpListener>,
     password: String,
@@ -2619,6 +2625,7 @@ struct PreparedEgressProxy {
 }
 
 /// Configure environment, stdio, and process-group isolation, apply `policy`, and spawn `cmd`.
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 #[allow(clippy::too_many_arguments)]
 fn spawn_sandboxed_command(
     mut cmd: tokio::process::Command,
@@ -2762,6 +2769,7 @@ fn spawn_sandboxed_command(
 }
 
 /// Clear the child's environment and repopulate only sanitized `PATH`, `TERM`, and optional `HOME`.
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<&Workspace>) {
     cmd.env_clear();
 
@@ -2785,8 +2793,10 @@ pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<
 }
 
 /// Drop guard that kills a spawned child's process group unless disarmed after reaping.
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 struct ProcessGroupGuard(Option<u32>);
 
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 impl ProcessGroupGuard {
     fn new(pgid: Option<u32>) -> Self {
         Self(pgid)
@@ -2803,6 +2813,7 @@ impl ProcessGroupGuard {
     }
 }
 
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.kill_now();
@@ -2810,12 +2821,14 @@ impl Drop for ProcessGroupGuard {
 }
 
 /// Kill the child's entire process group and signal the direct child handle as a fallback.
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 fn kill_child_tree(child: &mut tokio::process::Child, guard: &ProcessGroupGuard) {
     guard.kill_now();
     let _ = child.start_kill();
 }
 
 /// Kill the child process group, wait up to [`WAIT_TIMEOUT`] to reap it, and disarm the guard.
+#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
 async fn abort_child_tree(child: &mut tokio::process::Child, pg_guard: &mut ProcessGroupGuard) {
     kill_child_tree(child, pg_guard);
     let _ = tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await;
