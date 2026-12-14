@@ -573,6 +573,14 @@ impl AxpRuntime {
         mut options: SessionOptions,
     ) -> Result<(SessionId, CapToken)> {
         let capabilities = capabilities.resolve_workspace(workspace.as_ref())?;
+        if let Some(durable) = self.sessions.durable() {
+            crate::capability::check_grants_against_state_dir(
+                &capabilities,
+                workspace.as_ref(),
+                options.opaque_workspace,
+                durable.dir(),
+            )?;
+        }
 
         let env_refs: Vec<&ResourceRef> = options
             .resources
@@ -840,6 +848,14 @@ impl AxpRuntime {
             parent_has_terminal_profile,
             Some((&self.environments, parent_session_id)),
         )?;
+        if let Some(durable) = self.sessions.durable() {
+            crate::capability::check_grants_against_state_dir(
+                &child_caps,
+                child_workspace.as_ref(),
+                parent_opaque_workspace,
+                durable.dir(),
+            )?;
+        }
 
         let (child_tier, child_bound_env, env_snap) = if let Some(env_res) = env_refs.first() {
             if !child_caps.permits(&RuntimeCapability::EnvironmentBind(env_res.id.clone())) {

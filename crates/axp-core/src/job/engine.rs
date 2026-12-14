@@ -629,6 +629,14 @@ impl JobEngine {
         //    for this job (narrowed to `req.capabilities` when non-empty).
         let effective_caps =
             self.validate_job_capabilities(&req.capabilities, &session_caps, workspace.as_ref())?;
+        if let Some(durable) = self.sessions.durable() {
+            crate::capability::check_grants_against_state_dir(
+                &effective_caps,
+                workspace.as_ref(),
+                opaque_workspace,
+                durable.dir(),
+            )?;
+        }
 
         let bound_env = {
             let env_reg = self

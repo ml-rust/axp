@@ -1,7 +1,7 @@
 //! Turning on durable host state and restoring it at startup (RFC 0002 §5).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -127,6 +127,11 @@ impl AxpRuntime {
         self.sessions.is_durable()
     }
 
+    /// The durable state directory, when durable state is enabled.
+    pub fn durable_dir(&self) -> Option<&Path> {
+        self.sessions.durable().map(|d| d.dir())
+    }
+
     /// Turn on durable host state (RFC 0002 §5) and restore what `store` holds.
     ///
     /// Call it once, after the runtime's artifact store is set and before the
@@ -196,8 +201,38 @@ impl AxpRuntime {
         let mut parts = HashMap::new();
         for (id, record) in &candidates {
             match rebuild_parts(record) {
-                Ok(p) => {
-                    parts.insert(id.clone(), p);
+                Ok((workspace, caps, digest)) => {
+                    if let Some(ws) = &workspace
+                        && crate::capability::path_overlaps_reserved(ws.root(), store.dir())
+                    {
+                        log_line(&format!(
+                            "session `{}` ends at restart: workspace overlaps state directory (audit cause: reserved_path)",
+                            id.as_str()
+                        ));
+                        continue;
+                    }
+                    let resolved_caps = match caps.resolve_workspace(workspace.as_ref()) {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            log_line(&format!("session `{}` ends at restart: {err}", id.as_str()));
+                            continue;
+                        }
+                    };
+                    if crate::capability::check_grants_against_state_dir(
+                        &resolved_caps,
+                        workspace.as_ref(),
+                        record.opaque_workspace,
+                        store.dir(),
+                    )
+                    .is_err()
+                    {
+                        log_line(&format!(
+                            "session `{}` ends at restart: grant overlaps state directory (audit cause: reserved_path)",
+                            id.as_str()
+                        ));
+                        continue;
+                    }
+                    parts.insert(id.clone(), (workspace, resolved_caps, digest));
                 }
                 Err(reason) => {
                     log_line(&format!(

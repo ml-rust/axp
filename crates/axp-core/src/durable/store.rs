@@ -446,6 +446,12 @@ impl DurableStore {
         killed
     }
 
+    /// Seed a session record directly into the store for restart tests.
+    #[doc(hidden)]
+    pub fn insert_session_for_test(&self, record: &SessionRecord) -> Result<()> {
+        self.put_session(record)
+    }
+
     /// Store a session that just opened.
     pub(crate) fn put_session(&self, record: &SessionRecord) -> Result<()> {
         let path = self.db_path();

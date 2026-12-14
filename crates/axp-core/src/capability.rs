@@ -15,7 +15,7 @@
 //! semantics are inferred today; `Tool("git")` does NOT permit `Tool("gitx")`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, Result, Workspace};
 
@@ -683,6 +683,216 @@ pub fn wire_capability_for(
         }
     }
     grant.to_wire()
+}
+
+fn resolve_existing_prefix_for_overlap(path: &Path) -> PathBuf {
+    resolve_existing_prefix_bounded(path, 40)
+}
+
+fn resolve_existing_prefix_bounded(path: &Path, remaining_hops: usize) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(existing) {
+            let mut out = resolved;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if remaining_hops > 0
+            && let Ok(target) = std::fs::read_link(existing)
+        {
+            let mut joined = if target.is_absolute() {
+                target
+            } else {
+                existing
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join(target)
+            };
+            for part in rest.iter().rev() {
+                joined.push(part);
+            }
+            return resolve_existing_prefix_bounded(&joined, remaining_hops - 1);
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn normalize_for_overlap(resolved: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            s.into_owned()
+        };
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        resolved.to_path_buf()
+    }
+}
+
+#[cfg(unix)]
+fn unix_object_ids(path: &Path) -> Vec<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut ids = Vec::new();
+    if let Ok(m) = std::fs::metadata(path) {
+        ids.push((m.dev(), m.ino()));
+    }
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        let id = (m.dev(), m.ino());
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Return `true` when `candidate` equals `reserved`, lies inside it, or contains it.
+///
+/// Resolves symlinks in existing prefixes and compares OS object identity
+/// (`(dev, ino)` on Unix, `file_object_id` on Windows) across ancestors so
+/// symlinks and bind mounts are detected even when leaves do not exist yet.
+pub fn path_overlaps_reserved(candidate: &Path, reserved: &Path) -> bool {
+    let resolved_cand = resolve_existing_prefix_for_overlap(candidate);
+    let resolved_res = resolve_existing_prefix_for_overlap(reserved);
+    let norm_cand = normalize_for_overlap(&resolved_cand);
+    let norm_res = normalize_for_overlap(&resolved_res);
+    if norm_cand.starts_with(&norm_res) || norm_res.starts_with(&norm_cand) {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        let res_ids = unix_object_ids(&resolved_res);
+        if !res_ids.is_empty()
+            && resolved_cand
+                .ancestors()
+                .chain(candidate.ancestors())
+                .flat_map(unix_object_ids)
+                .any(|id| res_ids.contains(&id))
+        {
+            return true;
+        }
+        let cand_ids = unix_object_ids(&resolved_cand);
+        if !cand_ids.is_empty()
+            && resolved_res
+                .ancestors()
+                .chain(reserved.ancestors())
+                .flat_map(unix_object_ids)
+                .any(|id| cand_ids.contains(&id))
+        {
+            return true;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(res_id) = axp_sandbox::windows::file_object_id(&resolved_res)
+            && resolved_cand
+                .ancestors()
+                .chain(candidate.ancestors())
+                .filter_map(|p| axp_sandbox::windows::file_object_id(p).ok())
+                .any(|id| id == res_id)
+        {
+            return true;
+        }
+        if let Ok(cand_id) = axp_sandbox::windows::file_object_id(&resolved_cand)
+            && resolved_res
+                .ancestors()
+                .chain(reserved.ancestors())
+                .filter_map(|p| axp_sandbox::windows::file_object_id(p).ok())
+                .any(|id| id == cand_id)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn format_reserved_grant_path(
+    grant: &RuntimeCapability,
+    workspace: Option<&Workspace>,
+    opaque_workspace: bool,
+) -> Option<(PathBuf, String)> {
+    match grant {
+        RuntimeCapability::FsRead(p) | RuntimeCapability::FsWrite(p) => {
+            let redacted = if opaque_workspace
+                && let Some(ws) = workspace
+                && ws.contains(p)
+                && let Ok(rel) = p.strip_prefix(ws.root())
+            {
+                if rel.as_os_str().is_empty() {
+                    "$workspace".to_owned()
+                } else {
+                    format!("$workspace/{}", rel.display())
+                }
+            } else {
+                p.display().to_string()
+            };
+            Some((p.clone(), redacted))
+        }
+        RuntimeCapability::FsReadWorkspace(rel) | RuntimeCapability::FsWriteWorkspace(rel) => {
+            let ws = workspace?;
+            let resolved = ws.root().join(rel);
+            let redacted = if opaque_workspace {
+                if rel.as_os_str().is_empty() {
+                    "$workspace".to_owned()
+                } else {
+                    format!("$workspace/{}", rel.display())
+                }
+            } else {
+                resolved.display().to_string()
+            };
+            Some((resolved, redacted))
+        }
+        _ => None,
+    }
+}
+
+/// Reject any `fs.read*` or `fs.write*` grant in `caps` whose path overlaps `state_dir`.
+///
+/// Enforced on every tier (including `dev-none`) and every platform (RFC 0009 §2).
+pub fn check_grants_against_state_dir(
+    caps: &CapabilitySet,
+    workspace: Option<&Workspace>,
+    opaque_workspace: bool,
+    state_dir: &Path,
+) -> Result<()> {
+    for grant in caps.grants() {
+        let Some((candidate, path_str)) =
+            format_reserved_grant_path(grant, workspace, opaque_workspace)
+        else {
+            continue;
+        };
+        if path_overlaps_reserved(&candidate, state_dir) {
+            let wire = wire_capability_for(grant, workspace, opaque_workspace);
+            return Err(Error::grant_unenforced_with_path(
+                wire.0,
+                "reserved_path",
+                path_str,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Expand legacy `pty.open` grants into terminal channel grants when
@@ -3016,5 +3226,93 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    // ── RFC 0009 §2: reserved state directory ────────────────────────────────
+
+    #[test]
+    fn path_overlaps_reserved_detects_exact_parent_child_nonexistent_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let inside_existing = state_dir.join("keepers");
+        std::fs::create_dir_all(&inside_existing).unwrap();
+        let sibling = tmp.path().join("workspace");
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        // Exact match
+        assert!(path_overlaps_reserved(&state_dir, &state_dir));
+        // Parent of state_dir
+        assert!(path_overlaps_reserved(tmp.path(), &state_dir));
+        // Existing child
+        assert!(path_overlaps_reserved(&inside_existing, &state_dir));
+        // Non-existent child inside state_dir
+        assert!(path_overlaps_reserved(
+            &state_dir.join("keepers/j_1/key"),
+            &state_dir
+        ));
+        // Sibling allowed
+        assert!(!path_overlaps_reserved(&sibling, &state_dir));
+        assert!(!path_overlaps_reserved(
+            &sibling.join("nonexistent"),
+            &state_dir
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_to_state = tmp.path().join("link-to-state");
+            std::os::unix::fs::symlink(&state_dir, &link_to_state).unwrap();
+            assert!(path_overlaps_reserved(&link_to_state, &state_dir));
+
+            let link_inside_state = tmp.path().join("link-inside-state");
+            std::os::unix::fs::symlink(state_dir.join("keepers/j_1/key"), &link_inside_state)
+                .unwrap();
+            assert!(path_overlaps_reserved(&link_inside_state, &state_dir));
+        }
+    }
+
+    #[test]
+    fn check_grants_against_state_dir_rejects_fs_read_write_and_workspace_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws = Workspace::new(&ws_dir).unwrap();
+
+        let cases = [
+            CapabilitySet::new(vec![RuntimeCapability::FsRead(
+                state_dir.join("keepers/j_1/key"),
+            )]),
+            CapabilitySet::new(vec![RuntimeCapability::FsWrite(tmp.path().to_path_buf())]),
+            CapabilitySet::new(vec![RuntimeCapability::FsReadWorkspace(PathBuf::from(
+                "../state/keepers/j_1/key",
+            ))]),
+            CapabilitySet::new(vec![RuntimeCapability::FsWriteWorkspace(PathBuf::from(
+                "../state",
+            ))]),
+        ];
+
+        for caps in &cases {
+            let err = check_grants_against_state_dir(caps, Some(&ws), false, &state_dir)
+                .expect_err("overlapping grant must fail");
+            assert!(
+                matches!(
+                    &err,
+                    Error::GrantUnenforced {
+                        cause: Some(c),
+                        ..
+                    } if c == "reserved_path"
+                ),
+                "expected reserved_path GrantUnenforced, got {err:?}"
+            );
+        }
+
+        let safe = CapabilitySet::new(vec![
+            RuntimeCapability::FsRead(ws.root().to_path_buf()),
+            RuntimeCapability::FsWriteWorkspace(PathBuf::from("out")),
+        ]);
+        check_grants_against_state_dir(&safe, Some(&ws), false, &state_dir)
+            .expect("sibling workspace grants must succeed");
     }
 }
