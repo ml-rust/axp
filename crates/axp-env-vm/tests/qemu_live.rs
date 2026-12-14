@@ -764,8 +764,12 @@ mod linux_test {
             let _ = qemu_child.kill().await;
             let _ = qemu_child.wait().await;
         }
+        // `abort` only requests cancellation. Awaiting each handle waits until the task
+        // is dropped, which closes its vsock listener before the next case binds the port.
         control_accept_task.abort();
         stream_accept_task.abort();
+        let _ = control_accept_task.await;
+        let _ = stream_accept_task.await;
         console_logger.abort();
 
         println!("LIVE_VM_QEMU_OK");
