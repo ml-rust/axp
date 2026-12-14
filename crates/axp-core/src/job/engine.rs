@@ -487,6 +487,7 @@ impl JobEngine {
                 .clone()
                 .map(|key| (key, crate::runtime::request_fingerprint(req))),
             released_log_seq: None,
+            keeper: None,
         };
         store.admit_job(&record)?;
         Ok(Admission {

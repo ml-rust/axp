@@ -566,6 +566,7 @@ mod tests {
             environment_binding: None,
             idempotency: Some(("k".to_owned(), "fp".to_owned())),
             released_log_seq: None,
+            keeper: None,
         }
     }
 
