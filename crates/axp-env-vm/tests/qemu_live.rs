@@ -557,14 +557,19 @@ mod linux_test {
                 "512M",
                 "-smp",
                 "2",
-                "-nographic",
+                "-display",
+                "none",
+                "-serial",
+                "none",
+                "-monitor",
+                "none",
                 "-no-reboot",
             ])
             .arg("-kernel")
             .arg(&kernel_path)
             .arg("-initrd")
             .arg(&boot_initramfs_path)
-            .args(["-append", "console=hvc0 panic=-1 oops=panic quiet"])
+            .args(["-append", "console=hvc0 panic=-1 oops=panic"])
             .arg("-drive")
             .arg(format!(
                 "file={},if=none,id=root,format=raw,readonly=on",
@@ -603,17 +608,34 @@ mod linux_test {
 
         let mut qemu_child = qemu_cmd.spawn().expect("spawn qemu-system-x86_64");
         let qemu_stdout = qemu_child.stdout.take().expect("qemu stdout pipe");
+        let mut qemu_stderr = qemu_child.stderr.take().expect("qemu stderr pipe");
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = qemu_stderr.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
         let console_logger =
             ConsoleLogger::spawn(&env_state_dir, qemu_stdout).expect("spawn ConsoleLogger");
         let console_log_path = console_logger.log_path().to_path_buf();
 
-        if let Err(err) = control_server
-            .wait_authenticated(Duration::from_secs(60))
-            .await
-        {
-            let _ = qemu_child.kill().await;
-            let console = fs::read_to_string(&console_log_path).unwrap_or_default();
-            panic!("QEMU guest failed to authenticate within 60s: {err}\nconsole.log:\n{console}");
+        tokio::select! {
+            auth_res = control_server.wait_authenticated(Duration::from_secs(60)) => {
+                if let Err(err) = auth_res {
+                    let _ = qemu_child.kill().await;
+                    let stderr_out = stderr_task.await.unwrap_or_default();
+                    let console = fs::read_to_string(&console_log_path).unwrap_or_default();
+                    panic!(
+                        "QEMU guest failed to authenticate within 60s: {err}\nqemu stderr:\n{stderr_out}\nconsole.log:\n{console}"
+                    );
+                }
+            }
+            status = qemu_child.wait() => {
+                let stderr_out = stderr_task.await.unwrap_or_default();
+                let console = fs::read_to_string(&console_log_path).unwrap_or_default();
+                panic!(
+                    "QEMU exited before guest authenticated ({status:?})\nqemu stderr:\n{stderr_out}\nconsole.log:\n{console}"
+                );
+            }
         }
 
         if boot_initramfs_path.exists() {
