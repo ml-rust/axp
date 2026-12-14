@@ -89,6 +89,8 @@ pub struct EnvironmentBindingSnapshot {
     pub guarantees: Vec<String>,
     /// Whether session grants are effectively enforced by the environment.
     pub grants_enforced: bool,
+    /// Whether the environment's provider survives runtime restart and can be adopted.
+    pub survives_restart: bool,
 }
 
 /// Snapshot of a `Running` environment bound to a session for executing commands or terminals.
@@ -1703,14 +1705,30 @@ impl EnvironmentRegistry {
         let has_shares = !entry.shares.is_empty();
         let grants_enforced =
             !has_shares || entry.guarantees.iter().any(|g| g == "env.host_ipc_none");
+        let provider_name = entry.template.provider.clone();
+        let environment_id = entry.environment_id.clone();
+        let generation = entry.generation;
+        let host_managed = entry.host_managed;
+        let state = entry.state;
+        let tier = entry.tier;
+        let guarantees = entry.guarantees.clone();
+        drop(envs);
+        let survives_restart = self
+            .inner
+            .providers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&provider_name)
+            .is_some_and(|p| p.survives_restart());
         Ok(EnvironmentBindingSnapshot {
-            environment_id: entry.environment_id.clone(),
-            generation: entry.generation,
-            host_managed: entry.host_managed,
-            state: entry.state,
-            tier: entry.tier,
-            guarantees: entry.guarantees.clone(),
+            environment_id,
+            generation,
+            host_managed,
+            state,
+            tier,
+            guarantees,
             grants_enforced,
+            survives_restart,
         })
     }
 

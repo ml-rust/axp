@@ -4,7 +4,7 @@ use crate::SandboxPolicy;
 
 /// Job Object limits derived from [`crate::ResourceLimits`] and
 /// [`SandboxPolicy::allow_proc_spawn`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WindowsJobLimits {
     /// Whether child processes inside the job may spawn descendants.
     pub allow_proc_spawn: bool,
@@ -67,12 +67,12 @@ mod win {
         CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
     };
     use windows_sys::Win32::System::JobObjects::{
-        CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
-        JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_POST_AT_END_OF_JOB, JOB_OBJECT_UILIMIT_DESKTOP,
-        JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
-        JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+        CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOB_OBJECT_POST_AT_END_OF_JOB,
+        JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
         JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
         JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
@@ -82,7 +82,9 @@ mod win {
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::INFINITE;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     use super::WindowsJobLimits;
     use crate::windows::WindowsSandboxError;
@@ -541,10 +543,96 @@ mod win {
                 .remove(&self.key);
         }
     }
+
+    /// Check whether the current process can spawn keepers with
+    /// `CREATE_BREAKAWAY_FROM_JOB` (RFC 0009 §3).
+    pub fn check_keeper_breakaway_allowed() -> std::result::Result<(), String> {
+        let mut in_job: i32 = 0;
+        // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and
+        // `in_job` is stack storage for the `BOOL` output.
+        let ok = unsafe { IsProcessInJob(GetCurrentProcess(), ptr::null_mut(), &mut in_job) };
+        if ok == 0 {
+            return Err(format!(
+                "IsProcessInJob failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if in_job == 0 {
+            return Ok(());
+        }
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: null job handle queries the current process's Job Object.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "QueryInformationJobObject(JobObjectExtendedLimitInformation) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let allowed = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        if (info.BasicLimitInformation.LimitFlags & allowed) != 0 {
+            Ok(())
+        } else {
+            Err("current Windows Job Object does not allow breakaway (requires JOB_OBJECT_LIMIT_BREAKAWAY_OK or JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)".to_owned())
+        }
+    }
+
+    /// Return whether `peer_pid` belongs to `job` (RFC 0009 §6).
+    pub fn is_peer_in_job(
+        peer_pid: u32,
+        job: &WindowsJobObject,
+    ) -> Result<bool, WindowsSandboxError> {
+        if peer_pid == 0 {
+            return Err(WindowsSandboxError::Apply {
+                reason: "invalid named pipe peer process id 0".to_owned(),
+            });
+        }
+        // SAFETY: queries limited process info for `peer_pid`.
+        let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, peer_pid) };
+        let proc_handle = OwnedHandle::new(raw_proc).ok_or_else(|| WindowsSandboxError::Apply {
+            reason: format!(
+                "OpenProcess({peer_pid}) failed: {}",
+                io::Error::last_os_error()
+            ),
+        })?;
+        let mut in_job: i32 = 0;
+        // SAFETY: `proc_handle` and `job.raw_handle()` are valid open handles.
+        let ok = unsafe { IsProcessInJob(proc_handle.as_raw(), job.raw_handle(), &mut in_job) };
+        if ok == 0 {
+            return Err(WindowsSandboxError::Apply {
+                reason: format!(
+                    "IsProcessInJob({peer_pid}) failed: {}",
+                    io::Error::last_os_error()
+                ),
+            });
+        }
+        Ok(in_job != 0)
+    }
+}
+
+/// Check whether the current process allows launching keepers outside its
+/// Job Object (RFC 0009 §3). Always returns `Ok(())` on non-Windows.
+pub fn check_keeper_breakaway_allowed() -> std::result::Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win::check_keeper_breakaway_allowed()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win::WindowsJobObject;
+pub use win::{WindowsJobObject, is_peer_in_job};
 
 #[cfg(test)]
 mod tests {
@@ -611,5 +699,18 @@ mod tests {
         let ticks = limits.cpu_time_100ns().expect("some ticks");
         assert!(ticks > 0);
         assert_eq!(ticks % 10_000_000, 0);
+    }
+
+    #[test]
+    fn windows_job_limits_json_round_trips() {
+        let limits = WindowsJobLimits {
+            allow_proc_spawn: false,
+            data_bytes: Some(512 * 1024 * 1024),
+            cpu_secs: Some(90),
+        };
+        let json = serde_json::to_string(&limits).expect("serialize WindowsJobLimits");
+        let decoded: WindowsJobLimits =
+            serde_json::from_str(&json).expect("deserialize WindowsJobLimits");
+        assert_eq!(decoded, limits);
     }
 }

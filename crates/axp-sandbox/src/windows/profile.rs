@@ -817,6 +817,14 @@ mod win {
             })
         }
 
+        /// Reopen an existing AppContainer profile by deriving its SID from
+        /// `profile_name` and creating a private desktop in the current
+        /// process (RFC 0009 §5).
+        pub fn reopen_by_name(profile_name: WindowsProfileId) -> Result<Self, WindowsSandboxError> {
+            let sid = OwnedSid::derive_from_profile_name(profile_name.as_str())?;
+            Self::reopen(profile_name, sid)
+        }
+
         /// Generate a profile name for `host_id` and create the AppContainer profile.
         pub fn create_for_host(host_id: &str) -> Result<Self, WindowsSandboxError> {
             let id = WindowsProfileId::generate(host_id)?;

@@ -167,8 +167,7 @@ mod imp {
 
     /// Bind an ephemeral port on both `127.0.0.1:<port>` and `[::1]:<port>` so
     /// Seatbelt's `localhost:<port>` rule maps exclusively to the AXP proxy.
-    pub(crate) fn bind_dual_stack_loopback() -> Result<(TcpListener, TcpListener, u16), SandboxError>
-    {
+    pub fn bind_dual_stack_loopback() -> Result<(TcpListener, TcpListener, u16), SandboxError> {
         for _ in 0..DUAL_STACK_BIND_RETRIES {
             let v4 = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).map_err(|e| {
                 SandboxError::Apply {
@@ -312,7 +311,9 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use imp::{bind_dual_stack_loopback, enforce};
+pub use imp::bind_dual_stack_loopback;
+#[cfg(target_os = "macos")]
+pub(crate) use imp::enforce;
 
 #[cfg(test)]
 mod tests {

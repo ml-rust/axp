@@ -7,7 +7,7 @@ use std::path::PathBuf;
 /// `RLIMIT_NPROC` is omitted intentionally. Linux enforces `RLIMIT_NPROC` per
 /// real UID across all user processes. Setting it can break unrelated jobs
 /// running under the same UID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResourceLimits {
     /// Maximum CPU time in seconds (`RLIMIT_CPU`).
     pub cpu_secs: Option<u64>,
@@ -40,7 +40,7 @@ impl Default for ResourceLimits {
 /// to configure the child process. This type deliberately holds only plain
 /// primitives (paths + flags + tier) so `axp-sandbox` need not depend on the
 /// runtime's capability types.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SandboxPolicy {
     /// The enforcement tier requested for this job.
     pub tier: EnforcementTier,
@@ -345,6 +345,32 @@ impl SandboxPolicy {
             }
         }
     }
+
+    /// Apply this policy to `cmd` using an already-bound macOS egress proxy port.
+    ///
+    /// Used by a keeper process on macOS so it can hold the dual-stack loopback
+    /// listener across server restarts (RFC 0009 §10).
+    #[cfg(target_os = "macos")]
+    pub fn apply_with_prebound_egress_port(
+        &self,
+        cmd: &mut tokio::process::Command,
+        port: Option<u16>,
+    ) -> Result<(), SandboxError> {
+        crate::fds::install_cloexec_hook(cmd)?;
+        match self.tier {
+            EnforcementTier::DevNone => Ok(()),
+            EnforcementTier::ProcessToken => crate::macos::enforce(self, cmd, port),
+            EnforcementTier::KernelLsm => Err(SandboxError::Unavailable {
+                tier: self.tier,
+                reason: "kernel-lsm enforcement requires Linux (Landlock + seccomp); on macOS use process-token for Seatbelt".into(),
+            }),
+            EnforcementTier::Container => Err(SandboxError::Unavailable {
+                tier: self.tier,
+                reason: "container/microVM isolation is not yet implemented on this backend"
+                    .into(),
+            }),
+        }
+    }
 }
 
 /// On Unix, raise the process's soft `RLIMIT_NOFILE` toward its hard limit and
@@ -591,5 +617,28 @@ mod tests {
         )
         .with_limits(custom);
         assert_eq!(policy.limits, custom);
+    }
+
+    #[test]
+    fn sandbox_policy_json_round_trips_all_fields() {
+        let policy = SandboxPolicy {
+            tier: EnforcementTier::KernelLsm,
+            fs_read: vec![PathBuf::from("/ws/src"), PathBuf::from("/ws/shared")],
+            fs_write: vec![PathBuf::from("/ws/out")],
+            allow_proc_spawn: false,
+            egress_proxy: true,
+            allow_tty: true,
+            limits: ResourceLimits {
+                cpu_secs: Some(120),
+                nofile: Some(2048),
+                fsize_bytes: Some(64 * 1024 * 1024),
+                core_bytes: Some(0),
+                data_bytes: Some(512 * 1024 * 1024),
+            },
+        };
+        let json = serde_json::to_string(&policy).expect("serialize SandboxPolicy");
+        let decoded: SandboxPolicy =
+            serde_json::from_str(&json).expect("deserialize SandboxPolicy");
+        assert_eq!(decoded, policy);
     }
 }

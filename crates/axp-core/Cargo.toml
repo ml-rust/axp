@@ -25,6 +25,7 @@ getrandom = { workspace = true }
 vt100 = { workspace = true }
 psl = { workspace = true }
 redb = { workspace = true }
+sha2 = { workspace = true }
 
 [features]
 default = ["codemode"]

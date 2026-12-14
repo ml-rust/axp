@@ -54,6 +54,7 @@ mod egress_linux;
 mod error;
 #[cfg(unix)]
 mod fds;
+pub mod keeper_os;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod macos;
@@ -71,10 +72,15 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub use egress_linux::LINUX_PROXY_PORT;
 pub use error::{Result, SandboxError};
+pub use keeper_os::{
+    configure_keeper_process, install_pdeathsig_hook, teardown_keeper_descendants,
+};
 #[cfg(target_os = "linux")]
 pub use linux::{
     ResolveUnixRuleset, ResolveUnixSupport, build_resolve_unix_ruleset, landlock_abi_v9_available,
 };
+#[cfg(target_os = "macos")]
+pub use macos::bind_dual_stack_loopback;
 pub use macos::{MACOS_MACH_LOOKUP_ALLOWLIST, build_sbpl_profile};
 pub use orphan::{
     ProcessGroupIdentity, SpawnLog, kill_orphaned_process_group, process_group_identity,
@@ -94,8 +100,9 @@ pub use windows::{
     WindowsAppContainerProfile, WindowsChild, WindowsCommandSpec, WindowsJobObject,
     WindowsPipeReader, WindowsPipeWriter, WindowsProfileHandle, WindowsPtyHandle, WindowsPtyIo,
     acquire_journal_lock, acquire_volume_lock, apply_grant_set, init_windows_sandbox,
-    init_windows_sandbox_restoring, init_windows_sandbox_with_report, remove_profile_acls,
-    rollback_grant_set, run_checker_helper_main, run_signal_helper_main, spawn_windows_process,
+    init_windows_sandbox_restoring, init_windows_sandbox_with_report, is_peer_in_job,
+    remove_profile_acls, rollback_grant_set, run_checker_helper_main, run_signal_helper_main,
+    spawn_windows_process,
 };
 pub use windows::{
     AppliedGrantSet, CHECKER_HANDSHAKE_TIMEOUT, CHECKER_HELPER_ARG, CheckerSuiteInput,
@@ -103,9 +110,10 @@ pub use windows::{
     GrantJournalRecord, GrantPartialCounts, GrantSpec, GrantState, InternalHelperMode,
     JournalEntry, JournalReplay, ObjectJournalRecord, PinnedGrantRoot, ProfileJournalRecord,
     ProfileState, ReservedPathsConfig, SIGNAL_HELPER_ARG, SIGNAL_HELPER_QUIT_CMD,
-    SignalHelperCommand, SweepAction, WindowsAppContainerMode, WindowsGrantCause, WindowsJobExit,
-    WindowsJobLimits, WindowsProbeMode, WindowsProbeReport, WindowsProfileId, WindowsPtySpawnSpec,
-    WindowsSandboxError, WindowsSandboxPlan, WindowsTerminalSignalAction, classify_terminal_signal,
+    SignalHelperCommand, SweepAction, WindowsAppContainerMode, WindowsAppContainerSpec,
+    WindowsGrantCause, WindowsJobExit, WindowsJobLimits, WindowsProbeMode, WindowsProbeReport,
+    WindowsProfileId, WindowsPtySpawnSpec, WindowsSandboxError, WindowsSandboxPlan,
+    WindowsTerminalSignalAction, check_keeper_breakaway_allowed, classify_terminal_signal,
     parse_helper_mode_from_args, parse_signal_helper_line, run_helper_if_requested,
     select_windows_probe_mode, windows_probe_mode,
 };
