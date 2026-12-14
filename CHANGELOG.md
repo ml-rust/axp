@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
 ### Added
 
 - `axp serve --state-dir <PATH>` keeps sessions, cap tokens (as SHA-256 digests), jobs with their logs, idempotency keys, channel records and artifacts across a server restart, and `session.open` then reports `lifecycle.durable: true`. A job that had not finished reports `interrupted` and never runs again, an open terminal channel reports `closed` with `interrupted`, and session, job, channel and lease ids are never reused. On Linux and macOS, the next start kills job and terminal processes that a crash left running.
@@ -175,7 +177,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/ml-rust/axp/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/axp/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/axp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ml-rust/axp/compare/v0.5.0...v0.6.0
