@@ -209,7 +209,7 @@ pub fn sync_clock_if_drifted(utc_millis: u64) {
     }
 
     let target = libc::timespec {
-        tv_sec: (utc_millis / 1000) as libc::time_t,
+        tv_sec: (utc_millis / 1000) as _,
         tv_nsec: ((utc_millis % 1000) * 1_000_000) as libc::c_long,
     };
     // SAFETY: `target` is a valid initialized `timespec`.
