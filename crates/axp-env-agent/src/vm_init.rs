@@ -23,8 +23,8 @@ use axp_env_agent::protocol::{
 use axp_sandbox::LINUX_PROXY_PORT;
 
 use crate::agent::{
-    AgentConfig, drain_pipe, install_sigchld_pipe, mark_non_stdio_cloexec, reap_zombies,
-    run_control_loop, start_spawner_process_with_mode,
+    AgentConfig, AgentTreeState, drain_pipe, install_sigchld_pipe, mark_non_stdio_cloexec,
+    reap_zombies, run_control_loop, start_spawner_process_with_mode,
 };
 
 const BOOT_KEY_PATH: &str = "/axp-boot/key";
@@ -979,6 +979,7 @@ pub fn run_vm_agent() -> io::Result<()> {
     };
 
     let mut last_authed_at = Instant::now();
+    let mut tree_state = AgentTreeState::new();
     loop {
         reap_zombies(spawner_pid);
         drain_pipe(sigchld_r.as_raw_fd());
@@ -1004,6 +1005,7 @@ pub fn run_vm_agent() -> io::Result<()> {
                     spawner_fd.as_raw_fd(),
                     spawner_pid,
                     sigchld_r.as_raw_fd(),
+                    &mut tree_state,
                 );
                 drop(authed_fd);
                 last_authed_at = Instant::now();

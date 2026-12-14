@@ -12,6 +12,10 @@ pub mod seccomp;
 #[cfg(target_os = "linux")]
 pub mod sys_linux;
 
+#[cfg(target_os = "linux")]
+pub use control::TreeReattachOptions;
+#[cfg(target_os = "linux")]
+pub use provider::AdoptedOciEnvironment;
 pub use provider::{
     OciEnvironmentHandle, OciEnvironmentProcess, OciEnvironmentProvider, OciProviderConfig,
 };

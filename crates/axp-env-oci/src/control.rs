@@ -1,7 +1,7 @@
 //! Control socket listener, mutual authentication, `SCM_RIGHTS` validation,
 //! and runtime heartbeat/mount watchers (RFC 0006 §8.2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::Shutdown;
@@ -17,10 +17,10 @@ use axp_core::environment::{EnvironmentLoss, ExitStatus, ShareSpec, ShareVerific
 use axp_core::{EnvironmentFailureCause, Error, Result};
 use axp_env_agent::protocol::{
     AgentAuthResponse, AgentHello, AgentMessage, AgentRequest, AgentRequestOp,
-    AgentResponsePayload, CONTROL_PROTOCOL_VERSION, HEARTBEAT_INTERVAL_SECS,
-    MAX_UNAUTH_FRAME_BYTES, ObservedShare, RuntimeAuthMessage, ShareCheckSpec, compute_runtime_mac,
-    decode_frame, encode_payload, hex_decode_32, hex_encode, read_frame_capped,
-    recv_frame_with_fds, send_frame_with_fds, verify_agent_mac, write_frame,
+    AgentResponsePayload, CONTROL_PROTOCOL_VERSION, HEARTBEAT_INTERVAL_SECS, KeptTreeInfo,
+    MAX_UNAUTH_FRAME_BYTES, MIN_CONTROL_PROTOCOL_VERSION, ObservedShare, RuntimeAuthMessage,
+    ShareCheckSpec, compute_runtime_mac, decode_frame, encode_payload, hex_decode_32, hex_encode,
+    read_frame_capped, recv_frame_with_fds, send_frame_with_fds, verify_agent_mac, write_frame,
 };
 use tokio::net::UnixListener;
 use tokio::sync::{oneshot, watch};
@@ -64,6 +64,16 @@ pub enum TreeExitOutcome {
     Lost(String),
 }
 
+/// Reattach and stop-deadline options passed to [`ControlHandle::spawn_tree_with_reattach`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeReattachOptions {
+    pub reattach: bool,
+    pub window_secs: Option<u64>,
+    pub session_expires_at_ms: Option<u64>,
+    pub session_idle_deadline_ms: Option<u64>,
+    pub job_timeout_ms: Option<u64>,
+}
+
 /// Key provisioning mode for [`ControlHandle`].
 pub enum KeyProvisionMode {
     /// Initial creation: provision a fresh 32-byte key on the first connection
@@ -80,6 +90,7 @@ enum ExpectedReplyKind {
     Validation,
     Mounts,
     Spawn { tty: bool, stdin: bool },
+    Trees,
     Ack,
 }
 
@@ -91,6 +102,7 @@ enum ReplyOutcome {
         init_pid: i32,
         fds: Vec<OwnedFd>,
     },
+    Trees(Vec<KeptTreeInfo>),
     Ack,
 }
 
@@ -121,6 +133,7 @@ struct ControlInner {
     next_conn_id: AtomicU64,
     stopping: AtomicBool,
     container_pid1: AtomicU32,
+    agent_protocol_version: AtomicU32,
     auth_state: Mutex<AuthState>,
     active_conn: Mutex<Option<Arc<ActiveConnection>>>,
     authed_tx: watch::Sender<bool>,
@@ -214,6 +227,7 @@ impl ControlHandle {
             next_conn_id: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
             container_pid1: AtomicU32::new(0),
+            agent_protocol_version: AtomicU32::new(1),
             auth_state: Mutex::new(auth_state),
             active_conn: Mutex::new(None),
             authed_tx,
@@ -310,6 +324,16 @@ impl ControlHandle {
             .key
     }
 
+    /// Return the control protocol version advertised by the authenticated agent (defaults to `1`).
+    pub fn agent_protocol_version(&self) -> u32 {
+        self.inner.agent_protocol_version.load(Ordering::Acquire)
+    }
+
+    /// Return `true` when the agent speaks protocol `2` or newer and supports kept reattach trees.
+    pub fn supports_reattach_trees(&self) -> bool {
+        self.agent_protocol_version() >= 2
+    }
+
     /// Send `Validate` request to the PID-1 agent.
     pub async fn validate(
         &self,
@@ -374,6 +398,47 @@ impl ControlHandle {
         gid: u32,
         has_shares: bool,
     ) -> Result<(i32, Vec<OwnedFd>, watch::Receiver<Option<TreeExitOutcome>>)> {
+        self.spawn_tree_with_reattach(
+            tree_id,
+            argv,
+            env,
+            cwd,
+            tty,
+            terminal_size,
+            stdin,
+            uid,
+            gid,
+            has_shares,
+            TreeReattachOptions::default(),
+        )
+        .await
+    }
+
+    /// Send `Spawn` request with optional RFC 0009 `reattach` and deadline metadata.
+    ///
+    /// When talking to a protocol `1` agent (`!self.supports_reattach_trees()`), reattach
+    /// options are cleared so no v2-only fields are sent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_tree_with_reattach(
+        &self,
+        tree_id: String,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: String,
+        tty: bool,
+        terminal_size: Option<(u16, u16)>,
+        stdin: bool,
+        uid: u32,
+        gid: u32,
+        has_shares: bool,
+        reattach: TreeReattachOptions,
+    ) -> Result<(i32, Vec<OwnedFd>, watch::Receiver<Option<TreeExitOutcome>>)> {
+        let effective = if self.supports_reattach_trees() {
+            reattach
+        } else {
+            TreeReattachOptions::default()
+        };
+
         let (exit_tx, exit_rx) = watch::channel(None);
         {
             let mut exits = self
@@ -397,6 +462,11 @@ impl ControlHandle {
                     uid,
                     gid,
                     has_shares,
+                    reattach: effective.reattach,
+                    window_secs: effective.window_secs,
+                    session_expires_at_ms: effective.session_expires_at_ms,
+                    session_idle_deadline_ms: effective.session_idle_deadline_ms,
+                    job_timeout_ms: effective.job_timeout_ms,
                 },
                 ExpectedReplyKind::Spawn { tty, stdin },
                 Duration::from_secs(30),
@@ -428,6 +498,89 @@ impl ControlHandle {
                 Err(err)
             }
         }
+    }
+
+    /// Update stop deadlines (`session_expires_at_ms`, `session_idle_deadline_ms`) on a running marked tree.
+    pub async fn update_tree_deadlines(
+        &self,
+        tree_id: String,
+        session_expires_at_ms: Option<u64>,
+        session_idle_deadline_ms: Option<u64>,
+    ) -> Result<()> {
+        if !self.supports_reattach_trees() {
+            return Err(Error::EnvironmentAgentProtocol {
+                reason: "agent control protocol 1 does not support Deadlines".to_owned(),
+            });
+        }
+        self.send_request(
+            AgentRequestOp::Deadlines {
+                tree_id,
+                session_expires_at_ms,
+                session_idle_deadline_ms,
+            },
+            ExpectedReplyKind::Ack,
+            Duration::from_secs(10),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Query kept reattachable trees and unacknowledged exits from the agent (`Trees`).
+    pub async fn list_kept_trees(&self) -> Result<Vec<KeptTreeInfo>> {
+        if !self.supports_reattach_trees() {
+            return Ok(Vec::new());
+        }
+        let reply = self
+            .send_request(
+                AgentRequestOp::Trees,
+                ExpectedReplyKind::Trees,
+                Duration::from_secs(10),
+            )
+            .await?;
+        match reply {
+            ReplyOutcome::Trees(trees) => Ok(trees),
+            _ => Err(Error::EnvironmentAgentProtocol {
+                reason: "unexpected reply kind for Trees".to_owned(),
+            }),
+        }
+    }
+
+    /// Acknowledge a retained exit record for `tree_id` (`AckExit`).
+    pub async fn ack_tree_exit(&self, tree_id: String) -> Result<()> {
+        if !self.supports_reattach_trees() {
+            return Ok(());
+        }
+        self.send_request(
+            AgentRequestOp::AckExit { tree_id },
+            ExpectedReplyKind::Ack,
+            Duration::from_secs(10),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reconcile kept trees during adoption against `restored_tree_ids`.
+    ///
+    /// On protocol `1` agents, falls back to `kill_all_trees()`. On protocol `2+` agents,
+    /// queries `list_kept_trees()`, kills and acknowledges any tree not in `restored_tree_ids`,
+    /// and returns the retained kept trees.
+    pub async fn reconcile_kept_trees(
+        &self,
+        restored_tree_ids: &HashSet<String>,
+    ) -> Result<Vec<KeptTreeInfo>> {
+        if !self.supports_reattach_trees() {
+            self.kill_all_trees().await?;
+            return Ok(Vec::new());
+        }
+        let trees = self.list_kept_trees().await?;
+        let (retained, unowned) = partition_kept_trees(trees, restored_tree_ids);
+        for tree in unowned {
+            if tree.running {
+                self.kill_tree(tree.tree_id.clone()).await?;
+            }
+            self.ack_tree_exit(tree.tree_id).await?;
+        }
+        Ok(retained)
     }
 
     /// Send `Resize` for a TTY tree.
@@ -662,7 +815,7 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
         Ok(h) => h,
         Err(_) => return,
     };
-    if hello.version != CONTROL_PROTOCOL_VERSION
+    if !(MIN_CONTROL_PROTOCOL_VERSION..=CONTROL_PROTOCOL_VERSION).contains(&hello.version)
         || hello.environment_id != inner.environment_id
         || hello.generation != inner.generation
     {
@@ -802,6 +955,9 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
         return;
     }
 
+    inner
+        .agent_protocol_version
+        .store(hello.version, Ordering::Release);
     *inner
         .last_heartbeat
         .lock()
@@ -1005,6 +1161,13 @@ fn validate_response(
                 return Err("unexpected SCM_RIGHTS descriptors on CheckMounts response".to_owned());
             }
             Ok(ReplyOutcome::Mounts(shares))
+        }
+        (ExpectedReplyKind::Trees, Some(AgentResponsePayload::Trees(resp))) => {
+            if !fds.is_empty() {
+                drop(fds);
+                return Err("unexpected SCM_RIGHTS descriptors on Trees response".to_owned());
+            }
+            Ok(ReplyOutcome::Trees(resp.trees))
         }
         (ExpectedReplyKind::Ack, Some(AgentResponsePayload::Ack)) => {
             if !fds.is_empty() {
@@ -1340,6 +1503,23 @@ fn wait_for_pid1(rx: &watch::Receiver<Option<u32>>, deadline: Instant) -> Option
     }
 }
 
+/// Partition kept trees reported by `Trees` into `(retained, unowned)` based on `restored_tree_ids`.
+pub fn partition_kept_trees(
+    trees: Vec<KeptTreeInfo>,
+    restored_tree_ids: &HashSet<String>,
+) -> (Vec<KeptTreeInfo>, Vec<KeptTreeInfo>) {
+    let mut retained = Vec::new();
+    let mut unowned = Vec::new();
+    for tree in trees {
+        if restored_tree_ids.contains(&tree.tree_id) {
+            retained.push(tree);
+        } else {
+            unowned.push(tree);
+        }
+    }
+    (retained, unowned)
+}
+
 fn persist_agent_key(path: &Path, key: &[u8; 32]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -1591,5 +1771,309 @@ mod tests {
             weak.upgrade().is_none(),
             "ControlHandle leaked due to Arc cycle"
         );
+    }
+
+    fn connect_and_auth_mock_agent(
+        sock_path: &Path,
+        env_id: &str,
+        generation: u64,
+        key: &[u8; 32],
+        version: u32,
+    ) -> StdUnixStream {
+        let mut agent = StdUnixStream::connect(sock_path).expect("connect agent");
+        write_frame(
+            &mut agent,
+            &AgentHello {
+                version,
+                environment_id: env_id.to_owned(),
+                generation,
+                boot_id_hex: None,
+                agent_version: None,
+            },
+        )
+        .expect("write hello");
+        let nonce_r = match read_frame(&mut agent).expect("read challenge") {
+            RuntimeAuthMessage::AuthChallenge { nonce_r_hex } => {
+                hex_decode_32(&nonce_r_hex).expect("decode nonce_r")
+            }
+            other => panic!("expected AuthChallenge, got {other:?}"),
+        };
+        let nonce_a = [0x33u8; 32];
+        let agent_mac = compute_agent_mac(key, env_id, generation, &nonce_r, &nonce_a);
+        write_frame(
+            &mut agent,
+            &AgentAuthResponse {
+                nonce_a_hex: hex_encode(&nonce_a),
+                mac_hex: hex_encode(&agent_mac),
+            },
+        )
+        .expect("write auth resp");
+        let ok_msg: RuntimeAuthMessage = read_frame(&mut agent).expect("read AuthOk");
+        assert!(matches!(ok_msg, RuntimeAuthMessage::AuthOk { .. }));
+        agent
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn protocol_v1_agent_disables_reattach_and_uses_kill_all_trees_on_reconcile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("control.sock");
+        let key = [0x11u8; 32];
+
+        let ctrl = ControlHandle::bind(
+            sock_path.clone(),
+            "env_v1".to_owned(),
+            1,
+            Vec::new(),
+            KeyProvisionMode::ReconnectOnly { key },
+            WatchConfig {
+                auth_timeout: Duration::from_secs(2),
+                heartbeat_interval: Duration::from_secs(60),
+                max_missed_heartbeats: 3,
+                mount_check_interval: Duration::from_secs(60),
+            },
+        )
+        .expect("bind control.sock");
+
+        let mut agent = connect_and_auth_mock_agent(&sock_path, "env_v1", 1, &key, 1);
+        ctrl.wait_authenticated(Duration::from_secs(2))
+            .await
+            .expect("authenticated");
+
+        assert_eq!(ctrl.agent_protocol_version(), 1);
+        assert!(!ctrl.supports_reattach_trees());
+        assert!(ctrl.list_kept_trees().await.unwrap().is_empty());
+
+        let restored: HashSet<String> = ["t-kept".to_owned()].into_iter().collect();
+        let ctrl_clone = Arc::clone(&ctrl);
+        let reconcile_task = tokio::spawn(async move {
+            ctrl_clone
+                .reconcile_kept_trees(&restored)
+                .await
+                .expect("reconcile v1")
+        });
+
+        let req: AgentRequest = read_frame(&mut agent).expect("read KillAllTrees");
+        assert!(matches!(req.op, AgentRequestOp::KillAllTrees));
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: req.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write Ack");
+
+        let retained = reconcile_task.await.unwrap();
+        assert!(retained.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn protocol_v2_agent_supports_reattach_deadlines_and_adoption_filtering() {
+        use axp_env_agent::protocol::TreesResponse;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("control.sock");
+        let key = [0x22u8; 32];
+
+        let ctrl = ControlHandle::bind(
+            sock_path.clone(),
+            "env_v2".to_owned(),
+            1,
+            Vec::new(),
+            KeyProvisionMode::ReconnectOnly { key },
+            WatchConfig {
+                auth_timeout: Duration::from_secs(2),
+                heartbeat_interval: Duration::from_secs(60),
+                max_missed_heartbeats: 3,
+                mount_check_interval: Duration::from_secs(60),
+            },
+        )
+        .expect("bind control.sock");
+
+        let mut agent = connect_and_auth_mock_agent(&sock_path, "env_v2", 1, &key, 2);
+        ctrl.wait_authenticated(Duration::from_secs(2))
+            .await
+            .expect("authenticated");
+
+        assert_eq!(ctrl.agent_protocol_version(), 2);
+        assert!(ctrl.supports_reattach_trees());
+
+        let restored: HashSet<String> = ["t-kept-running".to_owned(), "t-kept-exited".to_owned()]
+            .into_iter()
+            .collect();
+        let ctrl_clone = Arc::clone(&ctrl);
+        let reconcile_task = tokio::spawn(async move {
+            ctrl_clone
+                .reconcile_kept_trees(&restored)
+                .await
+                .expect("reconcile v2")
+        });
+
+        // 1. Trees request
+        let trees_req: AgentRequest = read_frame(&mut agent).expect("read Trees");
+        assert!(matches!(trees_req.op, AgentRequestOp::Trees));
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: trees_req.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Trees(TreesResponse {
+                    trees: vec![
+                        KeptTreeInfo {
+                            tree_id: "t-kept-running".to_owned(),
+                            running: true,
+                            exit_code: None,
+                            signal: None,
+                            exit_reason: None,
+                        },
+                        KeptTreeInfo {
+                            tree_id: "t-kept-exited".to_owned(),
+                            running: false,
+                            exit_code: Some(0),
+                            signal: None,
+                            exit_reason: None,
+                        },
+                        KeptTreeInfo {
+                            tree_id: "t-orphan-running".to_owned(),
+                            running: true,
+                            exit_code: None,
+                            signal: None,
+                            exit_reason: None,
+                        },
+                        KeptTreeInfo {
+                            tree_id: "t-orphan-exited".to_owned(),
+                            running: false,
+                            exit_code: Some(1),
+                            signal: None,
+                            exit_reason: None,
+                        },
+                    ],
+                })),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write TreesResponse");
+
+        // 2. Expect KillTree + AckExit for t-orphan-running, then AckExit for t-orphan-exited.
+        let kill_req: AgentRequest = read_frame(&mut agent).expect("read KillTree");
+        assert_eq!(
+            kill_req.op,
+            AgentRequestOp::KillTree {
+                tree_id: "t-orphan-running".to_owned(),
+            }
+        );
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: kill_req.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write Ack");
+
+        let ack_orphan_running: AgentRequest = read_frame(&mut agent).expect("read AckExit 1");
+        assert_eq!(
+            ack_orphan_running.op,
+            AgentRequestOp::AckExit {
+                tree_id: "t-orphan-running".to_owned(),
+            }
+        );
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: ack_orphan_running.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write Ack");
+
+        let ack_orphan_exited: AgentRequest = read_frame(&mut agent).expect("read AckExit 2");
+        assert_eq!(
+            ack_orphan_exited.op,
+            AgentRequestOp::AckExit {
+                tree_id: "t-orphan-exited".to_owned(),
+            }
+        );
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: ack_orphan_exited.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write Ack");
+
+        let retained = reconcile_task.await.unwrap();
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].tree_id, "t-kept-running");
+        assert_eq!(retained[1].tree_id, "t-kept-exited");
+
+        // 3. update_tree_deadlines and ack_tree_exit
+        let ctrl_dl = Arc::clone(&ctrl);
+        let dl_task = tokio::spawn(async move {
+            ctrl_dl
+                .update_tree_deadlines("t-kept-running".to_owned(), Some(10_000), Some(20_000))
+                .await
+                .expect("update_tree_deadlines");
+            ctrl_dl
+                .ack_tree_exit("t-kept-exited".to_owned())
+                .await
+                .expect("ack_tree_exit");
+        });
+
+        let dl_req: AgentRequest = read_frame(&mut agent).expect("read Deadlines");
+        assert_eq!(
+            dl_req.op,
+            AgentRequestOp::Deadlines {
+                tree_id: "t-kept-running".to_owned(),
+                session_expires_at_ms: Some(10_000),
+                session_idle_deadline_ms: Some(20_000),
+            }
+        );
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: dl_req.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write Ack");
+
+        let ack_req: AgentRequest = read_frame(&mut agent).expect("read AckExit 3");
+        assert_eq!(
+            ack_req.op,
+            AgentRequestOp::AckExit {
+                tree_id: "t-kept-exited".to_owned(),
+            }
+        );
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: ack_req.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write Ack");
+
+        dl_task.await.unwrap();
     }
 }

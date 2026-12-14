@@ -687,6 +687,11 @@ impl VmControlServer {
                     uid: self.inner.uid,
                     gid: self.inner.gid,
                     has_shares: !self.inner.shares.is_empty(),
+                    reattach: false,
+                    window_secs: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    job_timeout_ms: None,
                 },
                 ExpectedReplyKind::Spawn {
                     tty: exec.tty,
@@ -1188,7 +1193,8 @@ async fn handle_control_connection(mut stream: BoxedVmStream, inner: Arc<Inner>)
         _ => return,
     };
 
-    if hello.version != CONTROL_PROTOCOL_VERSION
+    if !(axp_env_agent::protocol::MIN_CONTROL_PROTOCOL_VERSION..=CONTROL_PROTOCOL_VERSION)
+        .contains(&hello.version)
         || hello.environment_id != inner.environment_id
         || hello.generation != inner.generation
     {
