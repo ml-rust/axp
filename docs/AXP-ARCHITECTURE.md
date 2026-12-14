@@ -225,7 +225,7 @@ job.status { job_id }                         → pending | running | awaiting_a
 
 **Code mode** (`kind: "code"`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when the `codemode` feature is enabled. Components call session capabilities without an inference round-trip per step. Disabling `codemode` makes `job.start` return `-32003` (`NOT_IMPLEMENTED`).
 
-**PTY** (`pty.open`): implemented on Linux and macOS when `axp.terminal` `0.1` is negotiated, expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`. Fails closed with `grant_unimplemented` without `axp.terminal` or on Windows.
+**PTY** (`pty.open`): implemented on Linux, macOS, and Windows (ConPTY) when `axp.terminal` `0.1` is negotiated, expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`. Windows also reports `proc.tree_teardown`. Fails closed with `grant_unimplemented` without `axp.terminal`.
 
 
 ---
@@ -260,18 +260,20 @@ The agent requests capabilities **abstractly**. A trusted supervisor compiles th
 | --------- | ------------------- | ---- |
 | Linux (x86_64/arm64) | **Landlock** + **seccomp-bpf** + **setrlimit** | `kernel-lsm` |
 | macOS (x86_64/arm64) | **Seatbelt** / `sandbox_init` (SBPL) + **setrlimit** | `process-token` |
-| Windows (x86_64/arm64) | `WindowsSandboxPlan` (AppContainer planned, fails closed) | `process-token` |
-| any | Container / microVM (planned, fails closed) | `container` |
+| Windows (x86_64/arm64) | **AppContainer** (LPAC when available) + **Job Object** | `process-token` |
+| Linux | Rootless Podman OCI containers (`axp-env-oci`) | `container` |
+| macOS, Windows | Linux VMs through Virtualization.framework (`vz`) or HCS (`hcs`) | `container` |
 
 - **The tier is declared per session.** A client can refuse to run sensitive work under a weaker tier. A session's tier **cannot be downgraded** by agent-local config.
 - Sandbox guarantees differ by platform. AXP states the tier honestly and fails closed when an OS cannot enforce it.
 
 ### 7.3 Network egress
 
-Operating systems provide no kernel primitive for domain allowlisting. On `kernel-lsm` and `process-token`, AXP enforces `net.connect(<host>[:<port>])` (`net.egress_scope` guarantee) by combining a per-tree HTTP/SOCKS5 egress proxy in the supervisor with OS network confinement:
+Operating systems provide no kernel primitive for domain allowlisting. On Linux `kernel-lsm` and macOS `process-token`, AXP enforces `net.connect(<host>[:<port>])` (`net.egress_scope` guarantee) by combining a per-tree HTTP/SOCKS5 egress proxy in the supervisor with OS network confinement:
 
 - **Linux (`kernel-lsm`):** isolates each proxied process tree in a user and network namespace with no external routes, applies Landlock ABI 9 Unix socket resolution restrictions (falling back to blocking `socket(AF_UNIX)` on older kernels) plus seccomp filtering, drops all capabilities after namespace setup, and hides `/etc/resolv.conf` and `/etc/hosts`.
 - **macOS (`process-token`):** restricts Seatbelt profiles to loopback-only networking and a minimal non-networking `mach-lookup` allowlist.
+- **Windows (`process-token`):** no egress backend. `net.connect` fails closed with `grant_unenforced` and `details.cause` `egress_backend_unavailable`.
 
 When egress enforcement cannot be initialized or is unavailable on the host, AXP fails closed with `grant_unenforced`.
 
@@ -300,8 +302,8 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 
 ## 9. Implementation
 
-- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-env-agent`, `axp-env-oci`, `axp-transport`, `axp-studio`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
-- **Execution environments:** `axp-core` defines the environment provider traits and `axp.environment` `0.1` lifecycle. `axp-env-oci` implements the rootless Podman reference provider (`oci`), and `axp-env-agent` provides the static Linux PID-1 guest agent with 4-stage validation (image/policy check, container/agent startup, handshake/capability check, and readiness/liveness verification).
+- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-env-agent`, `axp-env-oci`, `axp-env-vm`, `axp-env-vz`, `axp-env-hcs`, `axp-transport`, `axp-studio`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
+- **Execution environments:** `axp-core` defines the environment provider traits and `axp.environment` `0.1` lifecycle. `axp-env-oci` implements the rootless Podman reference provider (`oci`), and `axp-env-agent` provides the static Linux PID-1 guest agent with 4-stage validation (image/policy check, container/agent startup, handshake/capability check, and readiness/liveness verification). `axp-env-vz` (macOS Virtualization.framework) and `axp-env-hcs` (Windows HCS) run Linux VMs on the shared `axp-env-vm` code.
 - **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-cli` and `axp-transport` offer `env-oci` for rootless Podman execution environments. `axp-proto` adds optional `rkyv` derives, `axp-transport` adds optional `sonic` JSON parsing, and `axp-client` adds optional `tls` (`reqwest/rustls`, enabled in `axp-cli`).
 - **SDKs:** `axp-client` provides the Rust async HTTP/SSE client. TypeScript, Python, and Go SDKs are planned.
 
