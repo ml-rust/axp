@@ -465,7 +465,7 @@ fn add_entropy(seed: &[u8; 32]) -> io::Result<()> {
         buf: *seed,
     };
     // SAFETY: `RNDADDENTROPY` expects a pointer to `RandPoolInfo`.
-    if unsafe { libc::ioctl(owned.as_raw_fd(), RNDADDENTROPY, &raw const info) } != 0 {
+    if unsafe { libc::ioctl(owned.as_raw_fd(), RNDADDENTROPY as _, &raw const info) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -486,7 +486,7 @@ fn bring_lo_up() -> io::Result<()> {
     ifr.ifr_name[1] = b'o' as libc::c_char;
 
     // SAFETY: `SIOCGIFFLAGS` reads flags for `lo`.
-    if unsafe { libc::ioctl(owned.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut ifr) } != 0 {
+    if unsafe { libc::ioctl(owned.as_raw_fd(), libc::SIOCGIFFLAGS as _, &raw mut ifr) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `ifr_ifru.ifru_flags` is initialized by `SIOCGIFFLAGS`.
@@ -494,7 +494,7 @@ fn bring_lo_up() -> io::Result<()> {
         ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
     }
     // SAFETY: `SIOCSIFFLAGS` applies `IFF_UP | IFF_RUNNING` to `lo`.
-    if unsafe { libc::ioctl(owned.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const ifr) } != 0 {
+    if unsafe { libc::ioctl(owned.as_raw_fd(), libc::SIOCSIFFLAGS as _, &raw const ifr) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

@@ -19,7 +19,6 @@ use super::registry::{
 };
 use super::shares::ResolvedEnvGrant;
 use super::state::environment_uri;
-#[cfg(unix)]
 use crate::NetConnectTarget;
 use crate::egress::EgressProxyHandle;
 use crate::{AuditEventKind, EnvironmentFailureCause, Error, Result};
