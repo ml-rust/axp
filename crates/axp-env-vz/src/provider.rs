@@ -324,7 +324,6 @@ mod macos_impl {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use axp_core::egress::{EgressProxyHandle, SystemDnsResolver};
     use axp_core::environment::{
         EnvironmentExec, EnvironmentHandle, EnvironmentRecord, EnvironmentSpec,
         EnvironmentTemplate, ProbeReport, ProcessOutput, RootfsMode, ShareSpec,

@@ -491,20 +491,34 @@ mod win_dacl {
     }
 }
 
-/// Monotonic clock that pauses while the host sleeps (`mach_absolute_time` on macOS,
+/// Monotonic clock that pauses while the host sleeps (`CLOCK_UPTIME_RAW` on macOS,
 /// `QueryUnbiasedInterruptTime` on Windows, `Instant` on Linux/other Unix).
 #[derive(Debug, Clone, Copy)]
 pub struct SleepAwareClock {
     #[cfg(target_os = "macos")]
-    start_ticks: u64,
-    #[cfg(target_os = "macos")]
-    timebase_numer: u32,
-    #[cfg(target_os = "macos")]
-    timebase_denom: u32,
+    start_nanos: u64,
     #[cfg(windows)]
     start_100ns: u64,
     #[cfg(not(any(target_os = "macos", windows)))]
     start: std::time::Instant,
+}
+
+/// Nanoseconds of `CLOCK_UPTIME_RAW`: monotonic, and stopped while the system sleeps.
+/// It counts the same ticks as `mach_absolute_time`, converted to nanoseconds.
+#[cfg(target_os = "macos")]
+fn uptime_raw_nanos() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `timespec`. `CLOCK_UPTIME_RAW` is a clock id
+    // every supported macOS release accepts, so the call cannot fail.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut ts);
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
 }
 
 #[cfg(windows)]
@@ -518,17 +532,8 @@ impl SleepAwareClock {
     pub fn now() -> Self {
         #[cfg(target_os = "macos")]
         {
-            let mut info = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
-            // SAFETY: `info` is a valid writable `mach_timebase_info_data_t`.
-            unsafe {
-                libc::mach_timebase_info(&raw mut info);
-            }
-            // SAFETY: `mach_absolute_time()` takes no arguments and is always safe to call.
-            let start_ticks = unsafe { libc::mach_absolute_time() };
             Self {
-                start_ticks,
-                timebase_numer: info.numer.max(1),
-                timebase_denom: info.denom.max(1),
+                start_nanos: uptime_raw_nanos(),
             }
         }
         #[cfg(windows)]
@@ -552,12 +557,7 @@ impl SleepAwareClock {
     pub fn elapsed_millis(&self) -> u64 {
         #[cfg(target_os = "macos")]
         {
-            // SAFETY: `mach_absolute_time()` takes no arguments and is always safe to call.
-            let now_ticks = unsafe { libc::mach_absolute_time() };
-            let delta = now_ticks.saturating_sub(self.start_ticks);
-            let nanos = (u128::from(delta) * u128::from(self.timebase_numer))
-                / u128::from(self.timebase_denom);
-            (nanos / 1_000_000) as u64
+            uptime_raw_nanos().saturating_sub(self.start_nanos) / 1_000_000
         }
         #[cfg(windows)]
         {
