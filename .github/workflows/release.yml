@@ -107,9 +107,9 @@ jobs:
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 
           mkdir -p dist/gpl-sources dist/guest-kit/x86_64 dist/guest-kit/aarch64 dist/guest-kit-release
-          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz" \
             -o "dist/gpl-sources/linux-${KERNEL_VERSION}.tar.xz"
-          curl -fsSL "https://github.com/tytso/e2fsprogs/archive/refs/tags/v${E2FSPROGS_VERSION}.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "https://github.com/tytso/e2fsprogs/archive/refs/tags/v${E2FSPROGS_VERSION}.tar.gz" \
             -o "dist/gpl-sources/e2fsprogs-${E2FSPROGS_VERSION}.tar.gz"
 
           docker run --rm \

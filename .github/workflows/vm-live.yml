@@ -58,12 +58,12 @@ jobs:
           OUT="$PWD/dist/vm-live"
           mkdir -p "$OUT"
 
-          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz" \
             -o "${WORK}/linux.tar.xz"
           tar -xf "${WORK}/linux.tar.xz" -C "$WORK"
-          curl -fsSL "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz" \
-            -o "${WORK}/e2fsprogs.tar.xz"
-          tar -xf "${WORK}/e2fsprogs.tar.xz" -C "$WORK"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "https://github.com/tytso/e2fsprogs/archive/refs/tags/v${E2FSPROGS_VERSION}.tar.gz" \
+            -o "${WORK}/e2fsprogs.tar.gz"
+          tar -xf "${WORK}/e2fsprogs.tar.gz" -C "$WORK"
 
           for arch in x86_64 aarch64; do
             e2build="${WORK}/e2fs-${arch}"
@@ -96,7 +96,7 @@ jobs:
             # the live tests run as, as an ext4 image the store accepts.
             rootfs="${WORK}/rootfs-${arch}"
             sudo mkdir -p "$rootfs"
-            curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/${arch}/alpine-minirootfs-${ALPINE_VERSION}-${arch}.tar.gz" \
+            curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/${arch}/alpine-minirootfs-${ALPINE_VERSION}-${arch}.tar.gz" \
               -o "${WORK}/alpine-${arch}.tar.gz"
             sudo tar -xpf "${WORK}/alpine-${arch}.tar.gz" -C "$rootfs"
             echo 'agent:x:1000:1000:agent:/tmp:/bin/sh' | sudo tee -a "${rootfs}/etc/passwd" >/dev/null
