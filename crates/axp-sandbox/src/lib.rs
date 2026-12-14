@@ -57,6 +57,7 @@ mod fds;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod macos;
+mod orphan;
 mod policy;
 mod probe;
 mod process;
@@ -75,6 +76,10 @@ pub use linux::{
     ResolveUnixRuleset, ResolveUnixSupport, build_resolve_unix_ruleset, landlock_abi_v9_available,
 };
 pub use macos::{MACOS_MACH_LOOKUP_ALLOWLIST, build_sbpl_profile};
+pub use orphan::{
+    ProcessGroupIdentity, SpawnLog, kill_orphaned_process_group, process_group_identity,
+    read_spawn_log,
+};
 pub use policy::{EgressHandoff, ResourceLimits, SandboxPolicy, raise_nofile_soft_limit};
 pub use probe::{SandboxCapabilities, landlock_available, probe_capabilities, probe_egress};
 pub use process::kill_process_group;
@@ -89,8 +94,8 @@ pub use windows::{
     WindowsAppContainerProfile, WindowsChild, WindowsCommandSpec, WindowsJobObject,
     WindowsPipeReader, WindowsPipeWriter, WindowsProfileHandle, WindowsPtyHandle, WindowsPtyIo,
     acquire_journal_lock, acquire_volume_lock, apply_grant_set, init_windows_sandbox,
-    init_windows_sandbox_with_report, remove_profile_acls, rollback_grant_set,
-    run_checker_helper_main, run_signal_helper_main, spawn_windows_process,
+    init_windows_sandbox_restoring, init_windows_sandbox_with_report, remove_profile_acls,
+    rollback_grant_set, run_checker_helper_main, run_signal_helper_main, spawn_windows_process,
 };
 pub use windows::{
     AppliedGrantSet, CHECKER_HANDSHAKE_TIMEOUT, CHECKER_HELPER_ARG, CheckerSuiteInput,

@@ -283,9 +283,36 @@ impl ChannelRegistry {
         }
     }
 
-    fn next_channel_id(&self) -> ChannelId {
+    /// Reserve the next channel id, for a durable open that stores its
+    /// record before the channel starts.
+    pub(crate) fn reserve_channel_id(&self) -> Result<ChannelId> {
+        self.next_channel_id()
+    }
+
+    fn next_channel_id(&self) -> Result<ChannelId> {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        ChannelId(format!("c_{n}"))
+        self.sessions
+            .note_issued_id(crate::durable::IdKind::Channel, n)?;
+        Ok(ChannelId(format!("c_{n}")))
+    }
+
+    /// Start channel and lease id numbers at the floors a durable store keeps.
+    pub(crate) fn raise_id_counters(&self, channel_floor: u64, lease_floor: u64) {
+        self.counter.fetch_max(channel_floor, Ordering::SeqCst);
+        self.next_lease_id.fetch_max(lease_floor, Ordering::SeqCst);
+    }
+
+    /// Insert channels rebuilt from durable records after a restart.
+    pub(crate) fn insert_restored(&self, channels: Vec<Arc<Channel>>) {
+        let mut map = self.channels.write().unwrap_or_else(|p| p.into_inner());
+        for ch in channels {
+            ch.set_lease_context(
+                Arc::clone(&self.next_lease_id),
+                None,
+                Arc::clone(&self.lease_index),
+            );
+            map.insert(ch.id().clone(), ch);
+        }
     }
 
     /// Look up a channel by identifier without performing access checks.
@@ -463,13 +490,17 @@ impl ChannelRegistry {
         params: Option<serde_json::Value>,
         selected_binding: ChannelBindingSpec,
         bound_env: Option<BoundEnvironmentInfo>,
+        reserved_id: Option<ChannelId>,
     ) -> Result<ChannelOpenResponse> {
         let policy = self.policy();
         if let Some(env) = bound_env {
             let validated =
                 terminal::parse_terminal_params_in_env(params, &policy, workspace, &env)?;
             let slot_guard = self.reserve_session_slot(session_id, &policy)?;
-            let channel_id = self.next_channel_id();
+            let channel_id = match reserved_id {
+                Some(id) => id,
+                None => self.next_channel_id()?,
+            };
 
             let env_reg = self
                 .environments
@@ -673,7 +704,10 @@ impl ChannelRegistry {
                 .clone();
             let egress_state =
                 Arc::clone(&self.egress_state.read().unwrap_or_else(|p| p.into_inner()));
-            let channel_id = self.next_channel_id();
+            let channel_id = match reserved_id {
+                Some(id) => id,
+                None => self.next_channel_id()?,
+            };
             #[cfg(windows)]
             let sandboxes = self
                 .sandboxes
@@ -696,6 +730,11 @@ impl ChannelRegistry {
                 )
                 .await?;
             #[cfg(unix)]
+            let spawn_log = match self.sessions.durable_for(session_id) {
+                Some(store) => store.spawn_log(channel_id.as_str())?,
+                None => None,
+            };
+            #[cfg(unix)]
             let (source, pty_handle, prepared_proxy) = terminal::spawn_terminal_pty(
                 ws,
                 tier,
@@ -704,6 +743,7 @@ impl ChannelRegistry {
                 &validated,
                 &egress_policy,
                 &egress_state,
+                spawn_log.as_ref(),
             )?;
             let directions = ChannelDirections {
                 down: Some(ChannelDirectionSpec {

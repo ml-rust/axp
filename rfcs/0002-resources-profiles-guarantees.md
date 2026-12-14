@@ -257,6 +257,7 @@ pub struct GrantReport {
 
 - **Idempotency entries:** a host persists each `(session_id, idempotency_key, request_fingerprint)` entry atomically with its `pending` job record before dispatch, and retains it for the lifetime of the session (purged only when the session ends, never silently evicted while the session is live). A host that persists jobs after dispatch, without keys, or without request fingerprints breaks at-most-once admission.
 - **Tokens, expiry and revocation:** a host stores only a one-way cryptographic hash (such as SHA-256 or a keyed digest) of each high-entropy `cap_token`, verified in constant time — never the raw token. Persisted sessions record `expires_at` (enforced on reload); closed or revoked sessions are deleted or tombstoned and never revived; revoking a parent session cascades to persisted child sessions.
+- **`0.2.0` runtime:** `axp serve --state-dir <PATH>` reports `lifecycle.durable: true` and follows the table above. It stores SHA-256 token digests, records each job before it spawns, and never reuses a session, job, channel or lease id. MCP auto-sessions stay non-durable. `lifecycle.reattach_running` stays `false`.
 
 ### 6. Error reasons
 

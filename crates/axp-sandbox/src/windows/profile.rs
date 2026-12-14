@@ -788,6 +788,35 @@ mod win {
             })
         }
 
+        /// Reopen a profile that an earlier runtime created and kept for a
+        /// restored durable session (RFC 0007 §5). The profile and its storage
+        /// folder still exist. Its private desktop ended with the earlier
+        /// process, so this creates it again.
+        pub fn reopen(
+            profile_name: WindowsProfileId,
+            sid: OwnedSid,
+        ) -> Result<Self, WindowsSandboxError> {
+            let sid_str = sid.to_string_sid()?;
+            let storage_dir = query_app_container_folder(&sid_str)?;
+            let temp_dir = storage_dir.join("Temp");
+            std::fs::create_dir_all(&temp_dir).map_err(|err| WindowsSandboxError::Apply {
+                reason: format!(
+                    "failed to create AppContainer Temp dir `{}`: {err}",
+                    temp_dir.display()
+                ),
+            })?;
+            let desktop_name = profile_name.as_str().to_owned();
+            let desktop = create_private_desktop(&desktop_name, &sid)?;
+            Ok(Self {
+                profile_name,
+                sid,
+                storage_dir,
+                temp_dir,
+                desktop_name,
+                _desktop: Some(desktop),
+            })
+        }
+
         /// Generate a profile name for `host_id` and create the AppContainer profile.
         pub fn create_for_host(host_id: &str) -> Result<Self, WindowsSandboxError> {
             let id = WindowsProfileId::generate(host_id)?;

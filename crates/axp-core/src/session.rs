@@ -29,7 +29,12 @@ use axp_proto::{
     JobStatusProto, NegotiatedProfile, ResourceRef, SessionId,
 };
 
-use crate::{Error, Result, auth::CapToken, capability::CapabilitySet, workspace::Workspace};
+use crate::{
+    Error, Result,
+    auth::{CapToken, TokenDigest},
+    capability::CapabilitySet,
+    workspace::Workspace,
+};
 
 // ── AuditEvent ────────────────────────────────────────────────────────────────
 
@@ -53,6 +58,8 @@ pub enum AuditEventKind {
     SessionOpened,
     /// The session was closed (capabilities revoked).
     SessionClosed,
+    /// A durable host restored the session after a restart (RFC 0002 §5).
+    SessionRestored,
     /// A Windows AppContainer ACL grant walk skipped some non-regular entries.
     GrantAclPartial {
         /// The grant string that was partially applied.
@@ -287,15 +294,17 @@ pub struct Session {
     pub expires_at: Option<SystemTime>,
     /// Optional sliding inactivity timeout after which the session expires.
     pub idle_timeout: Option<Duration>,
-    /// The unforgeable credential proving authority over this session;
-    /// possession is authority.
-    pub(crate) cap_token: CapToken,
+    /// The SHA-256 digest of the session's capability token. The raw token is
+    /// never kept (RFC 0002 §5).
+    pub(crate) token_digest: TokenDigest,
     /// The wall-clock time at which this session was created.
     pub created_at: SystemTime,
     /// Monotonic creation instant used to compute elapsed inactivity without write locks.
     created_instant: Instant,
     /// Nanoseconds since `created_instant` of the last authenticated activity.
     last_activity_ns: AtomicU64,
+    /// The `last_activity_ns` a durable host last stored.
+    persisted_activity_ns: AtomicU64,
     /// Whether this session is in the process of closing (rejects new jobs).
     pub(crate) closing: bool,
     /// Bounded ordered audit log (drops oldest events when full).
@@ -310,6 +319,10 @@ pub struct Session {
     pub(crate) egress_audit_truncated: bool,
     /// Bound execution environment `(environment_id, generation)` stamped at session open/delegate.
     pub bound_environment: Option<(String, u64)>,
+    /// A directory the host created for this session alone and removes when it ends.
+    pub ephemeral_workspace: Option<std::path::PathBuf>,
+    /// Whether a durable host keeps this session across a restart.
+    pub durable: bool,
 }
 
 impl Session {
@@ -320,7 +333,7 @@ impl Session {
         workspace: Option<Workspace>,
         tier: EnforcementTier,
         capabilities: CapabilitySet,
-        cap_token: CapToken,
+        token_digest: TokenDigest,
     ) -> Self {
         Self {
             id,
@@ -336,10 +349,11 @@ impl Session {
             parent_session_id: None,
             expires_at: None,
             idle_timeout: None,
-            cap_token,
+            token_digest,
             created_at: SystemTime::now(),
             created_instant: Instant::now(),
             last_activity_ns: AtomicU64::new(0),
+            persisted_activity_ns: AtomicU64::new(0),
             closing: false,
             audit_events: VecDeque::new(),
             max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
@@ -347,7 +361,111 @@ impl Session {
             egress_audit_count: 0,
             egress_audit_truncated: false,
             bound_environment: None,
+            ephemeral_workspace: None,
+            durable: true,
         }
+    }
+
+    /// The time of the latest authenticated activity.
+    fn last_activity_at(&self) -> SystemTime {
+        let last_ns = self.last_activity_ns.load(Ordering::Relaxed);
+        self.created_at
+            .checked_add(Duration::from_nanos(last_ns))
+            .unwrap_or(self.created_at)
+    }
+
+    /// The record a durable host stores for this session.
+    pub(crate) fn to_record(&self) -> crate::durable::SessionRecord {
+        use crate::durable::to_millis;
+        crate::durable::SessionRecord {
+            id: self.id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            token_digest: self.token_digest.as_hex().to_owned(),
+            workspace: self.workspace.as_ref().map(|w| w.root().to_path_buf()),
+            tier: self.tier,
+            capabilities: self
+                .capabilities
+                .grants()
+                .iter()
+                .map(|c| c.to_wire().0)
+                .collect(),
+            allow_in_process_providers: self.allow_in_process_providers,
+            protocol_version: self.protocol_version.clone(),
+            negotiated_profiles: self.negotiated_profiles.clone(),
+            resources: self.resources.clone(),
+            opaque_workspace: self.opaque_workspace,
+            current_revision: self.current_revision.clone(),
+            created_at_ms: to_millis(self.created_at),
+            expires_at_ms: self.expires_at.map(to_millis),
+            idle_timeout_ms: self
+                .idle_timeout
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            last_activity_ms: to_millis(self.last_activity_at()),
+            max_egress_audit_events: self.max_egress_audit_events,
+            bound_environment: self.bound_environment.clone(),
+            ephemeral_workspace: self.ephemeral_workspace.clone(),
+            ended: false,
+        }
+    }
+
+    /// Rebuild a session from its durable record. The idle clock resumes from
+    /// the stored last activity, which is never later than the real one.
+    pub(crate) fn from_record(
+        record: crate::durable::SessionRecord,
+        workspace: Option<Workspace>,
+        capabilities: CapabilitySet,
+        token_digest: TokenDigest,
+    ) -> Self {
+        use crate::durable::from_millis;
+        let now = SystemTime::now();
+        let created_at = from_millis(record.created_at_ms);
+        let last_activity = from_millis(record.last_activity_ms.max(record.created_at_ms));
+        // Place `created_instant` so that `created_instant + last_activity_ns`
+        // is the stored last activity on the monotonic clock.
+        let since_activity = now.duration_since(last_activity).unwrap_or_default();
+        let active_for = last_activity.duration_since(created_at).unwrap_or_default();
+        let created_instant = Instant::now()
+            .checked_sub(since_activity.saturating_add(active_for))
+            .or_else(|| Instant::now().checked_sub(since_activity))
+            .unwrap_or_else(Instant::now);
+        let last_ns = u64::try_from(active_for.as_nanos()).unwrap_or(u64::MAX);
+        let mut session = Session::new(
+            record.id,
+            workspace,
+            record.tier,
+            capabilities,
+            token_digest,
+        );
+        session.parent_session_id = record.parent_session_id;
+        session.allow_in_process_providers = record.allow_in_process_providers;
+        session.protocol_version = record.protocol_version;
+        session.negotiated_profiles = record.negotiated_profiles;
+        session.resources = record.resources;
+        session.opaque_workspace = record.opaque_workspace;
+        session.current_revision = record.current_revision;
+        session.created_at = created_at;
+        session.created_instant = created_instant;
+        session.last_activity_ns = AtomicU64::new(last_ns);
+        session.persisted_activity_ns = AtomicU64::new(last_ns);
+        session.expires_at = record.expires_at_ms.map(from_millis);
+        session.idle_timeout = record.idle_timeout_ms.map(Duration::from_millis);
+        session.max_egress_audit_events = record.max_egress_audit_events;
+        session.bound_environment = record.bound_environment;
+        session.ephemeral_workspace = record.ephemeral_workspace;
+        session.durable = true;
+        session
+    }
+
+    /// Whether the activity a durable host stored lags the real activity by
+    /// more than an eighth of the idle timeout (at least one second).
+    fn activity_write_due(&self) -> bool {
+        let Some(idle) = self.idle_timeout else {
+            return false;
+        };
+        let step = (idle / 8).max(Duration::from_secs(1));
+        let last = self.last_activity_ns.load(Ordering::Relaxed);
+        let stored = self.persisted_activity_ns.load(Ordering::Relaxed);
+        Duration::from_nanos(last.saturating_sub(stored)) >= step
     }
 
     /// Return the bound `(environment_id, generation)` for this session, if any.
@@ -535,6 +653,12 @@ pub struct SessionOptions {
     pub max_egress_audit_events: usize,
     /// Bound execution environment `(environment_id, generation)` stamped at session open/delegate.
     pub bound_environment: Option<(String, u64)>,
+    /// A directory the host created for this session alone and removes when it ends.
+    pub ephemeral_workspace: Option<std::path::PathBuf>,
+    /// Whether a durable host keeps this session across a restart. A host sets
+    /// `false` for sessions that its transport cannot resume, such as sessions
+    /// bound to an MCP connection.
+    pub durable: bool,
 }
 
 impl Default for SessionOptions {
@@ -548,6 +672,8 @@ impl Default for SessionOptions {
             idle_timeout: None,
             max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
             bound_environment: None,
+            ephemeral_workspace: None,
+            durable: true,
         }
     }
 }
@@ -571,6 +697,22 @@ struct SessionInit {
 #[derive(Debug, Default, Clone)]
 pub struct SessionStore {
     inner: Arc<RwLock<HashMap<SessionId, Arc<RwLock<Session>>>>>,
+    /// The durable store, once the runtime enables durability (RFC 0002 §5).
+    durable: Arc<std::sync::OnceLock<Arc<crate::durable::DurableStore>>>,
+    /// Serializes opens on a durable store, so the duplicate check, the
+    /// commit and the insert happen as one step without blocking readers.
+    open_lock: Arc<std::sync::Mutex<()>>,
+    /// Serializes session record writes, so a record built later never
+    /// lands before one built earlier. No session lock is held while a
+    /// write commits.
+    record_lock: Arc<std::sync::Mutex<()>>,
+}
+
+/// The number in a runtime-minted id such as `s_12` or `j_3`, or `0`.
+pub(crate) fn id_number(id: &str) -> u64 {
+    id.split_once('_')
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or(0)
 }
 
 impl SessionStore {
@@ -625,9 +767,124 @@ impl SessionStore {
         )
     }
 
-    fn open_internal(&self, init: SessionInit) -> Result<Arc<RwLock<Session>>> {
+    /// Enable durable storage. Returns `false` when a store is already set.
+    pub(crate) fn set_durable(&self, store: Arc<crate::durable::DurableStore>) -> bool {
+        self.durable.set(store).is_ok()
+    }
+
+    /// The durable store, when the runtime enabled durability.
+    pub(crate) fn durable(&self) -> Option<&Arc<crate::durable::DurableStore>> {
+        self.durable.get()
+    }
+
+    /// The durable store, when `session_id` names a live session that the
+    /// host keeps across a restart.
+    pub(crate) fn durable_for(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<Arc<crate::durable::DurableStore>> {
+        let store = self.durable.get()?;
+        self.get(session_id)
+            .is_some_and(|s| s.read().unwrap_or_else(|p| p.into_inner()).durable)
+            .then(|| Arc::clone(store))
+    }
+
+    /// On a durable host, reserve id number `n` of `kind` before it is
+    /// issued, so a restart never issues it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] when the reservation cannot be
+    /// written. The id must then not be issued.
+    pub(crate) fn note_issued_id(&self, kind: crate::durable::IdKind, n: u64) -> Result<()> {
+        match self.durable.get() {
+            Some(store) => store.note_issued(kind, n),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this store keeps sessions across a restart.
+    pub fn is_durable(&self) -> bool {
+        self.durable.get().is_some()
+    }
+
+    /// Insert a session rebuilt from its durable record.
+    pub(crate) fn insert_restored(&self, mut session: Session) -> Result<Arc<RwLock<Session>>> {
         let mut map = self.write_map();
-        if map.contains_key(&init.id) {
+        if map.contains_key(&session.id) {
+            return Err(Error::DuplicateSession(session.id));
+        }
+        session.record_audit(AuditEventKind::SessionRestored);
+        let id = session.id.clone();
+        let handle = Arc::new(RwLock::new(session));
+        map.insert(id, Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    /// Store the current fields of the session behind `handle`, when it is
+    /// durable. The caller holds `record_lock`, and no session lock: the
+    /// record is built under a short read lock, then committed without it.
+    fn write_record_locked(&self, handle: &RwLock<Session>, lazy: bool) {
+        let Some(store) = self.durable.get() else {
+            return;
+        };
+        let record = {
+            let session = handle.read().unwrap_or_else(|p| p.into_inner());
+            if !session.durable {
+                return;
+            }
+            session.to_record()
+        };
+        if let Err(err) = store.update_session(&record, lazy) {
+            crate::durable::log_line(&format!(
+                "cannot store session `{}`: {err}",
+                record.id.as_str()
+            ));
+        }
+    }
+
+    /// Set a session's current workspace revision and store it.
+    ///
+    /// Returns [`Error::SessionNotFound`] if no session with `id` exists.
+    pub fn set_current_revision(&self, id: &SessionId, revision: Option<String>) -> Result<()> {
+        let handle = self
+            .get(id)
+            .ok_or_else(|| Error::SessionNotFound(id.clone()))?;
+        let _record = self.record_lock.lock().unwrap_or_else(|p| p.into_inner());
+        handle
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_revision = revision;
+        self.write_record_locked(&handle, false);
+        Ok(())
+    }
+
+    /// The ids of `root` and every session delegated from it, at any depth.
+    fn subtree_ids(&self, root: &SessionId) -> Vec<SessionId> {
+        let mut out = vec![root.clone()];
+        let mut i = 0;
+        while i < out.len() {
+            let children = self.child_ids(&out[i]);
+            for child in children {
+                if !out.contains(&child) {
+                    out.push(child);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn open_internal(&self, init: SessionInit) -> Result<Arc<RwLock<Session>>> {
+        let durable = self
+            .durable
+            .get()
+            .filter(|_| init.options.durable)
+            .map(Arc::clone);
+        let _open_guard = durable
+            .as_ref()
+            .map(|_| self.open_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        if durable.is_some() && self.read_map().contains_key(&init.id) {
             return Err(Error::DuplicateSession(init.id));
         }
 
@@ -636,7 +893,7 @@ impl SessionStore {
             init.workspace,
             init.tier,
             init.capabilities,
-            init.cap_token,
+            TokenDigest::of(&init.cap_token),
         );
         session.parent_session_id = init.parent_session_id;
         session.expires_at = init.expires_at;
@@ -648,8 +905,19 @@ impl SessionStore {
         session.opaque_workspace = init.options.opaque_workspace;
         session.max_egress_audit_events = init.options.max_egress_audit_events;
         session.bound_environment = init.options.bound_environment;
+        session.ephemeral_workspace = init.options.ephemeral_workspace;
+        session.durable = init.options.durable && durable.is_some();
         session.record_audit(AuditEventKind::SessionOpened);
 
+        // A durable session is stored before it becomes usable.
+        if let Some(store) = &durable {
+            store.put_session(&session.to_record())?;
+        }
+
+        let mut map = self.write_map();
+        if map.contains_key(&init.id) {
+            return Err(Error::DuplicateSession(init.id));
+        }
         let handle = Arc::new(RwLock::new(session));
         map.insert(init.id, Arc::clone(&handle));
         Ok(handle)
@@ -720,14 +988,29 @@ impl SessionStore {
     pub fn authorize(&self, id: &SessionId, presented: &str) -> bool {
         match self.get(id) {
             Some(handle) => {
-                let session = handle.read().unwrap_or_else(|p| p.into_inner());
-                if !session.closing && !session.is_expired() && session.cap_token.verify(presented)
-                {
+                let write_due = {
+                    let session = handle.read().unwrap_or_else(|p| p.into_inner());
+                    if session.closing
+                        || session.is_expired()
+                        || !session.token_digest.verify(presented)
+                    {
+                        return false;
+                    }
                     session.touch();
-                    true
-                } else {
-                    false
+                    session.durable && session.activity_write_due()
+                };
+                // A busy writer skips this activity write. A later call
+                // writes it, and a lost one only makes the stored activity
+                // older.
+                if write_due && let Ok(_record) = self.record_lock.try_lock() {
+                    {
+                        let session = handle.read().unwrap_or_else(|p| p.into_inner());
+                        let last = session.last_activity_ns.load(Ordering::Relaxed);
+                        session.persisted_activity_ns.store(last, Ordering::Relaxed);
+                    }
+                    self.write_record_locked(&handle, true);
                 }
+                true
             }
             None => false,
         }
@@ -763,6 +1046,21 @@ impl SessionStore {
         let handle = self
             .get(id)
             .ok_or_else(|| Error::SessionNotFound(id.clone()))?;
+        let stored = {
+            let session = handle.read().unwrap_or_else(|p| p.into_inner());
+            if session.closing {
+                return Err(Error::SessionNotFound(id.clone()));
+            }
+            session.durable
+        };
+        // A closing session and its delegated children are marked closing in
+        // the durable store first, so a restart never revives them. Their
+        // jobs and channels stay stored until `close`, after their processes
+        // were killed. When the write fails, the session stays open and the
+        // caller can retry.
+        if let (Some(store), true) = (self.durable.get(), stored) {
+            store.end_sessions(&self.subtree_ids(id))?;
+        }
         let mut session = handle.write().unwrap_or_else(|p| p.into_inner());
         if session.closing {
             return Err(Error::SessionNotFound(id.clone()));
@@ -780,6 +1078,15 @@ impl SessionStore {
             .write_map()
             .remove(id)
             .ok_or_else(|| Error::SessionNotFound(id.clone()))?;
+        let stored = handle.read().unwrap_or_else(|p| p.into_inner()).durable;
+        if let (Some(store), true) = (self.durable.get(), stored) {
+            if let Err(err) = store.remove_sessions(std::slice::from_ref(id)) {
+                crate::durable::log_line(&format!(
+                    "cannot remove session `{}` from the store: {err}",
+                    id.as_str()
+                ));
+            }
+        }
 
         // Record the close event on the session.  Recover from poison for the
         // same reason as the map lock.
@@ -1020,18 +1327,23 @@ mod tests {
     fn authorize_accepts_correct_token() {
         let store = make_store();
         let id = sid("s_auth_ok");
+        let minted = token();
+        let raw = minted.expose().to_owned();
         let handle = store
             .open(
                 id.clone(),
                 Some(make_workspace()),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
-                token(),
+                minted,
             )
             .expect("open session");
-        // Recover the raw token via `expose` (Debug is redacted).
-        let raw = handle.read().unwrap().cap_token.expose().to_owned();
         assert!(store.authorize(&id, &raw));
+        assert_ne!(
+            handle.read().unwrap().token_digest.as_hex(),
+            raw,
+            "the session keeps only the token's digest"
+        );
     }
 
     #[test]
@@ -1265,6 +1577,7 @@ mod tests {
                     idle_timeout: None,
                     max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
                     bound_environment: None,
+                    ..SessionOptions::default()
                 },
             )
             .expect("open v0.2 session without workspace");

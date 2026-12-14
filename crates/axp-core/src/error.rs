@@ -138,6 +138,15 @@ pub enum Error {
         reason: String,
     },
 
+    /// The durable host state store failed (RFC 0002 §5).
+    #[error("durable state error at `{path}`: {reason}")]
+    DurableState {
+        /// The state directory or file.
+        path: std::path::PathBuf,
+        /// What failed.
+        reason: String,
+    },
+
     /// The requested sandbox enforcement tier cannot be honored on this host;
     /// the job is failed rather than run unconfined.
     #[error("sandbox unavailable: {source}")]

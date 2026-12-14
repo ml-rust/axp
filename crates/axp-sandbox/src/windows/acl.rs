@@ -3397,6 +3397,36 @@ mod win {
             })
         }
 
+        /// Take over a session profile that the startup sweep kept for a
+        /// restored durable session (RFC 0007 §5). The sweep already rewrote
+        /// the record's owner fields and pinned every grant root again.
+        ///
+        /// # Errors
+        ///
+        /// The sweep's error when a grant root failed its check, so the
+        /// session's grants fail. Otherwise an error reopening the profile.
+        pub fn restore(
+            journal: Arc<AclJournal>,
+            restored: crate::windows::journal::RestoredSessionProfile,
+        ) -> Result<Self, WindowsSandboxError> {
+            let pins = restored.grants_result?;
+            let profile = WindowsAppContainerProfile::reopen(restored.profile_name, restored.sid)?;
+            let roots = pins.iter().map(|p| p.identity().clone()).collect();
+            let partial_counts = vec![GrantPartialCounts::default(); pins.len()];
+            Ok(Self {
+                profile,
+                pins,
+                roots,
+                partial_counts,
+                ephemeral_workspace: restored.ephemeral_workspace,
+                journal,
+                job_id: None,
+                acls_removed: false,
+                attempted: false,
+                finished: false,
+            })
+        }
+
         /// Underlying AppContainer profile.
         pub fn profile(&self) -> &WindowsAppContainerProfile {
             &self.profile

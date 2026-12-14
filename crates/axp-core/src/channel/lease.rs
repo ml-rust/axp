@@ -987,6 +987,7 @@ impl Channel {
         note: Option<String>,
     ) -> Result<(LeaseAcquireResponse, bool)> {
         let now = now_millis();
+        let claimed_lease = self.claim_lease_id()?;
         let (resp, consumed_takeover, actions) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
@@ -1088,7 +1089,7 @@ impl Channel {
                     &mut actions,
                 );
 
-                let lease_id = self.alloc_lease_id();
+                let lease_id = claimed_lease.clone();
                 actions.added_leases.push(lease_id.clone());
                 let expires_at = now.saturating_add(effective_ttl);
                 st.lease.held = Some(HeldLease {
@@ -1168,7 +1169,7 @@ impl Channel {
                                 ),
                             ));
                         }
-                        let lease_id = self.alloc_lease_id();
+                        let lease_id = claimed_lease.clone();
                         actions.added_leases.push(lease_id.clone());
                         let req_expires_at =
                             now.saturating_add(self.limits.lease_request_timeout_ms);
@@ -1274,7 +1275,7 @@ impl Channel {
 
                         self.unstack_and_evict_observers_locked(&mut st, &mut actions);
 
-                        let lease_id = self.alloc_lease_id();
+                        let lease_id = claimed_lease.clone();
                         actions.added_leases.push(lease_id.clone());
                         let expires_at = now.saturating_add(effective_ttl);
                         st.lease.held = Some(HeldLease {
@@ -1418,6 +1419,7 @@ impl Channel {
         lease_id: &LeaseId,
         restore: bool,
     ) -> Result<LeaseReleaseResponse> {
+        let claimed_lease = self.claim_lease_id()?;
         let (resp, actions) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
@@ -1535,7 +1537,7 @@ impl Channel {
                             LeaseEndReason::Cancelled,
                             &mut actions,
                         );
-                        let new_lease_id = self.alloc_lease_id();
+                        let new_lease_id = claimed_lease.clone();
                         actions.added_leases.push(new_lease_id.clone());
                         let (expires_at, implicit_att_id) = match entry.origin {
                             LeaseOrigin::Explicit => (Some(now.saturating_add(entry.ttl_ms)), None),

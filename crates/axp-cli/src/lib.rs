@@ -125,6 +125,12 @@ pub struct ServeArgs {
     /// JSON environment templates and host environments config file.
     #[arg(long = "env-config", value_name = "PATH")]
     pub env_config: Option<std::path::PathBuf>,
+
+    /// Keep sessions, jobs, job logs and artifacts in this directory, so they
+    /// survive a restart (RFC 0002 §5). Without it, a restart ends every
+    /// session and job. Keep the directory outside every workspace root.
+    #[arg(long = "state-dir", value_name = "PATH")]
+    pub state_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -568,6 +574,15 @@ fn build_server_policy_with_env(
 
     if let Some(env_config_path) = &args.env_config {
         policy = apply_env_config(policy, env_config_path)?;
+    }
+    if let Some(dir) = &args.state_dir {
+        let dir = std::path::absolute(dir).map_err(|e| {
+            invalid_input(format!(
+                "--state-dir `{}` cannot be made absolute: {e}",
+                dir.display()
+            ))
+        })?;
+        policy = policy.with_state_dir(Some(dir));
     }
 
     Ok(policy)

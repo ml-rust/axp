@@ -1,0 +1,687 @@
+//! Turning on durable host state and restoring it at startup (RFC 0002 §5).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime};
+
+use axp_proto::{Capability, JobEventFrame, JobId, JobStatusProto, SessionId};
+
+use super::{
+    AxpRuntime, ChannelIdempotencyEntry, IdempotencyEntry, lock_channel_idempotency,
+    lock_idempotency,
+};
+use crate::channel::Channel;
+use crate::durable::{
+    DurableStore, IdKind, JobEventFile, JobRecord, SessionRecord, from_millis, log_line, to_millis,
+};
+use crate::session::{AuditEventKind, Session, id_number};
+use crate::state_store::STATE_SEQ_RESERVE;
+use crate::{
+    CapabilitySet, Error, FileJobReplayLog, Job, JobStatus, Result, RuntimeCapability, TokenDigest,
+    Workspace,
+};
+
+/// What a durable runtime restored at startup.
+#[derive(Debug, Default, Clone)]
+pub struct RestoredState {
+    /// The ids of the restored sessions.
+    pub session_ids: HashSet<SessionId>,
+    /// The per-session directories of restored sessions, which the host
+    /// removes when each session ends.
+    pub ephemeral_workspaces: Vec<(SessionId, PathBuf)>,
+    /// How many stored jobs were restored.
+    pub jobs: usize,
+    /// How many restored jobs had not ended and now report `interrupted`.
+    pub interrupted_jobs: usize,
+    /// How many stored channels were restored. Every restored channel is
+    /// closed.
+    pub channels: usize,
+    /// How many restored channels were open and now report `interrupted`.
+    pub interrupted_channels: usize,
+    /// How many Unix process groups a crash left running, which the host
+    /// killed.
+    pub killed_process_groups: usize,
+    /// How many stored sessions ended at restart: expired, idle too long,
+    /// orphaned, or no longer valid.
+    pub ended_sessions: usize,
+    /// The per-session directories of sessions that ended at restart, which
+    /// the host removes.
+    pub ended_ephemeral_workspaces: Vec<PathBuf>,
+}
+
+/// The first id number of each kind this boot issues: above the stored floor
+/// and above every stored record's id.
+struct IdFloors([u64; 4]);
+
+impl IdFloors {
+    fn new(stored: &crate::durable::StoredState) -> Self {
+        let mut floors = [1; 4];
+        for (slot, kind) in floors.iter_mut().zip(Self::KINDS) {
+            *slot = stored.id_floor(kind).max(1);
+        }
+        Self(floors)
+    }
+
+    const KINDS: [IdKind; 4] = [IdKind::Session, IdKind::Job, IdKind::Channel, IdKind::Lease];
+
+    fn slot(kind: IdKind) -> usize {
+        Self::KINDS.iter().position(|k| *k == kind).unwrap_or(0)
+    }
+
+    fn see(&mut self, kind: IdKind, id: &str) {
+        let slot = &mut self.0[Self::slot(kind)];
+        *slot = (*slot).max(id_number(id).saturating_add(1));
+    }
+
+    fn get(&self, kind: IdKind) -> u64 {
+        self.0[Self::slot(kind)]
+    }
+}
+
+/// Why a stored session does not return, or `None` when it does.
+fn session_end_reason(record: &SessionRecord, now_ms: u64) -> Option<String> {
+    if record.ended {
+        return Some("it was closing".to_owned());
+    }
+    if record.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+        return Some("it expired".to_owned());
+    }
+    if let Some(idle) = record.idle_timeout_ms {
+        let since = now_ms.saturating_sub(record.last_activity_ms.max(record.created_at_ms));
+        if since >= idle {
+            return Some("its idle timeout elapsed".to_owned());
+        }
+    }
+    None
+}
+
+/// The session's workspace, capabilities and token digest, rebuilt and checked.
+fn rebuild_parts(
+    record: &SessionRecord,
+) -> std::result::Result<(Option<Workspace>, CapabilitySet, TokenDigest), String> {
+    let workspace = match &record.workspace {
+        Some(root) => Some(Workspace::new(root).map_err(|e| {
+            format!(
+                "its workspace `{}` is no longer usable: {e}",
+                root.display()
+            )
+        })?),
+        None => None,
+    };
+    let mut grants = Vec::with_capacity(record.capabilities.len());
+    for wire in &record.capabilities {
+        let cap = RuntimeCapability::parse(&Capability(wire.clone()))
+            .map_err(|e| format!("its grant `{wire}` no longer parses: {e}"))?;
+        grants.push(cap);
+    }
+    let digest = TokenDigest::from_hex(record.token_digest.clone())
+        .map_err(|e| format!("its token digest is invalid: {e}"))?;
+    Ok((workspace, CapabilitySet::new(grants), digest))
+}
+
+impl AxpRuntime {
+    /// Whether this runtime keeps sessions and jobs across a restart.
+    pub fn is_durable(&self) -> bool {
+        self.sessions.is_durable()
+    }
+
+    /// Turn on durable host state (RFC 0002 §5) and restore what `store` holds.
+    ///
+    /// Call it once, after the runtime's artifact store is set and before the
+    /// first session opens. Live sessions return with their ids and token
+    /// digests. Expired sessions, sessions idle past their timeout and children
+    /// of sessions that ended stay ended. A job that had ended keeps its
+    /// status, log and events. Any other job reports `interrupted` and never
+    /// runs again. Stored idempotency entries keep returning their jobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] when durability is already on or the
+    /// store cannot be read or written. After an error past the first read,
+    /// the runtime keeps the store but restored nothing: drop it and start
+    /// again.
+    ///
+    /// Called inside a Tokio runtime, it arms a timer that closes each
+    /// restored session at its expiry. Outside one, call
+    /// [`AxpRuntime::reap_expired_sessions`] to close expired sessions. Their
+    /// tokens stop working at expiry either way.
+    pub fn enable_durable(&self, store: DurableStore) -> Result<RestoredState> {
+        let store = Arc::new(store);
+        if !self.artifacts.is_persistent() {
+            return Err(Error::DurableState {
+                path: store.dir().to_path_buf(),
+                reason: "a durable host keeps its artifacts across a restart: set a persistent artifact store, such as `ArtifactStore::on_disk`, before enabling durable state".to_owned(),
+            });
+        }
+        if self.sessions.is_durable() {
+            return Err(Error::DurableState {
+                path: store.dir().to_path_buf(),
+                reason: "durable state is already enabled on this runtime".to_owned(),
+            });
+        }
+        let stored = store.load()?;
+        if !self.sessions.set_durable(Arc::clone(&store)) {
+            return Err(Error::DurableState {
+                path: store.dir().to_path_buf(),
+                reason: "durable state is already enabled on this runtime".to_owned(),
+            });
+        }
+        let mut floors = IdFloors::new(&stored);
+        let now_ms = to_millis(SystemTime::now());
+        let mut restored = RestoredState::default();
+
+        // Decide which sessions return. A child returns only with its parent.
+        let mut candidates: HashMap<SessionId, SessionRecord> = HashMap::new();
+        let all_ids: Vec<SessionId> = stored.sessions.iter().map(|r| r.id.clone()).collect();
+        let ephemeral: HashMap<SessionId, PathBuf> = stored
+            .sessions
+            .iter()
+            .filter_map(|r| Some((r.id.clone(), r.ephemeral_workspace.clone()?)))
+            .collect();
+        for record in stored.sessions {
+            match session_end_reason(&record, now_ms) {
+                Some(reason) => {
+                    log_line(&format!(
+                        "session `{}` ends at restart: {reason}",
+                        record.id.as_str()
+                    ));
+                }
+                None => {
+                    candidates.insert(record.id.clone(), record);
+                }
+            }
+        }
+        let mut parts = HashMap::new();
+        for (id, record) in &candidates {
+            match rebuild_parts(record) {
+                Ok(p) => {
+                    parts.insert(id.clone(), p);
+                }
+                Err(reason) => {
+                    log_line(&format!(
+                        "session `{}` ends at restart: {reason}",
+                        id.as_str()
+                    ));
+                }
+            }
+        }
+        candidates.retain(|id, _| parts.contains_key(id));
+        loop {
+            let orphans: Vec<SessionId> = candidates
+                .values()
+                .filter(|r| {
+                    r.parent_session_id
+                        .as_ref()
+                        .is_some_and(|p| !candidates.contains_key(p))
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            if orphans.is_empty() {
+                break;
+            }
+            for id in orphans {
+                log_line(&format!(
+                    "session `{}` ends at restart: its parent session ended",
+                    id.as_str()
+                ));
+                candidates.remove(&id);
+            }
+        }
+        let live: HashSet<SessionId> = candidates.keys().cloned().collect();
+        let ended: Vec<SessionId> = all_ids
+            .into_iter()
+            .filter(|id| !live.contains(id))
+            .collect();
+        restored.ended_sessions = ended.len();
+        restored.ended_ephemeral_workspaces = ended
+            .iter()
+            .filter_map(|id| ephemeral.get(id).cloned())
+            .collect();
+        // Every process group the previous host started dies first, whether
+        // its job, channel or session returns or not: none of them runs on.
+        restored.killed_process_groups = store.kill_spawned_groups();
+        store.remove_sessions(&ended)?;
+        // Rows whose session is gone, such as a job admitted while its
+        // session closed, go now.
+        let pruned = store.prune_rows_without_session()?;
+        if !pruned.is_empty() {
+            log_line(&format!(
+                "removed {} stored jobs whose session was gone",
+                pruned.len()
+            ));
+        }
+
+        for id in ended.iter().chain(live.iter()) {
+            floors.see(IdKind::Session, id.as_str());
+        }
+        for (id, record) in candidates {
+            let Some((workspace, caps, digest)) = parts.remove(&id) else {
+                continue;
+            };
+            if let Some(dir) = &record.ephemeral_workspace {
+                restored
+                    .ephemeral_workspaces
+                    .push((id.clone(), dir.clone()));
+            }
+            let expires_at = record.expires_at_ms.map(from_millis);
+            let session = Session::from_record(record, workspace, caps, digest);
+            self.sessions.insert_restored(session)?;
+            if let Some(exp) = expires_at {
+                self.schedule_expiry(id.clone(), exp);
+            }
+            restored.session_ids.insert(id);
+        }
+
+        // Restore the jobs of restored sessions.
+        let mut kept_jobs: HashSet<JobId> = HashSet::new();
+        for record in stored.jobs {
+            floors.see(IdKind::Job, record.id.as_str());
+            if !live.contains(&record.session_id) {
+                continue;
+            }
+            let id = record.id.clone();
+            match self.restore_job(&store, record) {
+                Ok(interrupted) => {
+                    restored.jobs += 1;
+                    if interrupted {
+                        restored.interrupted_jobs += 1;
+                    }
+                    kept_jobs.insert(id);
+                }
+                Err(err) => {
+                    log_line(&format!("cannot restore job `{}`: {err}", id.as_str()));
+                }
+            }
+        }
+        store.remove_orphan_job_files(&kept_jobs);
+
+        // Restore the channels of restored sessions, all closed.
+        let base_limits = self.channels.policy();
+        let mut channels = Vec::new();
+        {
+            let mut map = lock_channel_idempotency(&self.channel_idempotency);
+            for record in stored.channels {
+                floors.see(IdKind::Channel, record.id().as_str());
+                if !live.contains(&record.owner_session_id) {
+                    continue;
+                }
+                if record.close_reason.is_none() {
+                    restored.interrupted_channels += 1;
+                }
+                if let Some((key, fingerprint)) = record.idempotency.clone() {
+                    let mut open = record.open.clone();
+                    open.state = axp_proto::ChannelState::Closed;
+                    map.insert(
+                        (record.owner_session_id.clone(), key),
+                        ChannelIdempotencyEntry::Ready(Box::new(open), fingerprint),
+                    );
+                }
+                channels.push(Channel::restored(
+                    record,
+                    &base_limits,
+                    self.sessions.clone(),
+                ));
+            }
+        }
+        restored.channels = channels.len();
+        self.channels.insert_restored(channels);
+
+        // Ids continue above every id an earlier boot may have issued.
+        for kind in [IdKind::Session, IdKind::Job, IdKind::Channel, IdKind::Lease] {
+            store.start_ids(kind, floors.get(kind))?;
+        }
+        self.session_counter
+            .fetch_max(floors.get(IdKind::Session), Ordering::SeqCst);
+        self.engine.raise_next_job_id(floors.get(IdKind::Job));
+        self.channels
+            .raise_id_counters(floors.get(IdKind::Channel), floors.get(IdKind::Lease));
+
+        // Stored idempotency entries keep returning their jobs.
+        {
+            let mut map = lock_idempotency(&self.idempotency);
+            for (sid, key, entry) in stored.idempotency {
+                if live.contains(&sid) {
+                    map.insert(
+                        (sid, key),
+                        IdempotencyEntry::Ready(entry.job_id, entry.fingerprint),
+                    );
+                }
+            }
+        }
+
+        // State events continue above every seq an earlier boot issued.
+        let floor = stored.state_seq_floor.max(1);
+        let reserved = floor.saturating_add(STATE_SEQ_RESERVE);
+        store.reserve_state_seq(reserved)?;
+        let hook_store = Arc::clone(&store);
+        self.state.continue_durable_seq(
+            floor,
+            reserved,
+            Arc::new(move |bound| match hook_store.reserve_state_seq(bound) {
+                Ok(()) => true,
+                Err(err) => {
+                    log_line(&format!("cannot reserve state event numbers: {err}"));
+                    false
+                }
+            }),
+        );
+
+        Ok(restored)
+    }
+
+    /// Restore one job of a restored session. Returns whether the job had not
+    /// ended and now reports `interrupted`.
+    fn restore_job(&self, store: &DurableStore, record: JobRecord) -> Result<bool> {
+        let log_path = store.job_log_path(&record.id)?;
+        let cap = self.engine.log_byte_cap();
+        let log: Box<dyn crate::job::JobReplayLog> = if let Some(n) = record.released_log_seq {
+            Box::new(crate::job::ReleasedJobLog::new(n))
+        } else if log_path.exists() {
+            Box::new(FileJobReplayLog::open_recovering(&log_path, cap)?)
+        } else {
+            Box::new(FileJobReplayLog::with_cap(&log_path, cap)?)
+        };
+        let (events, frames) = JobEventFile::open_recovering(&store.job_events_path(&record.id)?)?;
+
+        let created_at = from_millis(record.created_at_ms);
+        let mut job = Job::new(
+            record.id.clone(),
+            record.session_id.clone(),
+            record.payload,
+            record.cwd,
+            log,
+        );
+        job.created_at = created_at;
+        job.started_at = Some(created_at);
+        job.environment_binding = record.environment_binding;
+        job.keyed = record.idempotency.is_some();
+        job.next_event_seq = frames.last().map_or(1, |f| f.seq().saturating_add(1));
+        let terminal = frames.iter().rev().find_map(|f| match f {
+            JobEventFrame::Terminal {
+                status, ts_millis, ..
+            } => Some((status.clone(), *ts_millis)),
+            _ => None,
+        });
+        job.structured_events = frames;
+        job.event_file = Some(events);
+
+        let interrupted = match terminal {
+            Some((status, ts)) => {
+                job.status = JobStatus::from(status);
+                job.finished_at = Some(from_millis(ts));
+                if let Some(n) = record.released_log_seq {
+                    // Released before the stop. A crash can have come between
+                    // the mark and the cut, so the files are cut again.
+                    let kept = job.release_output();
+                    job.replay_log = Box::new(crate::job::ReleasedJobLog::new(n));
+                    store.write_kept_frames(&record.id, &kept)?;
+                }
+                false
+            }
+            None => {
+                // The outcome is unknown: the job may have started or made
+                // changes. It is never run again.
+                job.status = JobStatus::Interrupted;
+                job.finished_at = Some(SystemTime::now());
+                job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Terminal {
+                    job_id: job_id.clone(),
+                    seq,
+                    ts_millis,
+                    status: JobStatusProto::Interrupted,
+                });
+                if let Some(file) = job.event_file.as_ref() {
+                    file.sync()?;
+                }
+                if let Some(session) = self.sessions.get(&record.session_id) {
+                    session
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_audit(AuditEventKind::JobFinished {
+                            job_id: record.id.clone(),
+                            status: JobStatusProto::Interrupted,
+                        });
+                }
+                true
+            }
+        };
+        self.jobs.insert(job);
+        Ok(interrupted)
+    }
+
+    /// Close `session_id` when `expires_at` passes, as a delegated session's
+    /// own timer does.
+    fn schedule_expiry(&self, session_id: SessionId, expires_at: SystemTime) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let runtime = self.clone();
+        handle.spawn(async move {
+            let delay = expires_at
+                .duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO);
+            tokio::time::sleep(delay).await;
+            match runtime.close_session(&session_id) {
+                Ok(_) | Err(Error::SessionNotFound(_)) => {}
+                Err(err) => log_line(&format!(
+                    "cannot close expired session `{}`: {err}; the expired-session reaper retries it",
+                    session_id.as_str()
+                )),
+            }
+        });
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use std::os::unix::process::CommandExt;
+
+    use axp_proto::JobPayload;
+
+    use super::*;
+    use axp_proto::EnforcementTier;
+
+    use crate::{ArtifactStore, SessionOptions};
+
+    fn durable_runtime(dir: &std::path::Path) -> (AxpRuntime, RestoredState) {
+        let artifacts = ArtifactStore::on_disk(dir.join("artifacts"), 1 << 20).expect("artifacts");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        let store = DurableStore::open(dir.join("state"), "orphan-host").expect("store");
+        let restored = runtime.enable_durable(store).expect("enable");
+        (runtime, restored)
+    }
+
+    /// Start `sleep 30` in its own group, recorded in `owner`'s spawn log.
+    fn spawn_recorded_sleep(runtime: &AxpRuntime, owner: &str) -> std::process::Child {
+        let log = runtime
+            .sessions()
+            .durable()
+            .expect("store")
+            .spawn_log(owner)
+            .expect("spawn log")
+            .expect("a Unix spawn log");
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30").process_group(0);
+        log.install(&mut cmd);
+        cmd.spawn().expect("spawn sleep")
+    }
+
+    fn open_dev_session(runtime: &AxpRuntime, ws: &std::path::Path) -> SessionId {
+        runtime
+            .open_session(
+                Some(Workspace::new(ws).expect("workspace")),
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                SessionOptions::default(),
+            )
+            .expect("open session")
+            .0
+    }
+
+    fn job_record(id: &str, sid: &SessionId, ws: &std::path::Path) -> JobRecord {
+        JobRecord {
+            id: JobId(id.to_owned()),
+            session_id: sid.clone(),
+            payload: JobPayload::Command {
+                command: "sleep 30".to_owned(),
+            },
+            cwd: ws.to_path_buf(),
+            created_at_ms: to_millis(SystemTime::now()),
+            environment_binding: None,
+            idempotency: Some(("k".to_owned(), "fp".to_owned())),
+            released_log_seq: None,
+        }
+    }
+
+    #[test]
+    fn restart_kills_the_process_group_of_a_job_that_never_ended() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        let mut orphan = tokio.block_on(async {
+            let (runtime, _) = durable_runtime(dir.path());
+            let sid = open_dev_session(&runtime, ws.path());
+            // A job the crashed host started: admitted, with its group in its
+            // spawn log, and no terminal frame.
+            let store = runtime.sessions().durable().expect("store").clone();
+            store
+                .admit_job(&job_record("j_900", &sid, ws.path()))
+                .expect("admit");
+            spawn_recorded_sleep(&runtime, "j_900")
+        });
+        drop(tokio);
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        tokio.block_on(async {
+            let (_runtime, restored) = durable_runtime(dir.path());
+            assert_eq!(restored.killed_process_groups, 1);
+            assert_eq!(restored.interrupted_jobs, 1);
+        });
+        let status = orphan.wait().expect("wait");
+        assert!(!status.success(), "the orphan group was killed");
+    }
+
+    #[test]
+    fn restart_kills_a_group_whose_owner_was_never_stored() {
+        // The host crashed after the child started and before the channel's
+        // record existed: only the spawn log names the group.
+        let dir = tempfile::tempdir().expect("state dir");
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        let mut orphan = tokio.block_on(async {
+            let (runtime, _) = durable_runtime(dir.path());
+            spawn_recorded_sleep(&runtime, "c_77")
+        });
+        drop(tokio);
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        tokio.block_on(async {
+            let (_runtime, restored) = durable_runtime(dir.path());
+            assert_eq!(restored.killed_process_groups, 1);
+        });
+        let status = orphan.wait().expect("wait");
+        assert!(!status.success(), "the orphan group was killed");
+        assert!(
+            std::fs::read_dir(dir.path().join("state").join("spawn"))
+                .expect("spawn dir")
+                .next()
+                .is_none(),
+            "every spawn log is removed at restart"
+        );
+    }
+
+    #[test]
+    fn restart_kills_the_processes_of_a_session_that_crashed_while_closing() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        let (sid, mut orphan) = tokio.block_on(async {
+            let (runtime, _) = durable_runtime(dir.path());
+            let sid = open_dev_session(&runtime, ws.path());
+            let store = runtime.sessions().durable().expect("store").clone();
+            store
+                .admit_job(&job_record("j_901", &sid, ws.path()))
+                .expect("admit");
+            let orphan = spawn_recorded_sleep(&runtime, "j_901");
+            // The close got as far as marking the session closing, then the
+            // host crashed before it killed the job.
+            runtime.sessions().mark_closing(&sid).expect("mark closing");
+            (sid, orphan)
+        });
+        drop(tokio);
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        tokio.block_on(async {
+            let (runtime, restored) = durable_runtime(dir.path());
+            assert_eq!(restored.killed_process_groups, 1);
+            assert_eq!(restored.ended_sessions, 1);
+            assert!(restored.session_ids.is_empty(), "{restored:?}");
+            assert!(runtime.sessions().get(&sid).is_none());
+            let left = runtime
+                .sessions()
+                .durable()
+                .expect("store")
+                .load()
+                .expect("load");
+            assert!(left.sessions.is_empty() && left.jobs.is_empty());
+            assert!(left.idempotency.is_empty());
+        });
+        let status = orphan.wait().expect("wait");
+        assert!(!status.success(), "the orphan group was killed");
+    }
+
+    #[test]
+    fn a_released_keyed_job_returns_with_its_outcome_and_no_output() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+        let terminal = JobEventFrame::Terminal {
+            job_id: JobId("j_902".to_owned()),
+            seq: 3,
+            ts_millis: 7,
+            status: JobStatusProto::Exited { code: 0 },
+        };
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        let sid = tokio.block_on(async {
+            let (runtime, _) = durable_runtime(dir.path());
+            let sid = open_dev_session(&runtime, ws.path());
+            let store = runtime.sessions().durable().expect("store").clone();
+            let id = JobId("j_902".to_owned());
+            store
+                .admit_job(&job_record("j_902", &sid, ws.path()))
+                .expect("admit");
+            std::fs::write(store.job_log_path(&id).expect("log"), b"output").expect("log");
+            let mut events =
+                JobEventFile::create(&store.job_events_path(&id).expect("events")).expect("events");
+            events.append(&terminal).expect("append");
+            store
+                .release_job_outputs(&[crate::job::ReleasedJob {
+                    id: id.clone(),
+                    log_next_seq: 5,
+                    kept_frames: vec![terminal.clone()],
+                }])
+                .expect("release");
+            assert!(!store.job_log_path(&id).expect("log").exists());
+            sid
+        });
+        drop(tokio);
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        tokio.block_on(async {
+            let (runtime, restored) = durable_runtime(dir.path());
+            assert_eq!(restored.interrupted_jobs, 0);
+            let handle = runtime
+                .jobs()
+                .get(&JobId("j_902".to_owned()))
+                .expect("the keyed job returns");
+            let job = handle.read().expect("job");
+            assert!(job.released && job.keyed);
+            assert_eq!(job.replay_log.next_seq(), 5);
+            assert_eq!(job.structured_events.len(), 1);
+            assert!(matches!(job.status, JobStatus::Exited { code: 0 }));
+            assert_eq!(job.session_id, sid);
+        });
+    }
+}

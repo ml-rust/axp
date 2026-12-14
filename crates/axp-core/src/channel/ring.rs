@@ -46,6 +46,20 @@ impl ChannelRingBuffer {
         }
     }
 
+    /// An empty buffer for a channel restored after a restart: the next `seq`
+    /// is `next_seq`, and no earlier frame can be replayed.
+    #[must_use]
+    pub(crate) fn restored(next_seq: u64) -> Self {
+        Self {
+            frames: VecDeque::new(),
+            earliest_seq: next_seq,
+            next_seq,
+            byte_total: 0,
+            byte_cap: 0,
+            retention_freed: true,
+        }
+    }
+
     /// Earliest sequence number still retained in the buffer.
     #[must_use]
     pub fn earliest_seq(&self) -> u64 {

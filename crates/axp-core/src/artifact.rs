@@ -93,6 +93,12 @@ pub trait ArtifactBackend: Send + Sync + std::fmt::Debug {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Whether stored artifacts survive a restart of the host. A durable
+    /// host (RFC 0002 §5) needs a backend that returns `true`.
+    fn is_persistent(&self) -> bool {
+        false
+    }
 }
 
 /// Thread-safe, content-addressed artifact store handle backed by an [`ArtifactBackend`].
@@ -169,6 +175,11 @@ impl ArtifactStore {
     /// Remove an artifact by id, returning `true` if an entry was removed.
     pub fn remove(&self, id: &str) -> bool {
         self.backend.remove(id)
+    }
+
+    /// Whether stored artifacts survive a restart of the host.
+    pub fn is_persistent(&self) -> bool {
+        self.backend.is_persistent()
     }
 
     /// Total payload bytes currently retained across all stored artifacts.
@@ -452,6 +463,10 @@ impl DiskArtifactBackend {
 }
 
 impl ArtifactBackend for DiskArtifactBackend {
+    fn is_persistent(&self) -> bool {
+        true
+    }
+
     fn put(
         &self,
         media_type: String,

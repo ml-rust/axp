@@ -63,6 +63,30 @@ impl std::fmt::Debug for SharedProfile {
 }
 
 impl SharedProfile {
+    /// Wrap a session profile taken over from an earlier runtime after a
+    /// durable restart (RFC 0007 §5). `read` and `write` are the session's fs
+    /// set, which its grants cover.
+    pub(crate) fn restored(
+        handle: WindowsProfileHandle,
+        read: &[PathBuf],
+        write: &[PathBuf],
+        parent: Option<Arc<SharedProfile>>,
+        lpac: bool,
+    ) -> Arc<Self> {
+        let launch = WindowsAppContainerLaunch::from_profile(handle.profile(), lpac);
+        let temp_dir = handle.temp_dir().to_string_lossy().into_owned();
+        let partial_counts = handle.partial_counts().to_vec();
+        Arc::new(Self {
+            launch,
+            temp_dir,
+            partial_counts,
+            fs_key: FsKey::new(read, write),
+            grants: grant_specs(read, write),
+            handle: Mutex::new(Some(handle)),
+            _parent: parent,
+        })
+    }
+
     /// Run the teardown on a blocking thread when this is the last holder.
     ///
     /// Another holder keeps the profile alive, and its own release finishes the
@@ -173,6 +197,19 @@ fn grant_label(err: &WindowsSandboxError, grants: &[GrantSpec]) -> &'static str 
     }
 }
 
+/// The grants of an fs set: every `read` path, then every `write` path.
+fn grant_specs(read: &[PathBuf], write: &[PathBuf]) -> Vec<GrantSpec> {
+    let reads = read.iter().map(|p| GrantSpec {
+        path: p.clone(),
+        access: GrantAccess::Read,
+    });
+    let writes = write.iter().map(|p| GrantSpec {
+        path: p.clone(),
+        access: GrantAccess::Write,
+    });
+    reads.chain(writes).collect()
+}
+
 /// Create a profile for `read` and `write`, off the async threads.
 ///
 /// Dropping the returned future cancels the ACL walk.
@@ -189,19 +226,7 @@ pub(crate) async fn create_profile(
     let host = crate::windows_host::windows_host_config();
     let (_axp_root, journal_dir, state_root) = axp_sandbox::windows::journal::default_axp_dirs()
         .map_err(|e| super::engine::map_windows_sandbox_error("fs.read", e))?;
-    let mut grants = Vec::new();
-    for p in read {
-        grants.push(GrantSpec {
-            path: p.clone(),
-            access: GrantAccess::Read,
-        });
-    }
-    for p in write {
-        grants.push(GrantSpec {
-            path: p.clone(),
-            access: GrantAccess::Write,
-        });
-    }
+    let grants = grant_specs(read, write);
     let reserved = ReservedPathsConfig {
         state_root,
         journal_dir,
@@ -302,6 +327,73 @@ impl Drop for DevNoneTmp {
 pub(crate) struct SessionSandbox {
     pub(crate) profile: Option<Arc<SharedProfile>>,
     pub(crate) tmp: Option<Arc<DevNoneTmp>>,
+    /// Set when a restored durable session's profile could not be taken
+    /// over: every tree of the session then fails (RFC 0007 §5).
+    pub(crate) restore_failure: Option<RestoreFailure>,
+}
+
+/// Why a restored session's profile could not be taken over, for example
+/// because a grant root was replaced while the host was down.
+#[derive(Debug, Clone)]
+pub(crate) struct RestoreFailure {
+    cause: Option<String>,
+    path: Option<String>,
+    message: String,
+}
+
+impl RestoreFailure {
+    pub(crate) fn new(err: &WindowsSandboxError) -> Self {
+        match err {
+            WindowsSandboxError::GrantUnenforced {
+                cause,
+                path,
+                message,
+            } => Self {
+                cause: Some(cause.to_string()),
+                path: path.as_ref().map(|p| p.display().to_string()),
+                message: message.clone().unwrap_or_else(|| err.to_string()),
+            },
+            other => Self {
+                cause: None,
+                path: None,
+                message: other.to_string(),
+            },
+        }
+    }
+
+    pub(crate) fn to_error(&self) -> Error {
+        Error::GrantUnenforced {
+            grant: "fs.read".to_owned(),
+            cause: self.cause.clone(),
+            path: self.path.clone(),
+            message: Some(format!(
+                "the session's grants did not survive the host restart: {}",
+                self.message
+            )),
+        }
+    }
+}
+
+/// A session's profile and temp directory as a tree uses them.
+pub(crate) type HeldSandbox = (Option<Arc<SharedProfile>>, Option<Arc<DevNoneTmp>>);
+
+/// The sandbox `session_id` holds, if any.
+///
+/// # Errors
+///
+/// `grant_unenforced` when the session's restored profile failed its checks.
+pub(crate) fn held_sandbox(
+    sandboxes: &SessionSandboxes,
+    session_id: &SessionId,
+) -> Result<Option<HeldSandbox>> {
+    let map = sandboxes.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(sandbox) = map.get(session_id) else {
+        return Ok(None);
+    };
+    if let Some(failure) = &sandbox.restore_failure {
+        return Err(failure.to_error());
+    }
+    Ok(Some((sandbox.profile.clone(), sandbox.tmp.clone())))
 }
 
 /// Sessions with a sandbox, keyed by session id.

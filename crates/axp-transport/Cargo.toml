@@ -44,5 +44,8 @@ wat = "1"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 axp-env-oci = { workspace = true }
 
+[target.'cfg(windows)'.dev-dependencies]
+axp-sandbox = { workspace = true }
+
 [lints]
 workspace = true

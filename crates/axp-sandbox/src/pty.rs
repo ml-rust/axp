@@ -271,10 +271,27 @@ impl PtyHandle {
     /// Like [`PtyHandle::spawn`], invoking `on_handoff` with the command and
     /// [`EgressHandoff`] after `policy.apply` and before `cmd.spawn()`.
     pub fn spawn_with_handoff_env<F>(
+        cmd: tokio::process::Command,
+        policy: &SandboxPolicy,
+        cols: u16,
+        rows: u16,
+        on_handoff: F,
+    ) -> Result<(Self, EgressHandoff), SandboxError>
+    where
+        F: FnOnce(&mut tokio::process::Command, &EgressHandoff),
+    {
+        Self::spawn_recorded(cmd, policy, cols, rows, None, on_handoff)
+    }
+
+    /// Like [`PtyHandle::spawn_with_handoff_env`]. With `spawn_log`, the child
+    /// appends its process group's identity to it after `setsid` and before
+    /// any sandbox hook, so a durable host can kill the group after a crash.
+    pub fn spawn_recorded<F>(
         mut cmd: tokio::process::Command,
         policy: &SandboxPolicy,
         cols: u16,
         rows: u16,
+        spawn_log: Option<&crate::SpawnLog>,
         on_handoff: F,
     ) -> Result<(Self, EgressHandoff), SandboxError>
     where
@@ -353,6 +370,13 @@ impl PtyHandle {
                 Ok(())
             });
         }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(log) = spawn_log {
+            log.install(cmd.as_std_mut());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = spawn_log;
 
         let handoff = policy.apply(&mut cmd)?;
         on_handoff(&mut cmd, &handoff);

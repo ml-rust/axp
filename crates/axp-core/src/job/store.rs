@@ -45,6 +45,15 @@ pub struct Job {
     pub next_event_seq: u64,
     /// Bound `(environment_id, generation)` if this job runs inside an execution environment.
     pub environment_binding: Option<(String, u64)>,
+    /// The file that keeps every structured frame on a durable host.
+    pub(crate) event_file: Option<crate::durable::JobEventFile>,
+    /// The job started under an idempotency key. A retry under the key
+    /// returns this job for the whole session (RFC 0002 §5), so retention
+    /// never evicts it.
+    pub(crate) keyed: bool,
+    /// Retention released the output of this finished keyed job: its log and
+    /// structured frames are gone, its status and sequence numbers stay.
+    pub(crate) released: bool,
 }
 
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
@@ -82,7 +91,45 @@ impl Job {
             structured_notify: Arc::new(tokio::sync::Notify::new()),
             next_event_seq: 1,
             environment_binding: None,
+            event_file: None,
+            keyed: false,
+            released: false,
         }
+    }
+
+    /// Drop the output of a finished job and keep its outcome: its status,
+    /// its last `result` frame, its `artifact` frames and its `terminal`
+    /// frame. Log and event stream reads fail with `replay_gap` from then on.
+    /// Returns the kept frames.
+    pub(crate) fn release_output(&mut self) -> Vec<JobEventFrame> {
+        self.replay_log = Box::new(super::log::ReleasedJobLog::new(self.replay_log.next_seq()));
+        let last_result = self
+            .structured_events
+            .iter()
+            .rposition(|f| matches!(f, JobEventFrame::Result { .. }));
+        let frames = std::mem::take(&mut self.structured_events);
+        self.structured_events = frames
+            .into_iter()
+            .enumerate()
+            .filter(|(i, f)| match f {
+                JobEventFrame::Result { .. } => Some(*i) == last_result,
+                JobEventFrame::Artifact { .. } | JobEventFrame::Terminal { .. } => true,
+                _ => false,
+            })
+            .map(|(_, f)| f)
+            .collect();
+        self.event_file = None;
+        self.released = true;
+        self.structured_events.clone()
+    }
+
+    /// The `replay_gap` error for a read from `from_seq` of a released job's
+    /// output, or `None` when the read is inside what the job still holds.
+    pub(crate) fn released_gap(&self, from_seq: u64, next_seq: u64) -> Option<crate::Error> {
+        (self.released && from_seq < next_seq).then(|| crate::Error::ReplayGap {
+            earliest_seq: next_seq,
+            latest_seq: next_seq.saturating_sub(1),
+        })
     }
 
     /// Assign the next monotonic sequence number, construct a structured frame,
@@ -95,6 +142,14 @@ impl Job {
         self.next_event_seq = self.next_event_seq.saturating_add(1);
         let ts_millis = system_time_to_millis(SystemTime::now());
         let frame = build(&self.id, seq, ts_millis);
+        if let Some(file) = self.event_file.as_mut() {
+            if let Err(err) = file.append(&frame) {
+                crate::durable::log_line(&format!(
+                    "cannot store event {seq} of job `{}`: {err}",
+                    self.id.as_str()
+                ));
+            }
+        }
         self.structured_events.push(frame);
         self.structured_notify.notify_waiters();
         seq
@@ -110,6 +165,35 @@ impl Job {
 }
 
 // ── JobStore ──────────────────────────────────────────────────────────────────
+
+/// What retention does to a finished job that started under an idempotency
+/// key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyedJobs {
+    /// Keep the job and release its output: the session goes on.
+    Release,
+    /// Remove the job: the session ended.
+    Remove,
+}
+
+/// A keyed job whose output retention released.
+#[derive(Debug)]
+pub(crate) struct ReleasedJob {
+    pub(crate) id: JobId,
+    /// The log's next sequence number when it was released.
+    pub(crate) log_next_seq: u64,
+    /// The outcome frames the job keeps, which a restart reads it from.
+    pub(crate) kept_frames: Vec<JobEventFrame>,
+}
+
+/// What one retention pass did.
+#[derive(Debug, Default)]
+pub(crate) struct Eviction {
+    /// Jobs removed.
+    pub(crate) removed: Vec<JobId>,
+    /// Keyed jobs kept without their output.
+    pub(crate) released: Vec<ReleasedJob>,
+}
 
 /// Both job indices, held under a single lock so inserts and removals update
 /// them atomically.
@@ -224,53 +308,85 @@ impl JobStore {
     /// evicts `Pending` or `Running` jobs, and removes the `by_session` entry
     /// if all jobs for `sid` are removed. Returns the number of evicted jobs.
     pub fn evict_terminal_for_session(&self, sid: &SessionId, max_retained: usize) -> usize {
+        self.evict_terminal_ids_for_session(sid, max_retained, KeyedJobs::Remove)
+            .removed
+            .len()
+    }
+
+    /// Bring the session's jobs that still hold output down to
+    /// `max_retained`, oldest finished first.
+    ///
+    /// A finished job without an idempotency key is removed. A finished
+    /// keyed job has its output released and stays, because a retry under
+    /// its key returns it for the whole session (RFC 0002 §5). With
+    /// [`KeyedJobs::Remove`], keyed jobs are removed as well: the session
+    /// ended. Never touches `Pending` or `Running` jobs.
+    pub(crate) fn evict_terminal_ids_for_session(
+        &self,
+        sid: &SessionId,
+        max_retained: usize,
+        keyed: KeyedJobs,
+    ) -> Eviction {
         let mut idx = self.write();
+        let mut out = Eviction::default();
         let Some(ids) = idx.by_session.get(sid) else {
-            return 0;
+            return out;
         };
         if ids.is_empty() {
             idx.by_session.remove(sid);
-            return 0;
-        }
-        if ids.len() <= max_retained {
-            return 0;
+            return out;
         }
 
-        let to_evict = ids.len() - max_retained;
+        let mut holding = 0usize;
         let mut terminal: Vec<(JobId, Option<SystemTime>, SystemTime)> = Vec::new();
         for jid in ids {
             if let Some(handle) = idx.jobs.get(jid) {
                 let job = handle.read().unwrap_or_else(|p| p.into_inner());
-                if job.status.is_terminal() {
-                    terminal.push((jid.clone(), job.finished_at, job.created_at));
+                let counts = !job.released || keyed == KeyedJobs::Remove;
+                if counts {
+                    holding += 1;
+                    if job.status.is_terminal() {
+                        terminal.push((jid.clone(), job.finished_at, job.created_at));
+                    }
                 }
             }
         }
-
-        if terminal.is_empty() {
-            return 0;
+        if holding <= max_retained || terminal.is_empty() {
+            return out;
         }
 
         terminal.sort_by_key(|(_, finished_at, created_at)| (*finished_at, *created_at));
-        let evict_ids: HashSet<JobId> = terminal
-            .into_iter()
-            .take(to_evict)
-            .map(|(jid, _, _)| jid)
-            .collect();
+        let mut remove_ids = HashSet::new();
+        for (jid, _, _) in terminal.into_iter().take(holding - max_retained) {
+            let Some(handle) = idx.jobs.get(&jid) else {
+                continue;
+            };
+            let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+            if job.keyed && keyed == KeyedJobs::Release {
+                let log_next_seq = job.replay_log.next_seq();
+                let kept_frames = job.release_output();
+                out.released.push(ReleasedJob {
+                    id: jid,
+                    log_next_seq,
+                    kept_frames,
+                });
+            } else {
+                remove_ids.insert(jid);
+            }
+        }
 
-        let mut evicted = 0;
-        for jid in &evict_ids {
+        for jid in &remove_ids {
             if idx.jobs.remove(jid).is_some() {
-                evicted += 1;
+                out.removed.push(jid.clone());
             }
         }
         if let Some(ids) = idx.by_session.get_mut(sid) {
-            ids.retain(|jid| !evict_ids.contains(jid));
+            ids.retain(|jid| !remove_ids.contains(jid));
             if ids.is_empty() {
                 idx.by_session.remove(sid);
             }
         }
-        evicted
+        out
     }
 
     /// Remove all jobs (including terminal entries) associated with `sid`.

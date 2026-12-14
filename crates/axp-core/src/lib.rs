@@ -29,6 +29,7 @@ mod auth;
 mod builtins;
 mod capability;
 pub mod channel;
+pub mod durable;
 pub mod egress;
 pub mod environment;
 mod error;
@@ -48,7 +49,7 @@ pub use artifact::{
     Artifact, ArtifactBackend, ArtifactMeta, ArtifactStore, DEFAULT_ARTIFACT_MAX_BYTES,
     DiskArtifactBackend, InMemoryArtifactBackend, is_valid_artifact_id, sha256_hex,
 };
-pub use auth::CapToken;
+pub use auth::{CapToken, TokenDigest};
 #[cfg(target_os = "windows")]
 pub use axp_sandbox::windows::journal::ensure_protected_owner_system_dacl;
 #[cfg(target_os = "windows")]
@@ -121,7 +122,7 @@ pub use provider::{
     ResolvedCommand,
 };
 pub use registry::ProviderRegistry;
-pub use runtime::{AxpRuntime, DelegatedSession, MAX_STATE_READ_BATCH_URIS};
+pub use runtime::{AxpRuntime, DelegatedSession, MAX_STATE_READ_BATCH_URIS, RestoredState};
 pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS, Session,

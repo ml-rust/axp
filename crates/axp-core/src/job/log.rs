@@ -94,7 +94,7 @@ fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
     !state
 }
 
-fn crc32c(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
 }
 
@@ -255,6 +255,50 @@ impl JobReplayLog for InMemoryJobReplayLog {
     }
 }
 
+/// The log of a finished job whose output retention released: it keeps the
+/// sequence numbers and no events. Every replay from before
+/// [`JobReplayLog::next_seq`] is a gap.
+#[derive(Debug)]
+pub(crate) struct ReleasedJobLog {
+    next_seq: Seq,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ReleasedJobLog {
+    pub(crate) fn new(next_seq: Seq) -> Self {
+        Self {
+            next_seq,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl JobReplayLog for ReleasedJobLog {
+    fn append(&mut self, _event: AppendLogEvent) -> Result<Seq> {
+        Err(Error::LogBufferOverflow { cap: 0 })
+    }
+
+    fn replay_from(&self, _from_seq: Seq) -> LogReplay<'_> {
+        LogReplay::borrowed(&[])
+    }
+
+    fn subscribe(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    fn next_seq(&self) -> Seq {
+        self.next_seq
+    }
+
+    fn earliest_seq(&self) -> Seq {
+        self.next_seq
+    }
+
+    fn len(&self) -> usize {
+        0
+    }
+}
+
 /// File-backed implementation of [`JobReplayLog`].
 ///
 /// The on-disk format is an append-only binary stream:
@@ -343,6 +387,48 @@ impl FileJobReplayLog {
             file_len,
             events,
             byte_total,
+            byte_cap,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
+    /// Open an existing replay log after a crash. A frame that a crash left
+    /// incomplete or damaged, and every frame after it, is cut from the file. The
+    /// log keeps every frame before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ReplayLogIo`] when the file cannot be read or cut, and
+    /// [`Error::ReplayLogCorrupt`] when its magic header is wrong.
+    pub fn open_recovering(path: impl AsRef<Path>, byte_cap: usize) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(|source| io_err(&path, source))?;
+        let prefix = {
+            let mut reader = BufReader::new(&mut file);
+            decode_file_log_prefix(&path, &mut reader, byte_cap)?
+        };
+        match prefix.error {
+            // Only damage is cut. A read error leaves the file as it is.
+            Some(Error::ReplayLogCorrupt { .. }) => {
+                file.set_len(prefix.end)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|source| io_err(&path, source))?;
+            }
+            Some(err) => return Err(err),
+            None => {}
+        }
+        file.seek(SeekFrom::End(0))
+            .map_err(|source| io_err(&path, source))?;
+        Ok(Self {
+            path,
+            file,
+            file_len: prefix.end,
+            events: prefix.events,
+            byte_total: prefix.byte_total,
             byte_cap,
             notify: Arc::new(tokio::sync::Notify::new()),
         })
@@ -598,6 +684,30 @@ fn decode_file_log(
     reader: &mut impl Read,
     byte_cap: usize,
 ) -> Result<(Vec<LogEvent>, usize, u64)> {
+    let prefix = decode_file_log_prefix(path, reader, byte_cap)?;
+    match prefix.error {
+        Some(err) => Err(err),
+        None => Ok((prefix.events, prefix.byte_total, prefix.end)),
+    }
+}
+
+/// The frames of a replay log up to its first bad frame.
+struct LogPrefix {
+    events: Vec<LogEvent>,
+    byte_total: usize,
+    /// The end offset of the last good frame.
+    end: u64,
+    /// Why decoding stopped before the end of the file, if it did.
+    error: Option<Error>,
+}
+
+/// Decode every good frame of a replay log and stop at the first bad one. A bad
+/// magic header is an error: then no frame of the file can be trusted.
+fn decode_file_log_prefix(
+    path: &Path,
+    reader: &mut impl Read,
+    byte_cap: usize,
+) -> Result<LogPrefix> {
     let mut magic = [0u8; FILE_LOG_MAGIC.len()];
     read_exact_or_corrupt(
         path,
@@ -614,8 +724,20 @@ fn decode_file_log(
     let mut events = Vec::new();
     let mut byte_total = 0usize;
 
-    while let Some(frame_kind) = read_frame_start(path, reader)? {
-        let (event, new_total, next_offset) = decode_frame_body(
+    loop {
+        let frame_kind = match read_frame_start(path, reader) {
+            Ok(Some(kind)) => kind,
+            Ok(None) => break,
+            Err(err) => {
+                return Ok(LogPrefix {
+                    events,
+                    byte_total,
+                    end: offset,
+                    error: Some(err),
+                });
+            }
+        };
+        match decode_frame_body(
             path,
             reader,
             offset,
@@ -623,13 +745,29 @@ fn decode_file_log(
             events.len(),
             byte_total,
             byte_cap,
-        )?;
-        byte_total = new_total;
-        events.push(event);
-        offset = next_offset;
+        ) {
+            Ok((event, new_total, next_offset)) => {
+                byte_total = new_total;
+                events.push(event);
+                offset = next_offset;
+            }
+            Err(err) => {
+                return Ok(LogPrefix {
+                    events,
+                    byte_total,
+                    end: offset,
+                    error: Some(err),
+                });
+            }
+        }
     }
 
-    Ok((events, byte_total, offset))
+    Ok(LogPrefix {
+        events,
+        byte_total,
+        end: offset,
+        error: None,
+    })
 }
 
 fn decode_frame_body(

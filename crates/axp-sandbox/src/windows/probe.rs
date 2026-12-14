@@ -291,7 +291,7 @@ mod win {
     };
     use crate::windows::conpty::{WindowsPtyHandle, WindowsPtySpawnSpec};
     use crate::windows::job::{WindowsJobExit, WindowsJobLimits, WindowsJobObject};
-    use crate::windows::journal::{AclJournal, current_process_identity};
+    use crate::windows::journal::{AclJournal, RestoredSessionProfile, current_process_identity};
     use crate::windows::process::{
         WindowsAppContainerLaunch, WindowsChild, WindowsCommandSpec, build_windows_argv_line,
         build_windows_cmd_line, build_windows_env_block, build_windows_system_path,
@@ -2340,6 +2340,49 @@ mod win {
         durable_host: bool,
         restored_session_ids: &BTreeSet<String>,
     ) -> WindowsProbeReport {
+        let mut restored = Vec::new();
+        init_windows_sandbox_inner(
+            mode,
+            host_id,
+            config_and_token_dirs,
+            durable_host,
+            restored_session_ids,
+            &mut restored,
+        )
+        .await
+    }
+
+    /// Run [`init_windows_sandbox`] and also return the session profiles the
+    /// startup sweep kept for restored sessions of a durable host (RFC 0007 §5),
+    /// so the runtime can reattach them.
+    pub async fn init_windows_sandbox_restoring(
+        mode: WindowsAppContainerMode,
+        host_id: &str,
+        config_and_token_dirs: &[PathBuf],
+        durable_host: bool,
+        restored_session_ids: &BTreeSet<String>,
+    ) -> (WindowsProbeMode, Vec<RestoredSessionProfile>) {
+        let mut restored = Vec::new();
+        let report = init_windows_sandbox_inner(
+            mode,
+            host_id,
+            config_and_token_dirs,
+            durable_host,
+            restored_session_ids,
+            &mut restored,
+        )
+        .await;
+        (report.mode, restored)
+    }
+
+    async fn init_windows_sandbox_inner(
+        mode: WindowsAppContainerMode,
+        host_id: &str,
+        config_and_token_dirs: &[PathBuf],
+        durable_host: bool,
+        restored_session_ids: &BTreeSet<String>,
+        restored_out: &mut Vec<RestoredSessionProfile>,
+    ) -> WindowsProbeReport {
         let mut report = WindowsProbeReport::unavailable(mode);
         sweep_probe_leftovers();
 
@@ -2385,6 +2428,7 @@ mod win {
                     sweep.removed_tmp_dirs,
                     sweep.removed_scratch_dirs,
                 ));
+                restored_out.extend(sweep.restored_profiles);
             }
             Err(e) => {
                 let msg = format!("AclJournal::startup_sweep failed: {e}");
@@ -2891,7 +2935,10 @@ mod win {
 }
 
 #[cfg(target_os = "windows")]
-pub use win::{init_windows_sandbox, init_windows_sandbox_with_report, run_checker_helper_main};
+pub use win::{
+    init_windows_sandbox, init_windows_sandbox_restoring, init_windows_sandbox_with_report,
+    run_checker_helper_main,
+};
 
 #[cfg(test)]
 mod tests {

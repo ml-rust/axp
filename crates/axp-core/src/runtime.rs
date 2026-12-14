@@ -35,6 +35,10 @@ use crate::{
     parse_channel_state_uri, parse_lease_uri,
 };
 
+mod durable_restore;
+
+pub use durable_restore::RestoredState;
+
 const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
 /// Maximum number of state URIs accepted by [`AxpRuntime::read_state_batch`].
 pub const MAX_STATE_READ_BATCH_URIS: usize = 50;
@@ -153,6 +157,22 @@ pub struct AxpRuntime {
     session_counter: Arc<AtomicU64>,
     idempotency: Arc<Mutex<IdempotencyMap>>,
     channel_idempotency: Arc<Mutex<ChannelIdempotencyMap>>,
+    /// What the environment hooks act on. The hooks hold it weakly: the
+    /// environment registry is reachable from the engine and the channel
+    /// registry, so a strong reference would keep the runtime alive forever.
+    hook_targets: Arc<HookTargets>,
+}
+
+/// The parts of a runtime that environment hooks stop or close.
+struct HookTargets {
+    engine: RwLock<JobEngine>,
+    channels: ChannelRegistry,
+}
+
+impl std::fmt::Debug for HookTargets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookTargets").finish_non_exhaustive()
+    }
 }
 
 impl AxpRuntime {
@@ -239,16 +259,26 @@ impl AxpRuntime {
         #[cfg(windows)]
         channels.set_windows_sandboxes(engine.windows_sandboxes());
 
+        let hook_targets = Arc::new(HookTargets {
+            engine: RwLock::new(engine.clone()),
+            channels: channels.clone(),
+        });
         {
-            let eng = engine.clone();
+            let targets = Arc::downgrade(&hook_targets);
             environments.set_jobs_hook(Arc::new(move |env_id, generation, mode| {
-                eng.stop_jobs_for_environment(env_id, generation, mode);
+                if let Some(t) = targets.upgrade() {
+                    let engine = t.engine.read().unwrap_or_else(|p| p.into_inner()).clone();
+                    engine.stop_jobs_for_environment(env_id, generation, mode);
+                }
             }));
         }
         {
-            let ch = channels.clone();
+            let targets = Arc::downgrade(&hook_targets);
             environments.set_channels_hook(Arc::new(move |env_id, generation, reason| {
-                ch.close_channels_for_environment(env_id, generation, reason);
+                if let Some(t) = targets.upgrade() {
+                    t.channels
+                        .close_channels_for_environment(env_id, generation, reason);
+                }
             }));
         }
 
@@ -267,6 +297,7 @@ impl AxpRuntime {
             session_counter: Arc::new(AtomicU64::new(1)),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
             channel_idempotency: Arc::new(Mutex::new(HashMap::new())),
+            hook_targets,
         }
     }
 
@@ -274,18 +305,10 @@ impl AxpRuntime {
     /// before serving or starting jobs.
     #[must_use]
     pub fn with_artifacts(mut self, artifacts: ArtifactStore) -> Self {
-        self.engine = JobEngine::new(
-            self.sessions.clone(),
-            self.jobs.clone(),
-            Arc::clone(&self.registry),
-        )
-        .with_artifacts(artifacts.clone())
-        .with_egress_policy(Arc::clone(&self.egress_policy))
-        .with_egress_state(Arc::clone(&self.egress_state))
-        .with_environments(self.environments.clone());
-        #[cfg(windows)]
-        self.channels
-            .set_windows_sandboxes(self.engine.windows_sandboxes());
+        // Swap the store only: the engine keeps its config and every handle
+        // it shares with earlier clones, such as the job id counter.
+        self.engine = self.engine.with_artifacts(artifacts.clone());
+        self.sync_hook_engine();
         self.artifacts = artifacts;
         self
     }
@@ -352,6 +375,7 @@ impl AxpRuntime {
             state.resolver(),
         );
         self.engine = self.engine.with_egress_state(Arc::clone(&state));
+        self.sync_hook_engine();
         self.egress_state = state;
         self
     }
@@ -360,31 +384,43 @@ impl AxpRuntime {
     #[must_use]
     pub fn with_job_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.engine = self.engine.clone().with_job_timeout(timeout);
+        self.sync_hook_engine();
         self
     }
 
     /// Configure the maximum number of objects walked during a Windows ACL grant.
     #[must_use]
     pub fn with_max_grant_walk_objects(mut self, max: usize) -> Self {
-        self.engine.set_max_grant_walk_objects(max);
+        self.set_max_grant_walk_objects(max);
         self
     }
 
     /// Set the maximum number of objects walked during a Windows ACL grant.
     pub fn set_max_grant_walk_objects(&mut self, max: usize) {
         self.engine.set_max_grant_walk_objects(max);
+        self.sync_hook_engine();
     }
 
     /// Configure additional reserved directories for Windows ACL grants.
     #[must_use]
     pub fn with_reserved_extra_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
-        self.engine.set_reserved_extra_dirs(dirs);
+        self.set_reserved_extra_dirs(dirs);
         self
     }
 
     /// Set additional reserved directories for Windows ACL grants.
     pub fn set_reserved_extra_dirs(&mut self, dirs: Vec<std::path::PathBuf>) {
         self.engine.set_reserved_extra_dirs(dirs);
+        self.sync_hook_engine();
+    }
+
+    /// Point the environment hooks at the current engine.
+    fn sync_hook_engine(&self) {
+        *self
+            .hook_targets
+            .engine
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = self.engine.clone();
     }
 
     /// Initialize the Windows sandbox startup probe and orphan sweep.
@@ -412,14 +448,18 @@ impl AxpRuntime {
             let host = crate::windows_host::windows_host_config();
             let mut dirs = vec![state_root];
             dirs.extend(host.reserved_extra_dirs.iter().cloned());
-            let probe_mode = axp_sandbox::windows::init_windows_sandbox(
-                mode,
-                &host.host_id,
-                &dirs,
-                durable_host,
-                restored_session_ids,
-            )
-            .await;
+            let (probe_mode, restored_profiles) =
+                axp_sandbox::windows::init_windows_sandbox_restoring(
+                    mode,
+                    &host.host_id,
+                    &dirs,
+                    durable_host,
+                    restored_session_ids,
+                )
+                .await;
+            self.engine
+                .adopt_restored_windows_sessions(restored_profiles)
+                .await;
             axp_sandbox::windows::log_line(&format!(
                 "Windows sandbox startup finished: mode {probe_mode:?}"
             ));
@@ -512,9 +552,16 @@ impl AxpRuntime {
     }
 
     /// Atomically allocate the next session id formatted as `s_<n>`.
-    pub fn next_session_id(&self) -> SessionId {
+    ///
+    /// # Errors
+    ///
+    /// On a durable host, returns [`Error::DurableState`] when the id cannot
+    /// be reserved in the store, so a restart could issue it again.
+    pub fn next_session_id(&self) -> Result<SessionId> {
         let n = self.session_counter.fetch_add(1, Ordering::Relaxed);
-        SessionId(format!("s_{n}"))
+        self.sessions
+            .note_issued_id(crate::durable::IdKind::Session, n)?;
+        Ok(SessionId(format!("s_{n}")))
     }
 
     /// Open a new session optionally scoped to `workspace`, returning its id and minted [`CapToken`].
@@ -598,7 +645,7 @@ impl AxpRuntime {
         }
 
         let cap_token = CapToken::generate()?;
-        let id = self.next_session_id();
+        let id = self.next_session_id()?;
         self.sessions.open_with_options(
             id.clone(),
             workspace,
@@ -662,6 +709,7 @@ impl AxpRuntime {
             parent_resources,
             parent_opaque_workspace,
             is_v0_2,
+            parent_durable,
         ) = {
             let parent = self
                 .sessions
@@ -684,6 +732,7 @@ impl AxpRuntime {
                 guard.resources.clone(),
                 guard.opaque_workspace,
                 guard.is_v0_2(),
+                guard.durable,
             )
         };
 
@@ -904,7 +953,7 @@ impl AxpRuntime {
         let child_expires_at = compute_child_expiry(ttl_secs, parent_expires_at);
 
         let cap_token = CapToken::generate()?;
-        let child_id = self.next_session_id();
+        let child_id = self.next_session_id()?;
         self.sessions.open_delegated(
             child_id.clone(),
             parent_session_id.clone(),
@@ -921,6 +970,9 @@ impl AxpRuntime {
                 idle_timeout: parent_idle_timeout,
                 max_egress_audit_events: self.egress_policy().max_egress_audit_events,
                 bound_environment: child_bound_env,
+                ephemeral_workspace: None,
+                // A child outlives a restart only when its parent does.
+                durable: parent_durable,
             },
             child_expires_at,
         )?;
@@ -1390,6 +1442,18 @@ impl AxpRuntime {
         req: &JobStartRequest,
         idempotency_key: Option<&str>,
     ) -> Result<JobId> {
+        // The key the caller names is the one the job is admitted and stored
+        // under, also when `req.idempotency_key` differs.
+        let normalized;
+        let req = if req.idempotency_key.as_deref() == idempotency_key {
+            req
+        } else {
+            normalized = JobStartRequest {
+                idempotency_key: idempotency_key.map(str::to_owned),
+                ..req.clone()
+            };
+            &normalized
+        };
         let Some(key) = idempotency_key else {
             return self.engine.start(req).await;
         };
@@ -1593,9 +1657,11 @@ impl AxpRuntime {
         }
 
         let Some(key) = idempotency_key else {
-            return self
-                .open_channel_inner(session_id, kind, resource, params, bindings)
-                .await;
+            let resp = self
+                .open_channel_inner(session_id, kind, resource, params, bindings, None)
+                .await?;
+            self.persist_channel_open(session_id, &resp, None).await?;
+            return Ok(resp);
         };
 
         let fingerprint =
@@ -1674,10 +1740,47 @@ impl AxpRuntime {
                         armed: true,
                     };
 
-                    match self
-                        .open_channel_inner(session_id, kind, resource, params, bindings)
-                        .await
-                    {
+                    let idempotency = Some((key.to_owned(), fingerprint.clone()));
+                    let opened = match self.write_ahead_channel(
+                        session_id,
+                        kind,
+                        &bindings,
+                        idempotency.clone(),
+                    ) {
+                        Err(err) => Err(err),
+                        Ok(reserved) => {
+                            match self
+                                .open_channel_inner(
+                                    session_id,
+                                    kind,
+                                    resource,
+                                    params,
+                                    bindings,
+                                    reserved.as_ref().map(|(_, id)| id.clone()),
+                                )
+                                .await
+                            {
+                                Ok(resp) => self
+                                    .persist_channel_open(session_id, &resp, idempotency)
+                                    .await
+                                    .map(|()| resp),
+                                Err(err) => {
+                                    // Nothing started: the record goes, so a
+                                    // retry under the key opens a channel.
+                                    if let Some((store, id)) = &reserved
+                                        && let Err(undo) = store.remove_channel(session_id, id)
+                                    {
+                                        crate::durable::log_line(&format!(
+                                            "cannot remove the record of channel `{}` that never opened: {undo}",
+                                            id.as_str()
+                                        ));
+                                    }
+                                    Err(err)
+                                }
+                            }
+                        }
+                    };
+                    match opened {
                         Ok(resp) => {
                             {
                                 let mut map = lock_channel_idempotency(&self.channel_idempotency);
@@ -1708,6 +1811,90 @@ impl AxpRuntime {
         }
     }
 
+    /// On a durable host, store a channel that just opened, with the
+    /// idempotency key it opened under. When the write fails, the channel
+    /// closes and the open fails: a durable host keeps every channel it
+    /// reports.
+    async fn persist_channel_open(
+        &self,
+        session_id: &SessionId,
+        resp: &ChannelOpenResponse,
+        idempotency: Option<(String, String)>,
+    ) -> Result<()> {
+        let Some(store) = self.sessions.durable_for(session_id) else {
+            return Ok(());
+        };
+        let Some(channel) = self.channels.get(&resp.channel_id) else {
+            return Ok(());
+        };
+        let record = crate::durable::ChannelRecord {
+            owner_session_id: session_id.clone(),
+            open: resp.clone(),
+            resource: channel.resource().cloned(),
+            environment_binding: channel
+                .environment_binding()
+                .map(|(id, g)| (id.to_owned(), g)),
+            idempotency,
+            close_reason: None,
+            detail: None,
+            down_seq: 0,
+            up_seq: 0,
+        };
+        if let Err(err) = store.put_channel(&record) {
+            channel
+                .close_and_wait(ChannelCloseReason::Interrupted)
+                .await;
+            return Err(err);
+        }
+        // A channel that closed before its record existed wrote no close.
+        channel.persist_close();
+        Ok(())
+    }
+
+    /// On a durable host, store a channel open under an idempotency key
+    /// before the channel starts (RFC 0003 host restart). A crash before the
+    /// open finishes then leaves a record that a restart reports as an
+    /// `interrupted` channel, and a retry under the key starts nothing.
+    /// Returns the store and the reserved channel id.
+    fn write_ahead_channel(
+        &self,
+        session_id: &SessionId,
+        kind: &str,
+        bindings: &[ChannelBindingSpec],
+        idempotency: Option<(String, String)>,
+    ) -> Result<Option<(Arc<crate::durable::DurableStore>, ChannelId)>> {
+        let Some(store) = self.sessions.durable_for(session_id) else {
+            return Ok(None);
+        };
+        let channel_id = self.channels.reserve_channel_id()?;
+        let record = crate::durable::ChannelRecord {
+            owner_session_id: session_id.clone(),
+            open: ChannelOpenResponse {
+                channel_id: channel_id.clone(),
+                kind: kind.to_owned(),
+                state: ChannelState::Open,
+                directions: axp_proto::ChannelDirections {
+                    down: None,
+                    up: None,
+                },
+                binding: bindings
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(ChannelBindingSpec::ws),
+                limits: self.channels.policy().to_proto_limits(),
+            },
+            resource: None,
+            environment_binding: None,
+            idempotency,
+            close_reason: None,
+            detail: None,
+            down_seq: 0,
+            up_seq: 0,
+        };
+        store.put_channel(&record)?;
+        Ok(Some((store, channel_id)))
+    }
+
     async fn open_channel_inner(
         &self,
         session_id: &SessionId,
@@ -1715,6 +1902,7 @@ impl AxpRuntime {
         resource: Option<ResourceRef>,
         params: Option<serde_json::Value>,
         bindings: Vec<ChannelBindingSpec>,
+        reserved_id: Option<ChannelId>,
     ) -> Result<ChannelOpenResponse> {
         let (
             is_v0_2,
@@ -1835,6 +2023,7 @@ impl AxpRuntime {
                 params,
                 selected_binding,
                 bound_env,
+                reserved_id,
             )
             .await
     }
@@ -1982,7 +2171,7 @@ impl AxpRuntime {
     pub fn shutdown(&self) -> usize {
         self.state.close_subscribers();
         self.channels.close_all(ChannelCloseReason::Interrupted);
-        self.engine.cancel_all()
+        self.engine.shutdown_all()
     }
 }
 
@@ -2070,7 +2259,7 @@ struct CanonicalJobRequest<'a> {
     expected_revision: Option<&'a str>,
 }
 
-fn request_fingerprint(req: &JobStartRequest) -> String {
+pub(crate) fn request_fingerprint(req: &JobStartRequest) -> String {
     let payload = match &req.payload {
         JobPayload::Command { command } => CanonicalPayload::Command { command },
         JobPayload::Code { code, lang } => CanonicalPayload::Code {

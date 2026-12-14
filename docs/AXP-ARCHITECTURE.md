@@ -222,6 +222,7 @@ job.status { job_id }                         → pending | running | awaiting_a
 - **Reattach-by-job-id** replays from a bounded offset buffer via `from_offset` or `Last-Event-ID`, returning `409 Conflict` / `-32005` `replay_gap` (`earliest_seq`, `latest_seq`) when the requested offset falls outside the retained buffer. JSON-RPC errors carry structured `error.data: ErrorDetail`.
 - **Idempotent** job start via `idempotency_key`, plus explicit cancel and approval responses.
 - The log channel is ordered and resumable.
+- **Durable host** (`axp serve --state-dir`, `lifecycle.durable: true`): sessions, token digests, job records and logs, idempotency keys, channel records and artifacts survive a restart in a `redb` database and per-job files. A job admitted before the restart never runs again: an unfinished one reports `interrupted`. On Unix, the next start kills process groups that a crash left running.
 
 **Code mode** (`kind: "code"`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when the `codemode` feature is enabled. Components call session capabilities without an inference round-trip per step. Disabling `codemode` makes `job.start` return `-32003` (`NOT_IMPLEMENTED`).
 

@@ -55,7 +55,10 @@ pub use probe::{
     select_windows_probe_mode, windows_probe_mode,
 };
 #[cfg(target_os = "windows")]
-pub use probe::{init_windows_sandbox, init_windows_sandbox_with_report, run_checker_helper_main};
+pub use probe::{
+    init_windows_sandbox, init_windows_sandbox_restoring, init_windows_sandbox_with_report,
+    run_checker_helper_main,
+};
 #[cfg(target_os = "windows")]
 pub use process::{
     WindowsAppContainerLaunch, WindowsChild, WindowsCommandSpec, WindowsPipeReader,

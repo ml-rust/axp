@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     TransportError,
-    handlers::{artifact_error_response, open_session_with_policy, require_header_session},
+    handlers::{artifact_error_response, open_session_with_durability, require_header_session},
     jsonrpc::{
         DENIED, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
         METHOD_NOT_FOUND, NOT_FOUND, PARSE_ERROR, UNAUTHORIZED,
@@ -518,7 +518,8 @@ async fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), 
     }
 
     let open_req = SessionOpenRequest::v0_2();
-    let opened = open_session_with_policy(state, &open_req)
+    // An MCP session lives with its MCP connection, which a restart ends.
+    let opened = open_session_with_durability(state, &open_req, false)
         .await
         .map_err(|err| {
             let rpc = err.to_jsonrpc_error();

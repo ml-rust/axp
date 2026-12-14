@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use axp_core::{AxpRuntime, CapToken, CapabilitySet, RuntimeCapability, SessionOptions, Workspace};
 use axp_proto::{
@@ -148,10 +148,11 @@ impl StudioHost {
 
     /// Records `revision_tag` as the session's current revision for optimistic checks.
     pub fn set_session_revision(&self, session_id: &SessionId, revision_tag: String) {
-        if let Some(session) = self.runtime.sessions().get(session_id) {
-            let mut guard = session.write().unwrap_or_else(PoisonError::into_inner);
-            guard.current_revision = Some(revision_tag);
-        }
+        // An unknown session keeps no revision.
+        let _ = self
+            .runtime
+            .sessions()
+            .set_current_revision(session_id, Some(revision_tag));
     }
 
     /// Delegates an attenuated child session linked to `parent_id`.
