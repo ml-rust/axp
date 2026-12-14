@@ -646,10 +646,16 @@ mod linux_test {
             "boot.initramfs must be removed after first authenticated connection"
         );
 
-        let validation = control_server
-            .validate_instance()
-            .await
-            .expect("validate_instance (V1-V4 + RFC 0006 checks)");
+        let validation = match control_server.validate_instance().await {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = qemu_child.kill().await;
+                let console = fs::read_to_string(&console_log_path).unwrap_or_default();
+                panic!(
+                    "validate_instance (V1-V4 + RFC 0006 checks) failed: {err}\nconsole.log:\n{console}"
+                );
+            }
+        };
         assert!(
             validation.checks_run.iter().any(|c| c == "V3"),
             "validation must verify V3 (agent_is_pid1): {:?}",
