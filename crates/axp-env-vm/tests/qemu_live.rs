@@ -547,7 +547,9 @@ mod linux_test {
 
         let mut qemu_cmd = tokio::process::Command::new(&qemu_bin);
         if has_kvm {
-            qemu_cmd.arg("-enable-kvm");
+            qemu_cmd.args(["-enable-kvm", "-cpu", "host"]);
+        } else {
+            qemu_cmd.args(["-cpu", "max"]);
         }
         qemu_cmd
             .args([
