@@ -239,8 +239,9 @@ mod win {
     use axp_proto::TerminalSignal;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-        WAIT_FAILED, WPARAM,
+        CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
+        ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE,
+        LPARAM, LRESULT, WPARAM,
     };
     use windows_sys::Win32::Networking::WinSock::{WSACleanup, WSADATA, WSAStartup};
     use windows_sys::Win32::Security::{
@@ -266,7 +267,7 @@ mod win {
         CloseDesktop, DESKTOP_SWITCHDESKTOP, GetProcessWindowStation, GetUserObjectInformationW,
         OpenInputDesktop, UOI_FLAGS, USEROBJECTFLAGS,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VK_F24,
@@ -458,6 +459,41 @@ mod win {
         let mut buf = Vec::new();
         let _ = reader.read_to_end(&mut buf).await;
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Reports whether `process` holds, at handle value `value`, the same kernel object
+    /// as `object`. No handle at that value, or a handle that cannot be duplicated, is a
+    /// different object: the canary event can always be duplicated.
+    fn process_holds_object(process: HANDLE, value: usize, object: HANDLE) -> Result<bool, String> {
+        let mut dup: HANDLE = ptr::null_mut();
+        // SAFETY: `process` is an open process handle with `PROCESS_DUP_HANDLE` (the
+        // runtime created the process). `value` names a slot in that process's handle
+        // table, and `dup` receives a new handle in this process.
+        let ok = unsafe {
+            DuplicateHandle(
+                process,
+                value as HANDLE,
+                GetCurrentProcess(),
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(code) if code == ERROR_INVALID_HANDLE as i32 => Ok(false),
+                Some(code) if code == ERROR_NOT_SUPPORTED as i32 => Ok(false),
+                _ => Err(format!(
+                    "DuplicateHandle of value {value:#x} from the sandboxed child: {err}"
+                )),
+            };
+        }
+        let dup = OwnedHandle::new(dup)
+            .ok_or_else(|| format!("DuplicateHandle of value {value:#x} returned no handle"))?;
+        // SAFETY: both arguments are open handles owned for the duration of the call.
+        Ok(unsafe { CompareObjectHandles(dup.as_raw(), object) } != 0)
     }
 
     async fn run_child_to_completion(
@@ -2157,10 +2193,12 @@ mod win {
                 {
                     failed.push(e);
                 }
-                // Check 9 runs in an isolated process so AppContainer's
-                // `ProcessStrictHandleCheckPolicy` (`0xC0000008` on uninherited handle)
-                // cleanly proves the canary handle was not inherited.
-                if leaked_handle_value != 0 {
+                // Check 9: a sandboxed child must not inherit the canary, an inheritable
+                // event left out of `HANDLE_LIST`. A handle value alone proves nothing,
+                // because the child can hold an unrelated handle with the same value. The
+                // runtime compares the kernel object the child holds at that value with
+                // the canary while the child runs.
+                if let Some(canary) = canary_handle.as_ref() {
                     let limits = WindowsJobLimits {
                         allow_proc_spawn: true,
                         data_bytes: None,
@@ -2173,11 +2211,7 @@ mod win {
                                 let checker_stripped = strip_verbatim_drive_prefix(&checker_exe);
                                 let cmd_line = build_windows_argv_line(
                                     &checker_stripped.to_string_lossy(),
-                                    &[
-                                        CHECKER_HELPER_ARG.to_owned(),
-                                        "check-handle".to_owned(),
-                                        leaked_handle_value.to_string(),
-                                    ],
+                                    &[CHECKER_HELPER_ARG.to_owned(), "sleep".to_owned()],
                                 );
                                 match spawn_windows_process(WindowsCommandSpec {
                                     application_name: checker_stripped,
@@ -2192,26 +2226,23 @@ mod win {
                                     pseudoconsole: None,
                                 }) {
                                     Ok(child) => {
-                                        let res = run_child_to_completion(
-                                            child,
-                                            CHECKER_HANDSHAKE_TIMEOUT,
-                                        )
-                                        .await;
+                                        // Inheritance happens inside `CreateProcess`, so the
+                                        // child's handle table is complete once it exists.
+                                        let held = process_holds_object(
+                                            child.raw_process_handle(),
+                                            leaked_handle_value,
+                                            canary.as_raw(),
+                                        );
                                         let _ = job
                                             .terminate_and_drain_async(Duration::from_secs(2))
                                             .await;
-                                        match res {
-                                            Ok((WindowsJobExit::Exited(0), stdout, _))
-                                                if stdout.contains("HANDLE_NOT_INHERITED") => {}
-                                            Ok((WindowsJobExit::Exited(-1073741816), _, _)) => {
-                                                // `STATUS_INVALID_HANDLE` (`0xC0000008`) from
-                                                // strict handle check proves handle is not present.
-                                            }
-                                            Ok((exit, stdout, stderr)) => failed.push(format!(
-                                                "check 9 failed: exit={exit:?}, stdout={:?}, stderr={:?}",
-                                                stdout.trim(),
-                                                stderr.trim()
-                                            )),
+                                        drop(child);
+                                        match held {
+                                            Ok(false) => {}
+                                            Ok(true) => failed.push(
+                                                "check 9 failed: the sandboxed child inherited the canary handle"
+                                                    .to_owned(),
+                                            ),
                                             Err(e) => failed.push(format!("check 9 failed: {e}")),
                                         }
                                     }
@@ -2710,27 +2741,6 @@ mod win {
                 0
             }
             "noop" => 0,
-            "check-handle" => {
-                let Some(val_str) = args.get(3) else {
-                    return 2;
-                };
-                let Ok(val) = val_str.parse::<usize>() else {
-                    return 2;
-                };
-                let raw = val as HANDLE;
-                // SAFETY: probes whether `raw` exists in this process's handle table.
-                // Under AppContainer strict handle checks, an uninherited handle raises
-                // `STATUS_INVALID_HANDLE` (`0xC0000008`), which the caller treats as pass.
-                if unsafe { WaitForSingleObject(raw, 0) == WAIT_FAILED } {
-                    println!("HANDLE_NOT_INHERITED");
-                    let _ = io::stdout().flush();
-                    0
-                } else {
-                    println!("HANDLE_LEAKED");
-                    let _ = io::stdout().flush();
-                    1
-                }
-            }
             "sleep" => {
                 std::thread::sleep(Duration::from_secs(30));
                 0
@@ -2839,6 +2849,43 @@ mod win {
                 }
             }
             _ => 2,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn new_event() -> OwnedHandle {
+            // SAFETY: creates an unnamed, non-inheritable manual-reset event.
+            OwnedHandle::new(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })
+                .expect("CreateEventW")
+        }
+
+        #[test]
+        fn process_holds_object_compares_kernel_objects_not_handle_values() {
+            let canary = new_event();
+            let other = new_event();
+            // SAFETY: returns the current-process pseudo handle; it needs no closing.
+            let me = unsafe { GetCurrentProcess() };
+
+            // The canary's own value names the canary.
+            assert_eq!(
+                process_holds_object(me, canary.as_raw() as usize, canary.as_raw()),
+                Ok(true)
+            );
+            // A live handle at the queried value that names a different object is no leak:
+            // this is the false positive a value-only check reported.
+            assert_eq!(
+                process_holds_object(me, other.as_raw() as usize, canary.as_raw()),
+                Ok(false)
+            );
+            // No handle at the queried value is no leak. Handle values are multiples of 4,
+            // and this one is far above any value the test process holds.
+            assert_eq!(
+                process_holds_object(me, 0x00ff_fffc, canary.as_raw()),
+                Ok(false)
+            );
         }
     }
 }
