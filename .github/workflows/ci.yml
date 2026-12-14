@@ -197,20 +197,24 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - name: Check workspace
-        run: cargo check --workspace --all-targets
-      - name: Check zero-wasmtime feature matrix
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy (zero-wasmtime feature matrix)
         run: |
-          cargo check -p axp-core --no-default-features --all-targets
-          cargo check -p axp-proto --features rkyv --all-targets
-          cargo check -p axp-transport --no-default-features --features sonic --all-targets
+          cargo clippy -p axp-core --no-default-features --all-targets -- -D warnings
+          cargo clippy -p axp-proto --features rkyv --all-targets -- -D warnings
+          cargo clippy -p axp-transport --no-default-features --features sonic --all-targets -- -D warnings
       - name: Test axp-sandbox
         run: cargo nextest run -p axp-sandbox
       - name: Check and test vz provider (macOS)
