@@ -934,15 +934,6 @@ pub(crate) fn normalize_path_for_containment(path: &std::path::Path) -> PathBuf 
     }
 }
 
-/// Return `true` if `a` and `b` are equal or one is an ancestor of the other,
-/// after resolving existing path prefixes (and normalizing case/verbatim
-/// prefixes on Windows).
-pub(crate) fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let norm_a = normalize_path_for_containment(a);
-    let norm_b = normalize_path_for_containment(b);
-    norm_a.starts_with(&norm_b) || norm_b.starts_with(&norm_a)
-}
-
 fn normalize_allowed_host(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

@@ -8,10 +8,10 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use axp_core::durable::DurableStore;
+use axp_core::durable::{DurableStore, SessionRecord};
 use axp_core::{
-    ArtifactStore, AxpRuntime, CapabilitySet, Error, RestoredState, RuntimeCapability,
-    SessionOptions, Workspace,
+    ArtifactStore, AxpRuntime, CapToken, CapabilitySet, Error, RestoredState, RuntimeCapability,
+    SessionOptions, TokenDigest, Workspace,
 };
 use axp_proto::{EnforcementTier, SessionId};
 #[cfg(unix)]
@@ -501,4 +501,109 @@ mod channels {
             );
         });
     }
+}
+
+#[test]
+fn open_session_rejects_grants_overlapping_state_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path().to_path_buf();
+    let ws = parent.join("ws");
+    std::fs::create_dir_all(&ws).expect("create ws");
+    let state_dir = parent.join("state");
+
+    boot(dir.path(), |runtime, _restored| async move {
+        let err = runtime
+            .open_session(
+                Some(Workspace::new(&ws).expect("ws")),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::FsRead(
+                    state_dir.join("keepers/j_1/key"),
+                )]),
+                SessionOptions::default(),
+            )
+            .expect_err("open_session with state_dir grant must fail");
+        assert!(
+            matches!(
+                &err,
+                Error::GrantUnenforced {
+                    cause: Some(c),
+                    ..
+                } if c == "reserved_path"
+            ),
+            "expected reserved_path GrantUnenforced, got {err:?}"
+        );
+
+        let parent_err = runtime
+            .open_session(
+                Some(Workspace::new(&ws).expect("ws")),
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::FsWrite(parent.clone())]),
+                SessionOptions::default(),
+            )
+            .expect_err("open_session with parent-of-state_dir grant must fail");
+        assert!(
+            matches!(
+                &parent_err,
+                Error::GrantUnenforced {
+                    cause: Some(c),
+                    ..
+                } if c == "reserved_path"
+            ),
+            "expected reserved_path GrantUnenforced, got {parent_err:?}"
+        );
+    });
+}
+
+#[test]
+fn enable_durable_ends_restored_session_with_grant_overlapping_state_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("create ws");
+    let state_dir = dir.path().join("state");
+    let legacy_sid = SessionId("s_99".to_owned());
+    let token = CapToken::generate().expect("token");
+
+    {
+        let store = DurableStore::open(&state_dir, HOST_ID).expect("open store");
+        let now_ms = 1_700_000_000_000_u64;
+        let record = SessionRecord {
+            id: legacy_sid.clone(),
+            parent_session_id: None,
+            token_digest: TokenDigest::of(&token).as_hex().to_owned(),
+            workspace: Some(Workspace::new(&ws).expect("ws").root().to_path_buf()),
+            tier: EnforcementTier::DevNone,
+            capabilities: vec![format!(
+                "fs.read({})",
+                state_dir.join("keepers/j_1/key").display()
+            )],
+            allow_in_process_providers: false,
+            protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+            negotiated_profiles: Default::default(),
+            resources: Vec::new(),
+            opaque_workspace: false,
+            current_revision: None,
+            created_at_ms: now_ms,
+            expires_at_ms: None,
+            idle_timeout_ms: None,
+            last_activity_ms: now_ms,
+            max_egress_audit_events: 0,
+            bound_environment: None,
+            ephemeral_workspace: None,
+            ended: false,
+        };
+        store
+            .insert_session_for_test(&record)
+            .expect("seed legacy session");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert_eq!(
+            restored.ended_sessions, 1,
+            "legacy session must end at restart"
+        );
+        assert!(
+            !runtime.sessions().authorize(&legacy_sid, token.expose()),
+            "legacy session must not be active after restore"
+        );
+    });
 }

@@ -730,6 +730,12 @@ pub(crate) async fn open_session_with_durability(
         ));
     }
 
+    let effective_state_dir = state
+        .policy
+        .state_dir
+        .as_deref()
+        .or_else(|| state.runtime.durable_dir());
+
     let check_workspace_roots = |ws: &Workspace| -> Result<(), TransportError> {
         if !state.policy.allowed_workspace_roots.is_empty()
             && !state
@@ -743,8 +749,8 @@ pub(crate) async fn open_session_with_durability(
             }
             .into());
         }
-        if let Some(state_dir) = &state.policy.state_dir
-            && crate::state::paths_overlap(ws.root(), state_dir)
+        if let Some(state_dir) = effective_state_dir
+            && axp_core::path_overlaps_reserved(ws.root(), state_dir)
         {
             return Err(axp_core::Error::WorkspaceViolation {
                 path: ws.root().to_path_buf(),
@@ -1043,6 +1049,15 @@ pub(crate) async fn open_session_with_durability(
                 guarantees: &s.guarantees,
                 grants_enforced: s.grants_enforced,
             });
+        if let Some(state_dir) = effective_state_dir {
+            axp_core::check_grants_against_state_dir(
+                &resolved_caps,
+                workspace.as_ref(),
+                opaque_workspace,
+                state_dir,
+            )?;
+        }
+
         let grants = axp_core::evaluate_grants_with_context(
             &resolved_caps,
             sandbox_tier,
@@ -1166,6 +1181,9 @@ pub(crate) async fn open_session_with_durability(
     };
 
     check_workspace_roots(&workspace)?;
+    if let Some(state_dir) = effective_state_dir {
+        axp_core::check_grants_against_state_dir(&caps, Some(&workspace), false, state_dir)?;
+    }
 
     let negotiated_features = negotiate_features(&req.features);
     let id = state.next_session_id()?;
@@ -4286,6 +4304,92 @@ mod tests {
         assert!(
             sibling_resp.get("error").is_none(),
             "sibling workspace must be allowed: {sibling_resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_open_rejects_grants_overlapping_state_dir_on_v02_and_v01() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("axp-state");
+        std::fs::create_dir_all(&state_dir).expect("create state_dir");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).expect("create ws");
+
+        let mut state = AppState::default();
+        state.policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_state_dir(Some(state_dir.clone()));
+
+        let keeper_key = state_dir.join("keepers/j_1/key");
+        let parent_dir = tmp.path();
+
+        // v0.2 with dev-none and fs.read(<state_dir>/keepers/j_1/key)
+        let v02_child = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws.to_string_lossy() }],
+                "capabilities": [
+                    format!("fs.read({})", ws.display()),
+                    format!("fs.read({})", keeper_key.display()),
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(
+            v02_child["error"]["data"]["details"]["reason"], "grant_unenforced",
+            "v0.2 child grant must fail with grant_unenforced: {v02_child}"
+        );
+        assert_eq!(
+            v02_child["error"]["data"]["details"]["cause"], "reserved_path",
+            "v0.2 child grant must fail with reserved_path: {v02_child}"
+        );
+
+        // v0.2 with dev-none and fs.read(<parent_of_state_dir>)
+        let v02_parent = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "id": ws.to_string_lossy() }],
+                "capabilities": [
+                    format!("fs.read({})", parent_dir.display()),
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(
+            v02_parent["error"]["data"]["details"]["reason"], "grant_unenforced",
+            "v0.2 parent grant must fail with grant_unenforced: {v02_parent}"
+        );
+        assert_eq!(
+            v02_parent["error"]["data"]["details"]["cause"], "reserved_path",
+            "v0.2 parent grant must fail with reserved_path: {v02_parent}"
+        );
+
+        // v0.1 with fs.read(<state_dir>/keepers/j_1/key)
+        let v01_child = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": ws.to_string_lossy(),
+                "sandbox_tier": "dev-none",
+                "capabilities": [
+                    format!("fs.read({})", keeper_key.display()),
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(
+            v01_child["error"]["data"]["details"]["reason"], "grant_unenforced",
+            "v0.1 child grant must fail with grant_unenforced: {v01_child}"
+        );
+        assert_eq!(
+            v01_child["error"]["data"]["details"]["cause"], "reserved_path",
+            "v0.1 child grant must fail with reserved_path: {v01_child}"
         );
     }
 }
