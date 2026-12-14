@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -287,6 +287,61 @@ pub(crate) fn write_atomic_file(
     Ok(())
 }
 
+fn is_safe_owner_name(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| durable_err(path, format!("create keeper dir failed: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| durable_err(path, format!("set mode 0700 on keeper dir failed: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Return `<state_dir>/keepers/<owner>` after validating `owner` is file-safe.
+///
+/// # Errors
+///
+/// Returns [`Error::DurableState`] if `owner` contains invalid path characters.
+pub fn keeper_dir_for(state_dir: &Path, owner: &str) -> Result<PathBuf> {
+    if !is_safe_owner_name(owner) {
+        return Err(durable_err(
+            state_dir,
+            format!("keeper owner `{owner}` is not a safe directory name"),
+        ));
+    }
+    Ok(state_dir.join("keepers").join(owner))
+}
+
+/// Create `<state_dir>/keepers/<owner>` with mode `0700` on Unix (RFC 0009 §4).
+///
+/// # Errors
+///
+/// Returns [`Error::DurableState`] on directory creation or permission error.
+pub fn create_keeper_dir(state_dir: &Path, owner: &str) -> Result<PathBuf> {
+    let root = state_dir.join("keepers");
+    ensure_private_dir(&root)?;
+    let dir = keeper_dir_for(state_dir, owner)?;
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Write the 32-byte keeper authentication key to `<keeper_dir>/key` with mode `0600`.
 ///
 /// # Errors
@@ -296,6 +351,24 @@ pub fn write_key_file(keeper_dir: &Path, key: &[u8; 32]) -> Result<()> {
     write_atomic_file(keeper_dir, "key", key, true, true)
 }
 
+/// Read the 32-byte keeper authentication key from `<keeper_dir>/key`.
+///
+/// # Errors
+///
+/// Returns [`Error::DurableState`] if reading fails or [`Error::InvalidToken`]
+/// if the key length is not 32 bytes.
+pub fn read_key_file(keeper_dir: &Path) -> Result<[u8; 32]> {
+    let key_path = keeper_dir.join("key");
+    let mut file = File::open(&key_path)
+        .map_err(|e| durable_err(&key_path, format!("open keeper key failed: {e}")))?;
+    let mut bytes = Vec::with_capacity(33);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| durable_err(&key_path, format!("read keeper key failed: {e}")))?;
+    bytes.try_into().map_err(|v: Vec<u8>| Error::InvalidToken {
+        reason: format!("keeper key length {} does not equal 32 bytes", v.len()),
+    })
+}
+
 /// Read `<keeper_dir>/key` and verify its SHA-256 matches `expected_sha256`.
 ///
 /// # Errors
@@ -303,15 +376,7 @@ pub fn write_key_file(keeper_dir: &Path, key: &[u8; 32]) -> Result<()> {
 /// Returns [`Error::DurableState`] if reading fails or [`Error::InvalidToken`]
 /// if the key length or SHA-256 digest does not match.
 pub fn read_and_verify_key(keeper_dir: &Path, expected_sha256: &str) -> Result<[u8; 32]> {
-    let key_path = keeper_dir.join("key");
-    let mut file = File::open(&key_path)
-        .map_err(|e| durable_err(&key_path, format!("open keeper key failed: {e}")))?;
-    let mut bytes = Vec::with_capacity(33);
-    file.read_to_end(&mut bytes)
-        .map_err(|e| durable_err(&key_path, format!("read keeper key failed: {e}")))?;
-    let key: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| Error::InvalidToken {
-        reason: format!("keeper key length {} does not equal 32 bytes", v.len()),
-    })?;
+    let key = read_key_file(keeper_dir)?;
     let actual = sha256_hex(&key);
     let expected_norm = expected_sha256.to_ascii_lowercase();
     if !ct_eq(actual.as_bytes(), expected_norm.as_bytes()) {

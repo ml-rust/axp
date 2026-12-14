@@ -53,12 +53,12 @@ pub const DEFAULT_LOG_BYTE_CAP: usize = 64 * 1024 * 1024;
 /// Fixed per-event metadata overhead charged against `byte_cap`.
 pub const EVENT_OVERHEAD_BYTES: usize = 64;
 
-const FILE_LOG_MAGIC: &[u8] = b"AXPJOBLOG2\n";
-const FILE_LOG_HEADER_LEN: u64 = FILE_LOG_MAGIC.len() as u64;
-const FRAME_KIND_LOG_CHUNK: u8 = 1;
+pub(crate) const FILE_LOG_MAGIC: &[u8] = b"AXPJOBLOG2\n";
+pub(crate) const FILE_LOG_HEADER_LEN: u64 = FILE_LOG_MAGIC.len() as u64;
+pub(crate) const FRAME_KIND_LOG_CHUNK: u8 = 1;
 // Frame kinds 2..=5 are reserved for future structured frames.
-const FILE_LOG_FRAME_HEADER_LEN: usize = 1 + 8 + 8 + 4 + 8;
-const FILE_LOG_FRAME_CRC_LEN: usize = 4;
+pub(crate) const FILE_LOG_FRAME_HEADER_LEN: usize = 1 + 8 + 8 + 4 + 8;
+pub(crate) const FILE_LOG_FRAME_CRC_LEN: usize = 4;
 const STREAM_STDOUT: u8 = 1;
 const STREAM_STDERR: u8 = 2;
 const CRC32C_POLY: u32 = 0x82F6_3B78;
@@ -85,7 +85,7 @@ const fn build_crc32c_table() -> [u32; 256] {
 
 const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
 
-fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
     let mut state = !crc;
     for &byte in bytes {
         let idx = usize::from((state as u8) ^ byte);
@@ -467,6 +467,219 @@ impl Drop for FileJobReplayLog {
     }
 }
 
+/// Lightweight append-only writer over `<job>.log` for keeper processes
+/// (RFC 0009 §4, §7).
+///
+/// Uses the exact [`FileJobReplayLog`] binary frame format without holding any
+/// event copy in memory. Tracks `(next_seq, total_bytes, file_len)`, enforces
+/// `byte_cap`, and rolls back `set_len(prev_len)` on partial or failed writes.
+#[derive(Debug)]
+pub struct JobLogAppender {
+    path: PathBuf,
+    file: File,
+    file_len: u64,
+    next_seq: Seq,
+    total_bytes: usize,
+    byte_cap: usize,
+}
+
+impl JobLogAppender {
+    /// Open an existing `<job>.log` file (already initialized with
+    /// [`FILE_LOG_MAGIC`]) for appending.
+    ///
+    /// Validates the header and scans any existing frames in O(1) memory to
+    /// resume `next_seq`, `total_bytes`, and `file_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ReplayLogIo`] on I/O failure or
+    /// [`Error::ReplayLogCorrupt`] if the magic header or an existing frame is
+    /// invalid.
+    pub fn open(path: impl AsRef<Path>, byte_cap: usize) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|source| io_err(&path, source))?;
+        Self::from_open_file(path, file, byte_cap)
+    }
+
+    /// Open an existing `<job>.log` file or create one with [`FILE_LOG_MAGIC`]
+    /// if missing or empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ReplayLogIo`] or [`Error::ReplayLogCorrupt`] on
+    /// failure.
+    pub fn create_or_open(path: impl AsRef<Path>, byte_cap: usize) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|source| io_err(&path, source))?;
+        let metadata_len = file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|source| io_err(&path, source))?;
+        if metadata_len == 0 {
+            if let Err(source) = file
+                .write_all(FILE_LOG_MAGIC)
+                .and_then(|()| file.sync_all())
+            {
+                let _ = file.set_len(0);
+                return Err(io_err(&path, source));
+            }
+            return Ok(Self {
+                path,
+                file,
+                file_len: FILE_LOG_HEADER_LEN,
+                next_seq: 0,
+                total_bytes: 0,
+                byte_cap,
+            });
+        }
+        Self::from_open_file(path, file, byte_cap)
+    }
+
+    fn from_open_file(path: PathBuf, mut file: File, byte_cap: usize) -> Result<Self> {
+        let metadata_len = file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|source| io_err(&path, source))?;
+        let max_file_len =
+            FILE_LOG_HEADER_LEN.saturating_add(u64::try_from(byte_cap).unwrap_or(u64::MAX));
+        if metadata_len > max_file_len {
+            return Err(corrupt_err(
+                &path,
+                0,
+                format!("replay log length {metadata_len} exceeds byte cap limit {max_file_len}"),
+            ));
+        }
+
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| io_err(&path, source))?;
+        let (next_seq, total_bytes, file_len) = {
+            let mut reader = BufReader::new(&mut file);
+            scan_file_log_metadata(&path, &mut reader, byte_cap)?
+        };
+        file.seek(SeekFrom::Start(file_len))
+            .map_err(|source| io_err(&path, source))?;
+
+        Ok(Self {
+            path,
+            file,
+            file_len,
+            next_seq,
+            total_bytes,
+            byte_cap,
+        })
+    }
+
+    /// Append one log chunk, enforcing `byte_cap` before writing and rolling
+    /// back the file length on write failure.
+    ///
+    /// Returns `(assigned_seq, new_file_len)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LogBufferOverflow`] if appending `data` exceeds
+    /// `byte_cap`, leaving the file untouched; or [`Error::ReplayLogIo`] /
+    /// [`Error::ReplayLogCorrupt`] on write or encoding failure.
+    pub fn append(
+        &mut self,
+        stream: LogStream,
+        data: &[u8],
+        timestamp: SystemTime,
+    ) -> Result<(Seq, u64)> {
+        let new_total = checked_event_charge(self.total_bytes, data.len(), self.byte_cap)?;
+        let seq = self.next_seq;
+        let frame = encode_frame_slice(&self.path, seq, stream, data, timestamp)?;
+        let frame_len = u64::try_from(frame.len()).map_err(|_| {
+            corrupt_err(&self.path, self.file_len, "frame length exceeds file range")
+        })?;
+        let new_file_len = self
+            .file_len
+            .checked_add(frame_len)
+            .ok_or_else(|| corrupt_err(&self.path, self.file_len, "file length overflows u64"))?;
+
+        self.write_encoded_frame(seq, new_total, new_file_len, &frame, |file, bytes| {
+            file.write_all(bytes)
+        })
+    }
+
+    fn write_encoded_frame(
+        &mut self,
+        seq: Seq,
+        new_total: usize,
+        new_file_len: u64,
+        frame: &[u8],
+        write_fn: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<(Seq, u64)> {
+        let prev_len = self.file_len;
+        if let Err(source) = self
+            .file
+            .seek(SeekFrom::Start(prev_len))
+            .and_then(|_| write_fn(&mut self.file, frame))
+        {
+            let _ = self.file.set_len(prev_len);
+            let _ = self.file.seek(SeekFrom::Start(prev_len));
+            return Err(io_err(&self.path, source));
+        }
+
+        self.file_len = new_file_len;
+        self.total_bytes = new_total;
+        self.next_seq = seq.saturating_add(1);
+        Ok((seq, new_file_len))
+    }
+
+    /// Flush all buffered log data and metadata to disk before writing an exit
+    /// record (RFC 0009 §7).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ReplayLogIo`] if `sync_all` fails.
+    pub fn sync_all(&self) -> Result<()> {
+        self.file
+            .sync_all()
+            .map_err(|source| io_err(&self.path, source))
+    }
+
+    /// Next sequence number to be assigned on append.
+    #[must_use]
+    pub fn next_seq(&self) -> Seq {
+        self.next_seq
+    }
+
+    /// Total logical bytes charged against `byte_cap`.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Current file byte length on disk.
+    #[must_use]
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Configured byte cap.
+    #[must_use]
+    pub fn byte_cap(&self) -> usize {
+        self.byte_cap
+    }
+
+    /// Path to the underlying log file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl JobReplayLog for FileJobReplayLog {
     fn append(&mut self, event: AppendLogEvent) -> Result<Seq> {
         let new_total = checked_event_charge(self.byte_total, event.data.len(), self.byte_cap)?;
@@ -633,14 +846,14 @@ impl JobReplayLog for LogBuffer {
     }
 }
 
-fn io_err(path: &Path, source: std::io::Error) -> Error {
+pub(crate) fn io_err(path: &Path, source: std::io::Error) -> Error {
     Error::ReplayLogIo {
         path: path.to_path_buf(),
         source,
     }
 }
 
-fn corrupt_err(path: &Path, offset: u64, reason: impl Into<String>) -> Error {
+pub(crate) fn corrupt_err(path: &Path, offset: u64, reason: impl Into<String>) -> Error {
     Error::ReplayLogCorrupt {
         path: path.to_path_buf(),
         offset,
@@ -653,7 +866,11 @@ fn events_since(events: &[LogEvent], from_seq: Seq) -> &[LogEvent] {
     events.get(start..).unwrap_or(&[])
 }
 
-fn checked_event_charge(byte_total: usize, data_len: usize, byte_cap: usize) -> Result<usize> {
+pub(crate) fn checked_event_charge(
+    byte_total: usize,
+    data_len: usize,
+    byte_cap: usize,
+) -> Result<usize> {
     let charge = EVENT_OVERHEAD_BYTES
         .checked_add(data_len)
         .ok_or(Error::LogBufferOverflow { cap: byte_cap })?;
@@ -671,8 +888,18 @@ fn seq_from_len(len: usize, path: &Path, offset: u64) -> Result<Seq> {
 }
 
 fn encode_frame(path: &Path, seq: Seq, event: &AppendLogEvent) -> Result<Vec<u8>> {
-    let (secs, nanos) = encode_timestamp(event.timestamp, path, 0)?;
-    let payload_len_usize = 1usize.checked_add(event.data.len()).ok_or_else(|| {
+    encode_frame_slice(path, seq, event.stream, &event.data, event.timestamp)
+}
+
+pub(crate) fn encode_frame_slice(
+    path: &Path,
+    seq: Seq,
+    stream: LogStream,
+    data: &[u8],
+    timestamp: SystemTime,
+) -> Result<Vec<u8>> {
+    let (secs, nanos) = encode_timestamp(timestamp, path, 0)?;
+    let payload_len_usize = 1usize.checked_add(data.len()).ok_or_else(|| {
         corrupt_err(
             path,
             0,
@@ -691,11 +918,135 @@ fn encode_frame(path: &Path, seq: Seq, event: &AppendLogEvent) -> Result<Vec<u8>
     frame.extend_from_slice(&secs.to_le_bytes());
     frame.extend_from_slice(&nanos.to_le_bytes());
     frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.push(encode_stream(event.stream));
-    frame.extend_from_slice(&event.data);
+    frame.push(encode_stream(stream));
+    frame.extend_from_slice(data);
     let crc = crc32c(&frame);
     frame.extend_from_slice(&crc.to_le_bytes());
     Ok(frame)
+}
+
+/// Validate magic header and scan existing frames in O(1) memory, returning
+/// `(next_seq, total_bytes, end_offset)`.
+fn scan_file_log_metadata(
+    path: &Path,
+    reader: &mut impl Read,
+    byte_cap: usize,
+) -> Result<(Seq, usize, u64)> {
+    let mut magic = [0u8; FILE_LOG_MAGIC.len()];
+    read_exact_or_corrupt(
+        path,
+        reader,
+        0,
+        &mut magic,
+        "missing replay log magic header",
+    )?;
+    if magic != *FILE_LOG_MAGIC {
+        return Err(corrupt_err(path, 0, "invalid replay log magic header"));
+    }
+
+    let mut offset = FILE_LOG_HEADER_LEN;
+    let mut next_seq: Seq = 0;
+    let mut total_bytes = 0usize;
+    let mut scratch = [0u8; 8192];
+
+    while let Some(frame_kind) = read_frame_start(path, reader)? {
+        let mut header = [0u8; FILE_LOG_FRAME_HEADER_LEN];
+        header[0] = frame_kind;
+        read_exact_or_corrupt(
+            path,
+            reader,
+            offset.saturating_add(1),
+            &mut header[1..],
+            "truncated frame header",
+        )?;
+        if frame_kind != FRAME_KIND_LOG_CHUNK {
+            let reason = if (2..=5).contains(&frame_kind) {
+                format!("unsupported reserved frame kind {frame_kind}")
+            } else {
+                format!("unknown frame kind {frame_kind}")
+            };
+            return Err(corrupt_err(path, offset, reason));
+        }
+
+        let (seq, secs, nanos, payload_len) = parse_frame_header(&header);
+        if payload_len == 0 {
+            return Err(corrupt_err(path, offset, "empty log chunk payload"));
+        }
+        if seq != next_seq {
+            return Err(corrupt_err(
+                path,
+                offset,
+                format!("expected seq {next_seq}, found {seq}"),
+            ));
+        }
+        let data_len = usize::try_from(payload_len - 1).map_err(|_| {
+            corrupt_err(
+                path,
+                offset,
+                "frame payload length exceeds addressable memory",
+            )
+        })?;
+        total_bytes = checked_event_charge(total_bytes, data_len, byte_cap)?;
+
+        let payload_offset = offset.saturating_add(FILE_LOG_FRAME_HEADER_LEN as u64);
+        let mut stream_byte = 0u8;
+        read_exact_or_corrupt(
+            path,
+            reader,
+            payload_offset,
+            std::slice::from_mut(&mut stream_byte),
+            "truncated frame payload",
+        )?;
+        let _ = decode_stream(stream_byte, path, offset)?;
+        let _ = decode_timestamp(secs, nanos, path, offset)?;
+
+        let mut actual_crc = crc32c_update(0, &header);
+        actual_crc = crc32c_update(actual_crc, std::slice::from_ref(&stream_byte));
+
+        let mut remaining = data_len;
+        let mut data_off = payload_offset.saturating_add(1);
+        while remaining > 0 {
+            let chunk = remaining.min(scratch.len());
+            read_exact_or_corrupt(
+                path,
+                reader,
+                data_off,
+                &mut scratch[..chunk],
+                "truncated frame payload",
+            )?;
+            actual_crc = crc32c_update(actual_crc, &scratch[..chunk]);
+            remaining -= chunk;
+            data_off = data_off.saturating_add(chunk as u64);
+        }
+
+        let mut crc_bytes = [0u8; FILE_LOG_FRAME_CRC_LEN];
+        read_exact_or_corrupt(
+            path,
+            reader,
+            payload_offset.saturating_add(payload_len),
+            &mut crc_bytes,
+            "truncated frame crc32c",
+        )?;
+        let expected_crc = u32::from_le_bytes(crc_bytes);
+        if actual_crc != expected_crc {
+            return Err(corrupt_err(
+                path,
+                offset,
+                format!(
+                    "frame crc32c mismatch: expected {expected_crc:#010x}, computed {actual_crc:#010x}"
+                ),
+            ));
+        }
+
+        offset = payload_offset
+            .saturating_add(payload_len)
+            .saturating_add(FILE_LOG_FRAME_CRC_LEN as u64);
+        next_seq = next_seq
+            .checked_add(1)
+            .ok_or_else(|| corrupt_err(path, offset, "event count exceeds sequence range"))?;
+    }
+
+    Ok((next_seq, total_bytes, offset))
 }
 
 fn decode_file_log(
@@ -903,7 +1254,7 @@ fn decode_frame_body(
     ))
 }
 
-fn parse_frame_header(header: &[u8; FILE_LOG_FRAME_HEADER_LEN]) -> (Seq, i64, u32, u64) {
+pub(crate) fn parse_frame_header(header: &[u8; FILE_LOG_FRAME_HEADER_LEN]) -> (Seq, i64, u32, u64) {
     let [
         _,
         s0,
@@ -977,7 +1328,7 @@ fn encode_stream(stream: LogStream) -> u8 {
     }
 }
 
-fn decode_stream(tag: u8, path: &Path, offset: u64) -> Result<LogStream> {
+pub(crate) fn decode_stream(tag: u8, path: &Path, offset: u64) -> Result<LogStream> {
     match tag {
         STREAM_STDOUT => Ok(LogStream::Stdout),
         STREAM_STDERR => Ok(LogStream::Stderr),
@@ -1009,7 +1360,12 @@ fn encode_timestamp(timestamp: SystemTime, path: &Path, offset: u64) -> Result<(
     }
 }
 
-fn decode_timestamp(secs: i64, nanos: u32, path: &Path, offset: u64) -> Result<SystemTime> {
+pub(crate) fn decode_timestamp(
+    secs: i64,
+    nanos: u32,
+    path: &Path,
+    offset: u64,
+) -> Result<SystemTime> {
     if nanos >= 1_000_000_000 {
         return Err(corrupt_err(
             path,
@@ -1528,5 +1884,44 @@ mod tests {
         std::fs::write(&bad_path, vec![b'X'; FILE_LOG_MAGIC.len()]).unwrap();
         let err = FileJobReplayLog::open_recovering(&bad_path, 1024).unwrap_err();
         assert!(matches!(err, Error::ReplayLogCorrupt { .. }));
+    }
+
+    #[test]
+    fn appender_rolls_back_file_length_on_partial_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollback.log");
+        let mut appender = JobLogAppender::create_or_open(&path, 4096).unwrap();
+        let (_, len0) = appender
+            .append(LogStream::Stdout, b"good-frame", now())
+            .unwrap();
+
+        let seq = appender.next_seq();
+        let frame =
+            encode_frame_slice(&path, seq, LogStream::Stderr, b"partial-fail", now()).unwrap();
+        let new_total =
+            checked_event_charge(appender.total_bytes(), 12, appender.byte_cap()).unwrap();
+        let new_file_len = len0 + frame.len() as u64;
+
+        let err = appender
+            .write_encoded_frame(seq, new_total, new_file_len, &frame, |file, bytes| {
+                // Simulate a partial write followed by an I/O error.
+                file.write_all(&bytes[..8])?;
+                Err(std::io::Error::from(std::io::ErrorKind::WriteZero))
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReplayLogIo { .. }));
+        assert_eq!(appender.file_len(), len0);
+        assert_eq!(appender.next_seq(), 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len0);
+
+        // Next append still succeeds and produces a completely valid log.
+        let (seq1, _) = appender
+            .append(LogStream::Stdout, b"recovered", now())
+            .unwrap();
+        assert_eq!(seq1, 1);
+        drop(appender);
+        let reopened = FileJobReplayLog::open(&path).unwrap();
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.since(0)[1].data.as_ref(), b"recovered");
     }
 }
