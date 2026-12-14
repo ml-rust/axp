@@ -209,31 +209,31 @@ define_class!(
             _listener: &VZVirtioSocketListener,
             connection: &VZVirtioSocketConnection,
             _socket_device: &VZVirtioSocketDevice,
-        ) -> bool {
+        ) -> objc2::runtime::Bool {
             // SAFETY: `connection` is a valid `VZVirtioSocketConnection` passed by VZ.
             let raw_fd = unsafe { connection.fileDescriptor() };
             if raw_fd < 0 {
-                return false;
+                return objc2::runtime::Bool::NO;
             }
             // SAFETY: `raw_fd` is an open socket descriptor owned by `connection`.
             let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
             if dup_fd < 0 {
-                return false;
+                return objc2::runtime::Bool::NO;
             }
             // SAFETY: `dup_fd >= 0` is a newly duplicated descriptor owned here.
             let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
             if set_nonblocking(owned.as_raw_fd()).is_err() {
-                return false;
+                return objc2::runtime::Bool::NO;
             }
             let std_stream = std::os::unix::net::UnixStream::from(owned);
             let _guard = self.ivars().runtime.enter();
             let Ok(tokio_stream) = tokio::net::UnixStream::from_std(std_stream) else {
-                return false;
+                return objc2::runtime::Bool::NO;
             };
             let retained_conn = objc2::Message::retain(connection);
             let vm_stream =
                 VzSocketStream::new(tokio_stream, retained_conn, self.ivars().queue.clone());
-            self.ivars().tx.try_send(Box::new(vm_stream)).is_ok()
+            objc2::runtime::Bool::new(self.ivars().tx.try_send(Box::new(vm_stream)).is_ok())
         }
     }
 );

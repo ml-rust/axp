@@ -771,11 +771,15 @@ mod macos_impl {
 
         let vm = Arc::new(vm);
         let vm_for_hook = Arc::clone(&vm);
+        let console_slot = Arc::new(std::sync::Mutex::new(Some(console_logger)));
         let remove_hook: RemoveHook = Arc::new(move || {
             let vm_ref = Arc::clone(&vm_for_hook);
+            let console_ref = Arc::clone(&console_slot);
             Box::pin(async move {
                 let _ = vm_ref.stop_with_grace(SHUTDOWN_GRACE_TIMEOUT).await;
-                console_logger.abort();
+                if let Some(logger) = console_ref.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    logger.abort();
+                }
                 Ok(())
             })
         });
