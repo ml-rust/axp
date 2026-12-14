@@ -203,6 +203,11 @@ pub struct ServerPolicy {
     /// `session.open` reports `lifecycle.durable: true`. `None` keeps all
     /// state in memory.
     pub state_dir: Option<PathBuf>,
+    /// Maximum time a keeper keeps its process tree alive with no server
+    /// (`Duration::ZERO` disables reattach-running; max `86400` seconds).
+    pub reattach_window: Duration,
+    /// Maximum number of concurrent keeper processes (default `256`).
+    pub max_keepers: usize,
 }
 
 impl Default for ServerPolicy {
@@ -270,6 +275,8 @@ impl Default for ServerPolicy {
             reserved_state_root: None,
             reserved_config_dirs: Vec::new(),
             state_dir: None,
+            reattach_window: Duration::ZERO,
+            max_keepers: axp_core::keeper::DEFAULT_MAX_KEEPERS,
         }
     }
 }
@@ -299,6 +306,18 @@ impl ServerPolicy {
     /// Set the sliding inactivity timeout applied to opened AXP sessions.
     pub fn with_session_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.session_idle_timeout = timeout;
+        self
+    }
+
+    /// Set the reattach window for keeping process trees alive across restarts.
+    pub fn with_reattach_window(mut self, window: Duration) -> Self {
+        self.reattach_window = window;
+        self
+    }
+
+    /// Set the maximum number of concurrent keeper processes.
+    pub fn with_max_keepers(mut self, max: usize) -> Self {
+        self.max_keepers = max;
         self
     }
 
@@ -876,6 +895,22 @@ impl ServerPolicy {
         }
         if self.max_environments_creating == 0 {
             return Err("max_environments_creating must be greater than 0".to_owned());
+        }
+        if !self.reattach_window.is_zero() {
+            if self.state_dir.is_none() {
+                return Err(
+                    "reattach-running requires a state directory: `--reattach-window-secs` > 0 requires `--state-dir`"
+                        .to_owned(),
+                );
+            }
+            if self.reattach_window
+                > Duration::from_secs(axp_core::keeper::MAX_REATTACH_WINDOW_SECS)
+            {
+                return Err(format!(
+                    "--reattach-window-secs must not exceed {} seconds",
+                    axp_core::keeper::MAX_REATTACH_WINDOW_SECS
+                ));
+            }
         }
         self.environment_policy()
             .validate()
@@ -1959,6 +1994,43 @@ mod tests {
             .validate_startup()
             .expect_err("zero max_environments_creating must be rejected");
         assert!(err.contains("max_environments_creating"), "err={err}");
+    }
+
+    #[test]
+    fn validate_startup_checks_reattach_window_and_state_dir() {
+        ServerPolicy::default()
+            .with_reattach_window(Duration::ZERO)
+            .validate_startup()
+            .expect("reattach_window == 0 without state_dir must succeed");
+
+        let missing_dir = ServerPolicy::default()
+            .with_reattach_window(Duration::from_secs(60))
+            .validate_startup()
+            .expect_err("reattach_window > 0 without state_dir must fail");
+        assert!(
+            missing_dir.contains("--reattach-window-secs"),
+            "err={missing_dir}"
+        );
+        assert!(missing_dir.contains("--state-dir"), "err={missing_dir}");
+
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let over_max = ServerPolicy::default()
+            .with_state_dir(Some(state_dir.path().to_path_buf()))
+            .with_reattach_window(Duration::from_secs(
+                axp_core::keeper::MAX_REATTACH_WINDOW_SECS + 1,
+            ))
+            .validate_startup()
+            .expect_err("reattach_window > 86400s must fail");
+        assert!(over_max.contains("86400"), "err={over_max}");
+
+        ServerPolicy::default()
+            .with_state_dir(Some(state_dir.path().to_path_buf()))
+            .with_reattach_window(Duration::from_secs(
+                axp_core::keeper::MAX_REATTACH_WINDOW_SECS,
+            ))
+            .with_max_keepers(0)
+            .validate_startup()
+            .expect("reattach_window == 86400s and max_keepers == 0 must succeed");
     }
 
     #[test]

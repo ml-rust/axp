@@ -1072,6 +1072,11 @@ pub(crate) async fn open_session_with_durability(
 
         let id = state.next_session_id()?;
         let cap_token = axp_core::CapToken::generate()?;
+        let bound_env_never_adopts = env_snap.as_ref().is_some_and(|s| !s.survives_restart);
+        let reattach_running = durable
+            && state.runtime.is_durable()
+            && !state.policy.reattach_window.is_zero()
+            && !bound_env_never_adopts;
         let resp = SessionOpenResponse {
             session_id: id.clone(),
             granted_tier: sandbox_tier,
@@ -1088,7 +1093,7 @@ pub(crate) async fn open_session_with_durability(
                     .policy
                     .session_idle_timeout
                     .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-                reattach_running: Some(false),
+                reattach_running: Some(reattach_running),
             }),
         };
         state.sessions.open_with_options(

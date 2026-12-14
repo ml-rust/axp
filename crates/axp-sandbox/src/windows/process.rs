@@ -9,6 +9,17 @@ use crate::windows::WindowsSandboxError;
 /// Maximum UTF-16 code unit length accepted by `cmd.exe` (RFC 0007 §7).
 pub const WINDOWS_CMD_MAX_UTF16: usize = 8191;
 
+/// Serializable AppContainer identity passed to a Windows keeper so it can
+/// spawn processes inside the session's existing AppContainer profile
+/// (RFC 0009 §5).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowsAppContainerSpec {
+    /// Validated AppContainer profile name (`axp.<12hex>.<32hex>`).
+    pub profile_name: crate::windows::WindowsProfileId,
+    /// Whether to opt out of `ALL APPLICATION PACKAGES` (LPAC mode).
+    pub lpac: bool,
+}
+
 /// Protected environment variable names (uppercase ASCII) whose client values
 /// are always ignored and replaced by the runtime (RFC 0007 §3).
 const PROTECTED_ENV_KEYS: &[&str] = &[
@@ -625,6 +636,17 @@ mod win {
                 desktop_name: profile.desktop_name().to_owned(),
                 lpac,
             }
+        }
+
+        /// Reopen the AppContainer profile named in `spec` and return both the
+        /// launch parameters and the opened [`WindowsAppContainerProfile`]
+        /// holding the keeper's private desktop handle (RFC 0009 §5).
+        pub fn from_spec(
+            spec: &super::WindowsAppContainerSpec,
+        ) -> Result<(Self, WindowsAppContainerProfile), WindowsSandboxError> {
+            let profile = WindowsAppContainerProfile::reopen_by_name(spec.profile_name.clone())?;
+            let launch = Self::from_profile(&profile, spec.lpac);
+            Ok((launch, profile))
         }
     }
 
@@ -1553,5 +1575,18 @@ mod tests {
         assert_eq!(find("zeta"), Some("1"));
         assert_eq!(find("BAD=KEY"), None);
         assert_eq!(find("BAD_VAL"), None);
+    }
+
+    #[test]
+    fn windows_app_container_spec_json_round_trips() {
+        let spec = WindowsAppContainerSpec {
+            profile_name: crate::windows::WindowsProfileId::generate("host-win")
+                .expect("profile id"),
+            lpac: true,
+        };
+        let json = serde_json::to_string(&spec).expect("serialize WindowsAppContainerSpec");
+        let decoded: WindowsAppContainerSpec =
+            serde_json::from_str(&json).expect("deserialize WindowsAppContainerSpec");
+        assert_eq!(decoded, spec);
     }
 }

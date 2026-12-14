@@ -58,6 +58,17 @@ pub struct ProfileJournalRecord {
     pub ephemeral_workspace: Option<PathBuf>,
 }
 
+impl ProfileJournalRecord {
+    /// Return this record with `owner_pid` and `owner_start_time` updated to
+    /// name a keeper process as owner (RFC 0009 §14).
+    #[must_use]
+    pub fn record_with_owner(mut self, owner_pid: u32, owner_start_time: u64) -> Self {
+        self.owner_pid = owner_pid;
+        self.owner_start_time = owner_start_time;
+        self
+    }
+}
+
 /// Lifecycle state recorded for a grant root in the ACL journal (RFC 0007 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2412,5 +2423,24 @@ mod tests {
         // The result agrees with a full replay of the same bytes.
         let replay = replay_journal_bytes(&torn).unwrap();
         assert_eq!(replay.valid_prefix_len, two_b.len());
+    }
+
+    #[test]
+    fn record_with_owner_updates_keeper_ownership_and_sweep_classification() {
+        let mut job_rec = sample_profile("host-a", "sess-1", true);
+        job_rec.job_id = Some("j_7".to_owned());
+        let updated = job_rec.record_with_owner(9001, 777_888);
+        assert_eq!(updated.owner_pid, 9001);
+        assert_eq!(updated.owner_start_time, 777_888);
+
+        let restored = BTreeSet::from(["sess-1".to_owned()]);
+        assert_eq!(
+            classify_profile_for_sweep(&updated, "host-a", true, &restored, true),
+            SweepAction::KeepLiveOwner
+        );
+        assert_eq!(
+            classify_profile_for_sweep(&updated, "host-a", true, &restored, false),
+            SweepAction::RemoveOrphan
+        );
     }
 }

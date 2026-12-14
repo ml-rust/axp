@@ -369,6 +369,9 @@ pub struct JobStatusResponse {
     pub status: JobStatusProto,
     /// Current number of buffered log events (useful for offset negotiation).
     pub seq: u64,
+    /// Whether a keeper process preserves this job across a host restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reattachable: Option<bool>,
 }
 
 /// `job.cancel` request.
@@ -955,10 +958,29 @@ mod tests {
             job_id: JobId("j_9".into()),
             status: JobStatusProto::Exited { code: 0 },
             seq: 5,
+            reattachable: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
+        assert!(
+            !json.contains("reattachable"),
+            "None must be omitted: {json}"
+        );
         let resp2: JobStatusResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, resp2);
+
+        let resp_reattach = JobStatusResponse {
+            job_id: JobId("j_10".into()),
+            status: JobStatusProto::Running,
+            seq: 42,
+            reattachable: Some(true),
+        };
+        let json_reattach = serde_json::to_string(&resp_reattach).unwrap();
+        assert!(
+            json_reattach.contains("\"reattachable\":true"),
+            "Some(true) must serialize: {json_reattach}"
+        );
+        let resp_reattach2: JobStatusResponse = serde_json::from_str(&json_reattach).unwrap();
+        assert_eq!(resp_reattach, resp_reattach2);
     }
 
     #[test]

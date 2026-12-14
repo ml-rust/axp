@@ -2311,6 +2311,7 @@ impl JobEngine {
                 .replay_log
                 .next_seq()
                 .max(j.next_event_seq.saturating_sub(1)),
+            reattachable: None,
         })
     }
 

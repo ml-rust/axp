@@ -36,9 +36,9 @@ pub use conpty::{
 };
 #[cfg(target_os = "windows")]
 pub use conpty::{WindowsPtyHandle, WindowsPtyIo, run_signal_helper_main};
+pub use job::{WindowsJobExit, WindowsJobLimits, check_keeper_breakaway_allowed};
 #[cfg(target_os = "windows")]
-pub use job::WindowsJobObject;
-pub use job::{WindowsJobExit, WindowsJobLimits};
+pub use job::{WindowsJobObject, is_peer_in_job};
 #[cfg(target_os = "windows")]
 pub use journal::{
     AclJournal, FileLockGuard, RestoredSessionProfile, SweepReport, acquire_journal_lock,
@@ -59,6 +59,7 @@ pub use probe::{
     init_windows_sandbox, init_windows_sandbox_restoring, init_windows_sandbox_with_report,
     run_checker_helper_main,
 };
+pub use process::WindowsAppContainerSpec;
 #[cfg(target_os = "windows")]
 pub use process::{
     WindowsAppContainerLaunch, WindowsChild, WindowsCommandSpec, WindowsPipeReader,

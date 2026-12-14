@@ -41,8 +41,24 @@ pub enum Command {
         #[command(subcommand)]
         command: env_cmd::EnvCommand,
     },
+    /// Manage durable host state and keeper process trees.
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
     /// Run demos against an existing AXP runtime.
     Demo(demo::DemoArgs),
+}
+
+/// Subcommands for `axp state`.
+#[derive(Debug, clap::Subcommand)]
+pub enum StateCommand {
+    /// Stop every kept process tree under a state directory while no server runs.
+    Stop {
+        /// Durable host state directory.
+        #[arg(long = "state-dir", value_name = "PATH")]
+        state_dir: std::path::PathBuf,
+    },
 }
 
 /// Arguments for the `serve` subcommand.
@@ -131,6 +147,23 @@ pub struct ServeArgs {
     /// session and job. Keep the directory outside every workspace root.
     #[arg(long = "state-dir", value_name = "PATH")]
     pub state_dir: Option<std::path::PathBuf>,
+
+    /// Maximum time in seconds a keeper keeps its process tree alive with no
+    /// server (`0` disables reattach-running; maximum `86400`).
+    #[arg(
+        long = "reattach-window-secs",
+        value_name = "SECS",
+        default_value_t = 0
+    )]
+    pub reattach_window_secs: u64,
+
+    /// Maximum number of concurrent keeper processes.
+    #[arg(
+        long = "max-keepers",
+        value_name = "N",
+        default_value_t = axp_core::keeper::DEFAULT_MAX_KEEPERS
+    )]
+    pub max_keepers: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,6 +215,15 @@ pub fn run() -> std::process::ExitCode {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("env error: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        },
+        Some(Command::State { command }) => match command {
+            StateCommand::Stop { state_dir } => {
+                eprintln!(
+                    "state error: `axp state stop --state-dir {}` is not yet wired",
+                    state_dir.display()
+                );
                 std::process::ExitCode::FAILURE
             }
         },
@@ -584,6 +626,9 @@ fn build_server_policy_with_env(
         })?;
         policy = policy.with_state_dir(Some(dir));
     }
+    policy = policy
+        .with_reattach_window(std::time::Duration::from_secs(args.reattach_window_secs))
+        .with_max_keepers(args.max_keepers);
 
     Ok(policy)
 }
@@ -991,6 +1036,44 @@ mod tests {
         let empty_env_err = build_server_policy_with_env(&default_args, Ok("  ".to_owned()))
             .expect_err("empty env must fail");
         assert_eq!(empty_env_err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn reattach_flags_and_state_stop_subcommand_parse_and_wire_into_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--state-dir",
+            dir.path().to_str().expect("utf8 path"),
+            "--reattach-window-secs",
+            "600",
+            "--max-keepers",
+            "64",
+        ])
+        .expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected Serve");
+        };
+        let policy = build_server_policy_with_env(&args, Err(std::env::VarError::NotPresent))
+            .expect("policy");
+        assert_eq!(policy.reattach_window, std::time::Duration::from_secs(600));
+        assert_eq!(policy.max_keepers, 64);
+
+        let state_cli = Cli::try_parse_from([
+            "axp",
+            "state",
+            "stop",
+            "--state-dir",
+            dir.path().to_str().expect("utf8 path"),
+        ])
+        .expect("parse state stop");
+        assert!(matches!(
+            state_cli.command,
+            Some(Command::State {
+                command: StateCommand::Stop { .. }
+            })
+        ));
     }
 
     #[test]

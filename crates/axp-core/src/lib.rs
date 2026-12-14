@@ -34,6 +34,7 @@ pub mod egress;
 pub mod environment;
 mod error;
 mod job;
+pub mod keeper;
 mod mcp;
 mod mcp_client;
 mod provider;
@@ -114,6 +115,7 @@ pub use job::{
     JobLogStream, JobReplayLog, JobStatus, JobStore, LogBuffer, LogEvent, LogStream, Seq,
     resolve_cwd,
 };
+pub use keeper::run_helper_if_requested;
 pub use mcp::{McpBridgeCommand, McpToolDescriptor, McpToolProvider};
 pub use mcp_client::McpStdioClientProvider;
 pub use provider::{
