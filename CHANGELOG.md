@@ -8,9 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- VM environment providers for macOS (`vz` via Virtualization.framework) and Windows (`hcs` via Host Compute System), advertising `env.kernel_isolation` alongside the four `env.*` guarantees.
+- VM environment providers for macOS (`vz` via Virtualization.framework) and Windows (`hcs` via Host Compute Service), advertising `env.kernel_isolation` alongside the four `env.*` guarantees.
 - `axp env image add` and `axp env kit add` CLI commands for installing and verifying content-addressed VM disk images and kernel/initramfs kits, plus `vm_kit_override_sha256` and `max_environments_creating` server configuration.
-
 - Windows `process-token` sandbox using AppContainer (with LPAC probing when available), Win32 Job Object process-tree teardown (`proc.tree_teardown`) and CPU-time limits (`cpu_time_limit`), and ConPTY terminal channels.
 - LPAC-gated `fs.read_scope` and `fs.write_scope` guarantees on Windows, bounded AppContainer ACL grant walks (`max_grant_walk_objects`, default `1_000_000`), `windows_appcontainer_mode` configuration, and the `grant_acl_partial` audit event.
 - Windows command and path validation errors (`path_reserved`, `batch_program`, `command_multiline`, `command_too_long`, `program_not_found`).

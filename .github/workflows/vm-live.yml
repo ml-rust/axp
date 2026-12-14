@@ -1,0 +1,88 @@
+name: VM Live Conformance
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to check out"
+        required: false
+        type: string
+        default: ""
+      kit_sha256_x86_64:
+        description: "SHA-256 of the x86_64 guest kit SHA256SUMS"
+        required: false
+        type: string
+        default: ""
+      kit_sha256_aarch64:
+        description: "SHA-256 of the aarch64 guest kit SHA256SUMS"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to check out"
+        required: false
+        type: string
+        default: ""
+      kit_sha256_x86_64:
+        description: "SHA-256 of the x86_64 guest kit SHA256SUMS"
+        required: false
+        type: string
+        default: ""
+      kit_sha256_aarch64:
+        description: "SHA-256 of the aarch64 guest kit SHA256SUMS"
+        required: false
+        type: string
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live-vz:
+    name: Live VM Conformance (vz / macOS)
+    runs-on: [self-hosted, axp-vz]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Run live vz conformance tests
+        env:
+          INPUT_KIT_X86_64: ${{ inputs.kit_sha256_x86_64 }}
+          INPUT_KIT_AARCH64: ${{ inputs.kit_sha256_aarch64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_KIT_X86_64}" ]]; then
+            export AXP_VM_KIT_SHA256_X86_64="${INPUT_KIT_X86_64}"
+          fi
+          if [[ -n "${INPUT_KIT_AARCH64}" ]]; then
+            export AXP_VM_KIT_SHA256_AARCH64="${INPUT_KIT_AARCH64}"
+          fi
+          AXP_VZ_LIVE_REQUIRED=1 cargo nextest run -p axp-env-vz --test vz_live --no-capture
+
+  live-hcs:
+    name: Live VM Conformance (hcs / Windows)
+    runs-on: [self-hosted, axp-hcs]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Run live hcs conformance tests
+        shell: bash
+        env:
+          INPUT_KIT_X86_64: ${{ inputs.kit_sha256_x86_64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_KIT_X86_64}" ]]; then
+            export AXP_VM_KIT_SHA256_X86_64="${INPUT_KIT_X86_64}"
+          fi
+          AXP_HCS_LIVE_REQUIRED=1 cargo nextest run -p axp-env-hcs --test hcs_live --no-capture
