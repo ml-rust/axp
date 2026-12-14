@@ -812,7 +812,7 @@ impl ServerPolicy {
                 dir.display()
             ));
         }
-        let resolved = resolve_existing_prefix(dir);
+        let state_norm = normalize_path_for_containment(dir);
         let mut roots: Vec<&PathBuf> = self.allowed_workspace_roots.iter().collect();
         match &self.default_workspace {
             Some(DefaultWorkspace::PerSessionSubdir(root) | DefaultWorkspace::Shared(root)) => {
@@ -821,10 +821,17 @@ impl ServerPolicy {
             Some(DefaultWorkspace::Empty) | None => {}
         }
         for root in roots {
-            let root_resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            if resolved.starts_with(&root_resolved) {
+            let root_norm = normalize_path_for_containment(root);
+            if state_norm.starts_with(&root_norm) {
                 return Err(format!(
                     "state_dir `{}` lies inside workspace root `{}`; choose a directory outside every workspace root",
+                    dir.display(),
+                    root.display()
+                ));
+            }
+            if root_norm.starts_with(&state_norm) {
+                return Err(format!(
+                    "state_dir `{}` is an ancestor of workspace root `{}`; choose a directory outside every workspace root",
                     dir.display(),
                     root.display()
                 ));
@@ -899,6 +906,41 @@ fn resolve_existing_prefix(path: &std::path::Path) -> PathBuf {
             _ => return path.to_path_buf(),
         }
     }
+}
+
+/// Normalize a path for containment/overlap comparison.
+///
+/// Resolves symlinks through the deepest existing ancestor via
+/// [`resolve_existing_prefix`]. On Windows, strips any `\\?\` verbatim
+/// prefix (turning `\\?\UNC\` into `\\`) and folds case so canonicalized and
+/// fallback paths compare consistently.
+pub(crate) fn normalize_path_for_containment(path: &std::path::Path) -> PathBuf {
+    let resolved = resolve_existing_prefix(path);
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            s.into_owned()
+        };
+        PathBuf::from(stripped.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// Return `true` if `a` and `b` are equal or one is an ancestor of the other,
+/// after resolving existing path prefixes (and normalizing case/verbatim
+/// prefixes on Windows).
+pub(crate) fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm_a = normalize_path_for_containment(a);
+    let norm_b = normalize_path_for_containment(b);
+    norm_a.starts_with(&norm_b) || norm_b.starts_with(&norm_a)
 }
 
 fn normalize_allowed_host(raw: &str) -> Option<String> {
@@ -1206,7 +1248,7 @@ impl AppState {
     }
 
     /// Remove expired MCP auto-sessions, closing their AXP sessions and cleaning ephemeral dirs.
-    pub(crate) fn sweep_expired_mcp_sessions(&self) {
+    pub(crate) async fn sweep_expired_mcp_sessions(&self) {
         let now = Instant::now();
         let idle_ttl = self.policy.mcp_session_idle_ttl;
         let expired: Vec<SessionId> = {
@@ -1225,7 +1267,7 @@ impl AppState {
         };
         let had_expired = !expired.is_empty();
         for sid in expired {
-            let _ = self.runtime.close_session(&sid);
+            let _ = self.runtime.close_session_async(&sid).await;
             self.cleanup_ephemeral_workspace(&sid);
         }
         if had_expired {
@@ -1237,6 +1279,20 @@ impl AppState {
     /// workspaces and attach tickets associated with them (including cascaded children).
     pub fn reap_expired_sessions(&self) -> usize {
         let reaped = self.runtime.reap_expired_session_ids();
+        let count = reaped.len();
+        for sid in reaped {
+            self.cleanup_ephemeral_workspace(&sid);
+        }
+        if count > 0 {
+            self.purge_inactive_attach_tickets();
+        }
+        count
+    }
+
+    /// Async version of [`Self::reap_expired_sessions`] that awaits async
+    /// session teardown before cleaning up ephemeral workspaces and attach tickets.
+    pub async fn reap_expired_sessions_async(&self) -> usize {
+        let reaped = self.runtime.reap_expired_session_ids_async().await;
         let count = reaped.len();
         for sid in reaped {
             self.cleanup_ephemeral_workspace(&sid);
@@ -1387,13 +1443,13 @@ impl AppState {
     }
 
     /// Close all active MCP auto-sessions (called on server shutdown).
-    pub(crate) fn close_all_mcp_sessions(&self) {
+    pub(crate) async fn close_all_mcp_sessions(&self) {
         let sessions: Vec<SessionId> = {
             let mut map = self.mcp_sessions.write().unwrap_or_else(|p| p.into_inner());
             map.drain().map(|(_, b)| b.axp_session_id).collect()
         };
         for sid in sessions {
-            let _ = self.runtime.close_session(&sid);
+            let _ = self.runtime.close_session_async(&sid).await;
             self.cleanup_ephemeral_workspace(&sid);
         }
     }
@@ -1964,5 +2020,49 @@ mod tests {
             .expect("valid private hosts")
             .validate_startup()
             .expect("strict net.connect and valid private hosts should pass");
+    }
+
+    #[test]
+    fn validate_state_dir_rejects_overlap_in_both_directions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parent = tmp.path().join("parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).expect("create_dir_all");
+
+        // state_dir inside workspace root
+        let err_inside = ServerPolicy::default()
+            .with_workspace_roots(vec![parent.clone()])
+            .expect("workspace root")
+            .with_state_dir(Some(child.clone()))
+            .validate_startup()
+            .expect_err("state_dir inside workspace root must fail");
+        assert!(err_inside.contains("lies inside workspace root"));
+
+        // state_dir as ancestor of workspace root
+        let err_ancestor = ServerPolicy::default()
+            .with_workspace_roots(vec![child.clone()])
+            .expect("workspace root")
+            .with_state_dir(Some(parent.clone()))
+            .validate_startup()
+            .expect_err("state_dir as ancestor of workspace root must fail");
+        assert!(err_ancestor.contains("is an ancestor of workspace root"));
+
+        // state_dir as ancestor of default_workspace
+        let mut policy_default_ws = ServerPolicy::default().with_state_dir(Some(parent.clone()));
+        policy_default_ws.default_workspace =
+            Some(DefaultWorkspace::PerSessionSubdir(child.clone()));
+        let err_default_ws = policy_default_ws
+            .validate_startup()
+            .expect_err("state_dir as ancestor of default_workspace must fail");
+        assert!(err_default_ws.contains("is an ancestor of workspace root"));
+
+        // Sibling state_dir is allowed
+        let sibling = tmp.path().join("state");
+        ServerPolicy::default()
+            .with_workspace_roots(vec![parent])
+            .expect("workspace root")
+            .with_state_dir(Some(sibling))
+            .validate_startup()
+            .expect("sibling state_dir must be allowed");
     }
 }

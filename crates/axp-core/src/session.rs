@@ -424,11 +424,17 @@ impl Session {
         // is the stored last activity on the monotonic clock.
         let since_activity = now.duration_since(last_activity).unwrap_or_default();
         let active_for = last_activity.duration_since(created_at).unwrap_or_default();
-        let created_instant = Instant::now()
-            .checked_sub(since_activity.saturating_add(active_for))
-            .or_else(|| Instant::now().checked_sub(since_activity))
-            .unwrap_or_else(Instant::now);
-        let last_ns = u64::try_from(active_for.as_nanos()).unwrap_or(u64::MAX);
+        let mono_now = Instant::now();
+        let (created_instant, last_ns) = if let Some(created) =
+            mono_now.checked_sub(since_activity.saturating_add(active_for))
+        {
+            (
+                created,
+                u64::try_from(active_for.as_nanos()).unwrap_or(u64::MAX),
+            )
+        } else {
+            (mono_now.checked_sub(since_activity).unwrap_or(mono_now), 0)
+        };
         let mut session = Session::new(
             record.id,
             workspace,
@@ -1816,5 +1822,45 @@ mod tests {
                 AuditEventKind::EgressDenied { host, .. } if host == "b.example.com"
             ));
         }
+    }
+
+    #[test]
+    fn from_record_never_shifts_last_activity_into_future() {
+        let now_ms = crate::durable::to_millis(SystemTime::now());
+        let token = CapToken::generate().expect("generate token");
+        let digest = TokenDigest::of(&token);
+        // Simulate a session created 365 days ago with activity 10s ago:
+        // `since_activity + active_for` (~365 days) exceeds host uptime on most
+        // test machines, so `Instant::now().checked_sub(...)` returns `None`.
+        let record = crate::durable::SessionRecord {
+            id: SessionId("sess_reboot".into()),
+            parent_session_id: None,
+            token_digest: digest.as_hex().to_string(),
+            workspace: None,
+            tier: EnforcementTier::DevNone,
+            capabilities: Vec::new(),
+            allow_in_process_providers: false,
+            protocol_version: axp_proto::PROTOCOL_VERSION.to_string(),
+            negotiated_profiles: std::collections::BTreeMap::new(),
+            resources: Vec::new(),
+            opaque_workspace: false,
+            current_revision: None,
+            created_at_ms: now_ms.saturating_sub(365 * 24 * 60 * 60 * 1000),
+            last_activity_ms: now_ms.saturating_sub(10_000),
+            expires_at_ms: None,
+            idle_timeout_ms: Some(30_000),
+            max_egress_audit_events: 16,
+            bound_environment: Default::default(),
+            ephemeral_workspace: None,
+            ended: false,
+        };
+        let session = Session::from_record(record, None, CapabilitySet::default(), digest);
+        // `last_activity` must not be in the future, so `remaining_lifetime`
+        // (driven by idle_timeout=30s with 10s elapsed) must be <= 25s.
+        let remaining = session.remaining_lifetime().expect("idle_timeout is set");
+        assert!(
+            remaining <= Duration::from_secs(25),
+            "remaining_lifetime ({remaining:?}) shifted into the future"
+        );
     }
 }

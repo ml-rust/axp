@@ -462,7 +462,7 @@ impl AxpRuntime {
                 .duration_since(SystemTime::now())
                 .unwrap_or(Duration::ZERO);
             tokio::time::sleep(delay).await;
-            match runtime.close_session(&session_id) {
+            match runtime.close_session_async(&session_id).await {
                 Ok(_) | Err(Error::SessionNotFound(_)) => {}
                 Err(err) => log_line(&format!(
                     "cannot close expired session `{}`: {err}; the expired-session reaper retries it",

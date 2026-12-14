@@ -88,13 +88,13 @@ where
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                reaper_state.reap_expired_sessions();
+                reaper_state.reap_expired_sessions_async().await;
             }
         })
     });
     let signal = async move {
         shutdown.await;
-        state.close_all_mcp_sessions();
+        state.close_all_mcp_sessions().await;
         state.runtime.shutdown();
         state.cleanup_all_ephemeral_workspaces();
     };

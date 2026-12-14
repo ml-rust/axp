@@ -504,7 +504,8 @@ mod sys {
         let Ok(n) = usize::try_from(n) else {
             return Vec::new();
         };
-        pids.truncate(n.min(pids.len()));
+        let count = n / std::mem::size_of::<libc::pid_t>();
+        pids.truncate(count.min(pids.len()));
         pids.into_iter()
             .filter_map(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid > 0)

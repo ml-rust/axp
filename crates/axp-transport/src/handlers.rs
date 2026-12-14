@@ -743,6 +743,14 @@ pub(crate) async fn open_session_with_durability(
             }
             .into());
         }
+        if let Some(state_dir) = &state.policy.state_dir
+            && crate::state::paths_overlap(ws.root(), state_dir)
+        {
+            return Err(axp_core::Error::WorkspaceViolation {
+                path: ws.root().to_path_buf(),
+            }
+            .into());
+        }
         Ok(())
     };
 
@@ -4200,6 +4208,84 @@ mod tests {
         assert!(
             opened.get("error").is_none(),
             "max_capabilities with pty.open must permit session.open with pty.open + axp.terminal: {opened}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_open_with_empty_allowed_roots_rejects_state_dir_overlap_and_allows_sibling() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("axp-state");
+        let inside_state = state_dir.join("sub");
+        let sibling = tmp.path().join("workspace");
+        std::fs::create_dir_all(&inside_state).expect("create inside_state");
+        std::fs::create_dir_all(&sibling).expect("create sibling");
+
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_state_dir(Some(state_dir.clone()));
+        assert!(policy.allowed_workspace_roots.is_empty());
+        let state = AppState::new()
+            .try_with_policy(policy)
+            .expect("valid policy");
+
+        // Equal to state_dir -> rejected
+        let equal_resp = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": state_dir.to_string_lossy(),
+                "sandbox_tier": "dev-none",
+            }),
+        )
+        .await;
+        assert!(
+            equal_resp.get("error").is_some(),
+            "workspace equal to state_dir must be rejected: {equal_resp}"
+        );
+
+        // Inside state_dir -> rejected
+        let inside_resp = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": inside_state.to_string_lossy(),
+                "sandbox_tier": "dev-none",
+            }),
+        )
+        .await;
+        assert!(
+            inside_resp.get("error").is_some(),
+            "workspace inside state_dir must be rejected: {inside_resp}"
+        );
+
+        // Enclosing state_dir -> rejected
+        let enclosing_resp = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": tmp.path().to_string_lossy(),
+                "sandbox_tier": "dev-none",
+            }),
+        )
+        .await;
+        assert!(
+            enclosing_resp.get("error").is_some(),
+            "workspace enclosing state_dir must be rejected: {enclosing_resp}"
+        );
+
+        // Sibling workspace -> allowed
+        let sibling_resp = call(
+            &state,
+            "session.open",
+            json!({
+                "workspace": sibling.to_string_lossy(),
+                "sandbox_tier": "dev-none",
+            }),
+        )
+        .await;
+        assert!(
+            sibling_resp.get("error").is_none(),
+            "sibling workspace must be allowed: {sibling_resp}"
         );
     }
 }

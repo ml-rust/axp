@@ -167,7 +167,7 @@ pub(crate) async fn mcp_handler(
                     "invalid or duplicate Mcp-Session-Id header",
                 );
             };
-            state.sweep_expired_mcp_sessions();
+            state.sweep_expired_mcp_sessions().await;
             match lookup_and_touch_mcp_session(&state, mcp_id) {
                 Some(axp_sid) => McpAuthMode::AutoExisting(axp_sid),
                 None => {
@@ -318,7 +318,7 @@ pub(crate) async fn mcp_delete_handler(
         );
     };
 
-    state.sweep_expired_mcp_sessions();
+    state.sweep_expired_mcp_sessions().await;
     let binding = {
         let mut map = state
             .mcp_sessions
@@ -333,7 +333,10 @@ pub(crate) async fn mcp_delete_handler(
             "unknown or expired MCP session",
         );
     };
-    let _ = state.runtime.close_session(&binding.axp_session_id);
+    let _ = state
+        .runtime
+        .close_session_async(&binding.axp_session_id)
+        .await;
     state.cleanup_ephemeral_workspace(&binding.axp_session_id);
     StatusCode::NO_CONTENT.into_response()
 }
@@ -505,7 +508,7 @@ async fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), 
         )));
     }
 
-    state.sweep_expired_mcp_sessions();
+    state.sweep_expired_mcp_sessions().await;
     {
         let map = state.mcp_sessions.read().unwrap_or_else(|p| p.into_inner());
         if map.len() >= state.policy.max_mcp_sessions {
@@ -564,7 +567,7 @@ async fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), 
         }
     };
     if !inserted {
-        let _ = state.runtime.close_session(&opened.session_id);
+        let _ = state.runtime.close_session_async(&opened.session_id).await;
         state.cleanup_ephemeral_workspace(&opened.session_id);
         return Err(Box::new(artifact_error_response(
             StatusCode::TOO_MANY_REQUESTS,
