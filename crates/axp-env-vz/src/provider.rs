@@ -229,12 +229,18 @@ pub fn share_tag_for_index(idx: usize) -> String {
     format!("axp-share-{idx}")
 }
 
-/// Compute the V1 allow-list of `/sys/bus/virtio/devices` entries for a `vz` VM:
-/// `1` root block + `(0 or 1)` writable block + `share_count` virtiofs +
-/// `1` vsock + `1` console + `1` entropy.
-pub fn vz_allowed_virtio_devices(has_writable_disk: bool, share_count: usize) -> Vec<String> {
-    let total = 4 + usize::from(has_writable_disk) + share_count;
-    (0..total).map(|i| format!("virtio{i}")).collect()
+/// Compute the V1 allow-list of virtio device classes for a `vz` VM (RFC 0008 §10):
+/// block (root and writable disk), socket, console and entropy, plus virtiofs when the
+/// environment has shares.
+pub fn vz_allowed_virtio_devices(share_count: usize) -> Vec<String> {
+    use axp_env_vm::devices::{
+        VIRTIO_BLOCK, VIRTIO_CONSOLE, VIRTIO_ENTROPY, VIRTIO_FS, VIRTIO_SOCKET,
+    };
+    let mut classes = vec![VIRTIO_BLOCK, VIRTIO_SOCKET, VIRTIO_CONSOLE, VIRTIO_ENTROPY];
+    if share_count > 0 {
+        classes.push(VIRTIO_FS);
+    }
+    classes.into_iter().map(str::to_owned).collect()
 }
 
 /// Parse template `user` (`"<uid>:<gid>"`), rejecting UID `0` and non-numeric values.
@@ -711,7 +717,7 @@ mod macos_impl {
             uid,
             gid,
             expected_proc_version: expected_proc_version.to_owned(),
-            allowed_device_classes: vz_allowed_virtio_devices(false, vm_shares.len()),
+            allowed_device_classes: vz_allowed_virtio_devices(vm_shares.len()),
             boot_initramfs_path: Some(initramfs_path.clone()),
             egress_proxy: None,
             watch_config: VmWatchConfig::default(),
@@ -1175,10 +1181,7 @@ mod macos_impl {
                 uid,
                 gid,
                 expected_proc_version: kit.manifest.proc_version.clone(),
-                allowed_device_classes: vz_allowed_virtio_devices(
-                    writable_disk_path.is_some(),
-                    vz_share_specs.len(),
-                ),
+                allowed_device_classes: vz_allowed_virtio_devices(vz_share_specs.len()),
                 boot_initramfs_path: Some(boot_initramfs_path.clone()),
                 egress_proxy: in_process_proxy,
                 watch_config: VmWatchConfig::default(),
@@ -1488,17 +1491,15 @@ mod tests {
         assert_eq!(share_tag_for_index(0), "axp-share-0");
         assert!(share_tag_for_index(15).len() < 36);
 
-        // Read-only rootfs, 0 shares -> root blk + vsock + console + entropy = 4 devices.
+        // No shares -> block, socket, console and entropy classes.
         assert_eq!(
-            vz_allowed_virtio_devices(false, 0),
-            vec!["virtio0", "virtio1", "virtio2", "virtio3"]
+            vz_allowed_virtio_devices(0),
+            vec!["0x0002", "0x0013", "0x0003", "0x0004"]
         );
-        // Writable rootfs, 2 shares -> root + writable + 2 shares + vsock + console + entropy = 7.
+        // Shares add the virtiofs class once, whatever their count.
         assert_eq!(
-            vz_allowed_virtio_devices(true, 2),
-            vec![
-                "virtio0", "virtio1", "virtio2", "virtio3", "virtio4", "virtio5", "virtio6"
-            ]
+            vz_allowed_virtio_devices(2),
+            vec!["0x0002", "0x0013", "0x0003", "0x0004", "0x001a"]
         );
     }
 

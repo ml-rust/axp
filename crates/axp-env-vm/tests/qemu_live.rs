@@ -1,7 +1,11 @@
 //! Live Linux QEMU/KVM (`vhost-vsock`) VM boot and control conformance test (RFC 0008).
 //!
 //! Compiles on all platforms; executes the real QEMU VM boot on Linux when
-//! `AXP_VM_QEMU_REQUIRED=1` or `AXP_VM_QEMU_KERNEL` is set.
+//! `AXP_VM_QEMU_REQUIRED=1` or `AXP_VM_QEMU_KERNEL` is set. It boots one VM with a
+//! read-only rootfs, then one with a writable rootfs. The writable case puts a static
+//! `mke2fs` in the initramfs, from `AXP_VM_QEMU_MKE2FS`, `mke2fs.static`, or a static
+//! `mke2fs` on `PATH`. With `AXP_VM_QEMU_REQUIRED=1` a missing static `mke2fs` fails the
+//! test. The cases run in sequence because both bind the same host vsock ports.
 
 #[cfg(not(target_os = "linux"))]
 #[test]
@@ -310,6 +314,15 @@ mod linux_test {
 
     #[tokio::test]
     async fn live_vm_qemu_conformance() {
+        run_case(false).await;
+        run_case(true).await;
+    }
+
+    async fn run_case(writable: bool) {
+        eprintln!(
+            "qemu_live: {} rootfs",
+            if writable { "writable" } else { "read-only" }
+        );
         let required = std::env::var("AXP_VM_QEMU_REQUIRED").ok().as_deref() == Some("1");
         let kernel_env = std::env::var("AXP_VM_QEMU_KERNEL")
             .ok()
@@ -411,8 +424,26 @@ mod linux_test {
             .set_len(32 * MIB)
             .expect("size data.img to 32 MiB");
 
-        let static_mke2fs = find_executable("mke2fs.static", &["/sbin", "/usr/sbin"])
+        let static_mke2fs = std::env::var_os("AXP_VM_QEMU_MKE2FS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| find_executable("mke2fs.static", &["/sbin", "/usr/sbin"]))
             .or_else(|| is_static_elf(&mke2fs_bin).then_some(mke2fs_bin.clone()));
+        if let Some(p) = &static_mke2fs {
+            assert!(
+                is_static_elf(p),
+                "static mke2fs `{}` is not a static executable",
+                p.display()
+            );
+        }
+        if writable && static_mke2fs.is_none() {
+            assert!(
+                !required,
+                "the writable-rootfs case needs a static mke2fs: set AXP_VM_QEMU_MKE2FS"
+            );
+            eprintln!("skipping qemu_live writable case: no static mke2fs");
+            return;
+        }
 
         let agent_bytes = fs::read(&agent_path).expect("read AXP_VM_QEMU_AGENT");
         let mke2fs_bytes = static_mke2fs
@@ -487,7 +518,7 @@ mod linux_test {
 
         let key = fill_random_32();
         let seed = fill_random_32();
-        let use_writable = mke2fs_bytes.is_some();
+        let use_writable = writable;
         let boot_cfg = VmBootConfig {
             environment_id: "env_qemu_live".to_owned(),
             generation: 1,
@@ -531,7 +562,14 @@ mod linux_test {
             uid: 1000,
             gid: 1000,
             expected_proc_version,
-            allowed_device_classes: (0..=5).map(|i| format!("virtio{i}")).collect(),
+            allowed_device_classes: [
+                axp_env_vm::devices::VIRTIO_BLOCK,
+                axp_env_vm::devices::VIRTIO_SOCKET,
+                axp_env_vm::devices::VIRTIO_CONSOLE,
+                axp_env_vm::devices::VIRTIO_ENTROPY,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             boot_initramfs_path: Some(boot_initramfs_path.clone()),
             egress_proxy: None,
             watch_config: VmWatchConfig::default(),

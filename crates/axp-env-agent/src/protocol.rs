@@ -362,8 +362,16 @@ pub enum VmDiskLocator {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmShareTransport {
-    VirtioFs { tag: String },
-    Plan9Vsock { port: u32 },
+    VirtioFs {
+        tag: String,
+    },
+    /// HCS Plan 9 share: the guest connects to Hyper-V socket `port` and attaches with
+    /// `aname`, the share's `AccessName` in the compute system config. The HCS Plan 9
+    /// server refuses an attach without it (`ENOENT`).
+    Plan9Vsock {
+        port: u32,
+        aname: String,
+    },
 }
 
 /// Share mount specification inside [`VmBootConfig`].
@@ -1488,6 +1496,7 @@ mod tests {
                     read_only: true,
                     transport: VmShareTransport::Plan9Vsock {
                         port: HCS_PLAN9_PORT_BASE,
+                        aname: "axp-share-0".to_string(),
                     },
                 },
             ],

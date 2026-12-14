@@ -18,7 +18,9 @@ Config fragments live in `guest-kit/config/kernel-x86_64.config` and `guest-kit/
 | --- | --- |
 | Both | `BLK_DEV_INITRD`, `BINFMT_ELF`, `BINFMT_SCRIPT`, `PROC_FS`, `SYSFS`, `EXT4_FS`, `EROFS_FS`, `OVERLAY_FS`, `TMPFS`, `DEVTMPFS`, `UNIX98_PTYS`, `DEVPTS_MULTIPLE_INSTANCES`, `CGROUPS`, `CGROUP_PIDS`, `MEMCG`, `CGROUP_SCHED`, `SECCOMP`, `SECCOMP_FILTER`, `SECURITY_LANDLOCK`, `LSM="landlock"`, `PID_NS`, `NAMESPACES`, `NET`, `INET`, `UNIX`, `VSOCKETS` |
 | `vz` | `ARM_PSCI_FW` (`aarch64`), `ACPI` (`x86_64`), `VIRTIO_PCI`, `VIRTIO_BLK`, `FUSE_FS`, `VIRTIO_FS`, `VIRTIO_VSOCKETS`, `VIRTIO_CONSOLE`, `HW_RANDOM_VIRTIO` |
-| `hcs` | `ACPI` (`x86_64`), `ARM_PSCI_FW` (`aarch64`), `HYPERV`, `HYPERV_STORAGE`, `BLK_DEV_SD`, `HYPERV_VSOCKETS`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `NET_9P`, `9P_FS`, `NET_9P_FD` |
+| `hcs` | `ACPI` (`x86_64`), `ARM_PSCI_FW` (`aarch64`), `HYPERV`, `HYPERV_STORAGE`, `BLK_DEV_SD`, `HYPERV_VSOCKETS`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `NET_9P`, `9P_FS`, `NET_9P_FD`, `KALLSYMS` |
+
+Each kernel builds both vsock transports, and Linux registers only one guest-to-host transport. On `hcs` the kernel command line holds `initcall_blacklist=virtio_vsock_init` so the Hyper-V transport registers. `initcall_blacklist` needs `KALLSYMS`. On `vz` the Hyper-V transport finds no VMBus and registers nothing.
 
 ### Excluded options
 
@@ -43,7 +45,8 @@ SOURCE_DATE_EPOCH=1700000000 ./guest-kit/build-kit.sh \
 
 - `build-kit.sh` packs `kernel`, `initramfs` (static musl `axp-env-agent` as `/init` and static `mke2fs`), `manifest.json`, and `SHA256SUMS`.
 - `tar` runs with `--sort=name --mtime=@$SOURCE_DATE_EPOCH --owner=0 --group=0 --numeric-owner`.
-- `--verify-reproducible` runs two independent passes and compares output bytes with `cmp -s`.
+- With `--kernel-src`, `build-kit.sh` writes the kernel's exact `/proc/version` line to `manifest.json`, read from the build's generated headers. The guest check V2 compares it byte for byte. A prebuilt `--kernel` needs `--kernel-version` and `--proc-version`.
+- `--verify-reproducible` builds the kernel twice in separate build directories (with `--kernel-src`) and assembles the kit twice. It compares the kernel images, kit tars, `SHA256SUMS` and SBOMs with `cmp -s`, and fails on any difference.
 
 ## SBOM and GPL-2.0 sources
 

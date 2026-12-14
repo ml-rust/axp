@@ -5,7 +5,7 @@
 //! All `unsafe` Win32 security and filesystem FFI code is confined to this module.
 
 use std::ffi::{OsStr, OsString, c_void};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -14,10 +14,9 @@ use std::ptr;
 
 use axp_core::environment::ShareSpec;
 use axp_core::{Error, Result};
-use axp_env_agent::protocol::HCS_PLAN9_PORT_BASE;
 use axp_env_vm::shares::{
-    VmSharePath, check_vm_share_overlaps, normalize_windows_share_path, validate_vm_share_count,
-    verify_windows_final_path_casing,
+    VmSharePath, check_vm_share_overlaps, hcs_share_guest_path, normalize_windows_share_path,
+    validate_vm_share_count, verify_windows_final_path_casing,
 };
 use axp_env_vm::sys::{set_owner_only_file, sync_file_stable};
 use serde::{Deserialize, Serialize};
@@ -94,7 +93,6 @@ pub struct PinnedHcsShare {
     pub host_path: PathBuf,
     pub guest_path: String,
     pub writable: bool,
-    pub plan9_port: u32,
     pub file_ref: u64,
     pub volume_serial: u32,
     /// Open directory handle held without `FILE_SHARE_DELETE` until environment ends.
@@ -131,8 +129,9 @@ pub fn validate_and_pin_hcs_shares(
                 cause: "path_form".to_owned(),
             })?;
         let mapped = normalize_windows_share_path(raw_str)?;
+        let guest_path = hcs_share_guest_path(share, &mapped)?;
         vm_paths.push(VmSharePath::from_windows_path(raw_str)?);
-        mapped_list.push((share, raw_str, mapped));
+        mapped_list.push((share, raw_str, mapped, guest_path));
     }
 
     // Reject overlapping grants whose shared prefix differs in case (RFC 0008 §8).
@@ -141,7 +140,7 @@ pub fn validate_and_pin_hcs_shares(
     let mut pinned = Vec::with_capacity(shares.len());
     let mut total_objects: usize = 0;
 
-    for (idx, (share, raw_str, mapped)) in mapped_list.into_iter().enumerate() {
+    for (share, raw_str, mapped, guest_path) in mapped_list {
         let drive_char = mapped.guest_components[0]
             .chars()
             .next()
@@ -262,9 +261,8 @@ pub fn validate_and_pin_hcs_shares(
 
         pinned.push(PinnedHcsShare {
             host_path: share.host_path.clone(),
-            guest_path: mapped.guest_path,
+            guest_path,
             writable: share.writable,
-            plan9_port: HCS_PLAN9_PORT_BASE + idx as u32,
             file_ref,
             volume_serial,
             _pinned_handle: pinned_handle,
@@ -283,7 +281,7 @@ fn count_subtree_objects(
 ) -> Result<usize> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        total = total.checked_add(1).unwrap_or(usize::MAX);
+        total = total.saturating_add(1);
         if total > limit {
             return Err(Error::grant_unenforced_with_path(
                 grant_label,
@@ -331,7 +329,7 @@ fn count_subtree_objects(
                 } else {
                     // Count files and reparse points (junctions/mount points/symlinks)
                     // without recursing into reparse targets (RFC 0008 §14).
-                    total = total.checked_add(1).unwrap_or(usize::MAX);
+                    total = total.saturating_add(1);
                     if total > limit {
                         return Err(Error::grant_unenforced_with_path(
                             grant_label,

@@ -1,7 +1,12 @@
 //! Live macOS Virtualization.framework (`vz`) provider integration test.
 //!
-//! Gated on `AXP_VZ_LIVE_REQUIRED=1` (set on `self-hosted, axp-vz` runners).
-//! On runners without nested virtualization, the test returns early cleanly.
+//! Runs only when `AXP_VZ_LIVE_REQUIRED=1`, and returns early otherwise. When it runs,
+//! every step must pass, so a host where the provider is unavailable fails the test.
+//!
+//! - `AXP_VZ_LIVE_IMAGE`: root filesystem image file (erofs or ext4) holding
+//!   `/bin/sh`, `uname` and `cat`, added to a temporary image store.
+//! - `AXP_VZ_LIVE_KIT`: guest kit tar whose `SHA256SUMS` hash is the compiled
+//!   `AXP_VM_KIT_SHA256_<ARCH>` or `AXP_VZ_LIVE_KIT_OVERRIDE_SHA256`.
 
 use std::path::PathBuf;
 
@@ -92,7 +97,7 @@ async fn vz_live_environment_lifecycle() {
         image: stored_image.image_ref.clone(),
         allow_mutable_image: false,
         pull: ImagePullPolicy::Never,
-        user: "0:0".to_owned(),
+        user: "1000:1000".to_owned(),
         workdir: PathBuf::from("/"),
         rootfs: RootfsMode::Writable,
         cpus: 1,
@@ -157,7 +162,7 @@ async fn vz_live_environment_lifecycle() {
     assert!(!stdout.trim().is_empty(), "uname -r must be non-empty");
 
     // Verify read/write share isolation: writing to rw succeeds, writing to ro fails.
-    let (rw_code, rw_stdout, _rw_stderr) = run_exec(
+    let (rw_code, rw_stdout, rw_stderr) = run_exec(
         handle.as_ref(),
         vec![
             "/bin/sh".to_owned(),
@@ -166,7 +171,7 @@ async fn vz_live_environment_lifecycle() {
         ],
     )
     .await;
-    assert_eq!(rw_code, Some(0));
+    assert_eq!(rw_code, Some(0), "share write/read failed: {rw_stderr}");
     assert_eq!(rw_stdout.trim(), "from-host-ro");
     assert_eq!(
         std::fs::read_to_string(rw_dir.join("out.txt"))

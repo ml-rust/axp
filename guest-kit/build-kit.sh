@@ -24,16 +24,20 @@ Usage: build-kit.sh --arch <x86_64|aarch64> --version <ver> [options]
 Options:
   --arch <arch>               Target architecture: x86_64 or aarch64
   --version <ver>             Kit version string (e.g. 0.7.0)
-  --kernel <path>             Prebuilt kernel image
+  --kernel <path>             Prebuilt kernel image (needs --kernel-version and --proc-version)
   --kernel-src <dir>          Linux kernel source tree (builds kernel if --kernel omitted)
-  --kernel-version <ver>      Kernel version string (e.g. 7.1.0)
-  --proc-version <str>        Exact /proc/version string for manifest.json
+  --kernel-version <ver>      Kernel version string (e.g. 7.1.0); read from the build with --kernel-src
+  --proc-version <str>        Exact /proc/version string for manifest.json; read from the
+                              build's generated headers with --kernel-src, and checked
+                              against them when given
   --agent <path>              Prebuilt static musl axp-env-agent binary
   --mke2fs <path>             Prebuilt static mke2fs binary
   --mke2fs-version <ver>      mke2fs version string for SPDX SBOM
   --gpl-sources-dir <dir>     Directory of pinned GPL-2.0 source archives to stage
   --output-dir <dir>          Output directory (default: dist/guest-kit)
-  --verify-reproducible       Run two independent passes and verify byte-identical output
+  --verify-reproducible       Build the kernel twice in separate build directories (with
+                              --kernel-src) and assemble the kit twice, and require
+                              byte-identical kernels, kits, SHA256SUMS and SBOMs
   -h, --help                  Show this help
 EOF
 }
@@ -135,7 +139,7 @@ fi
 
 build_kernel_from_src() {
   local src_dir="$1"
-  local build_dir="${WORK_ROOT}/kbuild"
+  local build_dir="$2"
   mkdir -p "$build_dir"
 
   export KBUILD_BUILD_TIMESTAMP="@${SOURCE_DATE_EPOCH}"
@@ -154,16 +158,24 @@ build_kernel_from_src() {
   "${src_dir}/scripts/kconfig/merge_config.sh" -m -O "$build_dir" "${build_dir}/.config" "$KERNEL_CONFIG"
   make -C "$src_dir" O="$build_dir" "${kmake_args[@]}" olddefconfig
   make -C "$src_dir" O="$build_dir" "${kmake_args[@]}" -j"$(nproc 2>/dev/null || echo 4)"
+}
 
-  KERNEL_BIN="${build_dir}/${KERNEL_IMAGE_REL}"
-  if [[ -z "$KERNEL_VERSION" && -f "${build_dir}/include/config/kernel.release" ]]; then
-    KERNEL_VERSION="$(cat "${build_dir}/include/config/kernel.release")"
+# Print the kernel's /proc/version line, built from the generated headers in the same
+# format as `linux_banner` in init/version-timestamp.c. The agent reports /proc/version
+# and check V2 compares it exactly with manifest.json (RFC 0008 §10).
+kernel_proc_version() {
+  local gen="$1/include/generated"
+  local rel by host compiler ver
+  rel="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' "${gen}/utsrelease.h")"
+  by="$(sed -n 's/^#define LINUX_COMPILE_BY[[:space:]]*"\(.*\)"$/\1/p' "${gen}/compile.h")"
+  host="$(sed -n 's/^#define LINUX_COMPILE_HOST[[:space:]]*"\(.*\)"$/\1/p' "${gen}/compile.h")"
+  compiler="$(sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\(.*\)"$/\1/p' "${gen}/compile.h")"
+  ver="$(sed -n 's/^#define UTS_VERSION "\(.*\)"$/\1/p' "${gen}/utsversion.h")"
+  if [[ -z "$rel" || -z "$by" || -z "$host" || -z "$compiler" || -z "$ver" ]]; then
+    echo "Cannot read the kernel banner from ${gen}/{utsrelease,compile,utsversion}.h" >&2
+    return 1
   fi
-  if [[ -z "$PROC_VERSION" && -f "${build_dir}/include/generated/utsrelease.h" ]]; then
-    local rel
-    rel="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' "${build_dir}/include/generated/utsrelease.h")"
-    PROC_VERSION="Linux version ${rel} (axp@reproducible) #1 SMP PREEMPT_DYNAMIC"
-  fi
+  printf 'Linux version %s (%s@%s) (%s) %s' "$rel" "$by" "$host" "$compiler" "$ver"
 }
 
 if [[ -z "$KERNEL_BIN" ]]; then
@@ -171,16 +183,45 @@ if [[ -z "$KERNEL_BIN" ]]; then
     echo "Specify either --kernel <path> or --kernel-src <dir>" >&2
     exit 2
   fi
-  build_kernel_from_src "$KERNEL_SRC"
+  KBUILD1="${WORK_ROOT}/kbuild1"
+  build_kernel_from_src "$KERNEL_SRC" "$KBUILD1"
+  KERNEL_BIN="${KBUILD1}/${KERNEL_IMAGE_REL}"
+  built_version="$(cat "${KBUILD1}/include/config/kernel.release")"
+  built_proc_version="$(kernel_proc_version "$KBUILD1")"
+  if [[ -n "$KERNEL_VERSION" && "$KERNEL_VERSION" != "$built_version" ]]; then
+    echo "--kernel-version ${KERNEL_VERSION} does not match the built kernel ${built_version}" >&2
+    exit 1
+  fi
+  if [[ -n "$PROC_VERSION" && "$PROC_VERSION" != "$built_proc_version" ]]; then
+    echo "--proc-version does not match the built kernel: ${built_proc_version}" >&2
+    exit 1
+  fi
+  KERNEL_VERSION="$built_version"
+  PROC_VERSION="$built_proc_version"
+
+  if [[ "$VERIFY_REPRODUCIBLE" -eq 1 ]]; then
+    KBUILD2="${WORK_ROOT}/kbuild2"
+    build_kernel_from_src "$KERNEL_SRC" "$KBUILD2"
+    cmp -s "$KERNEL_BIN" "${KBUILD2}/${KERNEL_IMAGE_REL}" || {
+      echo "Reproducibility check failed: ${KERNEL_IMAGE_REL} differs between kernel builds" >&2
+      exit 1
+    }
+    if [[ "$(kernel_proc_version "$KBUILD2")" != "$PROC_VERSION" ]]; then
+      echo "Reproducibility check failed: kernel banner differs between kernel builds" >&2
+      exit 1
+    fi
+  fi
+else
+  if [[ -z "$KERNEL_VERSION" || -z "$PROC_VERSION" ]]; then
+    echo "A prebuilt --kernel needs --kernel-version and --proc-version (its exact /proc/version line)" >&2
+    exit 2
+  fi
 fi
 
 if [[ ! -f "$KERNEL_BIN" ]]; then
   echo "Kernel image not found: ${KERNEL_BIN}" >&2
   exit 1
 fi
-
-KERNEL_VERSION="${KERNEL_VERSION:-7.1.0}"
-PROC_VERSION="${PROC_VERSION:-Linux version ${KERNEL_VERSION} (axp@reproducible) #1 SMP PREEMPT_DYNAMIC}"
 CONFIG_SHA256="$(sha256sum "$KERNEL_CONFIG" | awk '{print $1}')"
 CREATED_ISO="$(date -u -d "@${SOURCE_DATE_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "${SOURCE_DATE_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ')"
 

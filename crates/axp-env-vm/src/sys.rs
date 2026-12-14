@@ -201,7 +201,7 @@ pub fn set_read_only_immutable(path: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_READ, false)?;
+        win_dacl::set_protected_user_system_dacl(path, win_dacl::GENERIC_READ, false)?;
     }
 
     Ok(())
@@ -250,13 +250,16 @@ pub fn clear_immutable_and_remove(path: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_ALL, false);
+        let _ = win_dacl::set_protected_user_system_dacl(path, win_dacl::GENERIC_ALL, false);
     }
 
     #[cfg(windows)]
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
+            // Windows only: clears `FILE_ATTRIBUTE_READONLY` so the file can be removed. The
+            // lint's world-writable concern applies to Unix mode bits.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = std::fs::set_permissions(path, perms);
         }
@@ -288,7 +291,8 @@ pub fn sync_file_stable(file: &File) -> io::Result<()> {
     }
 }
 
-/// Restrict directory permissions to owner-only (`0700` on Unix, protected user-only DACL on Windows).
+/// Restrict directory permissions to owner-only (`0700` on Unix; on Windows a protected DACL
+/// for the current user and `SYSTEM`, which the Hyper-V compute service runs as).
 pub fn set_owner_only_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -297,7 +301,7 @@ pub fn set_owner_only_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_ALL, true)?;
+        win_dacl::set_protected_user_system_dacl(path, win_dacl::GENERIC_ALL, true)?;
     }
     #[cfg(all(not(unix), not(target_os = "windows")))]
     {
@@ -306,7 +310,8 @@ pub fn set_owner_only_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Restrict file permissions to owner-only (`0600` on Unix, protected user-only DACL on Windows).
+/// Restrict file permissions to owner-only (`0600` on Unix; on Windows a protected DACL
+/// for the current user and `SYSTEM`, which the Hyper-V compute service runs as).
 pub fn set_owner_only_file(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -315,7 +320,7 @@ pub fn set_owner_only_file(path: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        win_dacl::set_protected_user_dacl(path, win_dacl::GENERIC_ALL, false)?;
+        win_dacl::set_protected_user_system_dacl(path, win_dacl::GENERIC_ALL, false)?;
     }
     #[cfg(all(not(unix), not(target_os = "windows")))]
     {
@@ -335,19 +340,25 @@ mod win_dacl {
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
-        ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetTokenInformation, NO_INHERITANCE,
-        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        ACL, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+        GetTokenInformation, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     pub const GENERIC_ALL: u32 = WIN_GENERIC_ALL;
     pub const GENERIC_READ: u32 = WIN_GENERIC_READ;
 
-    pub fn set_protected_user_dacl(
+    /// Replace the DACL of `path` with a protected one granting `access_mask` to the
+    /// current user and to `SYSTEM` (`S-1-5-18`) only.
+    ///
+    /// `HcsCreateComputeSystem` opens the kernel, initramfs and VHD from the Hyper-V
+    /// compute service, which runs as `SYSTEM`, before any `HcsGrantVmAccess` entry
+    /// exists. A user-only DACL makes creation fail with `E_ACCESSDENIED` (RFC 0008 §14).
+    pub fn set_protected_user_system_dacl(
         path: &Path,
         access_mask: u32,
         inherit_children: bool,
@@ -395,7 +406,23 @@ mod win_dacl {
                 NO_INHERITANCE
             };
 
-            let ea = EXPLICIT_ACCESS_W {
+            // `SECURITY_MAX_SID_SIZE` is 68 bytes; `u32` words keep the SID 4-byte aligned.
+            let mut system_sid = [0u32; 17];
+            let mut system_sid_size = std::mem::size_of_val(&system_sid) as u32;
+            // SAFETY: `system_sid` is writable, aligned and `system_sid_size` bytes long.
+            if unsafe {
+                CreateWellKnownSid(
+                    WinLocalSystemSid,
+                    std::ptr::null_mut(),
+                    system_sid.as_mut_ptr().cast(),
+                    &mut system_sid_size,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            let entry = |sid: *mut core::ffi::c_void, trustee_type| EXPLICIT_ACCESS_W {
                 grfAccessPermissions: access_mask,
                 grfAccessMode: GRANT_ACCESS,
                 grfInheritance: inheritance,
@@ -403,14 +430,26 @@ mod win_dacl {
                     pMultipleTrustee: std::ptr::null_mut(),
                     MultipleTrusteeOperation: 0,
                     TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_USER,
-                    ptstrName: user_sid.cast(),
+                    TrusteeType: trustee_type,
+                    ptstrName: sid.cast(),
                 },
             };
+            let entries = [
+                entry(user_sid, TRUSTEE_IS_USER),
+                entry(system_sid.as_mut_ptr().cast(), TRUSTEE_IS_WELL_KNOWN_GROUP),
+            ];
 
             let mut new_dacl: *mut ACL = std::ptr::null_mut();
-            // SAFETY: `ea` points to a valid `EXPLICIT_ACCESS_W` with a valid SID for the lifetime of this call.
-            let rc = unsafe { SetEntriesInAclW(1, &ea, std::ptr::null(), &mut new_dacl) };
+            // SAFETY: `entries` holds two valid `EXPLICIT_ACCESS_W` whose SIDs (`buf`, `system_sid`)
+            // outlive this call.
+            let rc = unsafe {
+                SetEntriesInAclW(
+                    entries.len() as u32,
+                    entries.as_ptr(),
+                    std::ptr::null(),
+                    &mut new_dacl,
+                )
+            };
             if rc != ERROR_SUCCESS {
                 return Err(io::Error::from_raw_os_error(rc as i32));
             }

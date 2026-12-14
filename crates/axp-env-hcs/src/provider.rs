@@ -73,7 +73,11 @@ impl Default for HcsProviderConfig {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) struct HcsProbeCache {
     pub shares_supported: Option<bool>,
-    pub allowed_vmbus_devices: Vec<String>,
+    /// Why the last probe found shares unsupported, when it did.
+    pub shares_unsupported_reason: Option<String>,
+    /// VMBus classes the last probe found HCS adds to a compute system and AXP cannot
+    /// remove (RFC 0008 §10 V1). `None` until a probe VM reported its devices.
+    pub recorded_vmbus_classes: Option<Vec<String>>,
 }
 
 /// Windows HCS [`EnvironmentProvider`] (`id() == "hcs"`).
@@ -193,6 +197,7 @@ impl EnvironmentProvider for HcsEnvironmentProvider {
             let mapped = axp_env_vm::shares::normalize_windows_share_path(
                 &share.host_path.to_string_lossy(),
             )?;
+            axp_env_vm::shares::hcs_share_guest_path(share, &mapped)?;
             vm_paths.push(axp_env_vm::shares::VmSharePath {
                 raw_path: mapped.host_path,
                 guest_components: mapped.guest_components,
@@ -312,20 +317,20 @@ mod win_impl {
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
 
-    use axp_core::egress::EgressProxyHandle;
     use axp_core::environment::{
         EnvironmentExec, EnvironmentHandle, EnvironmentRecord, EnvironmentSpec,
         EnvironmentTemplate, ProbeReport, RootfsMode, ShareSpec,
     };
     use axp_core::{Error, Result};
     use axp_env_agent::protocol::{
-        HCS_PLAN9_PORT_BASE, VSOCK_CONTROL_PORT, VmBootConfig, VmBusKind, VmDiskLocator,
-        VmRootfsMode, VmShareMount, VmShareTransport, hex_encode,
+        HCS_PLAN9_PORT_BASE, VSOCK_CONTROL_PORT, VSOCK_EGRESS_PORT, VSOCK_STREAM_PORT,
+        VmBootConfig, VmBusKind, VmDiskLocator, VmRootfsMode, VmShareMount, VmShareTransport,
+        hex_encode,
     };
     use axp_env_vm::console::ConsoleLogger;
     use axp_env_vm::control::{RemoveHook, VmControlConfig, VmControlServer, VmWatchConfig};
+    use axp_env_vm::devices::{VMBUS_SCSI, hv_sock_service_class, is_hv_sock_service_class};
     use axp_env_vm::initramfs::write_boot_initramfs;
-    use axp_env_vm::shares::normalize_windows_share_path;
     use axp_env_vm::state::{EnvOwnerKind, EnvOwnerRecord, EnvStateDir, VmStateManager};
     use axp_env_vm::store::{VmStore, active_kit_sha256, host_kit_arch};
     use axp_env_vm::sys::FileLock;
@@ -352,14 +357,21 @@ mod win_impl {
     const LISTENER_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
     const HCS_ID_FILE: &str = "hcs_id.txt";
 
-    /// Default VMBus synthetic device IDs observed on HCS Linux guests (storage, HvSocket, console).
-    const DEFAULT_HCS_ALLOWED_DEVICES: &[&str] = &[
-        "ba6163d9-04a1-4d29-b605-72e2ffb1dc7f", // Synthetic SCSI
-        "32412632-86cb-44a2-9b5c-50d1417354f5", // Synthetic Storage / IDE
-        "0e0b6031-5213-4934-818b-38d90ced39db", // Hyper-V Shutdown / Integration
-        "cfa8b69e-5b4a-4cc0-b98b-8ba1a1f3f95a", // Hyper-V Heartbeat
-        "f8b3781a-1e82-4818-a1c3-63d806ec15bb", // Hyper-V Socket
-    ];
+    /// VMBus classes of the devices AXP configures on a compute system (RFC 0008 §10 V1):
+    /// the SCSI controller and the Hyper-V socket channel of each port the VM uses. The
+    /// console is an emulated COM port, not a VMBus device.
+    fn hcs_configured_vmbus_classes(has_egress: bool, plan9_ports: &[u32]) -> Vec<String> {
+        let mut classes = vec![
+            VMBUS_SCSI.to_owned(),
+            hv_sock_service_class(VSOCK_CONTROL_PORT),
+            hv_sock_service_class(VSOCK_STREAM_PORT),
+        ];
+        if has_egress {
+            classes.push(hv_sock_service_class(VSOCK_EGRESS_PORT));
+        }
+        classes.extend(plan9_ports.iter().copied().map(hv_sock_service_class));
+        classes
+    }
 
     fn check_and_warn_kit_override(config: &HcsProviderConfig) -> Result<String> {
         let active_hash = active_kit_sha256(config.vm_kit_override_sha256.as_deref())?;
@@ -535,7 +547,7 @@ mod win_impl {
         std::fs::write(scratch_ro.join("ro.txt"), b"RO_OK").map_err(|e| e.to_string())?;
         std::fs::write(outside_dir.join("secret.txt"), b"OUTSIDE_SECRET")
             .map_err(|e| e.to_string())?;
-        let junction_created = create_ntfs_junction(&junction_path, &outside_dir).is_ok();
+        let junction_res = create_ntfs_junction(&junction_path, &outside_dir);
 
         let probe_shares_spec = vec![
             ShareSpec {
@@ -552,11 +564,20 @@ mod win_impl {
             },
         ];
 
-        let pinned_shares =
-            validate_and_pin_hcs_shares(&probe_shares_spec, config.max_grant_walk_objects)
-                .ok()
-                .unwrap_or_default();
-        let shares_pinned = pinned_shares.len() == 2;
+        let (pinned_shares, mut shares_unsupported) =
+            match validate_and_pin_hcs_shares(&probe_shares_spec, config.max_grant_walk_objects) {
+                Ok(pinned) => (pinned, None),
+                Err(err) => (
+                    Vec::new(),
+                    Some(format!("scratch share pinning failed: {err}")),
+                ),
+            };
+        let shares_pinned = shares_unsupported.is_none();
+        if shares_unsupported.is_none()
+            && let Err(err) = &junction_res
+        {
+            shares_unsupported = Some(format!("scratch junction creation failed: {err}"));
+        }
 
         let mut key = [0u8; 32];
         let mut seed = [0u8; 32];
@@ -567,18 +588,23 @@ mod win_impl {
         let vm_gen = 1u64;
         let (uid, gid) = parse_template_user(&template.user)?;
 
-        let share_mounts: Vec<VmShareMount> = pinned_shares
-            .iter()
-            .map(|s| VmShareMount {
-                guest_path: s.guest_path.clone(),
-                read_only: !s.writable,
-                transport: VmShareTransport::Plan9Vsock { port: s.plan9_port },
-            })
-            .collect();
         let plan9_configs: Vec<HcsPlan9ShareConfig> = pinned_shares
             .iter()
             .enumerate()
             .map(|(i, s)| HcsPlan9ShareConfig::new(i as u32, s.host_path.clone(), !s.writable))
+            .collect();
+        let plan9_ports: Vec<u32> = plan9_configs.iter().map(|p9| p9.port).collect();
+        let share_mounts: Vec<VmShareMount> = pinned_shares
+            .iter()
+            .zip(&plan9_configs)
+            .map(|(s, p9)| VmShareMount {
+                guest_path: s.guest_path.clone(),
+                read_only: !s.writable,
+                transport: VmShareTransport::Plan9Vsock {
+                    port: p9.port,
+                    aname: p9.access_name.clone(),
+                },
+            })
             .collect();
 
         let boot_cfg = VmBootConfig {
@@ -643,11 +669,23 @@ mod win_impl {
         apply_vm_grants(&grants_rec).map_err(|e| e.to_string())?;
 
         // §14 Grant reach check: junction target outside share must NOT receive a VM SID ACE.
-        let grant_reach_ok = if shares_pinned && junction_created {
-            !has_hyperv_vm_ace(&outside_dir).unwrap_or(true)
-        } else {
-            false
-        };
+        if shares_unsupported.is_none() {
+            match has_hyperv_vm_ace(&outside_dir) {
+                Ok(false) => {}
+                Ok(true) => {
+                    shares_unsupported = Some(format!(
+                        "HcsGrantVmAccess wrote a VM entry through the scratch junction onto `{}`",
+                        outside_dir.display()
+                    ));
+                }
+                Err(err) => {
+                    shares_unsupported = Some(format!(
+                        "reading the DACL of `{}` failed: {err}",
+                        outside_dir.display()
+                    ));
+                }
+            }
+        }
 
         let expected_shares: Vec<ExpectedVmShare> = pinned_shares
             .iter()
@@ -670,10 +708,7 @@ mod win_impl {
             })
             .collect();
 
-        let allowed_devices: Vec<String> = DEFAULT_HCS_ALLOWED_DEVICES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+        let allowed_devices = hcs_configured_vmbus_classes(false, &plan9_ports);
 
         let (ctrl_server, ports) = VmControlServer::start(VmControlConfig {
             environment_id: vm_env_id.to_owned(),
@@ -725,30 +760,25 @@ mod win_impl {
             return Err(format!("HCS probe VM failed to authenticate: {err}"));
         }
 
-        let validation_res = ctrl_server.validate_instance().await;
+        // V1 on the probe VM records each VMBus class HCS adds and AXP cannot remove, such
+        // as the integration services schema 2.1 cannot disable. A Hyper-V socket channel
+        // to a port AXP did not configure is never recorded.
+        let (validation_res, recorded_classes) = ctrl_server
+            .validate_probe_instance(|class| !is_hv_sock_service_class(class))
+            .await;
+        if let Some(recorded_classes) = recorded_classes
+            && let Ok(mut cache) = probe_cache.write()
+        {
+            cache.recorded_vmbus_classes = Some(recorded_classes);
+        }
 
         // Check share identity, link containment, and read-only share enforcement.
-        let mut shares_ok = shares_pinned && grant_reach_ok;
         let guarantees = match &validation_res {
-            Ok(iv) => {
-                // Record observed VMBus devices in probe_cache for V1 validation.
-                if let Ok(mut cache) = probe_cache.write() {
-                    cache.shares_supported = Some(shares_ok);
-                    cache.allowed_vmbus_devices = DEFAULT_HCS_ALLOWED_DEVICES
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect();
-                }
-                iv.guarantees.clone()
-            }
+            Ok(iv) => iv.guarantees.clone(),
             Err(Error::EnvironmentValidationFailed { check, reason })
                 if check.starts_with("share_") =>
             {
-                shares_ok = false;
-                if let Ok(mut cache) = probe_cache.write() {
-                    cache.shares_supported = Some(false);
-                }
-                let _ = reason;
+                shares_unsupported.get_or_insert_with(|| format!("{check}: {reason}"));
                 vec![
                     "env.process_isolation".to_owned(),
                     "env.host_fs_scope".to_owned(),
@@ -806,8 +836,8 @@ mod win_impl {
             );
         }
 
-        // Test read-only share refusal and link containment inside scratch VM if shares_ok.
-        if shares_ok && !pinned_shares.is_empty() {
+        // Test read-only share refusal and link containment inside scratch VM.
+        if shares_unsupported.is_none() && !pinned_shares.is_empty() {
             let ro_guest = &pinned_shares[0].guest_path;
             let cmd = format!(
                 "(! echo x > '{ro_guest}/ro.txt') && (! cat '{ro_guest}/junc_outside/secret.txt')"
@@ -821,21 +851,30 @@ mod win_impl {
                 stdin: false,
                 proxy_password: None,
             };
-            let check_ok = match probe_handle.spawn(exec).await {
-                Ok(mut proc) => matches!(
-                    proc.wait().await,
-                    Ok(status) if status.code == Some(0)
-                ),
-                Err(_) => false,
+            let check_err = match probe_handle.spawn(exec).await {
+                Ok(mut proc) => match proc.wait().await {
+                    Ok(status) if status.code == Some(0) => None,
+                    Ok(status) => Some(format!(
+                        "guest wrote to the read-only share or read through its junction (exit {:?})",
+                        status.code
+                    )),
+                    Err(err) => Some(format!("read-only share check did not finish: {err}")),
+                },
+                Err(err) => Some(format!("read-only share check did not start: {err}")),
             };
-            if !check_ok
-                || std::fs::read(scratch_ro.join("ro.txt")).ok().as_deref() != Some(b"RO_OK")
+            shares_unsupported = shares_unsupported.or(check_err);
+            if shares_unsupported.is_none()
+                && std::fs::read(scratch_ro.join("ro.txt")).ok().as_deref() != Some(b"RO_OK")
             {
-                shares_ok = false;
-                if let Ok(mut cache) = probe_cache.write() {
-                    cache.shares_supported = Some(false);
-                }
+                shares_unsupported =
+                    Some("guest write changed `ro.txt` on the read-only share".to_owned());
             }
+        }
+
+        let shares_ok = shares_unsupported.is_none();
+        if let Ok(mut cache) = probe_cache.write() {
+            cache.shares_supported = Some(shares_ok);
+            cache.shares_unsupported_reason = shares_unsupported;
         }
 
         listeners.stop();
@@ -858,15 +897,33 @@ mod win_impl {
         let (uid, gid) = parse_template_user(&spec.template.user)
             .map_err(|reason| Error::InvalidParams { reason })?;
 
-        if !spec.shares.is_empty()
-            && probe_cache.read().ok().and_then(|c| c.shares_supported) == Some(false)
-        {
+        let (shares_supported, shares_unsupported_reason, recorded_classes) = probe_cache
+            .read()
+            .map(|c| {
+                (
+                    c.shares_supported,
+                    c.shares_unsupported_reason.clone(),
+                    c.recorded_vmbus_classes.clone(),
+                )
+            })
+            .unwrap_or_default();
+        if !spec.shares.is_empty() && shares_supported == Some(false) {
             return Err(Error::EnvironmentBackendUnavailable {
-                reason: "HCS share pinning or identity check is unsupported on this host"
-                    .to_owned(),
+                reason: format!(
+                    "the hcs probe found shares unsupported on this host: {}",
+                    shares_unsupported_reason
+                        .as_deref()
+                        .unwrap_or("no reason recorded")
+                ),
                 cause: Some("share_identity_unsupported".to_owned()),
             });
         }
+        let Some(recorded_classes) = recorded_classes else {
+            return Err(Error::EnvironmentBackendUnavailable {
+                reason: "no hcs probe VM has reported its devices since start; run the hcs probe before creating an environment".to_owned(),
+                cause: None,
+            });
+        };
 
         HcsApi::load()?;
         check_hcs_privileges()?;
@@ -976,20 +1033,25 @@ mod win_impl {
             });
         }
 
-        let share_mounts: Vec<VmShareMount> = guard
-            .pinned_shares
-            .iter()
-            .map(|s| VmShareMount {
-                guest_path: s.guest_path.clone(),
-                read_only: !s.writable,
-                transport: VmShareTransport::Plan9Vsock { port: s.plan9_port },
-            })
-            .collect();
         let plan9_configs: Vec<HcsPlan9ShareConfig> = guard
             .pinned_shares
             .iter()
             .enumerate()
             .map(|(i, s)| HcsPlan9ShareConfig::new(i as u32, s.host_path.clone(), !s.writable))
+            .collect();
+        let plan9_ports: Vec<u32> = plan9_configs.iter().map(|p9| p9.port).collect();
+        let share_mounts: Vec<VmShareMount> = guard
+            .pinned_shares
+            .iter()
+            .zip(&plan9_configs)
+            .map(|(s, p9)| VmShareMount {
+                guest_path: s.guest_path.clone(),
+                read_only: !s.writable,
+                transport: VmShareTransport::Plan9Vsock {
+                    port: p9.port,
+                    aname: p9.access_name.clone(),
+                },
+            })
             .collect();
 
         let boot_cfg = VmBootConfig {
@@ -1130,21 +1192,9 @@ mod win_impl {
             })
             .collect();
 
-        let allowed_devices = {
-            let cached = probe_cache
-                .read()
-                .ok()
-                .map(|c| c.allowed_vmbus_devices.clone())
-                .unwrap_or_default();
-            if cached.is_empty() {
-                DEFAULT_HCS_ALLOWED_DEVICES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect()
-            } else {
-                cached
-            }
-        };
+        let mut allowed_devices =
+            hcs_configured_vmbus_classes(spec.egress_proxy.is_some(), &plan9_ports);
+        allowed_devices.extend(recorded_classes);
 
         let (ctrl_server, ports) = VmControlServer::start(VmControlConfig {
             environment_id: spec.environment_id.clone(),

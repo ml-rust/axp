@@ -129,6 +129,35 @@ pub fn normalize_windows_share_path(raw: &str) -> Result<MappedWindowsShare> {
     })
 }
 
+/// Guest mount path of an `hcs` share (RFC 0008 §§2, 8).
+///
+/// A share whose `container_path` is its `host_path` appears at the mapped path of
+/// `mapped`, for example `C:\work\app` at `/c/work/app`. Any other `container_path`,
+/// such as the `/workspace` of a server-chosen workspace, must be an absolute guest path
+/// with `/` separators and no `.` or `..` component, and the share appears there.
+/// Anything else fails with `environment_share_invalid`, `details.cause: path_form`.
+pub fn hcs_share_guest_path(share: &ShareSpec, mapped: &MappedWindowsShare) -> Result<String> {
+    if share.container_path == share.host_path {
+        return Ok(mapped.guest_path.clone());
+    }
+    let raw = share
+        .container_path
+        .to_str()
+        .ok_or_else(|| path_form_err(&share.container_path))?;
+    let rest = raw
+        .strip_prefix('/')
+        .ok_or_else(|| path_form_err(&share.container_path))?;
+    let valid = !rest.is_empty()
+        && !raw.contains(['\\', '\0'])
+        && rest
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+    if !valid {
+        return Err(path_form_err(&share.container_path));
+    }
+    Ok(raw.to_owned())
+}
+
 /// Compare a client-supplied Windows share path against the path returned by
 /// `GetFinalPathNameByHandleW` without case, rejecting 8.3 short-name aliases or
 /// reparse/component mismatches with `environment_share_invalid` (`path_form`).
@@ -220,6 +249,44 @@ fn path_form_err(path: &Path) -> Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hcs_share_guest_path_maps_host_path_and_keeps_workspace_path() {
+        let share = |container: &str| ShareSpec {
+            host_path: PathBuf::from(r"C:\work\app"),
+            container_path: PathBuf::from(container),
+            writable: false,
+            identity_token: String::new(),
+        };
+        let mapped = normalize_windows_share_path(r"C:\work\app").unwrap();
+        assert_eq!(
+            hcs_share_guest_path(&share(r"C:\work\app"), &mapped).unwrap(),
+            "/c/work/app"
+        );
+        assert_eq!(
+            hcs_share_guest_path(&share("/workspace"), &mapped).unwrap(),
+            "/workspace"
+        );
+        assert_eq!(
+            hcs_share_guest_path(&share("/workspace/sub"), &mapped).unwrap(),
+            "/workspace/sub"
+        );
+        for bad in [
+            "",
+            "/",
+            "workspace",
+            "/a/../b",
+            "/a/./b",
+            "/a//b",
+            r"/a\b",
+            r"D:\other",
+        ] {
+            assert!(
+                hcs_share_guest_path(&share(bad), &mapped).is_err(),
+                "{bad:?} accepted"
+            );
+        }
+    }
+
     fn dummy_share_spec(idx: usize) -> ShareSpec {
         ShareSpec {
             host_path: PathBuf::from(format!("/tmp/share_{idx}")),
@@ -306,6 +373,13 @@ mod tests {
         assert!(check_vm_share_overlaps(&[sib1, sib2], true, false).is_ok());
 
         // Unicode NFC vs NFD overlapping prefix on APFS: /Users/x/é (NFC) and /Users/x/e\u{0301}/app (NFD).
+        // `from_unix_path` takes a macOS host path, which is not absolute on Windows.
+        #[cfg(unix)]
+        unicode_normalization_overlap_checks();
+    }
+
+    #[cfg(unix)]
+    fn unicode_normalization_overlap_checks() {
         let nfc = VmSharePath::from_unix_path(Path::new("/Users/x/\u{00e9}")).unwrap();
         let nfd_sub = VmSharePath::from_unix_path(Path::new("/Users/x/e\u{0301}/app")).unwrap();
         let nfd_err = check_vm_share_overlaps(&[nfc, nfd_sub], true, true).unwrap_err();

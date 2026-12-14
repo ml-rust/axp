@@ -10,6 +10,8 @@ pub mod console;
 #[forbid(unsafe_code)]
 pub mod control;
 #[forbid(unsafe_code)]
+pub mod devices;
+#[forbid(unsafe_code)]
 pub mod initramfs;
 #[forbid(unsafe_code)]
 pub mod shares;

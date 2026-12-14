@@ -81,9 +81,14 @@ pub struct HcsComputeSystemConfig {
 }
 
 /// Build the non-secret Linux kernel command line for HCS (`console=ttyS0`).
+///
+/// The guest kit kernel builds both the virtio and the Hyper-V vsock transports, and
+/// Linux registers only one guest-to-host transport. `virtio_vsock_init` registers
+/// whether or not a virtio device exists, so on HCS it is skipped with
+/// `initcall_blacklist` to let `hv_sock` register (RFC 0008 §5).
 pub fn build_hcs_kernel_cmdline(environment_id: &str, generation: u64) -> String {
     format!(
-        "console=ttyS0 quiet panic=-1 oops=panic axp_env_id={environment_id} axp_env_gen={generation}"
+        "console=ttyS0 quiet panic=-1 oops=panic initcall_blacklist=virtio_vsock_init axp_env_id={environment_id} axp_env_gen={generation}"
     )
 }
 
@@ -136,7 +141,9 @@ pub fn build_hvsock_bind_security_descriptor(user_sid: &str) -> String {
 /// - `Devices.ComPorts["0"]`: COM1 named pipe
 /// - `Devices.Plan9.Shares`: Plan 9 shares on ports `0x41586000 + n` with `Flags = 0x1` for read-only
 /// - `Devices.HvSocket.HvSocketConfig.DefaultBindSecurityDescriptor`
-/// - No network devices; integration services disabled.
+/// - No network devices. HCS schema 2.1 has no field that disables integration services
+///   (`VirtualMachine.IntegrationServices` fails with `0x8037010d`), so their VMBus
+///   devices stay offered and the guest kit builds no driver for them (RFC 0008 §§3, 14).
 pub fn build_hcs_compute_system_json(cfg: &HcsComputeSystemConfig) -> Value {
     let mut attachments = Map::new();
     attachments.insert(
@@ -239,15 +246,7 @@ pub fn build_hcs_compute_system_json(cfg: &HcsComputeSystemConfig) -> Value {
                     "AllowOvercommit": false
                 }
             },
-            "Devices": Value::Object(devices),
-            "IntegrationServices": {
-                "TimeSync": { "Enabled": false },
-                "Heartbeat": { "Enabled": false },
-                "KvpExchange": { "Enabled": false },
-                "Shutdown": { "Enabled": false },
-                "Vss": { "Enabled": false },
-                "GuestServiceInterface": { "Enabled": false }
-            }
+            "Devices": Value::Object(devices)
         }
     })
 }
@@ -614,6 +613,7 @@ mod tests {
             .unwrap();
         assert!(cmdline.contains("console=ttyS0"));
         assert!(cmdline.contains("quiet panic=-1 oops=panic"));
+        assert!(cmdline.contains("initcall_blacklist=virtio_vsock_init"));
         assert!(cmdline.contains("axp_env_id=env_123"));
         assert!(cmdline.contains("axp_env_gen=4"));
 
@@ -641,11 +641,9 @@ mod tests {
             "D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-21-100-200-300-1001)"
         );
 
-        // No network devices; integration services disabled.
+        // No network devices; schema 2.1 rejects an `IntegrationServices` field.
         assert!(vm["Devices"].get("NetworkAdapters").is_none());
-        assert_eq!(vm["IntegrationServices"]["TimeSync"]["Enabled"], false);
-        assert_eq!(vm["IntegrationServices"]["Heartbeat"]["Enabled"], false);
-        assert_eq!(vm["IntegrationServices"]["KvpExchange"]["Enabled"], false);
+        assert!(vm.get("IntegrationServices").is_none());
     }
 
     #[test]
