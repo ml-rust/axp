@@ -1,0 +1,917 @@
+//! Challenge rotation, flood-bounded listener pool, and mutual-auth client
+//! handshake for the keeper link (RFC 0009 §6).
+
+use std::path::{Path, PathBuf};
+
+use super::records::write_atomic_file;
+use crate::error::{Error, Result};
+
+const CHALLENGE_FILE: &str = "challenge";
+
+/// Manages the 32-byte random `<keeper_dir>/challenge` file (RFC 0009 §6).
+#[derive(Debug)]
+pub struct ChallengeStore {
+    dir: PathBuf,
+    current: [u8; 32],
+    #[cfg(test)]
+    fail_next_rotate: bool,
+}
+
+impl ChallengeStore {
+    /// Generate an initial 32-byte challenge and write `<keeper_dir>/challenge`
+    /// with mode `0600` (no fsync, per RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Entropy`] or [`Error::DurableState`] on failure.
+    pub fn init(keeper_dir: &Path) -> Result<Self> {
+        let mut current = [0u8; 32];
+        getrandom::getrandom(&mut current).map_err(|_| Error::Entropy)?;
+        write_atomic_file(keeper_dir, CHALLENGE_FILE, &current, false, false)?;
+        Ok(Self {
+            dir: keeper_dir.to_path_buf(),
+            current,
+            #[cfg(test)]
+            fail_next_rotate: false,
+        })
+    }
+
+    /// Return the active 32-byte challenge.
+    #[must_use]
+    pub fn current(&self) -> &[u8; 32] {
+        &self.current
+    }
+
+    /// Rotate `<keeper_dir>/challenge` via temp + rename (no fsync).
+    ///
+    /// On error, leaves the previous challenge intact both in memory and on
+    /// disk and returns `Err` (RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Entropy`] or [`Error::DurableState`] on failure.
+    pub fn rotate(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_next_rotate {
+            self.fail_next_rotate = false;
+            return Err(Error::DurableState {
+                path: self.dir.join(CHALLENGE_FILE),
+                reason: "injected challenge rotation failure".to_owned(),
+            });
+        }
+        let mut next = [0u8; 32];
+        getrandom::getrandom(&mut next).map_err(|_| Error::Entropy)?;
+        write_atomic_file(&self.dir, CHALLENGE_FILE, &next, false, false)?;
+        self.current = next;
+        Ok(())
+    }
+
+    /// Read the 32-byte challenge from `<keeper_dir>/challenge`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] on I/O failure or [`Error::InvalidToken`]
+    /// if the file length is not 32 bytes.
+    pub fn read_challenge(keeper_dir: &Path) -> Result<[u8; 32]> {
+        let path = keeper_dir.join(CHALLENGE_FILE);
+        let bytes = std::fs::read(&path).map_err(|e| Error::DurableState {
+            path: path.clone(),
+            reason: format!("read keeper challenge failed: {e}"),
+        })?;
+        bytes.try_into().map_err(|v: Vec<u8>| Error::InvalidToken {
+            reason: format!(
+                "keeper challenge length {} does not equal 32 bytes",
+                v.len()
+            ),
+        })
+    }
+}
+
+/// Statistics returned by a single nonblocking step of [`PendingPool`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStepStats {
+    /// Whether a new controller authenticated during this step.
+    pub authenticated: bool,
+    /// Number of new pending connections accepted.
+    pub accepted: usize,
+    /// Number of pending connections closed (EOF, timeout, error, or bad auth).
+    pub closed: usize,
+    /// Number of oldest `read_once` pending connections evicted at capacity.
+    pub evicted: usize,
+}
+
+#[cfg(unix)]
+mod unix_link {
+    use std::collections::VecDeque;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::RawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Instant;
+
+    use super::super::protocol::{
+        AuthFrame1, AuthFrame2, FRAME_HEADER_BYTES, FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN,
+        KeeperControl, MAX_AUTH_FRAME_BYTES, MAX_PENDING_CONNS, PENDING_TIMEOUT,
+        compute_auth1_proof, compute_auth2_proof, decode_frame_from_buf, encode_frame,
+        negotiate_protocol_version, read_frame, verify_auth1_proof, verify_auth2_proof,
+        write_frame,
+    };
+    use super::*;
+
+    /// Unauthenticated connection awaiting Frame 1 in [`PendingPool`].
+    #[derive(Debug)]
+    pub struct PendingConn {
+        /// Nonblocking peer stream.
+        pub stream: UnixStream,
+        /// Monotonic acceptance timestamp for the 1-second pending timeout.
+        pub accepted_at: Instant,
+        /// Set to `true` once the event loop has attempted to read this socket.
+        pub read_once: bool,
+        /// Buffered Frame 1 bytes read so far.
+        pub buf: Vec<u8>,
+    }
+
+    /// Authenticated keeper-side link to the single active server controller.
+    #[derive(Debug)]
+    pub struct ControllerLink {
+        stream: UnixStream,
+        read_buf: Vec<u8>,
+    }
+
+    impl ControllerLink {
+        /// Borrow the underlying `UnixStream`.
+        #[must_use]
+        pub fn stream(&self) -> &UnixStream {
+            &self.stream
+        }
+
+        /// Borrow the underlying `UnixStream` mutably.
+        pub fn stream_mut(&mut self) -> &mut UnixStream {
+            &mut self.stream
+        }
+
+        /// Send a framed payload to the authenticated server.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on framing or I/O failure.
+        pub fn send_frame(&mut self, kind: FrameKind, payload: &[u8]) -> Result<()> {
+            write_frame(&mut self.stream, kind, payload)
+        }
+
+        /// Send a [`KeeperControl`] frame to the authenticated server.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on serialization or I/O failure.
+        pub fn send_control(&mut self, msg: &KeeperControl) -> Result<()> {
+            let json = serde_json::to_vec(msg).map_err(|e| Error::ExecutionFailed {
+                reason: format!("failed serializing keeper control frame: {e}"),
+            })?;
+            self.send_frame(FrameKind::Control, &json)
+        }
+
+        /// Try to read one complete frame without blocking.
+        ///
+        /// Returns `Ok(None)` when `WouldBlock` occurs before a full frame is
+        /// available.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on EOF, framing violation, or I/O error.
+        pub fn try_recv_frame(&mut self) -> Result<Option<(FrameKind, Vec<u8>)>> {
+            let mut tmp = [0u8; 8192];
+            loop {
+                if let Some((kind, payload, consumed)) = decode_frame_from_buf(&self.read_buf)? {
+                    let owned = payload.to_vec();
+                    self.read_buf.drain(..consumed);
+                    return Ok(Some((kind, owned)));
+                }
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => {
+                        return Err(Error::ExecutionFailed {
+                            reason: "keeper controller closed connection".to_owned(),
+                        });
+                    }
+                    Ok(n) => {
+                        if self.read_buf.len() + n
+                            > FRAME_HEADER_BYTES + super::super::protocol::MAX_FRAME_BYTES
+                        {
+                            return Err(Error::ExecutionFailed {
+                                reason: "keeper controller frame exceeded maximum size".to_owned(),
+                            });
+                        }
+                        self.read_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(Error::ExecutionFailed {
+                            reason: format!("failed reading from keeper controller: {e}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        /// Pass file descriptors to the authenticated server via `SCM_RIGHTS`
+        /// (RFC 0009 §10).
+        ///
+        /// # Errors
+        ///
+        /// Returns any OS `sendmsg` error.
+        pub fn send_fds(&self, fds: &[RawFd]) -> std::io::Result<()> {
+            axp_sandbox::send_fds_unix(&self.stream, fds)
+        }
+    }
+
+    /// Flood-bounded nonblocking pending connection pool and listener driver
+    /// (RFC 0009 §6).
+    #[derive(Debug)]
+    pub struct PendingPool {
+        listener: UnixListener,
+        pending: VecDeque<PendingConn>,
+        controller: Option<ControllerLink>,
+    }
+
+    impl PendingPool {
+        /// Create a new [`PendingPool`] wrapping a nonblocking `UnixListener`.
+        #[must_use]
+        pub fn new(listener: UnixListener) -> Self {
+            Self {
+                listener,
+                pending: VecDeque::new(),
+                controller: None,
+            }
+        }
+
+        /// Borrow the underlying listener.
+        #[must_use]
+        pub fn listener(&self) -> &UnixListener {
+            &self.listener
+        }
+
+        /// Number of unauthenticated connections currently pending.
+        #[must_use]
+        pub fn pending_len(&self) -> usize {
+            self.pending.len()
+        }
+
+        /// Whether an authenticated controller is currently connected.
+        #[must_use]
+        pub fn has_controller(&self) -> bool {
+            self.controller.is_some()
+        }
+
+        /// Borrow the authenticated controller link mutably.
+        pub fn controller_mut(&mut self) -> Option<&mut ControllerLink> {
+            self.controller.as_mut()
+        }
+
+        /// Take ownership of the authenticated controller link, if any.
+        pub fn take_controller(&mut self) -> Option<ControllerLink> {
+            self.controller.take()
+        }
+
+        /// Close the active authenticated controller, if any.
+        pub fn close_controller(&mut self) {
+            self.controller = None;
+        }
+
+        /// Run one nonblocking loop step using [`Instant::now`].
+        pub fn step(&mut self, key: &[u8; 32], challenges: &mut ChallengeStore) -> PoolStepStats {
+            self.step_at(Instant::now(), key, challenges)
+        }
+
+        /// Run one nonblocking loop step at timestamp `now` following RFC 0009 §6:
+        ///
+        /// 1. Read every pending connection first (marking `read_once = true`,
+        ///    authenticating valid Frame 1, and closing invalid/expired peers).
+        /// 2. Accept at most `MAX_PENDING_CONNS - pending.len()` new connections
+        ///    after verifying peer UID.
+        /// 3. When full (`MAX_PENDING_CONNS`), evict only the oldest pending
+        ///    connection with `read_once == true`.
+        pub fn step_at(
+            &mut self,
+            now: Instant,
+            key: &[u8; 32],
+            challenges: &mut ChallengeStore,
+        ) -> PoolStepStats {
+            let mut stats = PoolStepStats::default();
+            let mut next_pending = VecDeque::with_capacity(self.pending.len());
+
+            // 1. Read every pending connection first.
+            for mut conn in self.pending.drain(..) {
+                match process_pending_conn(&mut conn, now, key, challenges) {
+                    PendingOutcome::Keep => next_pending.push_back(conn),
+                    PendingOutcome::Close => stats.closed += 1,
+                    PendingOutcome::Promote(consumed) => {
+                        conn.buf.drain(..consumed);
+                        // Closing any previous authenticated controller happens on replacement.
+                        self.controller = Some(ControllerLink {
+                            stream: conn.stream,
+                            read_buf: conn.buf,
+                        });
+                        stats.authenticated = true;
+                    }
+                }
+            }
+            self.pending = next_pending;
+
+            // 2. Accept at most `MAX_PENDING_CONNS - pending.len()` new connections.
+            while self.pending.len() < MAX_PENDING_CONNS {
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        let same_uid =
+                            axp_sandbox::verify_unix_peer_same_uid(&stream).unwrap_or(false);
+                        if !same_uid || stream.set_nonblocking(true).is_err() {
+                            stats.closed += 1;
+                            continue;
+                        }
+                        self.pending.push_back(PendingConn {
+                            stream,
+                            accepted_at: now,
+                            read_once: false,
+                            buf: Vec::new(),
+                        });
+                        stats.accepted += 1;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+
+            // 3. When full, evict only the oldest pending connection read at least once.
+            if self.pending.len() >= MAX_PENDING_CONNS {
+                if let Some(pos) = self.pending.iter().position(|c| c.read_once) {
+                    self.pending.remove(pos);
+                    stats.evicted += 1;
+                    stats.closed += 1;
+                }
+            }
+
+            stats
+        }
+    }
+
+    enum PendingOutcome {
+        Keep,
+        Close,
+        Promote(usize),
+    }
+
+    fn process_pending_conn(
+        conn: &mut PendingConn,
+        now: Instant,
+        key: &[u8; 32],
+        challenges: &mut ChallengeStore,
+    ) -> PendingOutcome {
+        let mut tmp = [0u8; MAX_AUTH_FRAME_BYTES];
+        let mut decoded_frame: Option<(FrameKind, usize)> = None;
+
+        loop {
+            match decode_frame_from_buf(&conn.buf) {
+                Ok(Some((kind, _, consumed))) => {
+                    decoded_frame = Some((kind, consumed));
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => return PendingOutcome::Close,
+            }
+
+            match conn.stream.read(&mut tmp) {
+                Ok(0) => return PendingOutcome::Close,
+                Ok(n) => {
+                    conn.read_once = true;
+                    if conn.buf.len() + n > FRAME_HEADER_BYTES + MAX_AUTH_FRAME_BYTES {
+                        return PendingOutcome::Close;
+                    }
+                    conn.buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    conn.read_once = true;
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return PendingOutcome::Close,
+            }
+        }
+
+        let Some((kind, consumed)) = decoded_frame else {
+            if now.duration_since(conn.accepted_at) >= PENDING_TIMEOUT {
+                return PendingOutcome::Close;
+            }
+            return PendingOutcome::Keep;
+        };
+
+        if kind != FrameKind::Auth {
+            return PendingOutcome::Close;
+        }
+        let payload = &conn.buf[FRAME_HEADER_BYTES..consumed];
+        let Ok(frame1) = serde_json::from_slice::<AuthFrame1>(payload) else {
+            return PendingOutcome::Close;
+        };
+        if !verify_auth1_proof(key, challenges.current(), &frame1) {
+            return PendingOutcome::Close;
+        }
+        // Rotate challenge BEFORE serving the link; on failure close and keep old challenge.
+        if challenges.rotate().is_err() {
+            return PendingOutcome::Close;
+        }
+
+        let mut keeper_nonce = [0u8; 32];
+        if getrandom::getrandom(&mut keeper_nonce).is_err() {
+            return PendingOutcome::Close;
+        }
+        let frame2 = AuthFrame2 {
+            keeper_nonce,
+            proof: compute_auth2_proof(key, &frame1.server_nonce, &keeper_nonce),
+            proto_min: KEEPER_PROTO_MIN,
+            proto_max: KEEPER_PROTO_MAX,
+        };
+        let Ok(frame2_json) = serde_json::to_vec(&frame2) else {
+            return PendingOutcome::Close;
+        };
+        let Ok(encoded) = encode_frame(FrameKind::Auth, &frame2_json) else {
+            return PendingOutcome::Close;
+        };
+        if write_nonblocking_all(&mut conn.stream, &encoded).is_err() {
+            return PendingOutcome::Close;
+        }
+
+        PendingOutcome::Promote(consumed)
+    }
+
+    fn write_nonblocking_all(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
+        let mut off = 0;
+        while off < bytes.len() {
+            match stream.write(&bytes[off..]) {
+                Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero)),
+                Ok(n) => off += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Server-side authenticated link returned by [`connect_and_authenticate`].
+    #[derive(Debug)]
+    pub struct AuthenticatedLink {
+        stream: UnixStream,
+        proto_version: u16,
+    }
+
+    impl AuthenticatedLink {
+        /// Negotiated keeper protocol version.
+        #[must_use]
+        pub fn proto_version(&self) -> u16 {
+            self.proto_version
+        }
+
+        /// Borrow the underlying `UnixStream`.
+        #[must_use]
+        pub fn stream(&self) -> &UnixStream {
+            &self.stream
+        }
+
+        /// Consume this link and return the underlying `UnixStream`.
+        #[must_use]
+        pub fn into_stream(self) -> UnixStream {
+            self.stream
+        }
+
+        /// Send a framed payload to the keeper.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on framing or I/O failure.
+        pub fn send_frame(&mut self, kind: FrameKind, payload: &[u8]) -> Result<()> {
+            write_frame(&mut self.stream, kind, payload)
+        }
+
+        /// Read one complete frame from the keeper.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on framing, EOF, or I/O failure.
+        pub fn recv_frame(&mut self) -> Result<(FrameKind, Vec<u8>)> {
+            read_frame(&mut self.stream)
+        }
+
+        /// Send a [`KeeperControl`] frame to the keeper.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on serialization or I/O failure.
+        pub fn send_control(&mut self, msg: &KeeperControl) -> Result<()> {
+            let json = serde_json::to_vec(msg).map_err(|e| Error::ExecutionFailed {
+                reason: format!("failed serializing keeper control frame: {e}"),
+            })?;
+            self.send_frame(FrameKind::Control, &json)
+        }
+
+        /// Read and deserialize a [`KeeperControl`] frame from the keeper.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on read error, unexpected frame
+        /// kind, or JSON parse failure.
+        pub fn recv_control(&mut self) -> Result<KeeperControl> {
+            let (kind, payload) = self.recv_frame()?;
+            if kind != FrameKind::Control {
+                return Err(Error::ExecutionFailed {
+                    reason: format!("expected keeper control frame, got {kind:?}"),
+                });
+            }
+            serde_json::from_slice(&payload).map_err(|e| Error::ExecutionFailed {
+                reason: format!("failed parsing keeper control frame: {e}"),
+            })
+        }
+
+        /// Receive egress listener descriptors passed by the keeper via `SCM_RIGHTS`
+        /// (RFC 0009 §10).
+        ///
+        /// # Errors
+        ///
+        /// Returns any OS `recvmsg` error.
+        pub fn recv_fds(&self, max_fds: usize) -> std::io::Result<Vec<std::os::fd::OwnedFd>> {
+            axp_sandbox::recv_fds_unix(&self.stream, max_fds)
+        }
+    }
+
+    /// Read `<keeper_dir>/challenge`, connect to the keeper's Unix socket, send
+    /// Frame 1 immediately, verify Frame 2, and negotiate the protocol version
+    /// (RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] on filesystem or socket errors,
+    /// [`Error::InvalidToken`] on Frame 2 verification failure, or
+    /// [`Error::ExecutionFailed`] when no common keeper protocol version exists.
+    pub fn connect_and_authenticate(
+        keeper_dir: &Path,
+        key: &[u8; 32],
+    ) -> Result<AuthenticatedLink> {
+        let challenge = ChallengeStore::read_challenge(keeper_dir)?;
+        let mut stream = axp_sandbox::connect_keeper_unix_stream(keeper_dir).map_err(|e| {
+            Error::DurableState {
+                path: keeper_dir.join("sock"),
+                reason: format!("connect keeper socket failed: {e}"),
+            }
+        })?;
+
+        let mut server_nonce = [0u8; 32];
+        getrandom::getrandom(&mut server_nonce).map_err(|_| Error::Entropy)?;
+        let frame1 = AuthFrame1 {
+            server_nonce,
+            proof: compute_auth1_proof(key, &challenge, &server_nonce),
+        };
+        let frame1_json = serde_json::to_vec(&frame1).map_err(|e| Error::ExecutionFailed {
+            reason: format!("serialize AuthFrame1 failed: {e}"),
+        })?;
+        write_frame(&mut stream, FrameKind::Auth, &frame1_json)?;
+
+        let (kind, payload) = read_frame(&mut stream)?;
+        if kind != FrameKind::Auth {
+            return Err(Error::InvalidToken {
+                reason: format!("expected AuthFrame2, got {kind:?}"),
+            });
+        }
+        let frame2: AuthFrame2 =
+            serde_json::from_slice(&payload).map_err(|e| Error::InvalidToken {
+                reason: format!("invalid AuthFrame2 payload: {e}"),
+            })?;
+        if !verify_auth2_proof(key, &server_nonce, &frame2) {
+            return Err(Error::InvalidToken {
+                reason: "keeper Frame 2 HMAC verification failed".to_owned(),
+            });
+        }
+        let proto_version = negotiate_protocol_version(frame2.proto_min, frame2.proto_max)
+            .ok_or_else(|| Error::ExecutionFailed {
+                reason: format!(
+                    "incompatible keeper protocol range [{}, {}]; server supports [{KEEPER_PROTO_MIN}, {KEEPER_PROTO_MAX}]",
+                    frame2.proto_min, frame2.proto_max
+                ),
+            })?;
+
+        Ok(AuthenticatedLink {
+            stream,
+            proto_version,
+        })
+    }
+}
+
+#[cfg(unix)]
+pub use unix_link::{
+    AuthenticatedLink, ControllerLink, PendingConn, PendingPool, connect_and_authenticate,
+};
+
+#[cfg(not(unix))]
+mod non_unix_link {
+    use super::*;
+
+    /// Placeholder authenticated link on non-Unix targets.
+    #[derive(Debug)]
+    pub struct AuthenticatedLink {
+        proto_version: u16,
+    }
+
+    impl AuthenticatedLink {
+        /// Negotiated keeper protocol version.
+        #[must_use]
+        pub fn proto_version(&self) -> u16 {
+            self.proto_version
+        }
+    }
+
+    /// Connect and authenticate against a keeper on non-Unix platforms.
+    ///
+    /// # Errors
+    ///
+    /// Currently returns [`Error::NotImplemented`] until Windows named-pipe
+    /// client handshake wiring lands.
+    pub fn connect_and_authenticate(
+        _keeper_dir: &Path,
+        _key: &[u8; 32],
+    ) -> Result<AuthenticatedLink> {
+        Err(Error::NotImplemented(
+            "windows keeper named-pipe link client",
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+pub use non_unix_link::{AuthenticatedLink, connect_and_authenticate};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use crate::keeper::protocol::{
+        AuthFrame1, FrameKind, KEEPER_PROTO_MIN, KeeperControl, MAX_PENDING_CONNS, PENDING_TIMEOUT,
+        compute_auth1_proof, write_frame,
+    };
+    #[cfg(unix)]
+    use crate::keeper::records::generate_keeper_key;
+    #[cfg(unix)]
+    use std::io::{ErrorKind, Read};
+    #[cfg(unix)]
+    use std::time::Instant;
+
+    #[cfg(unix)]
+    #[test]
+    fn handshake_rotates_challenge_and_rejects_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = generate_keeper_key().expect("key");
+        let mut challenges = ChallengeStore::init(dir.path()).expect("init challenge");
+        let initial_challenge = *challenges.current();
+
+        let listener = axp_sandbox::bind_keeper_unix_listener(dir.path()).expect("bind listener");
+        let mut pool = PendingPool::new(listener);
+
+        let dir_path = dir.path().to_path_buf();
+        let client_handle = std::thread::spawn(move || connect_and_authenticate(&dir_path, &key));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !pool.has_controller() {
+            assert!(Instant::now() < deadline, "handshake timed out");
+            let _ = pool.step(&key, &mut challenges);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let mut client = client_handle
+            .join()
+            .expect("client thread")
+            .expect("client auth");
+        assert_eq!(client.proto_version(), KEEPER_PROTO_MIN);
+
+        // Challenge rotated on disk and in memory.
+        let rotated_on_disk = ChallengeStore::read_challenge(dir.path()).expect("read challenge");
+        assert_ne!(rotated_on_disk, initial_challenge);
+        assert_eq!(&rotated_on_disk, challenges.current());
+
+        // Control message round-trip over authenticated link.
+        let ctrl = pool.controller_mut().expect("controller");
+        ctrl.send_control(&KeeperControl::StatusReq)
+            .expect("send control");
+        let received = client.recv_control().expect("recv control");
+        assert_eq!(received, KeeperControl::StatusReq);
+
+        // Replaying Frame 1 built with the initial challenge must fail.
+        let mut replay_nonce = [0u8; 32];
+        getrandom::getrandom(&mut replay_nonce).expect("nonce");
+        let replay_frame1 = AuthFrame1 {
+            server_nonce: replay_nonce,
+            proof: compute_auth1_proof(&key, &initial_challenge, &replay_nonce),
+        };
+        let mut replay_stream =
+            axp_sandbox::connect_keeper_unix_stream(dir.path()).expect("connect replay");
+        let replay_json = serde_json::to_vec(&replay_frame1).expect("json");
+        write_frame(&mut replay_stream, FrameKind::Auth, &replay_json).expect("write replay");
+
+        let mut replay_closed = false;
+        for _ in 0..50 {
+            let stats = pool.step(&key, &mut challenges);
+            assert!(!stats.authenticated, "replayed frame 1 must not auth");
+            let mut byte = [0u8; 1];
+            replay_stream.set_nonblocking(true).expect("nonblocking");
+            match replay_stream.read(&mut byte) {
+                Ok(0) => {
+                    replay_closed = true;
+                    break;
+                }
+                Ok(_) => panic!("keeper must not send Frame 2 to replayed Frame 1"),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => {
+                    replay_closed = true;
+                    break;
+                }
+            }
+        }
+        assert!(replay_closed, "replayed connection must be closed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forged_frame1_closed_immediately_without_disrupting_listener() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = generate_keeper_key().expect("key");
+        let mut challenges = ChallengeStore::init(dir.path()).expect("init challenge");
+        let listener = axp_sandbox::bind_keeper_unix_listener(dir.path()).expect("bind listener");
+        let mut pool = PendingPool::new(listener);
+
+        let mut forged = axp_sandbox::connect_keeper_unix_stream(dir.path()).expect("connect");
+        let forged_frame = AuthFrame1 {
+            server_nonce: [0xAA; 32],
+            proof: [0xBB; 32],
+        };
+        write_frame(
+            &mut forged,
+            FrameKind::Auth,
+            &serde_json::to_vec(&forged_frame).expect("json"),
+        )
+        .expect("write forged");
+
+        let mut closed = false;
+        for _ in 0..50 {
+            let stats = pool.step(&key, &mut challenges);
+            assert!(!stats.authenticated);
+            if stats.closed > 0 {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(closed, "forged connection must be closed");
+        assert!(!pool.has_controller());
+
+        forged.set_nonblocking(true).expect("nonblocking");
+        let mut byte = [0u8; 1];
+        assert!(matches!(forged.read(&mut byte), Ok(0) | Err(_)));
+
+        // Listener remains healthy for a legitimate client.
+        let dir_path = dir.path().to_path_buf();
+        let client_handle = std::thread::spawn(move || connect_and_authenticate(&dir_path, &key));
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !pool.has_controller() {
+            assert!(Instant::now() < deadline, "valid handshake timed out");
+            let _ = pool.step(&key, &mut challenges);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let client = client_handle.join().expect("join").expect("auth ok");
+        assert_eq!(client.proto_version(), KEEPER_PROTO_MIN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn challenge_rotation_failure_closes_conn_and_keeps_old_challenge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = generate_keeper_key().expect("key");
+        let mut challenges = ChallengeStore::init(dir.path()).expect("init challenge");
+        let old_challenge = *challenges.current();
+        challenges.fail_next_rotate = true;
+
+        let listener = axp_sandbox::bind_keeper_unix_listener(dir.path()).expect("bind listener");
+        let mut pool = PendingPool::new(listener);
+
+        let dir_path = dir.path().to_path_buf();
+        let client_handle = std::thread::spawn(move || connect_and_authenticate(&dir_path, &key));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_close = false;
+        while Instant::now() < deadline {
+            let stats = pool.step(&key, &mut challenges);
+            assert!(!stats.authenticated);
+            if stats.closed > 0 {
+                saw_close = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(saw_close);
+        assert!(!pool.has_controller());
+        assert_eq!(challenges.current(), &old_challenge);
+        assert_eq!(
+            ChallengeStore::read_challenge(dir.path()).expect("read"),
+            old_challenge
+        );
+        assert!(client_handle.join().expect("join").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flood_of_64_idle_connections_does_not_block_authenticated_client() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = generate_keeper_key().expect("key");
+        let mut challenges = ChallengeStore::init(dir.path()).expect("init challenge");
+        let listener = axp_sandbox::bind_keeper_unix_listener(dir.path()).expect("bind listener");
+        let mut pool = PendingPool::new(listener);
+
+        // Open 64 idle connections that send nothing.
+        let mut idle_conns = Vec::with_capacity(MAX_PENDING_CONNS);
+        for _ in 0..MAX_PENDING_CONNS {
+            idle_conns
+                .push(axp_sandbox::connect_keeper_unix_stream(dir.path()).expect("connect idle"));
+        }
+
+        // Step 1: accepts all 64 (read_once = false, nothing evicted yet).
+        let s1 = pool.step(&key, &mut challenges);
+        assert_eq!(s1.accepted, MAX_PENDING_CONNS);
+        assert_eq!(pool.pending_len(), MAX_PENDING_CONNS);
+        assert_eq!(s1.evicted, 0);
+
+        // Step 2: reads all 64 (read_once = true) and evicts 1 oldest read_once conn.
+        let s2 = pool.step(&key, &mut challenges);
+        assert_eq!(s2.evicted, 1);
+        assert_eq!(pool.pending_len(), MAX_PENDING_CONNS - 1);
+
+        // Real server connects and sends Frame 1 immediately, well before 1s timeout.
+        let dir_path = dir.path().to_path_buf();
+        let client_handle = std::thread::spawn(move || connect_and_authenticate(&dir_path, &key));
+
+        let start = Instant::now();
+        while !pool.has_controller() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(500),
+                "real authenticated client was blocked by idle flood"
+            );
+            let _ = pool.step(&key, &mut challenges);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let client = client_handle
+            .join()
+            .expect("client join")
+            .expect("client auth under flood");
+        assert_eq!(client.proto_version(), KEEPER_PROTO_MIN);
+        drop(idle_conns);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_timeout_closes_idle_connection_and_new_controller_replaces_old() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = generate_keeper_key().expect("key");
+        let mut challenges = ChallengeStore::init(dir.path()).expect("init challenge");
+        let listener = axp_sandbox::bind_keeper_unix_listener(dir.path()).expect("bind listener");
+        let mut pool = PendingPool::new(listener);
+
+        let _idle = axp_sandbox::connect_keeper_unix_stream(dir.path()).expect("connect idle");
+        let t0 = Instant::now();
+        let s1 = pool.step_at(t0, &key, &mut challenges);
+        assert_eq!(s1.accepted, 1);
+        assert_eq!(pool.pending_len(), 1);
+
+        let s2 = pool.step_at(t0 + PENDING_TIMEOUT, &key, &mut challenges);
+        assert_eq!(s2.closed, 1);
+        assert_eq!(pool.pending_len(), 0);
+
+        // Authenticate first controller, then second controller replaces it.
+        let dir1 = dir.path().to_path_buf();
+        let h1 = std::thread::spawn(move || connect_and_authenticate(&dir1, &key));
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !pool.has_controller() {
+            assert!(Instant::now() < deadline);
+            let _ = pool.step(&key, &mut challenges);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut c1 = h1.join().expect("h1").expect("c1");
+
+        let dir2 = dir.path().to_path_buf();
+        let h2 = std::thread::spawn(move || connect_and_authenticate(&dir2, &key));
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline);
+            let stats = pool.step(&key, &mut challenges);
+            if stats.authenticated {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _c2 = h2.join().expect("h2").expect("c2");
+        assert!(c1.recv_frame().is_err(), "prior controller must be closed");
+    }
+}

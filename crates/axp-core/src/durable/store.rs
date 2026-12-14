@@ -1077,6 +1077,7 @@ mod tests {
             environment_binding: None,
             idempotency: key.map(|k| (k.to_owned(), "fp".to_owned())),
             released_log_seq: None,
+            keeper: None,
         }
     }
 
@@ -1101,6 +1102,7 @@ mod tests {
             detail: None,
             down_seq: 0,
             up_seq: 0,
+            keeper: None,
         }
     }
 

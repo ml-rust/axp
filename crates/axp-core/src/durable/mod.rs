@@ -29,7 +29,7 @@ mod records;
 mod store;
 
 pub(crate) use events::JobEventFile;
-pub use records::{ChannelRecord, IdempotencyRecord, JobRecord, SessionRecord};
+pub use records::{ChannelRecord, IdempotencyRecord, JobRecord, KeeperRef, SessionRecord};
 pub(crate) use records::{from_millis, to_millis};
 pub(crate) use store::IdKind;
 pub use store::{DurableStore, StoredState};

@@ -77,6 +77,20 @@ pub struct SessionRecord {
     pub ended: bool,
 }
 
+/// Keeper metadata stored on a reattachable job or channel record (RFC 0009 §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeeperRef {
+    /// Keeper owner identifier (`j_N` or `c_N`).
+    pub owner: String,
+    /// Keeper directory (`<state_dir>/keepers/<owner>`).
+    pub dir: PathBuf,
+    /// Lowercase hex SHA-256 digest of the 32-byte keeper key.
+    pub key_sha256: String,
+    /// Windows named pipe path (`\\.\pipe\axp-keeper-<random>`), when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipe_name: Option<String>,
+}
+
 /// A job as a durable host admits it, written before the job starts.
 ///
 /// The job's status is not part of the record. It comes from the job's event
@@ -103,6 +117,9 @@ pub struct JobRecord {
     /// job's outcome frames, and the log file is gone.
     #[serde(default)]
     pub released_log_seq: Option<u64>,
+    /// Reattachable keeper reference when supervised by a keeper (RFC 0009 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper: Option<KeeperRef>,
 }
 
 /// One stored `(session_id, idempotency_key)` entry.
@@ -140,6 +157,9 @@ pub struct ChannelRecord {
     pub down_seq: u64,
     /// The next upstream `seq` at close.
     pub up_seq: u64,
+    /// Reattachable keeper reference when supervised by a keeper (RFC 0009 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper: Option<KeeperRef>,
 }
 
 impl ChannelRecord {
@@ -147,5 +167,44 @@ impl ChannelRecord {
     #[must_use]
     pub fn id(&self) -> &ChannelId {
         &self.open.channel_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeper_ref_is_backward_compatible_with_0_9_0_job_and_channel_records() {
+        let job = JobRecord {
+            id: JobId("j_1".to_owned()),
+            session_id: SessionId("s_1".to_owned()),
+            payload: JobPayload::Command {
+                command: "true".to_owned(),
+            },
+            cwd: PathBuf::from("/tmp"),
+            created_at_ms: 1,
+            environment_binding: None,
+            idempotency: None,
+            released_log_seq: None,
+            keeper: None,
+        };
+        let json_without_keeper = serde_json::to_string(&job).expect("serialize job");
+        assert!(!json_without_keeper.contains("\"keeper\""));
+        let decoded_job: JobRecord =
+            serde_json::from_str(&json_without_keeper).expect("deserialize job");
+        assert!(decoded_job.keeper.is_none());
+
+        let mut with_keeper = decoded_job;
+        with_keeper.keeper = Some(KeeperRef {
+            owner: "j_1".to_owned(),
+            dir: PathBuf::from("/var/lib/axp/keepers/j_1"),
+            key_sha256: "a".repeat(64),
+            pipe_name: None,
+        });
+        let json_with_keeper = serde_json::to_string(&with_keeper).expect("serialize keeper job");
+        let decoded_with_keeper: JobRecord =
+            serde_json::from_str(&json_with_keeper).expect("deserialize keeper job");
+        assert_eq!(decoded_with_keeper.keeper, with_keeper.keeper);
     }
 }

@@ -1878,6 +1878,7 @@ impl AxpRuntime {
             detail: None,
             down_seq: 0,
             up_seq: 0,
+            keeper: None,
         };
         if let Err(err) = store.put_channel(&record) {
             channel
@@ -1929,6 +1930,7 @@ impl AxpRuntime {
             detail: None,
             down_seq: 0,
             up_seq: 0,
+            keeper: None,
         };
         store.put_channel(&record)?;
         Ok(Some((store, channel_id)))

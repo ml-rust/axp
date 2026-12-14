@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod link;
+pub mod protocol;
+pub mod records;
+
 use crate::error::{Error, Result};
 
 /// CLI flag passed to the keeper binary to verify keeper mode is wired.
