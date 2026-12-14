@@ -50,7 +50,7 @@ use axp_proto::{
     JobEventFrame, JobId, JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest,
     JobStartResponse, JobStatusProto, SessionId,
 };
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 use axp_sandbox::SandboxError;
 use axp_sandbox::SandboxPolicy;
 
@@ -76,7 +76,7 @@ use crate::{
     session::{AuditEventKind, SessionStore},
     workspace::Workspace,
 };
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 use crate::{
     capability::NetConnectTarget,
     egress::{EgressProxyHandle, FdBudgetGuard, generate_proxy_password},
@@ -101,7 +101,7 @@ pub const DEFAULT_MAX_RETAINED_JOBS_PER_SESSION: usize = 128;
 pub const DEFAULT_IN_PROCESS_CONCURRENCY: usize = 32;
 
 /// Fallback `PATH` used when the host `PATH` is unset or has no absolute entries.
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 const DEFAULT_SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The per-job identity handed to the drainer task: the bits it needs to push
@@ -172,6 +172,7 @@ struct InProcessJobRun {
 struct CodeCapabilityContext {
     session_id: SessionId,
     job_id: Arc<std::sync::OnceLock<JobId>>,
+    #[cfg(not(target_os = "windows"))]
     sessions: SessionStore,
     registry: Arc<RwLock<ProviderRegistry>>,
     capabilities: CapabilitySet,
@@ -186,8 +187,14 @@ struct CodeCapabilityContext {
     cancel_token: CancellationToken,
     deadline: Option<std::time::Instant>,
     implicit_workspace_read: bool,
+    /// Windows runs no egress proxy: it refuses `net.connect` at `process-token`.
+    #[cfg(not(target_os = "windows"))]
     egress_policy: Arc<RwLock<EgressPolicy>>,
+    #[cfg(not(target_os = "windows"))]
     egress_state: Arc<EgressRuntimeState>,
+    /// The engine that starts capability trees on Windows, each under a Job Object.
+    #[cfg(target_os = "windows")]
+    engine: JobEngine,
 }
 
 #[cfg(feature = "codemode")]
@@ -1149,6 +1156,7 @@ impl JobEngine {
         let capability_context = CodeCapabilityContext {
             session_id: req.session_id.clone(),
             job_id: Arc::clone(&job_id_slot),
+            #[cfg(not(target_os = "windows"))]
             sessions: self.sessions.clone(),
             registry: self.registry.clone(),
             capabilities: code_job.capabilities,
@@ -1163,8 +1171,12 @@ impl JobEngine {
             cancel_token: cancel_token.clone(),
             deadline,
             implicit_workspace_read: code_job.implicit_workspace_read,
+            #[cfg(not(target_os = "windows"))]
             egress_policy: Arc::clone(&self.egress_policy),
+            #[cfg(not(target_os = "windows"))]
             egress_state: Arc::clone(&self.egress_state),
+            #[cfg(target_os = "windows")]
+            engine: self.clone(),
         };
         let capability_invoke: CapabilityInvokeHandler = Arc::new(move |name, params_json| {
             invoke_code_capability(&capability_context, name, params_json)
@@ -2615,7 +2627,7 @@ impl JobEventStream {
     }
 }
 
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 struct PreparedEgressProxy {
     listeners: Vec<tokio::net::TcpListener>,
     password: String,
@@ -2625,7 +2637,7 @@ struct PreparedEgressProxy {
 }
 
 /// Configure environment, stdio, and process-group isolation, apply `policy`, and spawn `cmd`.
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 #[allow(clippy::too_many_arguments)]
 fn spawn_sandboxed_command(
     mut cmd: tokio::process::Command,
@@ -2769,7 +2781,7 @@ fn spawn_sandboxed_command(
 }
 
 /// Clear the child's environment and repopulate only sanitized `PATH`, `TERM`, and optional `HOME`.
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<&Workspace>) {
     cmd.env_clear();
 
@@ -2793,10 +2805,10 @@ pub(crate) fn sanitize_env(cmd: &mut tokio::process::Command, workspace: Option<
 }
 
 /// Drop guard that kills a spawned child's process group unless disarmed after reaping.
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 struct ProcessGroupGuard(Option<u32>);
 
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 impl ProcessGroupGuard {
     fn new(pgid: Option<u32>) -> Self {
         Self(pgid)
@@ -2813,7 +2825,7 @@ impl ProcessGroupGuard {
     }
 }
 
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.kill_now();
@@ -2821,14 +2833,14 @@ impl Drop for ProcessGroupGuard {
 }
 
 /// Kill the child's entire process group and signal the direct child handle as a fallback.
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 fn kill_child_tree(child: &mut tokio::process::Child, guard: &ProcessGroupGuard) {
     guard.kill_now();
     let _ = child.start_kill();
 }
 
 /// Kill the child process group, wait up to [`WAIT_TIMEOUT`] to reap it, and disarm the guard.
-#[cfg(any(not(target_os = "windows"), feature = "codemode"))]
+#[cfg(not(target_os = "windows"))]
 async fn abort_child_tree(child: &mut tokio::process::Child, pg_guard: &mut ProcessGroupGuard) {
     kill_child_tree(child, pg_guard);
     let _ = tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await;
@@ -3165,31 +3177,40 @@ fn invoke_code_capability(
                 context.implicit_workspace_read,
             )?;
 
-            let egress_policy = context
-                .egress_policy
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
             let job_id = context
                 .job_id
                 .get()
                 .cloned()
                 .unwrap_or_else(|| JobId("j_unknown".to_owned()));
-            run_resolved_command_sync(
-                &context.runtime_handle,
-                resolved,
-                &context.workspace,
-                &context.cwd,
-                context.stdout_byte_cap,
-                policy,
-                &context.capabilities,
-                &context.session_id,
-                &job_id,
-                &context.sessions,
-                egress_policy,
-                &context.egress_state,
-                &context.cancel,
-            )
+            #[cfg(target_os = "windows")]
+            {
+                context.runtime_handle.block_on(run_windows_capability_tree(
+                    context, &job_id, resolved, policy,
+                ))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let egress_policy = context
+                    .egress_policy
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                run_resolved_command_sync(
+                    &context.runtime_handle,
+                    resolved,
+                    &context.workspace,
+                    &context.cwd,
+                    context.stdout_byte_cap,
+                    policy,
+                    &context.capabilities,
+                    &context.session_id,
+                    &job_id,
+                    &context.sessions,
+                    egress_policy,
+                    &context.egress_state,
+                    &context.cancel,
+                )
+            }
         }
         ExecutionTrust::TrustedInProcess => {
             if !context.allow_in_process_providers {
@@ -3220,6 +3241,200 @@ fn invoke_code_capability(
                 ))
         }
     }
+}
+
+/// Run a code-mode capability command on Windows as its own process tree under a
+/// Job Object (RFC 0007 §3), so cancel and exit end every process of the tree.
+#[cfg(all(feature = "codemode", target_os = "windows"))]
+async fn run_windows_capability_tree(
+    context: &CodeCapabilityContext,
+    job_id: &JobId,
+    resolved: ResolvedCommand,
+    policy: SandboxPolicy,
+) -> Result<String> {
+    if context.cancel.is_cancelled() {
+        return Err(Error::JobSpawn {
+            reason: "capability command cancelled".into(),
+        });
+    }
+    let system_root = axp_sandbox::windows::process::windows_system_root()
+        .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+    let path_env = axp_sandbox::windows::process::build_windows_system_path(
+        &system_root,
+        std::env::var("PATH").ok().as_deref(),
+    );
+    let program = axp_sandbox::windows::process::resolve_windows_program(
+        &resolved.program,
+        &context.cwd,
+        &path_env,
+    )
+    .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+    let command_line = axp_sandbox::windows::process::build_windows_argv_line(
+        &program.to_string_lossy(),
+        &resolved.args,
+    );
+    let mut tree = context
+        .engine
+        .spawn_windows_tree(
+            &context.session_id,
+            job_id,
+            &context.cwd,
+            program,
+            command_line,
+            &policy,
+            context.tier,
+            Some(context.workspace.root()),
+        )
+        .await?;
+
+    let result =
+        drive_windows_capability_tree(&mut tree, context.stdout_byte_cap, &context.cancel).await;
+
+    // Every tree ends with no process left (RFC 0007 §3), including processes the
+    // command left running after it exited. A tree that stays alive after the
+    // first drain is killed again in the background until it is empty.
+    let WindowsTree {
+        child,
+        job,
+        profile,
+        dev_none_tmp,
+    } = tree;
+    let drained = job
+        .terminate_and_drain_async(STUCK_TREE_RETRY)
+        .await
+        .unwrap_or(false);
+    drop(child);
+    if drained {
+        if let Some(p) = profile {
+            p.release().await;
+        }
+        drop(dev_none_tmp);
+    } else {
+        context.runtime_handle.spawn(async move {
+            drain_job_until_empty(&job, "code-mode capability").await;
+            if let Some(p) = profile {
+                p.release().await;
+            }
+            drop(dev_none_tmp);
+        });
+    }
+    result
+}
+
+/// Read a Windows capability tree's stdout up to `stdout_byte_cap` until the
+/// command exits, ending the tree through its Job Object on cancel or overflow.
+#[cfg(all(feature = "codemode", target_os = "windows"))]
+async fn drive_windows_capability_tree(
+    tree: &mut WindowsTree,
+    stdout_byte_cap: usize,
+    cancel: &HostCapabilityCancelState,
+) -> Result<String> {
+    let mut out = tree.child.stdout.take();
+    let mut err = tree.child.stderr.take();
+    // The command reads no input: closing stdin gives it end of file.
+    drop(tree.child.stdin.take());
+    let mut out_done = out.is_none();
+    // Stderr is drained and dropped, as the Unix path sends it to the null device.
+    let mut err_done = err.is_none();
+    let mut bytes = Vec::new();
+    let mut buf_out = [0u8; DRAIN_BUF_SIZE];
+    let mut buf_err = [0u8; DRAIN_BUF_SIZE];
+    let mut killed = false;
+    let mut exit = None;
+    let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut poll_cancel = tokio::time::interval(Duration::from_millis(10));
+    let job = std::sync::Arc::clone(&tree.job);
+    let wait_fut = tree.child.wait();
+    tokio::pin!(wait_fut);
+
+    loop {
+        tokio::select! {
+            biased;
+
+            _ = poll_cancel.tick(), if !killed => {
+                if cancel.is_cancelled() {
+                    killed = true;
+                    let _ = job.terminate(1);
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                }
+            }
+
+            _ = sleep_or_pending(&mut drain_sleep), if drain_sleep.is_some() => {
+                out_done = true;
+                err_done = true;
+                drain_sleep = None;
+            }
+
+            res = &mut wait_fut, if exit.is_none() => {
+                exit = Some(res);
+                // The tree ends when its first process exits (RFC 0007 §3). A
+                // background process that inherited the pipe would keep it open, so
+                // the runtime ends the job now and reads what the pipe still holds.
+                let _ = job.terminate(1);
+                if drain_sleep.is_none() {
+                    drain_sleep = Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                }
+            }
+
+            n = read_windows_pipe(&mut out, &mut buf_out), if !out_done => {
+                match n {
+                    Ok(0) | Err(_) => out_done = true,
+                    Ok(n) => {
+                        if bytes.len().saturating_add(n) > stdout_byte_cap {
+                            let _ = job.terminate(1);
+                            return Err(Error::LogBufferOverflow {
+                                cap: stdout_byte_cap,
+                            });
+                        }
+                        bytes.extend_from_slice(&buf_out[..n]);
+                    }
+                }
+            }
+
+            n = read_windows_pipe(&mut err, &mut buf_err), if !err_done => {
+                if matches!(n, Ok(0) | Err(_)) {
+                    err_done = true;
+                }
+            }
+        }
+
+        if out_done && err_done && (exit.is_some() || killed) {
+            break;
+        }
+    }
+
+    if killed || cancel.is_cancelled() {
+        return Err(Error::JobSpawn {
+            reason: "capability command cancelled".into(),
+        });
+    }
+    match exit {
+        Some(Ok(axp_sandbox::windows::WindowsJobExit::Exited(0))) => {}
+        Some(Ok(axp_sandbox::windows::WindowsJobExit::Exited(code))) => {
+            return Err(Error::JobSpawn {
+                reason: format!("capability command exited with exit code: {code}"),
+            });
+        }
+        Some(Ok(axp_sandbox::windows::WindowsJobExit::CpuTimeLimit)) => {
+            return Err(Error::JobSpawn {
+                reason: "capability command exceeded its cpu time limit".into(),
+            });
+        }
+        Some(Err(e)) => {
+            return Err(Error::JobSpawn {
+                reason: e.to_string(),
+            });
+        }
+        None => {
+            return Err(Error::JobSpawn {
+                reason: "capability command status was not available".into(),
+            });
+        }
+    }
+
+    String::from_utf8(bytes).map_err(|e| Error::JobSpawn {
+        reason: format!("capability stdout was not valid UTF-8: {e}"),
+    })
 }
 
 #[cfg(feature = "codemode")]
@@ -3280,7 +3495,7 @@ async fn run_in_process_code_capability(
     })
 }
 
-#[cfg(feature = "codemode")]
+#[cfg(all(feature = "codemode", not(target_os = "windows")))]
 #[allow(clippy::too_many_arguments)]
 fn run_resolved_command_sync(
     runtime_handle: &tokio::runtime::Handle,
@@ -3313,7 +3528,7 @@ fn run_resolved_command_sync(
     ))
 }
 
-#[cfg(feature = "codemode")]
+#[cfg(all(feature = "codemode", not(target_os = "windows")))]
 #[allow(clippy::too_many_arguments)]
 async fn run_resolved_command(
     resolved: ResolvedCommand,
@@ -3370,7 +3585,7 @@ async fn run_resolved_command(
     result
 }
 
-#[cfg(feature = "codemode")]
+#[cfg(all(feature = "codemode", not(target_os = "windows")))]
 async fn drive_resolved_command(
     child: &mut tokio::process::Child,
     pg_guard: &mut ProcessGroupGuard,
@@ -3489,6 +3704,17 @@ pub(crate) fn cpu_time_limit_error_detail() -> axp_proto::ErrorDetail {
         field_path: None,
         details: Some(serde_json::json!({ "reason": "cpu_time_limit" })),
     }
+}
+
+/// A process tree that [`JobEngine::spawn_windows_tree`] started. The tree owns
+/// its Job Object, its profile when it runs in an AppContainer, and the session's
+/// temp directory while it runs.
+#[cfg(target_os = "windows")]
+pub(crate) struct WindowsTree {
+    child: axp_sandbox::windows::process::WindowsChild,
+    job: std::sync::Arc<axp_sandbox::windows::WindowsJobObject>,
+    profile: Option<std::sync::Arc<windows_profile::SharedProfile>>,
+    dev_none_tmp: Option<std::sync::Arc<windows_profile::DevNoneTmp>>,
 }
 
 /// The profile and temp directory a session holds.
@@ -3685,41 +3911,49 @@ impl JobEngine {
         }
     }
 
+    /// Start `program` as a new process tree under its own Job Object (RFC 0007 §3).
+    ///
+    /// A `process-token` tree runs in the session's AppContainer profile, or in a
+    /// profile of its own when its fs set differs from the session's. A `dev-none`
+    /// tree runs with the session's temp directory. Every tier gets the Job Object,
+    /// so cancel and exit can end every process of the tree.
+    ///
+    /// # Errors
+    ///
+    /// A Job Object, profile or spawn error, mapped to the `proc.spawn` grant.
     #[allow(clippy::too_many_arguments)]
-    async fn start_windows_process_job(
+    pub(crate) async fn spawn_windows_tree(
         &self,
-        req: &JobStartRequest,
-        cwd: PathBuf,
+        session_id: &SessionId,
+        job_id: &JobId,
+        cwd: &std::path::Path,
         program: PathBuf,
         command_line: String,
-        policy: SandboxPolicy,
+        policy: &SandboxPolicy,
         tier: EnforcementTier,
-        workspace_root: Option<PathBuf>,
-    ) -> Result<JobId> {
-        let session_id = req.session_id.clone();
-        let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
+        workspace_root: Option<&std::path::Path>,
+    ) -> Result<WindowsTree> {
+        let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(policy);
         let job_obj = std::sync::Arc::new(
             axp_sandbox::windows::WindowsJobObject::create(&limits)
                 .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?,
         );
-        let job_id = self.next_job_id();
 
         // The session holds the sandbox. A session opened without
         // `prepare_windows_session` gets it here.
-        let mut sandbox = self.windows_sandbox_of(&session_id);
+        let mut sandbox = self.windows_sandbox_of(session_id);
         if sandbox.is_none()
             && matches!(
                 tier,
                 EnforcementTier::ProcessToken | EnforcementTier::DevNone
             )
         {
-            self.prepare_windows_session(&session_id, None, None)
-                .await?;
-            sandbox = self.windows_sandbox_of(&session_id);
+            self.prepare_windows_session(session_id, None, None).await?;
+            sandbox = self.windows_sandbox_of(session_id);
         }
         let (session_profile, dev_none_tmp) = sandbox.unwrap_or((None, None));
 
-        // A job whose fs set differs from the session's gets a profile of its own.
+        // A tree whose fs set differs from the session's gets a profile of its own.
         let mut profile: Option<std::sync::Arc<windows_profile::SharedProfile>> = None;
         if tier == EnforcementTier::ProcessToken {
             let session_profile = session_profile.ok_or_else(|| Error::JobSpawn {
@@ -3739,7 +3973,7 @@ impl JobEngine {
                     Self::windows_lpac(),
                 )
                 .await?;
-                self.audit_windows_partials(&session_id, &job_profile);
+                self.audit_windows_partials(session_id, &job_profile);
                 profile = Some(job_profile);
             }
         }
@@ -3755,7 +3989,7 @@ impl JobEngine {
             (None, Some(t)) => t.path().to_string_lossy().into_owned(),
             (None, None) => std::env::temp_dir().to_string_lossy().into_owned(),
         };
-        let home = workspace_root.as_deref().map(|root| {
+        let home = workspace_root.map(|root| {
             axp_sandbox::windows::process::strip_verbatim_drive_prefix(root)
                 .to_string_lossy()
                 .into_owned()
@@ -3775,7 +4009,7 @@ impl JobEngine {
         let spec = axp_sandbox::windows::process::WindowsCommandSpec {
             application_name: program,
             command_line,
-            current_dir: Some(cwd.clone()),
+            current_dir: Some(cwd.to_path_buf()),
             env_block,
             job: std::sync::Arc::clone(&job_obj),
             app_container: profile.as_ref().map(|p| p.launch.clone()),
@@ -3784,15 +4018,52 @@ impl JobEngine {
             inherit_stdio_pipes: true,
             pseudoconsole: None,
         };
-        let mut spawned = match axp_sandbox::windows::process::spawn_windows_process(spec) {
-            Ok(child) => child,
+        match axp_sandbox::windows::process::spawn_windows_process(spec) {
+            Ok(child) => Ok(WindowsTree {
+                child,
+                job: job_obj,
+                profile,
+                dev_none_tmp,
+            }),
             Err(err) => {
                 if let Some(p) = profile {
                     p.release().await;
                 }
-                return Err(map_windows_sandbox_error("proc.spawn", err));
+                Err(map_windows_sandbox_error("proc.spawn", err))
             }
-        };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_windows_process_job(
+        &self,
+        req: &JobStartRequest,
+        cwd: PathBuf,
+        program: PathBuf,
+        command_line: String,
+        policy: SandboxPolicy,
+        tier: EnforcementTier,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<JobId> {
+        let session_id = req.session_id.clone();
+        let job_id = self.next_job_id();
+        let WindowsTree {
+            child: mut spawned,
+            job: job_obj,
+            profile,
+            dev_none_tmp,
+        } = self
+            .spawn_windows_tree(
+                &session_id,
+                &job_id,
+                &cwd,
+                program,
+                command_line,
+                &policy,
+                tier,
+                workspace_root.as_deref(),
+            )
+            .await?;
 
         let (task, cancel_rx) = match self.register_running_job_with_id(job_id, req, cwd, None) {
             Ok(registered) => registered,
@@ -3869,6 +4140,15 @@ impl JobEngine {
                         res = &mut wait_fut, if exit.is_none() => {
                             exit = Some(res);
                             timeout_sleep = None;
+                            // The tree ends when its first process exits (RFC 0007 §3).
+                            // A background process that inherited a pipe would keep
+                            // it open, so the runtime ends the job now and reads what
+                            // the pipes still hold for the grace period.
+                            let _ = job_obj.terminate(1);
+                            if drain_sleep.is_none() {
+                                drain_sleep =
+                                    Some(Box::pin(tokio::time::sleep(DRAIN_GRACE_TIMEOUT)));
+                            }
                         }
 
                         n = read_windows_pipe(&mut out, &mut buf_out), if !out_done => {
@@ -7081,5 +7361,204 @@ mod tests {
             ),
             Error::JobSpawn { .. }
         ));
+    }
+
+    /// Code-mode capability commands on Windows run as a tree under a Job Object
+    /// (RFC 0007 §3). A grandchild holds `held.txt` open for writing, so Windows
+    /// refuses to remove the file while the grandchild lives.
+    #[cfg(all(feature = "codemode", target_os = "windows"))]
+    mod windows_tree_teardown {
+        use super::*;
+        use crate::{CapabilityArg, CapabilityDescriptor, ExecutionSpec, NativeProvider};
+
+        /// Runs `ping` for about two minutes with `held.txt` open for writing.
+        const HOLDER: &str = "@echo off\r\nping -n 120 127.0.0.1 > \"%~dp0held.txt\"\r\n";
+
+        struct TreeHarness {
+            harness: Harness,
+            held: std::path::PathBuf,
+        }
+
+        /// A `dev-none` session whose `tree` capability runs `outer.cmd`, which
+        /// starts `holder.cmd` in the background and then runs `outer_rest`.
+        fn tree_harness(outer_rest: &str) -> TreeHarness {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("holder.cmd"), HOLDER).expect("write holder.cmd");
+            let outer = format!(
+                "@echo off\r\nstart \"\" /b cmd /d /c \"%~dp0holder.cmd\" > nul 2> nul\r\n{outer_rest}"
+            );
+            let outer_path = dir.path().join("outer.cmd");
+            std::fs::write(&outer_path, outer).expect("write outer.cmd");
+            let held = dir.path().join("held.txt");
+
+            let ws = Workspace::new(dir.path()).expect("workspace");
+            let sessions = SessionStore::new();
+            let session_id = SessionId("s_win_tree".into());
+            sessions
+                .open(
+                    session_id.clone(),
+                    Some(ws),
+                    EnforcementTier::DevNone,
+                    CapabilitySet::new(vec![RuntimeCapability::Tool("tree".into())]),
+                    fresh_token(),
+                )
+                .expect("open session");
+            let provider = NativeProvider::new(
+                "test",
+                vec![CapabilityDescriptor {
+                    name: "tree".into(),
+                    desc: "Start a background grandchild that holds a file open".into(),
+                    signature: "tree(): string".into(),
+                    schema: serde_json::json!({}),
+                    exec: ExecutionSpec {
+                        program: "cmd.exe".into(),
+                        args_template: vec![
+                            CapabilityArg::Literal("/d".into()),
+                            CapabilityArg::Literal("/c".into()),
+                            CapabilityArg::Literal(outer_path.to_string_lossy().into_owned()),
+                        ],
+                    },
+                }],
+            )
+            .expect("native provider");
+            let mut registry = crate::ProviderRegistry::new();
+            registry.register(Arc::new(provider)).expect("register");
+            let engine = JobEngine::new(
+                sessions,
+                JobStore::new(),
+                std::sync::Arc::new(std::sync::RwLock::new(registry)),
+            );
+            TreeHarness {
+                harness: Harness {
+                    engine,
+                    session_id,
+                    _dir: dir,
+                },
+                held,
+            }
+        }
+
+        /// Waits until a live process holds `held`: the file exists and cannot be removed.
+        async fn wait_until_held(held: &std::path::Path) {
+            for _ in 0..300 {
+                if held.exists() && std::fs::remove_file(held).is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("no process held `{}` within 30 s", held.display());
+        }
+
+        /// Waits until no process holds `held`, which means the grandchild ended.
+        async fn wait_until_released(held: &std::path::Path) {
+            for _ in 0..300 {
+                if std::fs::remove_file(held).is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!(
+                "a process of the capability tree still holds `{}` after 30 s",
+                held.display()
+            );
+        }
+
+        #[tokio::test]
+        async fn cancel_ends_every_process_of_the_capability_tree() {
+            let t = tree_harness("ping -n 120 127.0.0.1 > nul\r\n");
+            let h = &t.harness;
+            let id = h
+                .engine
+                .start(&capability_code_req(&h.session_id, "tree", "{}"))
+                .await
+                .expect("start");
+            wait_until_held(&t.held).await;
+
+            let resp = h
+                .engine
+                .cancel(&axp_proto::JobCancelRequest {
+                    session_id: h.session_id.clone(),
+                    cap_token: "ct_test".into(),
+                    job_id: id.clone(),
+                })
+                .expect("cancel");
+            assert!(resp.ok, "cancel must return ok=true for a running code job");
+            assert_eq!(poll_terminal(&h.engine, &id).await, JobStatus::Killed);
+            wait_until_released(&t.held).await;
+        }
+
+        #[tokio::test]
+        async fn exit_ends_processes_the_command_left_running() {
+            // `outer.cmd` waits for the holder to start, prints a line and exits,
+            // while the holder keeps running in the background.
+            let t = tree_harness(
+                ":wait\r\nif not exist \"%~dp0held.txt\" (ping -n 2 127.0.0.1 > nul & goto wait)\r\necho started\r\n",
+            );
+            let h = &t.harness;
+            let id = h
+                .engine
+                .start(&capability_code_req(&h.session_id, "tree", "{}"))
+                .await
+                .expect("start");
+            assert_eq!(
+                poll_terminal_within(&h.engine, &id, Duration::from_secs(60)).await,
+                JobStatus::Exited { code: 0 }
+            );
+            let out = collected_bytes(&h.engine, &id, LogStream::Stdout);
+            assert!(
+                String::from_utf8_lossy(&out).contains("started"),
+                "stdout must carry the capability result, got {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            wait_until_released(&t.held).await;
+        }
+
+        #[tokio::test]
+        async fn job_start_exit_ends_processes_the_command_left_running() {
+            // The same tree as a plain capability job: the job ends when `outer.cmd`
+            // exits, although the holder inherited its stdout pipe.
+            let t = tree_harness(
+                ":wait\r\nif not exist \"%~dp0held.txt\" (ping -n 2 127.0.0.1 > nul & goto wait)\r\necho started\r\n",
+            );
+            let h = &t.harness;
+            let id = h
+                .engine
+                .start(&capability_req(&h.session_id, "tree"))
+                .await
+                .expect("start");
+            assert_eq!(
+                poll_terminal_within(&h.engine, &id, Duration::from_secs(60)).await,
+                JobStatus::Exited { code: 0 }
+            );
+            let out = collected_bytes(&h.engine, &id, LogStream::Stdout);
+            assert!(
+                String::from_utf8_lossy(&out).contains("started"),
+                "the job log must keep output written before the exit, got {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            wait_until_released(&t.held).await;
+        }
+
+        /// Like `poll_terminal`, with a caller-chosen bound for slower trees.
+        async fn poll_terminal_within(
+            engine: &JobEngine,
+            id: &JobId,
+            bound: Duration,
+        ) -> JobStatus {
+            let deadline = std::time::Instant::now() + bound;
+            loop {
+                if let Some(handle) = engine.jobs().get(id) {
+                    let status = handle.read().unwrap().status.clone();
+                    if status.is_terminal() {
+                        return status;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "job {id:?} did not end within {bound:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 }

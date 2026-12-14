@@ -10,13 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - VM environment providers for macOS (`vz` via Virtualization.framework) and Windows (`hcs` via Host Compute Service), advertising `env.kernel_isolation` alongside the four `env.*` guarantees.
 - `axp env image add` and `axp env kit add` CLI commands for installing and verifying content-addressed VM disk images and kernel/initramfs kits, plus `vm_kit_override_sha256` and `max_environments_creating` server configuration.
-- Windows `process-token` sandbox using AppContainer (with LPAC probing when available), Win32 Job Object process-tree teardown (`proc.tree_teardown`) and CPU-time limits (`cpu_time_limit`), and ConPTY terminal channels.
+- Windows `process-token` sandbox using AppContainer (with LPAC probing when available), Win32 Job Object process-tree teardown (`proc.tree_teardown`) that ends every process of a tree when its first process exits, CPU-time limits (`cpu_time_limit`), and ConPTY terminal channels. Commands that code-mode capabilities run use the same sandbox.
 - LPAC-gated `fs.read_scope` and `fs.write_scope` guarantees on Windows, bounded AppContainer ACL grant walks (`max_grant_walk_objects`, default `1_000_000`), `windows_appcontainer_mode` configuration, and the `grant_acl_partial` audit event.
 - Windows command and path validation errors (`path_reserved`, `batch_program`, `command_multiline`, `command_too_long`, `program_not_found`).
 
 ### Changed
 
-- Windows `dev-none` sessions now run `command` jobs under a Win32 Job Object and advertise `proc.tree_teardown`.
+- Windows `dev-none` sessions now run `command` jobs and the commands of code-mode capabilities under a Win32 Job Object, and advertise `proc.tree_teardown`.
 - `environment.list` template entries now report `survives_restart` and `shares_supported`, and reserved-path checks use filesystem identity rather than lexical path matching.
 
 ## [0.7.0] - 2026-12-13
