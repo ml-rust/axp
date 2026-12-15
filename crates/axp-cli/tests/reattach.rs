@@ -1300,12 +1300,6 @@ async fn keeper_without_a_spec_listens_on_nothing_and_exits() {
 async fn server_answers_before_it_reconnects_256_keepers() {
     const JOBS: usize = 256;
     let host = Host::new();
-    let fifo = host.ws("gate");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .expect("mkfifo");
-    assert!(made.success());
     let server = host.start(120, &[]).await;
     let session = server.open(&host).await;
     let mut jobs = Vec::with_capacity(JOBS);
@@ -1315,7 +1309,10 @@ async fn server_answers_before_it_reconnects_256_keepers() {
             server
                 .start_job(
                     &session,
-                    json!({ "command": "cat gate; exit 3", "idempotency_key": format!("k{i}") }),
+                    json!({
+                        "command": "while [ ! -e gate ]; do sleep 1; done; exit 3",
+                        "idempotency_key": format!("k{i}"),
+                    }),
                 )
                 .await,
         );
@@ -1342,16 +1339,7 @@ async fn server_answers_before_it_reconnects_256_keepers() {
     for keeper in &keepers {
         signal("-CONT", *keeper);
     }
-    // Opening the gate for writing releases every `cat`.
-    let gate =
-        tokio::task::spawn_blocking(move || std::fs::OpenOptions::new().write(true).open(fifo))
-            .await
-            .expect("gate task")
-            .expect("open the gate");
-    // On macOS a reader that wakes after the last writer closed waits again, so
-    // give all of them time to see this one.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    drop(gate);
+    host.touch("gate");
     let deadline = Instant::now() + Duration::from_secs(60);
     for job in &jobs {
         loop {
