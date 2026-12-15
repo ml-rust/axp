@@ -858,6 +858,7 @@ pub use non_unix_link::{AuthenticatedLink, connect_and_authenticate};
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
     use crate::keeper::protocol::{

@@ -331,17 +331,22 @@ pub async fn stop_state_dir(state_dir: &Path) -> Result<StateStopReport> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::collections::BTreeMap;
 
+    #[cfg(unix)]
     use axp_proto::{EnforcementTier, JobId, JobPayload, SessionId};
 
     use super::*;
+    #[cfg(unix)]
     use crate::durable::{JobRecord, SessionRecord};
+    #[cfg(unix)]
     use crate::keeper::records::{
         KeeperIdentity, create_keeper_dir, generate_keeper_key, sha256_hex, write_identity_atomic,
         write_key_file,
     };
 
+    #[cfg(unix)]
     fn test_session(id: &str) -> SessionRecord {
         SessionRecord {
             id: SessionId(id.to_owned()),
