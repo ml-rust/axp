@@ -171,10 +171,10 @@ async fn rpc(
 fn collected_log_bytes(body: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for line in body.lines() {
-        if let Some(json) = line.strip_prefix("data:") {
-            if let Ok(frame) = serde_json::from_str::<axp_proto::LogEventFrame>(json.trim()) {
-                out.extend_from_slice(&frame.data);
-            }
+        if let Some(json) = line.strip_prefix("data:")
+            && let Ok(frame) = serde_json::from_str::<axp_proto::LogEventFrame>(json.trim())
+        {
+            out.extend_from_slice(&frame.data);
         }
     }
     out

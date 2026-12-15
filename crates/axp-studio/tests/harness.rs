@@ -111,10 +111,10 @@ impl StudioDomain for Demo {
     }
 
     fn record_tool_facts(&self, facts: &mut PinnedFacts, capability: &str, result: &Value) {
-        if capability == "demo.add_box" {
-            if let Some(id) = result.get("body_id").and_then(Value::as_str) {
-                facts.set_slot("active_body", id);
-            }
+        if capability == "demo.add_box"
+            && let Some(id) = result.get("body_id").and_then(Value::as_str)
+        {
+            facts.set_slot("active_body", id);
         }
     }
 }

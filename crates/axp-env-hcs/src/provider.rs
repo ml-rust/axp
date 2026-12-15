@@ -280,7 +280,7 @@ pub fn validate_hcs_template(template: &EnvironmentTemplate) -> std::result::Res
             template.name, template.cpus
         ));
     }
-    if template.memory_bytes < HCS_MIN_MEMORY_BYTES || template.memory_bytes % MIB != 0 {
+    if template.memory_bytes < HCS_MIN_MEMORY_BYTES || !template.memory_bytes.is_multiple_of(MIB) {
         return Err(format!(
             "template `{}` memory_bytes {} must be a multiple of 1 MiB and at least 512 MiB",
             template.name, template.memory_bytes

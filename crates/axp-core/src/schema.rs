@@ -342,21 +342,21 @@ fn validate_string_keywords(
         .map(|v| parse_non_neg_usize(v, "maxLength", path))
         .transpose()?;
 
-    if let Value::String(s) = instance {
-        if min_len.is_some() || max_len.is_some() {
-            let count = s.chars().count();
-            if let Some(min) = min_len.filter(|min| count < *min) {
-                return Err(err(
-                    path,
-                    format!("string length {count} is less than minLength {min}"),
-                ));
-            }
-            if let Some(max) = max_len.filter(|max| count > *max) {
-                return Err(err(
-                    path,
-                    format!("string length {count} exceeds maxLength {max}"),
-                ));
-            }
+    if let Value::String(s) = instance
+        && (min_len.is_some() || max_len.is_some())
+    {
+        let count = s.chars().count();
+        if let Some(min) = min_len.filter(|min| count < *min) {
+            return Err(err(
+                path,
+                format!("string length {count} is less than minLength {min}"),
+            ));
+        }
+        if let Some(max) = max_len.filter(|max| count > *max) {
+            return Err(err(
+                path,
+                format!("string length {count} exceeds maxLength {max}"),
+            ));
         }
     }
     Ok(())

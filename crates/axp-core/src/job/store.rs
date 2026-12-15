@@ -157,13 +157,13 @@ impl Job {
         self.next_event_seq = self.next_event_seq.saturating_add(1);
         let ts_millis = system_time_to_millis(SystemTime::now());
         let frame = build(&self.id, seq, ts_millis);
-        if let Some(file) = self.event_file.as_mut() {
-            if let Err(err) = file.append(&frame) {
-                crate::durable::log_line(&format!(
-                    "cannot store event {seq} of job `{}`: {err}",
-                    self.id.as_str()
-                ));
-            }
+        if let Some(file) = self.event_file.as_mut()
+            && let Err(err) = file.append(&frame)
+        {
+            crate::durable::log_line(&format!(
+                "cannot store event {seq} of job `{}`: {err}",
+                self.id.as_str()
+            ));
         }
         if matches!(frame, JobEventFrame::Log { .. }) {
             self.log_frame_count = self.log_frame_count.saturating_add(1);

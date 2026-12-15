@@ -129,13 +129,13 @@ impl Admission {
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        if let Some((store, record)) = self.store.take() {
-            if let Err(err) = store.discard_admission(&record) {
-                crate::durable::log_line(&format!(
-                    "cannot undo the admission of job `{}`: {err}",
-                    record.id.as_str()
-                ));
-            }
+        if let Some((store, record)) = self.store.take()
+            && let Err(err) = store.discard_admission(&record)
+        {
+            crate::durable::log_line(&format!(
+                "cannot undo the admission of job `{}`: {err}",
+                record.id.as_str()
+            ));
         }
     }
 }
@@ -2365,10 +2365,8 @@ pub(crate) fn build_sandbox_policy(
     implicit_workspace_read: bool,
 ) -> SandboxPolicy {
     let mut fs_read = Vec::new();
-    if implicit_workspace_read {
-        if let Some(ws) = workspace {
-            fs_read.push(ws.root().to_path_buf());
-        }
+    if implicit_workspace_read && let Some(ws) = workspace {
+        fs_read.push(ws.root().to_path_buf());
     }
     let mut fs_write = Vec::new();
     let mut allow_proc_spawn = false;

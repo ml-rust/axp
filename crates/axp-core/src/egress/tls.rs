@@ -44,10 +44,10 @@ pub fn inspect_tls_client_hello(buf: &[u8]) -> ClientHelloOutcome {
     let mut expected_hs_len: Option<usize> = None;
 
     while offset < buf.len() {
-        if let Some(hs_len) = expected_hs_len {
-            if handshake.len() >= 4 + hs_len {
-                break;
-            }
+        if let Some(hs_len) = expected_hs_len
+            && handshake.len() >= 4 + hs_len
+        {
+            break;
         }
 
         let rem = &buf[offset..];
@@ -136,7 +136,10 @@ fn parse_client_hello_body(body: &[u8]) -> ClientHelloOutcome {
     }
     let cipher_suites_len = u16::from_be_bytes([body[p], body[p + 1]]) as usize;
     p += 2;
-    if cipher_suites_len < 2 || cipher_suites_len % 2 != 0 || p + cipher_suites_len > body.len() {
+    if cipher_suites_len < 2
+        || !cipher_suites_len.is_multiple_of(2)
+        || p + cipher_suites_len > body.len()
+    {
         return ClientHelloOutcome::Invalid;
     }
     p += cipher_suites_len;

@@ -518,14 +518,14 @@ impl CodeModeRunner {
             accepts_string_result,
         )?;
 
-        if let Some(output) = result.as_ref() {
-            if output.len() > self.config.max_result_bytes {
-                return Err(Error::Run(wasmtime::Error::msg(format!(
-                    "component result size {} exceeds limit of {} bytes",
-                    output.len(),
-                    self.config.max_result_bytes
-                ))));
-            }
+        if let Some(output) = result.as_ref()
+            && output.len() > self.config.max_result_bytes
+        {
+            return Err(Error::Run(wasmtime::Error::msg(format!(
+                "component result size {} exceeds limit of {} bytes",
+                output.len(),
+                self.config.max_result_bytes
+            ))));
         }
 
         Ok(RunOutput {

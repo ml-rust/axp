@@ -252,7 +252,7 @@ fn send_fd(sock_fd: libc::c_int, payload_fd: libc::c_int) -> std::io::Result<()>
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = (&raw mut cbuf.buf).cast::<libc::c_void>();
+    msg.msg_control = (&raw mut cbuf).cast::<libc::c_void>();
     msg.msg_controllen = FD_CMSG_SPACE as _;
 
     // SAFETY: `msg` has valid `msg_control` and `msg_controllen >= size_of::<cmsghdr>()`.
@@ -466,7 +466,7 @@ pub(crate) fn recv_listener(parent_fd: OwnedFd) -> Result<std::net::TcpListener,
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = (&raw mut cbuf.buf).cast::<libc::c_void>();
+    msg.msg_control = (&raw mut cbuf).cast::<libc::c_void>();
     msg.msg_controllen = FD_CMSG_SPACE as _;
 
     let n = loop {

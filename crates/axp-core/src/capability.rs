@@ -676,21 +676,19 @@ pub fn wire_capability_for(
     workspace: Option<&Workspace>,
     opaque_workspace: bool,
 ) -> axp_proto::Capability {
-    if opaque_workspace {
-        if let Some(ws) = workspace {
-            match grant {
-                RuntimeCapability::FsRead(path) if ws.contains(path) => {
-                    if let Ok(rel) = path.strip_prefix(ws.root()) {
-                        return RuntimeCapability::FsReadWorkspace(rel.to_path_buf()).to_wire();
-                    }
+    if opaque_workspace && let Some(ws) = workspace {
+        match grant {
+            RuntimeCapability::FsRead(path) if ws.contains(path) => {
+                if let Ok(rel) = path.strip_prefix(ws.root()) {
+                    return RuntimeCapability::FsReadWorkspace(rel.to_path_buf()).to_wire();
                 }
-                RuntimeCapability::FsWrite(path) if ws.contains(path) => {
-                    if let Ok(rel) = path.strip_prefix(ws.root()) {
-                        return RuntimeCapability::FsWriteWorkspace(rel.to_path_buf()).to_wire();
-                    }
-                }
-                _ => {}
             }
+            RuntimeCapability::FsWrite(path) if ws.contains(path) => {
+                if let Ok(rel) = path.strip_prefix(ws.root()) {
+                    return RuntimeCapability::FsWriteWorkspace(rel.to_path_buf()).to_wire();
+                }
+            }
+            _ => {}
         }
     }
     grant.to_wire()
@@ -1579,12 +1577,12 @@ fn validate_strict_dns_name(host: &str, original: &str) -> Result<String> {
             ));
         }
     }
-    if let Some(last) = labels.last() {
-        if last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x") {
-            return Err(err(
-                "final DNS label must not be all digits or start with `0x`",
-            ));
-        }
+    if let Some(last) = labels.last()
+        && (last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x"))
+    {
+        return Err(err(
+            "final DNS label must not be all digits or start with `0x`",
+        ));
     }
     Ok(lower)
 }

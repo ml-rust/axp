@@ -956,10 +956,10 @@ impl DurableStore {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !stored.contains(&JobId(stem.to_owned())) {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    crate::durable::log_line(&format!("cannot remove `{}`: {e}", path.display()));
-                }
+            if !stored.contains(&JobId(stem.to_owned()))
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                crate::durable::log_line(&format!("cannot remove `{}`: {e}", path.display()));
             }
         }
     }

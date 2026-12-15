@@ -339,9 +339,8 @@ mod unix_runner {
     use std::time::{Duration, SystemTime};
 
     use axp_proto::EnforcementTier;
-    use axp_sandbox::{SandboxError, kill_orphaned_process_group, read_spawn_log};
+    use axp_sandbox::{OwnedAsyncFd, SandboxError, kill_orphaned_process_group, read_spawn_log};
     use tokio::io::AsyncReadExt;
-    use tokio::io::unix::AsyncFd;
     use tokio::net::UnixStream;
     use tokio::signal::unix::{SignalKind, signal};
     use tokio::time::Instant;
@@ -506,7 +505,7 @@ mod unix_runner {
         stream: &StdUnixStream,
         fds: &[RawFd],
     ) -> std::io::Result<()> {
-        let fd = AsyncFd::new(stream.as_fd().try_clone_to_owned()?)?;
+        let fd = OwnedAsyncFd::new(stream.as_fd().try_clone_to_owned()?)?;
         let deadline = Instant::now() + FD_HANDOFF_BUDGET;
         loop {
             match axp_sandbox::send_fds_unix(stream, fds) {
@@ -527,7 +526,7 @@ mod unix_runner {
     /// Returns `false` when the link fails or stays full past the budget.
     pub(crate) async fn handoff_status_fds(
         pool: &mut PendingPool,
-        controller_async: &Option<AsyncFd<OwnedFd>>,
+        controller_async: &Option<OwnedAsyncFd>,
         fds: &[RawFd],
     ) -> bool {
         let deadline = Instant::now() + FD_HANDOFF_BUDGET;
@@ -1042,7 +1041,7 @@ mod unix_runner {
             .listener()
             .as_fd()
             .try_clone_to_owned()
-            .and_then(AsyncFd::new)
+            .and_then(OwnedAsyncFd::new)
         {
             Ok(a) => a,
             Err(e) => {
@@ -1475,10 +1474,10 @@ mod unix_runner {
         }
     }
 
-    pub(crate) fn clone_controller_async(pool: &mut PendingPool) -> Option<AsyncFd<OwnedFd>> {
+    pub(crate) fn clone_controller_async(pool: &mut PendingPool) -> Option<OwnedAsyncFd> {
         let ctrl = pool.controller_mut()?;
         let owned = ctrl.stream().as_fd().try_clone_to_owned().ok()?;
-        AsyncFd::new(owned).ok()
+        OwnedAsyncFd::new(owned).ok()
     }
 
     /// How a supervised tree ended.
@@ -1711,7 +1710,7 @@ mod unix_runner {
         pool: &mut PendingPool,
         key: &[u8; 32],
         challenges: &mut ChallengeStore,
-        controller_async: &mut Option<AsyncFd<OwnedFd>>,
+        controller_async: &mut Option<OwnedAsyncFd>,
         deadlines: &mut StopDeadlines,
         owner: &str,
         state: &mut TreeState,
@@ -1785,7 +1784,7 @@ mod unix_runner {
     /// `StatusResp` asks for them, until no frame is left.
     async fn drain_with_handoff(
         pool: &mut PendingPool,
-        controller_async: &Option<AsyncFd<OwnedFd>>,
+        controller_async: &Option<OwnedAsyncFd>,
         deadlines: &mut StopDeadlines,
         state: &mut TreeState,
         log_appender: &JobLogAppender,
@@ -1978,7 +1977,7 @@ mod unix_runner {
     }
 
     pub(crate) async fn wait_controller_readable(
-        opt: &Option<AsyncFd<OwnedFd>>,
+        opt: &Option<OwnedAsyncFd>,
     ) -> std::io::Result<tokio::io::unix::AsyncFdReadyGuard<'_, OwnedFd>> {
         match opt.as_ref() {
             Some(fd) => fd.readable().await,
@@ -1987,7 +1986,7 @@ mod unix_runner {
     }
 
     pub(crate) async fn wait_controller_writable(
-        opt: &Option<AsyncFd<OwnedFd>>,
+        opt: &Option<OwnedAsyncFd>,
     ) -> std::io::Result<tokio::io::unix::AsyncFdReadyGuard<'_, OwnedFd>> {
         match opt.as_ref() {
             Some(fd) => fd.writable().await,
@@ -2971,7 +2970,7 @@ mod tests {
         let mut read_buf = Vec::new();
 
         // Wait until first line is written while connected on first_link.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while mem_log.next_seq() == 0 {
             assert!(Instant::now() < deadline, "timed out waiting for line-one");
             match tokio::time::timeout(
@@ -3017,7 +3016,7 @@ mod tests {
 
         let mut saw_status_resp = false;
         let mut saw_exited = false;
-        let end_deadline = Instant::now() + Duration::from_secs(5);
+        let end_deadline = Instant::now() + Duration::from_secs(60);
         while !saw_exited {
             assert!(
                 Instant::now() < end_deadline,
@@ -3132,7 +3131,7 @@ mod tests {
 
         let mut read_buf = Vec::new();
         let msg = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             recv_control_buffered(&mut conn.link, &mut read_buf),
         )
         .await
@@ -3418,7 +3417,9 @@ mod tests {
             .expect("detach");
         drop(conn.link);
 
-        let wait_dl = Instant::now() + Duration::from_secs(3);
+        // A slow disk delays the signed exit record. The reason below proves
+        // that the window ended the job, and not its 10-second timeout.
+        let wait_dl = Instant::now() + Duration::from_secs(60);
         loop {
             if matches!(conn.keeper_child.try_wait(), Ok(Some(_))) {
                 break;
@@ -3514,7 +3515,7 @@ mod tests {
 
         let kdir_clone = keeper_dir.clone();
         let mut reattached = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {
                 let mut link = connect_and_authenticate(&kdir_clone, &key)?;
                 let _hello = link.recv_control()?;

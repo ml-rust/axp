@@ -90,17 +90,16 @@ impl PinnedFacts {
             .get("path")
             .and_then(Value::as_str)
             .filter(|p| !p.trim().is_empty())
+            && !self.exported_paths.iter().any(|p| p == path)
         {
-            if !self.exported_paths.iter().any(|p| p == path) {
-                self.exported_paths.push(path.to_owned());
-            }
+            self.exported_paths.push(path.to_owned());
         }
         if let Some(obj) = val.as_object() {
             for (key, value) in obj {
-                if key == "artifact_id" || key.ends_with("_artifact_id") {
-                    if let Some(id) = value.as_str() {
-                        self.push_artifact(id);
-                    }
+                if (key == "artifact_id" || key.ends_with("_artifact_id"))
+                    && let Some(id) = value.as_str()
+                {
+                    self.push_artifact(id);
                 }
             }
         }

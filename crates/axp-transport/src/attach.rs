@@ -429,10 +429,10 @@ mod tests {
     fn collected_frames(body: &str) -> Vec<axp_proto::LogEventFrame> {
         let mut frames = Vec::new();
         for line in body.lines() {
-            if let Some(json) = line.strip_prefix("data:") {
-                if let Ok(frame) = serde_json::from_str::<axp_proto::LogEventFrame>(json.trim()) {
-                    frames.push(frame);
-                }
+            if let Some(json) = line.strip_prefix("data:")
+                && let Ok(frame) = serde_json::from_str::<axp_proto::LogEventFrame>(json.trim())
+            {
+                frames.push(frame);
             }
         }
         frames

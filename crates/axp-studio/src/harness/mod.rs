@@ -764,13 +764,15 @@ impl AssistantHarness {
             let calls = choice.message.tool_calls.unwrap_or_default();
             if calls.is_empty() {
                 let reply = choice.message.content.unwrap_or_default();
-                if !nudged && round == 0 && round < config.max_tool_rounds {
-                    if let Some(nudge) = domain.nudge_after_reply(user_prompt, &reply) {
-                        nudged = true;
-                        messages.push(json!({ "role": "assistant", "content": reply }));
-                        messages.push(json!({ "role": "user", "content": nudge }));
-                        continue;
-                    }
+                if !nudged
+                    && round == 0
+                    && round < config.max_tool_rounds
+                    && let Some(nudge) = domain.nudge_after_reply(user_prompt, &reply)
+                {
+                    nudged = true;
+                    messages.push(json!({ "role": "assistant", "content": reply }));
+                    messages.push(json!({ "role": "user", "content": nudge }));
+                    continue;
                 }
                 refresh_pinned_facts(domain, session_id, &mut self.memory.pinned);
                 self.push_turn("user", user_prompt);

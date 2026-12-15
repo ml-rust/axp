@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.10.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/ml-rust/axp"
 readme = "README.md"
@@ -18,13 +18,13 @@ categories = ["development-tools", "api-bindings"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "signal"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 bytes = "1"
 base64 = "0.22"
 getrandom = "0.2"
-wasmtime = { version = "34.0.2", default-features = false, features = ["runtime", "cranelift", "component-model"] }
+wasmtime = { version = "36.0.24", default-features = false, features = ["runtime", "cranelift", "component-model"] }
 landlock = "0.4.8"
 psl = "2"
 seccompiler = "0.5"
@@ -49,9 +49,9 @@ axp-env-oci = { path = "crates/axp-env-oci", version = "0.10.1" }
 axp-env-vm = { path = "crates/axp-env-vm", version = "0.10.1" }
 axp-env-vz = { path = "crates/axp-env-vz", version = "0.10.1" }
 axp-env-hcs = { path = "crates/axp-env-hcs", version = "0.10.1" }
-axp-core = { path = "crates/axp-core", version = "0.10.1" }
+axp-core = { path = "crates/axp-core", version = "0.10.1", default-features = false }
 axp-sandbox = { path = "crates/axp-sandbox", version = "0.10.1" }
-axp-transport = { path = "crates/axp-transport", version = "0.10.1" }
+axp-transport = { path = "crates/axp-transport", version = "0.10.1", default-features = false }
 axp-codemode = { path = "crates/axp-codemode", version = "0.10.1" }
 axp-client = { path = "crates/axp-client", version = "0.10.1" }
 

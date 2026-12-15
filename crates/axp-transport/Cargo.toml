@@ -12,7 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-axp-core = { workspace = true, default-features = false }
+axp-core = { workspace = true }
 axp-proto = { workspace = true }
 async-stream = { workspace = true }
 axum = { workspace = true, features = ["ws"] }

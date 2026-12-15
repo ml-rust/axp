@@ -77,12 +77,12 @@ impl StateStoreInner {
     ) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        if self.next_seq >= self.reserved_until {
-            if let Some(hook) = &self.reserve_hook {
-                let target = self.next_seq.saturating_add(STATE_SEQ_RESERVE);
-                if hook(target) {
-                    self.reserved_until = target;
-                }
+        if self.next_seq >= self.reserved_until
+            && let Some(hook) = &self.reserve_hook
+        {
+            let target = self.next_seq.saturating_add(STATE_SEQ_RESERVE);
+            if hook(target) {
+                self.reserved_until = target;
             }
         }
         let ts_millis = now_millis();
