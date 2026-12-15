@@ -252,10 +252,13 @@ jobs:
         run: cargo nextest run -p axp-transport --test windows_conformance --no-capture
       - name: Run macOS keeper restart tests
         if: matrix.os == 'macos-latest'
-        run: |
-          cargo nextest run --no-fail-fast -p axp-cli --test reattach
-          cargo nextest run --no-fail-fast -p axp-core -E 'test(keeper)'
-          cargo nextest run --no-fail-fast -p axp-transport --test reattach_conformance --test env_reattach_conformance
+        run: cargo nextest run --no-fail-fast -p axp-cli --test reattach
+      - name: Run macOS keeper unit tests
+        if: matrix.os == 'macos-latest' && !cancelled()
+        run: cargo nextest run --no-fail-fast -p axp-core -E 'test(keeper)'
+      - name: Run macOS reattach conformance
+        if: matrix.os == 'macos-latest' && !cancelled()
+        run: cargo nextest run --no-fail-fast -p axp-transport --test reattach_conformance --test env_reattach_conformance
       - name: Run Windows keeper restart tests
         if: matrix.os == 'windows-latest'
         run: cargo nextest run -p axp-cli --test reattach_windows --no-capture
