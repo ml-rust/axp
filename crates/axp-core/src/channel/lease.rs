@@ -9,7 +9,10 @@
 //! No `unwrap`, `expect`, or `panic!` in non-test code.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, RwLock, Weak};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, RwLock, Weak};
+use std::time::Duration;
 
 use axp_proto::{
     ChannelId, ChannelRole, LeaseAcquireResponse, LeaseActor, LeaseEndReason, LeaseHolderRelation,
@@ -22,8 +25,56 @@ use serde::{Deserialize, Serialize};
 use super::{
     AttachmentCommand, AttachmentState, CHANNEL_STATE_URI_PREFIX, Channel, ChannelControlFrame,
     ChannelDetachReason, ChannelState, ChannelStateInner, LeasePostActions, PendingDetach,
-    now_millis, record_session_audit,
+    UpApplyOutcome, now_millis, record_session_audit,
 };
+
+/// Bounded wait for a terminal keeper to acknowledge `LeaseCommit` (RFC 0009 §9).
+const KEEPER_LEASE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+static BLOCKING_HELPER_TX: LazyLock<tokio::sync::mpsc::UnboundedSender<BoxedTask>> =
+    LazyLock::new(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BoxedTask>();
+        let _ = std::thread::Builder::new()
+            .name("axp-lease-commit-helper".to_owned())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async move {
+                        while let Some(fut) = rx.recv().await {
+                            tokio::spawn(fut);
+                        }
+                    });
+                }
+            });
+        tx
+    });
+
+pub(crate) fn run_blocking_future<F, T>(fut: F) -> std::result::Result<T, ()>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let boxed: BoxedTask = Box::pin(async move {
+        let val = fut.await;
+        let _ = done_tx.send(val);
+    });
+    if BLOCKING_HELPER_TX.send(boxed).is_err() {
+        return Err(());
+    }
+    done_rx
+        .recv_timeout(KEEPER_LEASE_COMMIT_TIMEOUT + Duration::from_secs(1))
+        .map_err(|_| ())
+}
 use crate::StateProvider;
 use crate::error::{Error, Result};
 use crate::session::AuditEventKind;
@@ -186,7 +237,7 @@ pub struct LeaseTableSnapshot {
 }
 
 /// Per-channel control-lease state machine stored inside `ChannelStateInner`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct LeaseTable {
     pub(crate) enabled: bool,
     pub(crate) control_epoch: u64,
@@ -452,18 +503,18 @@ impl Channel {
                 }
             }
         } else if let Some(obs) = st.observers.remove(&att_id) {
+            let cmd_tx = obs.cmd_tx.clone();
             actions.detaches.push(PendingDetach {
-                detach_tx: obs.detach_tx,
+                att: obs,
+                was_controller: false,
                 reason: ChannelDetachReason::ControlTaken {
                     control_epoch: new_epoch,
                     epoch_end_seq,
                 },
-                window_notify: obs.window_notify,
-                session_id: obs.attaching_session_id,
                 role: ChannelRole::Control,
             });
             actions.commands.push((
-                obs.cmd_tx,
+                cmd_tx,
                 AttachmentCommand::ControlTaken {
                     control_epoch: new_epoch,
                     epoch_end_seq,
@@ -472,11 +523,11 @@ impl Channel {
         }
     }
 
-    pub(crate) fn finalize_draining_epoch_locked(
+    pub(crate) fn finalize_draining_epoch_deferred_locked(
         st: &mut ChannelStateInner,
         caller_session: &SessionId,
         actions: &mut LeasePostActions,
-    ) {
+    ) -> u64 {
         if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
             let same_session =
                 st.lease.draining_free_session.take().as_ref() == Some(caller_session);
@@ -485,7 +536,7 @@ impl Channel {
                 // every queued frame `< st.up_next_seq` will apply.
                 st.up_next_seq
             } else {
-                Self::discard_up_queue_locked(st);
+                Self::discard_up_queue_deferred_locked(st, actions);
                 Self::compute_epoch_end_seq(st)
             };
             st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
@@ -499,8 +550,9 @@ impl Channel {
             let free_epoch = st.lease.control_epoch;
             st.lease.record_epoch_end(free_epoch, epoch_end_seq);
             st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+            free_epoch
         } else {
-            Self::end_epoch_handover_locked(st);
+            Self::end_epoch_handover_deferred_locked(st, actions).0
         }
     }
 
@@ -559,15 +611,15 @@ impl Channel {
                 control_epoch: new_epoch,
                 epoch_end_seq,
             };
+            let cmd_tx = ctrl.cmd_tx.clone();
             actions.detaches.push(PendingDetach {
-                detach_tx: ctrl.detach_tx,
+                att: ctrl,
+                was_controller: true,
                 reason: detach_reason,
-                window_notify: ctrl.window_notify,
-                session_id: ctrl.attaching_session_id,
                 role: ChannelRole::Control,
             });
             actions.commands.push((
-                ctrl.cmd_tx,
+                cmd_tx,
                 AttachmentCommand::ControlTaken {
                     control_epoch: new_epoch,
                     epoch_end_seq,
@@ -616,16 +668,17 @@ impl Channel {
             };
             if let Some(obs) = st.observers.remove(&id) {
                 counted = counted.saturating_sub(1);
+                let role = obs.role;
+                let cmd_tx = obs.cmd_tx.clone();
                 actions.detaches.push(PendingDetach {
-                    detach_tx: obs.detach_tx,
+                    att: obs,
+                    was_controller: false,
                     reason: ChannelDetachReason::ObserverLimit,
-                    window_notify: obs.window_notify,
-                    session_id: obs.attaching_session_id,
-                    role: obs.role,
+                    role,
                 });
                 actions
                     .commands
-                    .push((obs.cmd_tx, AttachmentCommand::EvictObserver));
+                    .push((cmd_tx, AttachmentCommand::EvictObserver));
             } else {
                 break;
             }
@@ -773,10 +826,9 @@ impl Channel {
         let att_sid = att.attaching_session_id.clone();
 
         actions.detaches.push(PendingDetach {
-            detach_tx: att.detach_tx,
+            att,
+            was_controller,
             reason: reason.clone(),
-            window_notify: att.window_notify,
-            session_id: att_sid,
             role: att_role,
         });
         if was_controller {
@@ -805,9 +857,7 @@ impl Channel {
                     state_changed = true;
                 }
                 LeaseOrigin::Implicit => {
-                    if held.implicit_attachment_id == Some(att_id)
-                        || held.session_id == att.attaching_session_id
-                    {
+                    if held.implicit_attachment_id == Some(att_id) || held.session_id == att_sid {
                         let ended_held = st.lease.held.take();
                         if let Some(ended) = ended_held {
                             let end_reason = match reason {
@@ -861,16 +911,253 @@ impl Channel {
         actions
     }
 
-    pub(crate) fn emit_post_actions(&self, actions: LeasePostActions) {
+    pub(crate) fn lock_keeper_lease_gate_blocking(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = Arc::clone(&self.keeper_lease_gate);
+        match run_blocking_future(async move { gate.lock_owned().await }) {
+            Ok(guard) => guard,
+            Err(()) => self.keeper_lease_gate.clone().blocking_lock_owned(),
+        }
+    }
+
+    pub(crate) async fn commit_lease_to_keeper(
+        &self,
+        table_json: String,
+        new_control_epoch: Option<u64>,
+    ) -> Result<(u64, Option<u64>)> {
+        let Some(bridge) = self.keeper_bridge() else {
+            return Ok((new_control_epoch.unwrap_or(0), None));
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if !bridge.send(super::KeeperChannelCmd::LeaseCommit {
+            table_json,
+            new_control_epoch,
+            reply: reply_tx,
+        }) {
+            return Err(Error::ExecutionFailed {
+                reason: "terminal keeper channel closed before LeaseCommit".to_owned(),
+            });
+        }
+        match tokio::time::timeout(KEEPER_LEASE_COMMIT_TIMEOUT, reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(Error::ExecutionFailed {
+                reason: "terminal keeper dropped LeaseCommit reply".to_owned(),
+            }),
+            Err(_) => Err(Error::ExecutionFailed {
+                reason: "timed out waiting for terminal keeper LeaseCommitted".to_owned(),
+            }),
+        }
+    }
+
+    pub(crate) fn commit_lease_to_keeper_blocking(
+        &self,
+        table_json: String,
+        new_control_epoch: Option<u64>,
+    ) -> Result<(u64, Option<u64>)> {
+        let Some(bridge) = self.keeper_bridge() else {
+            return Ok((new_control_epoch.unwrap_or(0), None));
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if !bridge.send(super::KeeperChannelCmd::LeaseCommit {
+            table_json,
+            new_control_epoch,
+            reply: reply_tx,
+        }) {
+            return Err(Error::ExecutionFailed {
+                reason: "terminal keeper channel closed before LeaseCommit".to_owned(),
+            });
+        }
+        let fut = async move {
+            match tokio::time::timeout(KEEPER_LEASE_COMMIT_TIMEOUT, reply_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(Error::ExecutionFailed {
+                    reason: "terminal keeper dropped LeaseCommit reply".to_owned(),
+                }),
+                Err(_) => Err(Error::ExecutionFailed {
+                    reason: "timed out waiting for terminal keeper LeaseCommitted".to_owned(),
+                }),
+            }
+        };
+        match run_blocking_future(fut) {
+            Ok(res) => res,
+            Err(()) => Err(Error::ExecutionFailed {
+                reason: "failed awaiting terminal keeper LeaseCommitted".to_owned(),
+            }),
+        }
+    }
+
+    pub(crate) fn capture_lease_rollback_locked(
+        &self,
+        st: &ChannelStateInner,
+    ) -> LeaseTransitionRollback {
+        let mut attachment_meta =
+            Vec::with_capacity(st.observers.len() + usize::from(st.controller.is_some()));
+        if let Some(c) = st.controller.as_ref() {
+            attachment_meta.push((
+                c.id,
+                c.role,
+                c.fenced_until_epoch,
+                c.demoted_unstacked_since,
+                c.window_full_since,
+            ));
+        }
+        for o in st.observers.values() {
+            attachment_meta.push((
+                o.id,
+                o.role,
+                o.fenced_until_epoch,
+                o.demoted_unstacked_since,
+                o.window_full_since,
+            ));
+        }
+        LeaseTransitionRollback {
+            lease: st.lease.clone(),
+            next_unstack_seq: st.next_unstack_seq,
+            controller_id: st.controller.as_ref().map(|c| c.id),
+            attachment_meta,
+        }
+    }
+
+    pub(crate) fn rollback_lease_locked(
+        &self,
+        st: &mut ChannelStateInner,
+        snap: LeaseTransitionRollback,
+        actions: LeasePostActions,
+    ) {
+        st.lease = snap.lease;
+        st.next_unstack_seq = snap.next_unstack_seq;
+        Self::restore_discarded_up_items_locked(st, actions.discarded_up_items);
+        for detach in actions.detaches {
+            if detach.was_controller {
+                if st.controller.is_none() {
+                    st.controller = Some(detach.att);
+                } else {
+                    st.observers.insert(detach.att.id, detach.att);
+                }
+            } else {
+                st.observers.insert(detach.att.id, detach.att);
+            }
+        }
+        let current_ctrl_id = st.controller.as_ref().map(|c| c.id);
+        if current_ctrl_id != snap.controller_id {
+            if let Some(wrong_ctrl) = st.controller.take() {
+                st.observers.insert(wrong_ctrl.id, wrong_ctrl);
+            }
+            if let Some(orig_id) = snap.controller_id
+                && let Some(orig_ctrl) = st.observers.remove(&orig_id)
+            {
+                st.controller = Some(orig_ctrl);
+            }
+        }
+        for (id, role, fenced_until_epoch, demoted_unstacked_since, window_full_since) in
+            snap.attachment_meta
+        {
+            if let Some(c) = st.controller.as_mut().filter(|c| c.id == id) {
+                c.role = role;
+                c.fenced_until_epoch = fenced_until_epoch;
+                c.demoted_unstacked_since = demoted_unstacked_since;
+                c.window_full_since = window_full_since;
+            } else if let Some(o) = st.observers.get_mut(&id) {
+                o.role = role;
+                o.fenced_until_epoch = fenced_until_epoch;
+                o.demoted_unstacked_since = demoted_unstacked_since;
+                o.window_full_since = window_full_since;
+            }
+        }
+    }
+
+    fn reconcile_keeper_epoch_end_locked(
+        st: &mut ChannelStateInner,
+        actions: &mut LeasePostActions,
+        ended_epoch: u64,
+        keeper_end_seq: u64,
+    ) {
+        if let Some((_, end_seq)) = st
+            .lease
+            .epoch_history
+            .iter_mut()
+            .rev()
+            .find(|(e, _)| *e == ended_epoch)
+        {
+            *end_seq = keeper_end_seq;
+        }
+        let target_new_epoch = ended_epoch.saturating_add(1);
+        for (_, cmd) in &mut actions.commands {
+            match cmd {
+                AttachmentCommand::RoleChanged {
+                    frame:
+                        ChannelControlFrame::Role {
+                            control_epoch,
+                            epoch_end_seq: Some(end_seq),
+                            ..
+                        },
+                    final_up_ack,
+                } if *control_epoch == target_new_epoch => {
+                    *end_seq = keeper_end_seq;
+                    if let Some(ack) = final_up_ack
+                        && *ack >= keeper_end_seq
+                    {
+                        *final_up_ack = (keeper_end_seq > 0).then(|| keeper_end_seq - 1);
+                    }
+                }
+                AttachmentCommand::ControlTaken {
+                    control_epoch,
+                    epoch_end_seq,
+                } if *control_epoch == target_new_epoch => {
+                    *epoch_end_seq = keeper_end_seq;
+                }
+                _ => {}
+            }
+        }
+        for detach in &mut actions.detaches {
+            if let ChannelDetachReason::ControlTaken {
+                control_epoch,
+                epoch_end_seq,
+            } = &mut detach.reason
+                && *control_epoch == target_new_epoch
+            {
+                *epoch_end_seq = keeper_end_seq;
+            }
+        }
+    }
+
+    pub(crate) fn emit_post_actions(&self, mut actions: LeasePostActions) {
+        let commit_ok = if let Some(_rev) = actions.notify_state_rev
+            && !actions.skip_keeper_commit
+            && self.keeper_bridge().is_some()
+        {
+            match self.export_lease_table_json() {
+                Ok(table_json) => {
+                    let control_epoch = self.current_control_epoch();
+                    self.commit_lease_to_keeper_blocking(table_json, Some(control_epoch))
+                        .is_ok()
+                }
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+
+        for item in actions.discarded_up_items.drain(..) {
+            let _ = item.ack_tx.send(UpApplyOutcome::Discarded);
+        }
         for (sid, kind) in actions.audits {
             record_session_audit(&self.sessions, &sid, kind);
         }
         for detach in actions.detaches {
-            let _ = detach.detach_tx.send(Some(detach.reason));
-            detach.window_notify.notify_waiters();
-            self.record_detached_audit(&detach.session_id, detach.role);
+            let sid = detach.att.attaching_session_id;
+            let _ = detach.att.detach_tx.send(Some(detach.reason));
+            detach.att.window_notify.notify_waiters();
+            self.record_detached_audit(&sid, detach.role);
         }
         for (cmd_tx, cmd) in actions.commands {
+            if !commit_ok
+                && matches!(
+                    cmd,
+                    AttachmentCommand::RoleChanged { .. } | AttachmentCommand::LeaseGranted(_)
+                )
+            {
+                continue;
+            }
             let _ = cmd_tx.send(cmd);
         }
         for win in actions.wake_windows {
@@ -885,18 +1172,10 @@ impl Channel {
         if actions.wake_up_drain {
             self.up_drain_notify.notify_waiters();
         }
-        if let Some(rev) = actions.notify_state_rev {
+        if let Some(rev) = actions.notify_state_rev
+            && commit_ok
+        {
             self.notify_lease_state_changed(rev);
-            if !actions.skip_keeper_commit
-                && let Some(bridge) = self.keeper_bridge()
-                && let Ok(table_json) = self.export_lease_table_json()
-            {
-                let control_epoch = self.current_control_epoch();
-                let _ = bridge.send(super::KeeperChannelCmd::LeaseCommit {
-                    table_json,
-                    new_control_epoch: Some(control_epoch),
-                });
-            }
         }
         if let Some(rev) = actions.notify_state_removed_rev {
             self.notify_lease_state_removed(rev);
@@ -925,14 +1204,22 @@ impl Channel {
         st.lease.earliest_deadline_millis(st.controller.is_some())
     }
 
-    pub(crate) fn process_lease_timeouts(&self, now: u64) {
-        let actions = {
+    pub(crate) async fn process_lease_timeouts_async(&self, now: u64) {
+        let has_keeper = self.keeper_bridge().is_some();
+        let _lease_gate = if has_keeper {
+            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+        } else {
+            None
+        };
+        let (mut actions, commit_info) = {
             let mut st = self.lock_state();
             if st.state != ChannelState::Open || !st.lease.enabled {
                 return;
             }
+            let rollback_snap = has_keeper.then(|| self.capture_lease_rollback_locked(&st));
             let mut actions = LeasePostActions::default();
             let mut changed = false;
+            let mut ended_epoch: Option<u64> = None;
 
             // 1. Expire timed-out pending requests.
             let mut i = 0;
@@ -977,7 +1264,9 @@ impl Channel {
                 self.unstack_and_evict_observers_locked(&mut st, &mut actions);
 
                 if let Some(next_req) = self.pop_live_pending_locked(&mut st) {
-                    Self::end_epoch_handover_locked(&mut st);
+                    let (old_ep, _, _) =
+                        Self::end_epoch_handover_deferred_locked(&mut st, &mut actions);
+                    ended_epoch = Some(old_ep);
                     self.install_granted_request_locked(
                         &mut st,
                         next_req,
@@ -991,6 +1280,7 @@ impl Channel {
                     st.lease.record_epoch_end(old_epoch, epoch_end_seq);
                     st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
                     st.lease.current_epoch_start_seq = st.up_next_seq;
+                    ended_epoch = Some(old_epoch);
                 } else {
                     st.lease.draining_free_epoch = Some(st.lease.control_epoch);
                     st.lease.draining_free_session = Some(held.session_id.clone());
@@ -1002,8 +1292,45 @@ impl Channel {
             }
             st.lease.state_revision = st.lease.state_revision.saturating_add(1);
             actions.notify_state_rev = Some(st.lease.state_revision);
-            actions
+            let commit_info = if has_keeper {
+                serde_json::to_string(&st.lease.to_snapshot())
+                    .ok()
+                    .map(|json| (json, st.lease.control_epoch, ended_epoch, rollback_snap))
+            } else {
+                None
+            };
+            (actions, commit_info)
         };
+
+        if let Some((table_json, new_epoch, ended_epoch, rollback_snap)) = commit_info {
+            match self
+                .commit_lease_to_keeper(table_json, Some(new_epoch))
+                .await
+            {
+                Ok((_, Some(k_end))) => {
+                    if let Some(old_ep) = ended_epoch {
+                        let mut st = self.lock_state();
+                        Self::reconcile_keeper_epoch_end_locked(
+                            &mut st,
+                            &mut actions,
+                            old_ep,
+                            k_end,
+                        );
+                    }
+                    actions.skip_keeper_commit = true;
+                }
+                Ok((_, None)) => {
+                    actions.skip_keeper_commit = true;
+                }
+                Err(_) => {
+                    if let Some(snap) = rollback_snap {
+                        let mut st = self.lock_state();
+                        self.rollback_lease_locked(&mut st, snap, actions);
+                    }
+                    return;
+                }
+            }
+        }
 
         self.emit_post_actions(actions);
     }
@@ -1021,10 +1348,9 @@ impl Channel {
                 .take_if(|c| &c.attaching_session_id == session_id)
             {
                 actions.detaches.push(PendingDetach {
-                    detach_tx: ctrl.detach_tx,
+                    att: ctrl,
+                    was_controller: true,
                     reason: ChannelDetachReason::Revoked,
-                    window_notify: ctrl.window_notify,
-                    session_id: ctrl.attaching_session_id,
                     role: ChannelRole::Control,
                 });
                 actions.wake_source = true;
@@ -1036,12 +1362,12 @@ impl Channel {
                 .collect();
             for id in obs_ids {
                 if let Some(obs) = st.observers.remove(&id) {
+                    let role = obs.role;
                     actions.detaches.push(PendingDetach {
-                        detach_tx: obs.detach_tx,
+                        att: obs,
+                        was_controller: false,
                         reason: ChannelDetachReason::Revoked,
-                        window_notify: obs.window_notify,
-                        session_id: obs.attaching_session_id,
-                        role: obs.role,
+                        role,
                     });
                 }
             }
@@ -1128,7 +1454,9 @@ impl Channel {
     ) -> Result<(LeaseAcquireResponse, bool)> {
         let now = now_millis();
         let claimed_lease = self.claim_lease_id()?;
-        let (resp, consumed_takeover, actions) = {
+        let has_keeper = self.keeper_bridge().is_some();
+        let _lease_gate = has_keeper.then(|| self.lock_keeper_lease_gate_blocking());
+        let (resp, consumed_takeover, mut actions, commit_info) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
                 return Err(Error::LeaseUnsupported {
@@ -1146,10 +1474,12 @@ impl Channel {
                 .unwrap_or(self.limits.max_lease_ttl_ms)
                 .clamp(min_ttl, self.limits.max_lease_ttl_ms);
 
+            let rollback_snap = has_keeper.then(|| self.capture_lease_rollback_locked(&st));
             let mut actions = LeasePostActions::default();
+            let mut ended_epoch: Option<u64> = None;
 
             // 1. Caller already holds the lease.
-            if st
+            let (resp, consumed_takeover, actions) = if st
                 .lease
                 .held
                 .as_ref()
@@ -1220,7 +1550,11 @@ impl Channel {
                 (resp, false, actions)
             } else if st.lease.held.is_none() {
                 // 2. Lease is currently free (any mode acquires it immediately).
-                Self::finalize_draining_epoch_locked(&mut st, caller, &mut actions);
+                ended_epoch = Some(Self::finalize_draining_epoch_deferred_locked(
+                    &mut st,
+                    caller,
+                    &mut actions,
+                ));
 
                 self.cancel_session_pending_locked(
                     &mut st,
@@ -1381,8 +1715,9 @@ impl Channel {
                             &mut actions,
                         );
 
-                        let (_, new_epoch, epoch_end_seq) =
-                            Self::end_epoch_handover_locked(&mut st);
+                        let (old_ep, new_epoch, epoch_end_seq) =
+                            Self::end_epoch_handover_deferred_locked(&mut st, &mut actions);
+                        ended_epoch = Some(old_ep);
                         let demoted_att_id = self.demote_controller_locked(
                             &mut st,
                             LeaseRoleReason::Takeover,
@@ -1468,8 +1803,46 @@ impl Channel {
                         (resp, true, actions)
                     }
                 }
-            }
+            };
+            let commit_info = if has_keeper && actions.notify_state_rev.is_some() {
+                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
+                    Error::ExecutionFailed {
+                        reason: format!("serialize lease table snapshot failed: {e}"),
+                    }
+                })?;
+                Some((json, st.lease.control_epoch, ended_epoch, rollback_snap))
+            } else {
+                None
+            };
+            (resp, consumed_takeover, actions, commit_info)
         };
+
+        if let Some((table_json, new_epoch, ended_epoch, rollback_snap)) = commit_info {
+            match self.commit_lease_to_keeper_blocking(table_json, Some(new_epoch)) {
+                Ok((_, Some(k_end))) => {
+                    if let Some(old_ep) = ended_epoch {
+                        let mut st = self.lock_state();
+                        Self::reconcile_keeper_epoch_end_locked(
+                            &mut st,
+                            &mut actions,
+                            old_ep,
+                            k_end,
+                        );
+                    }
+                    actions.skip_keeper_commit = true;
+                }
+                Ok((_, None)) => {
+                    actions.skip_keeper_commit = true;
+                }
+                Err(err) => {
+                    if let Some(snap) = rollback_snap {
+                        let mut st = self.lock_state();
+                        self.rollback_lease_locked(&mut st, snap, actions);
+                    }
+                    return Err(err);
+                }
+            }
+        }
 
         self.emit_post_actions(actions);
         Ok((resp, consumed_takeover))
@@ -1490,7 +1863,9 @@ impl Channel {
         ttl_ms: Option<u64>,
     ) -> Result<LeaseRenewResponse> {
         let now = now_millis();
-        let (resp, actions) = {
+        let has_keeper = self.keeper_bridge().is_some();
+        let _lease_gate = has_keeper.then(|| self.lock_keeper_lease_gate_blocking());
+        let (resp, mut actions, commit_info) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
                 return Err(Error::LeaseUnsupported {
@@ -1512,34 +1887,53 @@ impl Channel {
                     lease_id: lease_id.clone(),
                 });
             }
-            let Some(held) = st.lease.held.as_mut() else {
-                return Err(Error::LeaseNotFound {
-                    lease_id: lease_id.clone(),
-                });
+            let min_ttl = 3u64.saturating_mul(self.limits.ping_interval_ms);
+            let (effective_ttl, new_expires, origin) = {
+                let Some(held) = st.lease.held.as_ref() else {
+                    return Err(Error::LeaseNotFound {
+                        lease_id: lease_id.clone(),
+                    });
+                };
+                if &held.lease_id != lease_id || &held.session_id != caller {
+                    return Err(Error::LeaseNotFound {
+                        lease_id: lease_id.clone(),
+                    });
+                }
+                let effective_ttl = ttl_ms
+                    .unwrap_or(held.ttl_ms)
+                    .clamp(min_ttl, self.limits.max_lease_ttl_ms);
+                (
+                    effective_ttl,
+                    now.saturating_add(effective_ttl),
+                    held.origin,
+                )
             };
-            if &held.lease_id != lease_id || &held.session_id != caller {
-                return Err(Error::LeaseNotFound {
-                    lease_id: lease_id.clone(),
-                });
-            }
-            if held.origin == LeaseOrigin::Implicit {
+            if origin == LeaseOrigin::Implicit {
                 return Err(Error::InvalidParams {
                     reason: "cannot renew an implicit lease; call lease.acquire to upgrade it to an explicit lease"
                         .to_owned(),
                 });
             }
-            let min_ttl = 3u64.saturating_mul(self.limits.ping_interval_ms);
-            let effective_ttl = ttl_ms
-                .unwrap_or(held.ttl_ms)
-                .clamp(min_ttl, self.limits.max_lease_ttl_ms);
-            let new_expires = now.saturating_add(effective_ttl);
-            held.ttl_ms = effective_ttl;
-            held.expires_at_millis = Some(new_expires);
+            let rollback_snap = has_keeper.then(|| self.capture_lease_rollback_locked(&st));
+            if let Some(held) = st.lease.held.as_mut() {
+                held.ttl_ms = effective_ttl;
+                held.expires_at_millis = Some(new_expires);
+            }
             st.lease.state_revision = st.lease.state_revision.saturating_add(1);
             let actions = LeasePostActions {
                 notify_state_rev: Some(st.lease.state_revision),
                 wake_lease_timer: true,
                 ..Default::default()
+            };
+            let commit_info = if has_keeper {
+                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
+                    Error::ExecutionFailed {
+                        reason: format!("serialize lease table snapshot failed: {e}"),
+                    }
+                })?;
+                Some((json, st.lease.control_epoch, rollback_snap))
+            } else {
+                None
             };
             (
                 LeaseRenewResponse {
@@ -1547,8 +1941,20 @@ impl Channel {
                     expires_at_millis: new_expires,
                 },
                 actions,
+                commit_info,
             )
         };
+        if let Some((table_json, control_epoch, rollback_snap)) = commit_info {
+            if let Err(err) = self.commit_lease_to_keeper_blocking(table_json, Some(control_epoch))
+            {
+                if let Some(snap) = rollback_snap {
+                    let mut st = self.lock_state();
+                    self.rollback_lease_locked(&mut st, snap, actions);
+                }
+                return Err(err);
+            }
+            actions.skip_keeper_commit = true;
+        }
         self.emit_post_actions(actions);
         Ok(resp)
     }
@@ -1560,7 +1966,13 @@ impl Channel {
         restore: bool,
     ) -> Result<LeaseReleaseResponse> {
         let claimed_lease = self.claim_lease_id()?;
-        let (resp, actions) = {
+        let has_keeper = self.keeper_bridge().is_some();
+        let _lease_gate = if has_keeper {
+            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+        } else {
+            None
+        };
+        let (resp, mut actions, commit_info) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
                 return Err(Error::LeaseUnsupported {
@@ -1573,7 +1985,10 @@ impl Channel {
                 });
             }
 
-            if let Some(pos) = st
+            let rollback_snap = has_keeper.then(|| self.capture_lease_rollback_locked(&st));
+            let mut ended_epoch: Option<u64> = None;
+
+            let (resp, actions) = if let Some(pos) = st
                 .lease
                 .pending
                 .iter()
@@ -1654,7 +2069,9 @@ impl Channel {
 
                 if restore_target.is_some() || pending_target.is_some() {
                     // Hand-over to another session: discard queued input immediately.
-                    let (_, new_epoch, epoch_end_seq) = Self::end_epoch_handover_locked(&mut st);
+                    let (old_ep, new_epoch, epoch_end_seq) =
+                        Self::end_epoch_handover_deferred_locked(&mut st, &mut actions);
+                    ended_epoch = Some(old_ep);
                     let target_actor = restore_target
                         .as_ref()
                         .and_then(|e| e.actor)
@@ -1783,6 +2200,7 @@ impl Channel {
                 } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
                     // Release to free with nothing queued: finalize immediately.
                     let old_epoch = st.lease.control_epoch;
+                    ended_epoch = Some(old_epoch);
                     let epoch_end_seq = Self::compute_epoch_end_seq(&st);
                     st.lease.record_epoch_end(old_epoch, epoch_end_seq);
                     st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
@@ -1850,8 +2268,49 @@ impl Channel {
                         actions,
                     )
                 }
-            }
+            };
+            let commit_info = if has_keeper && actions.notify_state_rev.is_some() {
+                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
+                    Error::ExecutionFailed {
+                        reason: format!("serialize lease table snapshot failed: {e}"),
+                    }
+                })?;
+                Some((json, st.lease.control_epoch, ended_epoch, rollback_snap))
+            } else {
+                None
+            };
+            (resp, actions, commit_info)
         };
+
+        if let Some((table_json, new_epoch, ended_epoch, rollback_snap)) = commit_info {
+            match self
+                .commit_lease_to_keeper(table_json, Some(new_epoch))
+                .await
+            {
+                Ok((_, Some(k_end))) => {
+                    if let Some(old_ep) = ended_epoch {
+                        let mut st = self.lock_state();
+                        Self::reconcile_keeper_epoch_end_locked(
+                            &mut st,
+                            &mut actions,
+                            old_ep,
+                            k_end,
+                        );
+                    }
+                    actions.skip_keeper_commit = true;
+                }
+                Ok((_, None)) => {
+                    actions.skip_keeper_commit = true;
+                }
+                Err(err) => {
+                    if let Some(snap) = rollback_snap {
+                        let mut st = self.lock_state();
+                        self.rollback_lease_locked(&mut st, snap, actions);
+                    }
+                    return Err(err);
+                }
+            }
+        }
 
         self.emit_post_actions(actions);
         Ok(resp)
@@ -1882,10 +2341,29 @@ impl Channel {
     /// Returns [`Error::InvalidParams`] if `json` is malformed or
     /// [`Error::ChannelClosed`] if the channel is already closed.
     pub fn import_lease_table_json(&self, json: &str) -> Result<()> {
-        self.import_lease_table_json_at(json, now_millis())
+        let _ = self.import_lease_table_json_internal(json, now_millis(), false)?;
+        Ok(())
     }
 
+    pub(crate) fn import_lease_table_json_for_reattach(
+        &self,
+        json: &str,
+    ) -> Result<Option<(String, u64)>> {
+        self.import_lease_table_json_internal(json, now_millis(), true)
+    }
+
+    #[cfg(test)]
     pub(crate) fn import_lease_table_json_at(&self, json: &str, now: u64) -> Result<()> {
+        let _ = self.import_lease_table_json_internal(json, now, false)?;
+        Ok(())
+    }
+
+    fn import_lease_table_json_internal(
+        &self,
+        json: &str,
+        now: u64,
+        defer_keeper_commit: bool,
+    ) -> Result<Option<(String, u64)>> {
         let snap: LeaseTableSnapshot =
             serde_json::from_str(json).map_err(|e| Error::InvalidParams {
                 reason: format!("invalid lease table snapshot JSON: {e}"),
@@ -1906,7 +2384,7 @@ impl Channel {
             self.raise_lease_id_floor(max_n.saturating_add(1));
         }
 
-        let actions = {
+        let (actions, deferred_commit) = {
             let mut st = self.lock_state();
             if st.state == ChannelState::Closed {
                 return Err(Error::ChannelClosed {
@@ -2067,16 +2545,37 @@ impl Channel {
             if state_changed {
                 st.lease.state_revision = st.lease.state_revision.saturating_add(1);
             }
+            let deferred_commit = if defer_keeper_commit && state_changed {
+                serde_json::to_string(&st.lease.to_snapshot())
+                    .ok()
+                    .map(|s| (s, st.lease.control_epoch))
+            } else {
+                None
+            };
             if st.lease.enabled {
                 actions.notify_state_rev = Some(st.lease.state_revision);
-                actions.skip_keeper_commit = !state_changed;
+                actions.skip_keeper_commit = !state_changed || defer_keeper_commit;
             }
-            actions
+            (actions, deferred_commit)
         };
 
         self.emit_post_actions(actions);
-        Ok(())
+        Ok(deferred_commit)
     }
+}
+
+pub(crate) struct LeaseTransitionRollback {
+    lease: LeaseTable,
+    next_unstack_seq: u64,
+    controller_id: Option<u64>,
+    #[allow(clippy::type_complexity)]
+    attachment_meta: Vec<(
+        u64,
+        ChannelRole,
+        Option<u64>,
+        Option<u64>,
+        Option<tokio::time::Instant>,
+    )>,
 }
 
 #[cfg(test)]

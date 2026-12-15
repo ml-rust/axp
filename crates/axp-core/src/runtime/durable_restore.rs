@@ -55,44 +55,78 @@ pub struct RestoredState {
     pub reattached_channels: usize,
     /// Owners (`j_N` / `c_N`) whose live keeper was retained for reattachment.
     pub reattached_owners: HashSet<String>,
+    /// Stored sessions that ended during restore paired with their machine-readable
+    /// end reason (such as `"reserved_path"`, `"expired"`, `"idle_timeout"`, or
+    /// `"parent_ended"`).
+    pub ended_session_reasons: Vec<(SessionId, String)>,
 }
 
-fn stop_keeper_graceful_sync(
-    keeper_dir: &Path,
-    key: Option<&[u8; 32]>,
-    spawn_log_owner_path: Option<&Path>,
-    kill_grace: Duration,
-) -> bool {
-    let has_endpoint = keeper_dir.join("sock").exists() || keeper_dir.join("pipe").exists();
+struct KeeperToStop {
+    keeper_dir: PathBuf,
+    key: Option<[u8; 32]>,
+    spawn_dir: PathBuf,
+    owner: String,
+    spawn_log_owner_path: PathBuf,
+}
+
+async fn stop_one_keeper_async(k: KeeperToStop, kill_grace: Duration) {
+    let has_endpoint = k.keeper_dir.join("sock").exists() || k.keeper_dir.join("pipe").exists();
     let retry_window = if has_endpoint {
         Duration::from_secs(30)
     } else {
         Duration::ZERO
     };
-    let run = || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        match rt {
-            Ok(rt) => rt.block_on(crate::keeper::restart::stop_keeper_graceful_with_retry(
-                keeper_dir,
-                key,
-                spawn_log_owner_path,
-                retry_window,
-                kill_grace,
-            )),
-            Err(_) => crate::keeper::restart::stop_keeper_by_identity(
-                keeper_dir,
-                spawn_log_owner_path,
-                kill_grace,
-            ),
-        }
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|s| s.spawn(run).join().unwrap_or(false))
-    } else {
-        run()
+    let stopped = crate::keeper::restart::stop_keeper_graceful_with_retry(
+        &k.keeper_dir,
+        k.key.as_ref(),
+        Some(&k.spawn_log_owner_path),
+        retry_window,
+        kill_grace,
+    )
+    .await;
+    if !stopped {
+        let _ = crate::keeper::restart::stop_keeper_and_tree(
+            &k.keeper_dir,
+            Some(&k.spawn_dir),
+            &k.owner,
+            kill_grace,
+        );
     }
+}
+
+fn spawn_stop_keepers_background(keepers: Vec<KeeperToStop>, kill_grace: Duration) {
+    if keepers.is_empty() {
+        return;
+    }
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        for k in keepers {
+            rt.spawn(stop_one_keeper_async(k, kill_grace));
+        }
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            for k in keepers {
+                let _ = crate::keeper::restart::stop_keeper_and_tree(
+                    &k.keeper_dir,
+                    Some(&k.spawn_dir),
+                    &k.owner,
+                    kill_grace,
+                );
+            }
+            return;
+        };
+        rt.block_on(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for k in keepers {
+                set.spawn(stop_one_keeper_async(k, kill_grace));
+            }
+            while set.join_next().await.is_some() {}
+        });
+    });
 }
 
 /// The first id number of each kind this boot issues: above the stored floor
@@ -124,18 +158,18 @@ impl IdFloors {
     }
 }
 
-/// Why a stored session does not return, or `None` when it does.
-fn session_end_reason(record: &SessionRecord, now_ms: u64) -> Option<String> {
+/// Why a stored session does not return (`(code, human_reason)`), or `None` when it does.
+fn session_end_reason(record: &SessionRecord, now_ms: u64) -> Option<(&'static str, String)> {
     if record.ended {
-        return Some("it was closing".to_owned());
+        return Some(("closing", "it was closing".to_owned()));
     }
     if record.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
-        return Some("it expired".to_owned());
+        return Some(("expired", "it expired".to_owned()));
     }
     if let Some(idle) = record.idle_timeout_ms {
         let since = now_ms.saturating_sub(record.last_activity_ms.max(record.created_at_ms));
         if since >= idle {
-            return Some("its idle timeout elapsed".to_owned());
+            return Some(("idle_timeout", "its idle timeout elapsed".to_owned()));
         }
     }
     None
@@ -254,13 +288,15 @@ impl AxpRuntime {
             .iter()
             .filter_map(|r| Some((r.id.clone(), r.ephemeral_workspace.clone()?)))
             .collect();
+        let mut ended_session_reasons: Vec<(SessionId, String)> = Vec::new();
         for record in stored.sessions {
             match session_end_reason(&record, now_ms) {
-                Some(reason) => {
+                Some((code, reason)) => {
                     log_line(&format!(
                         "session `{}` ends at restart: {reason}",
                         record.id.as_str()
                     ));
+                    ended_session_reasons.push((record.id, code.to_owned()));
                 }
                 None => {
                     candidates.insert(record.id.clone(), record);
@@ -278,12 +314,15 @@ impl AxpRuntime {
                             "session `{}` ends at restart: workspace overlaps state directory (audit cause: reserved_path)",
                             id.as_str()
                         ));
+                        ended_session_reasons.push((id.clone(), "reserved_path".to_owned()));
                         continue;
                     }
                     let resolved_caps = match caps.resolve_workspace(workspace.as_ref()) {
                         Ok(resolved) => resolved,
                         Err(err) => {
                             log_line(&format!("session `{}` ends at restart: {err}", id.as_str()));
+                            ended_session_reasons
+                                .push((id.clone(), "invalid_workspace".to_owned()));
                             continue;
                         }
                     };
@@ -299,6 +338,7 @@ impl AxpRuntime {
                             "session `{}` ends at restart: grant overlaps state directory (audit cause: reserved_path)",
                             id.as_str()
                         ));
+                        ended_session_reasons.push((id.clone(), "reserved_path".to_owned()));
                         continue;
                     }
                     parts.insert(id.clone(), (workspace, resolved_caps, digest));
@@ -308,6 +348,7 @@ impl AxpRuntime {
                         "session `{}` ends at restart: {reason}",
                         id.as_str()
                     ));
+                    ended_session_reasons.push((id.clone(), "invalid_record".to_owned()));
                 }
             }
         }
@@ -330,6 +371,7 @@ impl AxpRuntime {
                     "session `{}` ends at restart: its parent session ended",
                     id.as_str()
                 ));
+                ended_session_reasons.push((id.clone(), "parent_ended".to_owned()));
                 candidates.remove(&id);
             }
         }
@@ -339,14 +381,18 @@ impl AxpRuntime {
             .filter(|id| !live.contains(id))
             .collect();
         restored.ended_sessions = ended.len();
+        restored.ended_session_reasons = ended_session_reasons;
         restored.ended_ephemeral_workspaces = ended
             .iter()
             .filter_map(|id| ephemeral.get(id).cloned())
             .collect();
         // RFC 0009 §12 Steps 1-2: classify live keepers before sweeping spawn logs.
         let mut alive_owners: HashSet<String> = HashSet::new();
+        let mut stopping_owners: HashSet<String> = HashSet::new();
+        let mut keepers_to_stop: Vec<KeeperToStop> = Vec::new();
         let mut reattached_env_trees: HashSet<String> = HashSet::new();
         let mut live_keeper_pids: Vec<u32> = Vec::new();
+        let spawn_dir = store.dir().join("spawn");
         for record in &stored.jobs {
             let Some(kref) = &record.keeper else {
                 if let Some(tree_id) = &record.env_tree_id
@@ -374,25 +420,28 @@ impl AxpRuntime {
                 .as_ref()
                 .is_some_and(crate::keeper::records::is_keeper_identity_alive);
             if alive {
+                if let Some(id) = id {
+                    live_keeper_pids.push(id.pid);
+                }
                 if live.contains(&record.session_id)
                     && !reattach_window.is_zero()
                     && record.released_log_seq.is_none()
                 {
                     alive_owners.insert(record.id.as_str().to_owned());
-                    if let Some(id) = id {
-                        live_keeper_pids.push(id.pid);
-                    }
                 } else {
-                    let spawn_path = store.dir().join("spawn").join(&kref.owner);
+                    let spawn_path = spawn_dir.join(&kref.owner);
                     let key =
                         crate::keeper::records::read_and_verify_key(&kref.dir, &kref.key_sha256)
                             .ok();
-                    let _ = stop_keeper_graceful_sync(
-                        &kref.dir,
-                        key.as_ref(),
-                        Some(&spawn_path),
-                        Duration::from_secs(5),
-                    );
+                    stopping_owners.insert(record.id.as_str().to_owned());
+                    stopping_owners.insert(kref.owner.clone());
+                    keepers_to_stop.push(KeeperToStop {
+                        keeper_dir: kref.dir.clone(),
+                        key,
+                        spawn_dir: spawn_dir.clone(),
+                        owner: kref.owner.clone(),
+                        spawn_log_owner_path: spawn_path,
+                    });
                 }
             }
         }
@@ -407,31 +456,37 @@ impl AxpRuntime {
                 .as_ref()
                 .is_some_and(crate::keeper::records::is_keeper_identity_alive);
             if alive {
+                if let Some(id) = id {
+                    live_keeper_pids.push(id.pid);
+                }
                 if live.contains(&record.owner_session_id)
                     && !reattach_window.is_zero()
                     && record.close_reason.is_none()
                 {
                     alive_owners.insert(record.id().as_str().to_owned());
-                    if let Some(id) = id {
-                        live_keeper_pids.push(id.pid);
-                    }
                 } else {
-                    let spawn_path = store.dir().join("spawn").join(&kref.owner);
+                    let spawn_path = spawn_dir.join(&kref.owner);
                     let key =
                         crate::keeper::records::read_and_verify_key(&kref.dir, &kref.key_sha256)
                             .ok();
-                    let _ = stop_keeper_graceful_sync(
-                        &kref.dir,
-                        key.as_ref(),
-                        Some(&spawn_path),
-                        Duration::from_secs(5),
-                    );
+                    stopping_owners.insert(record.id().as_str().to_owned());
+                    stopping_owners.insert(kref.owner.clone());
+                    keepers_to_stop.push(KeeperToStop {
+                        keeper_dir: kref.dir.clone(),
+                        key,
+                        spawn_dir: spawn_dir.clone(),
+                        owner: kref.owner.clone(),
+                        spawn_log_owner_path: spawn_path,
+                    });
                 }
             }
         }
 
-        // RFC 0009 §12 Step 6: kill spawned groups excluding live reattachable owners.
-        restored.killed_process_groups = store.kill_spawned_groups_excluding(&alive_owners);
+        // RFC 0009 §12 Step 6: kill spawned groups excluding live reattachable
+        // owners and keepers queued for graceful background Kill.
+        let mut skip_spawn_owners = alive_owners.clone();
+        skip_spawn_owners.extend(stopping_owners.iter().cloned());
+        restored.killed_process_groups = store.kill_spawned_groups_excluding(&skip_spawn_owners);
         store.remove_sessions(&ended)?;
         // Rows whose session is gone, such as a job admitted while its
         // session closed, go now.
@@ -473,6 +528,7 @@ impl AxpRuntime {
                 continue;
             }
             let id = record.id.clone();
+            let keeper_ref = record.keeper.clone();
             if alive_owners.contains(id.as_str()) {
                 match self.restore_reattachable_job(
                     &store,
@@ -492,6 +548,25 @@ impl AxpRuntime {
                             "cannot restore reattachable job `{}`: {err}",
                             id.as_str()
                         ));
+                        // Do not delete `<job_id>.log` while the live keeper may still be
+                        // writing to it; stop the keeper in the background instead.
+                        kept_jobs.insert(id.clone());
+                        alive_owners.remove(id.as_str());
+                        if let Some(kref) = keeper_ref {
+                            let spawn_path = spawn_dir.join(&kref.owner);
+                            let key = crate::keeper::records::read_and_verify_key(
+                                &kref.dir,
+                                &kref.key_sha256,
+                            )
+                            .ok();
+                            keepers_to_stop.push(KeeperToStop {
+                                keeper_dir: kref.dir,
+                                key,
+                                spawn_dir: spawn_dir.clone(),
+                                owner: kref.owner,
+                                spawn_log_owner_path: spawn_path,
+                            });
+                        }
                     }
                 }
             } else {
@@ -505,6 +580,9 @@ impl AxpRuntime {
                     }
                     Err(err) => {
                         log_line(&format!("cannot restore job `{}`: {err}", id.as_str()));
+                        if stopping_owners.contains(id.as_str()) {
+                            kept_jobs.insert(id);
+                        }
                     }
                 }
             }
@@ -632,6 +710,20 @@ impl AxpRuntime {
             }),
         );
 
+        for (sid, reason) in &restored.ended_session_reasons {
+            if reason == "reserved_path" {
+                self.state.notify_changed(
+                    format!("state://host/audit/sessions/{}/reserved_path", sid.as_str()),
+                    "application/json",
+                    1,
+                );
+            }
+        }
+
+        // Stop non-reattachable live keepers asynchronously so startup never
+        // blocks up to 30s per keeper talking to keepers synchronously.
+        spawn_stop_keepers_background(keepers_to_stop, Duration::from_secs(5));
+
         // RFC 0009 §12 Step 7: sweep stale keeper binaries.
         let current_exe = keeper_exe.or_else(|| std::env::current_exe().ok());
         let _ = crate::keeper::restart::sweep_stale_keeper_binaries(
@@ -705,25 +797,12 @@ impl AxpRuntime {
         job.structured_events = frames;
         job.event_file = Some(events);
 
-        let tail_reader = if log_path.exists() {
-            let mut reader = crate::keeper::tail_reader::JobLogTailReader::open(&log_path, cap)?;
-            reader.sync_into_job(&mut job)?;
-            Some(reader)
-        } else {
-            None
-        };
-        if tail_reader.is_some()
-            && let Some(file) = job.event_file.as_ref()
-        {
-            file.sync()?;
-        }
-
         self.engine.register_reattached_keeper_job(
             job,
             Arc::clone(store),
             kref,
             log_path,
-            tail_reader,
+            None,
             reattach_window,
             reconnect_sem,
         );
@@ -1060,5 +1139,216 @@ mod tests {
             assert!(matches!(job.status, JobStatus::Exited { code: 0 }));
             assert_eq!(job.session_id, sid);
         });
+    }
+
+    #[test]
+    fn reserved_path_ended_session_records_reason_and_state_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let state_dir = dir.path().join("state");
+        let sid = SessionId("s_reserved".to_owned());
+        let token = crate::CapToken::generate().expect("token");
+        let now_ms = to_millis(SystemTime::now());
+
+        {
+            let store = DurableStore::open(&state_dir, "reserved-host").expect("store");
+            let record = SessionRecord {
+                id: sid.clone(),
+                parent_session_id: None,
+                token_digest: TokenDigest::of(&token).as_hex().to_owned(),
+                workspace: Some(Workspace::new(&ws).expect("ws").root().to_path_buf()),
+                tier: EnforcementTier::DevNone,
+                capabilities: vec![format!("fs.read({})", state_dir.join("db").display())],
+                allow_in_process_providers: false,
+                protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                negotiated_profiles: Default::default(),
+                resources: Vec::new(),
+                opaque_workspace: false,
+                current_revision: None,
+                created_at_ms: now_ms,
+                expires_at_ms: None,
+                idle_timeout_ms: None,
+                last_activity_ms: now_ms,
+                max_egress_audit_events: 0,
+                bound_environment: None,
+                ephemeral_workspace: None,
+                ended: false,
+            };
+            store.insert_session_for_test(&record).expect("seed");
+        }
+
+        let artifacts =
+            ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifacts");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        let store = DurableStore::open(&state_dir, "reserved-host").expect("reopen");
+        let restored = runtime.enable_durable(store).expect("enable_durable");
+        assert_eq!(restored.ended_sessions, 1);
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, reason)| id == &sid && reason == "reserved_path"),
+            "expected reserved_path reason in {:?}",
+            restored.ended_session_reasons
+        );
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        let ev = tokio.block_on(async {
+            let mut stream = runtime
+                .state()
+                .subscribe(Some("state://host/audit/sessions/".to_owned()), 0);
+            tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .expect("timed out waiting for state audit event")
+                .expect("state audit event present")
+        });
+        assert_eq!(
+            ev.uri,
+            format!("state://host/audit/sessions/{}/reserved_path", sid.as_str())
+        );
+    }
+
+    #[test]
+    fn failed_restore_of_live_keeper_job_does_not_delete_log_file() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+        let state_dir = dir.path().join("state");
+
+        let mut keeper_proc = {
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn dummy keeper")
+        };
+        let pg = axp_sandbox::process_group_identity(keeper_proc.id()).expect("pg identity");
+        let keeper_id = crate::keeper::records::KeeperIdentity {
+            pid: keeper_proc.id(),
+            start_time: pg.leader_start,
+            boot_id: pg.boot,
+        };
+
+        let log_path = {
+            let artifacts =
+                ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifacts");
+            let runtime = AxpRuntime::new().with_artifacts(artifacts);
+            let store = DurableStore::open(&state_dir, "host").expect("store");
+            let _ = runtime.enable_durable(store).expect("enable");
+            let sid = open_dev_session(&runtime, ws.path());
+            let store = runtime.sessions().durable().expect("store").clone();
+
+            let keeper_dir = state_dir.join("keepers").join("j_903");
+            std::fs::create_dir_all(&keeper_dir).expect("keeper dir");
+            let key = crate::keeper::records::generate_keeper_key().expect("key");
+            crate::keeper::records::write_key_file(&keeper_dir, &key).expect("write key");
+            crate::keeper::records::write_identity_atomic(&keeper_dir, &keeper_id)
+                .expect("write identity");
+
+            let mut rec = job_record("j_903", &sid, ws.path());
+            rec.keeper = Some(crate::durable::KeeperRef {
+                dir: keeper_dir,
+                owner: "j_903".to_owned(),
+                key_sha256: crate::keeper::records::sha256_hex(&key),
+                pipe_name: None,
+            });
+            store.admit_job(&rec).expect("admit");
+
+            let log_path = store.job_log_path(&rec.id).expect("log path");
+            std::fs::write(&log_path, b"live-keeper-log-bytes").expect("write log");
+            // Replace `.events` with a directory so `restore_reattachable_job` fails (EISDIR)
+            // while the keeper is alive.
+            let events_path = store.job_events_path(&rec.id).expect("events path");
+            std::fs::create_dir(&events_path).expect("create dir at events path");
+            log_path
+        };
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        tokio.block_on(async {
+            let artifacts =
+                ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifacts");
+            let runtime = AxpRuntime::new().with_artifacts(artifacts);
+            let store = DurableStore::open(&state_dir, "host").expect("reopen");
+            let keeper_exe = std::env::current_exe().expect("current_exe");
+            let restored = runtime
+                .enable_durable_with_reattach(store, Duration::from_secs(30), 4, Some(keeper_exe))
+                .expect("enable with reattach");
+            assert!(
+                !restored.reattached_owners.contains("j_903"),
+                "failed restore must remove j_903 from reattached_owners"
+            );
+            assert!(
+                log_path.exists(),
+                "live keeper log file must not be deleted on restore failure"
+            );
+        });
+        let _ = keeper_proc.kill();
+        let _ = keeper_proc.wait();
+    }
+
+    #[test]
+    fn reattach_window_zero_with_live_keeper_does_not_block_startup() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+        let state_dir = dir.path().join("state");
+
+        let mut keeper_proc = {
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn dummy keeper")
+        };
+        let pg = axp_sandbox::process_group_identity(keeper_proc.id()).expect("pg identity");
+        let keeper_id = crate::keeper::records::KeeperIdentity {
+            pid: keeper_proc.id(),
+            start_time: pg.leader_start,
+            boot_id: pg.boot,
+        };
+
+        {
+            let artifacts =
+                ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifacts");
+            let runtime = AxpRuntime::new().with_artifacts(artifacts);
+            let store = DurableStore::open(&state_dir, "host").expect("store");
+            let _ = runtime.enable_durable(store).expect("enable");
+            let sid = open_dev_session(&runtime, ws.path());
+            let store = runtime.sessions().durable().expect("store").clone();
+
+            let keeper_dir = state_dir.join("keepers").join("j_904");
+            std::fs::create_dir_all(&keeper_dir).expect("keeper dir");
+            let key = crate::keeper::records::generate_keeper_key().expect("key");
+            crate::keeper::records::write_key_file(&keeper_dir, &key).expect("write key");
+            crate::keeper::records::write_identity_atomic(&keeper_dir, &keeper_id)
+                .expect("write identity");
+            // Presence of `sock` used to trigger a synchronous 30s retry loop on startup.
+            let _listener = std::os::unix::net::UnixListener::bind(keeper_dir.join("sock"))
+                .expect("bind dummy sock");
+
+            let mut rec = job_record("j_904", &sid, ws.path());
+            rec.keeper = Some(crate::durable::KeeperRef {
+                dir: keeper_dir,
+                owner: "j_904".to_owned(),
+                key_sha256: crate::keeper::records::sha256_hex(&key),
+                pipe_name: None,
+            });
+            store.admit_job(&rec).expect("admit");
+        }
+
+        let start = std::time::Instant::now();
+        let artifacts =
+            ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifacts");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        let store = DurableStore::open(&state_dir, "host").expect("reopen");
+        let restored = runtime.enable_durable(store).expect("enable_durable");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "startup blocked talking to live keeper when reattach_window == 0: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(restored.reattached_jobs, 0);
+        let _ = keeper_proc.kill();
+        let _ = keeper_proc.wait();
     }
 }

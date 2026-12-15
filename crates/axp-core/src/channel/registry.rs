@@ -1564,19 +1564,42 @@ impl ChannelRegistry {
             self.active_keepers.fetch_add(1, Ordering::AcqRel);
             let slot_guard = ChannelKeeperSlotGuard(Arc::clone(&self.active_keepers));
             let registry = self.clone();
-            tokio::spawn(async move {
-                registry
-                    .reattach_keeper_channel_task(
-                        channel,
-                        store,
-                        kref,
-                        reattach_window,
-                        cmd_rx,
-                        shutdown_rx,
-                        slot_guard,
-                    )
-                    .await;
-            });
+            let use_tokio_spawn = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            if use_tokio_spawn {
+                tokio::spawn(async move {
+                    registry
+                        .reattach_keeper_channel_task(
+                            channel,
+                            store,
+                            kref,
+                            reattach_window,
+                            cmd_rx,
+                            shutdown_rx,
+                            slot_guard,
+                        )
+                        .await;
+                });
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("axp-keeper-reattach".to_owned())
+                    .spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            rt.block_on(registry.reattach_keeper_channel_task(
+                                channel,
+                                store,
+                                kref,
+                                reattach_window,
+                                cmd_rx,
+                                shutdown_rx,
+                                slot_guard,
+                            ));
+                        }
+                    });
+            }
             Ok(())
         }
     }
@@ -1879,21 +1902,60 @@ impl ChannelRegistry {
 
         let pump_channel = Arc::clone(&channel);
         let pump_sessions = self.sessions.clone();
-        tokio::spawn(async move {
-            run_keeper_terminal_pump(
-                pump_channel,
-                pump_sessions,
-                conn.link,
-                cmd_rx,
-                shutdown_rx,
-                egress_proxy,
-                keeper_dir,
-                spawn_log_path,
-                keeper_slot,
-                Some(conn.keeper_child),
-            )
-            .await;
-        });
+        let use_tokio_spawn = tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread;
+        if use_tokio_spawn {
+            tokio::spawn(async move {
+                run_keeper_terminal_pump(
+                    pump_channel,
+                    pump_sessions,
+                    conn.link,
+                    cmd_rx,
+                    shutdown_rx,
+                    egress_proxy,
+                    keeper_dir,
+                    spawn_log_path,
+                    keeper_slot,
+                    Some(conn.keeper_child),
+                )
+                .await;
+            });
+        } else {
+            let std_stream = conn.link.into_std().map_err(|e| Error::ExecutionFailed {
+                reason: format!("failed converting keeper link to std stream: {e}"),
+            })?;
+            std_stream
+                .set_nonblocking(true)
+                .map_err(|e| Error::ExecutionFailed {
+                    reason: format!("failed setting keeper link nonblocking: {e}"),
+                })?;
+            let _ = std::thread::Builder::new()
+                .name("axp-keeper-pump".to_owned())
+                .spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(async move {
+                            if let Ok(stream) = tokio::net::UnixStream::from_std(std_stream) {
+                                run_keeper_terminal_pump(
+                                    pump_channel,
+                                    pump_sessions,
+                                    stream,
+                                    cmd_rx,
+                                    shutdown_rx,
+                                    egress_proxy,
+                                    keeper_dir,
+                                    spawn_log_path,
+                                    keeper_slot,
+                                    Some(conn.keeper_child),
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                });
+        }
 
         Ok(open_resp)
     }
@@ -1910,11 +1972,8 @@ impl ChannelRegistry {
         mut shutdown_rx: tokio::sync::watch::Receiver<Option<ChannelCloseReason>>,
         slot_guard: ChannelKeeperSlotGuard,
     ) {
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD;
-
         use crate::keeper::job_runner::{recv_control_buffered, send_control_async};
-        use crate::keeper::link::connect_and_authenticate;
+        use crate::keeper::link::{connect_and_authenticate, is_protocol_mismatch};
         use crate::keeper::protocol::KeeperControl;
         use crate::keeper::records::{KeeperExitReason, read_and_verify_exit, read_and_verify_key};
         use crate::keeper::restart::stop_keeper_by_identity;
@@ -2012,7 +2071,10 @@ impl ChannelRegistry {
                                 break;
                             }
                         }
-                        Ok(Err(Error::InvalidToken { .. })) => {
+                        Ok(Err(err))
+                            if matches!(err, Error::InvalidToken { .. })
+                                || is_protocol_mismatch(&err) =>
+                        {
                             break;
                         }
                         Ok(Err(_)) | Err(_) => {}
@@ -2055,18 +2117,38 @@ impl ChannelRegistry {
             return;
         };
 
-        if let Some(table_json) = lease_table_json {
-            let _ = channel.import_lease_table_json(&table_json);
-        }
+        let pending_reattach_lease_commit = if let Some(table_json) = lease_table_json {
+            channel
+                .import_lease_table_json_for_reattach(&table_json)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         channel.sync_up_next_seq(up_next_seq);
 
         let mut read_buf = Vec::new();
+        if let Some((table_json, new_epoch)) = pending_reattach_lease_commit.as_ref() {
+            let _ = send_control_async(
+                &mut stream,
+                &KeeperControl::LeaseCommit {
+                    table_json: table_json.clone(),
+                    new_control_epoch: Some(*new_epoch),
+                },
+            )
+            .await;
+        }
         let _ =
             send_control_async(&mut stream, &KeeperControl::TerminalFetch { from_seq: 0 }).await;
         let _ = send_control_async(&mut stream, &KeeperControl::TerminalScreenReq).await;
 
+        let mut got_screen = false;
+        let mut got_lease_commit = pending_reattach_lease_commit.is_none();
         let mut exited_info: Option<(KeeperExitReason, Option<i32>, Option<i32>)> = None;
         loop {
+            if got_screen && got_lease_commit {
+                break;
+            }
             match tokio::time::timeout(
                 Duration::from_secs(5),
                 recv_control_buffered(&mut stream, &mut read_buf),
@@ -2083,17 +2165,16 @@ impl ChannelRegistry {
                     {
                         screens.hydrate_from_json(channel.id(), &screen_json);
                     }
-                    break;
+                    got_screen = true;
                 }
-                Ok(Ok(KeeperControl::TerminalDown { seq, data_b64 })) => {
-                    if let Ok(bytes) = STANDARD.decode(&data_b64) {
-                        channel.push_down_chunk_at_seq(seq, bytes::Bytes::from(bytes));
-                        let _ = send_control_async(
-                            &mut stream,
-                            &KeeperControl::TerminalDownAck { seq },
-                        )
-                        .await;
-                    }
+                Ok(Ok(KeeperControl::LeaseCommitted { .. })) => {
+                    got_lease_commit = true;
+                }
+                Ok(Ok(KeeperControl::TerminalDown { seq, data })) => {
+                    channel.push_down_chunk_at_seq(seq, bytes::Bytes::from(data));
+                    let _ =
+                        send_control_async(&mut stream, &KeeperControl::TerminalDownAck { seq })
+                            .await;
                 }
                 Ok(Ok(KeeperControl::Exited {
                     reason,
@@ -2321,17 +2402,18 @@ async fn run_keeper_terminal_pump(
     _slot_guard: ChannelKeeperSlotGuard,
     mut keeper_child: Option<std::process::Child>,
 ) {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
-
     use crate::keeper::job_runner::{recv_control_buffered, send_control_async};
     use crate::keeper::protocol::KeeperControl;
     use crate::keeper::records::KeeperExitReason;
     use crate::keeper::restart::stop_keeper_by_identity;
 
     let mut read_buf = Vec::new();
-    let mut pending_up_acks: VecDeque<(u64, tokio::sync::oneshot::Sender<std::io::Result<()>>)> =
+    let mut pending_up_acks: VecDeque<(u64, tokio::sync::oneshot::Sender<super::KeeperUpAck>)> =
         VecDeque::new();
+    #[allow(clippy::type_complexity)]
+    let mut pending_lease_commits: VecDeque<
+        tokio::sync::oneshot::Sender<Result<(u64, Option<u64>)>>,
+    > = VecDeque::new();
     let mut last_deadlines = session_deadline_snapshot(&sessions, channel.owner_session_id());
     let mut last_deadline_sent_at = tokio::time::Instant::now();
     let mut deadline_tick = tokio::time::interval_at(
@@ -2365,7 +2447,7 @@ async fn run_keeper_terminal_pump(
             biased;
             _ = shutdown_rx.changed() => {
                 let shutdown_reason = *shutdown_rx.borrow();
-        if let Some(reason) = shutdown_reason {
+                if let Some(reason) = shutdown_reason {
                     if !channel.is_detached_for_restart() {
                         let kreason = match reason {
                             ChannelCloseReason::SessionEnded => KeeperExitReason::SessionExpired,
@@ -2401,10 +2483,12 @@ async fn run_keeper_terminal_pump(
                         let msg = KeeperControl::TerminalUp {
                             seq,
                             control_epoch,
-                            data_b64: STANDARD.encode(&data),
+                            data: data.to_vec(),
                         };
                         if let Err(e) = send_control_async(&mut stream, &msg).await {
-                            let _ = ack_tx.send(Err(std::io::Error::other(e.to_string())));
+                            let _ = ack_tx.send(super::KeeperUpAck::Io(std::io::Error::other(
+                                e.to_string(),
+                            )));
                         } else {
                             pending_up_acks.push_back((seq, ack_tx));
                         }
@@ -2432,17 +2516,34 @@ async fn run_keeper_terminal_pump(
                     super::KeeperChannelCmd::LeaseCommit {
                         table_json,
                         new_control_epoch,
+                        reply,
                     } => {
-                        let _ = send_control_async(
+                        if let Err(e) = send_control_async(
                             &mut stream,
                             &KeeperControl::LeaseCommit {
                                 table_json,
                                 new_control_epoch,
                             },
                         )
-                        .await;
+                        .await
+                        {
+                            let _ = reply.send(Err(e));
+                        } else {
+                            pending_lease_commits.push_back(reply);
+                        }
                     }
                     super::KeeperChannelCmd::Detach { ack_tx } => {
+                        while let Some(reply) = pending_lease_commits.pop_front() {
+                            let _ = reply.send(Err(Error::ExecutionFailed {
+                                reason: "terminal keeper detached during LeaseCommit".to_owned(),
+                            }));
+                        }
+                        while let Some((_, tx)) = pending_up_acks.pop_front() {
+                            let _ = tx.send(super::KeeperUpAck::Io(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "terminal keeper detached",
+                            )));
+                        }
                         let _ = send_control_async(&mut stream, &KeeperControl::Detach).await;
                         let _ = ack_tx.send(());
                         drop(egress_proxy);
@@ -2452,25 +2553,61 @@ async fn run_keeper_terminal_pump(
             }
             res = recv_control_buffered(&mut stream, &mut read_buf) => {
                 match res {
-                    Ok(KeeperControl::TerminalDown { seq, data_b64 }) => {
-                        if let Ok(bytes) = STANDARD.decode(&data_b64) {
-                            channel.push_down_chunk_at_seq(seq, bytes::Bytes::from(bytes));
-                            let _ = send_control_async(
-                                &mut stream,
-                                &KeeperControl::TerminalDownAck { seq },
-                            )
-                            .await;
-                        }
+                    Ok(KeeperControl::TerminalDown { seq, data }) => {
+                        channel.push_down_chunk_at_seq(seq, bytes::Bytes::from(data));
+                        let _ = send_control_async(
+                            &mut stream,
+                            &KeeperControl::TerminalDownAck { seq },
+                        )
+                        .await;
                     }
                     Ok(KeeperControl::TerminalWritten { ack_seq }) => {
                         while let Some((seq, _)) = pending_up_acks.front() {
                             if *seq <= ack_seq {
                                 if let Some((_, tx)) = pending_up_acks.pop_front() {
-                                    let _ = tx.send(Ok(()));
+                                    let _ = tx.send(super::KeeperUpAck::Written);
                                 }
                             } else {
                                 break;
                             }
+                        }
+                    }
+                    Ok(KeeperControl::TerminalUpRejected {
+                        seq,
+                        up_next_seq,
+                        reason,
+                    }) => {
+                        if let Some(pos) = pending_up_acks.iter().position(|(s, _)| *s == seq)
+                            && let Some((_, tx)) = pending_up_acks.remove(pos)
+                        {
+                            let ack = match reason.as_str() {
+                                "duplicate" => super::KeeperUpAck::Duplicate,
+                                "stale_epoch" => super::KeeperUpAck::FencedOrDiscarded,
+                                _ => super::KeeperUpAck::Rejected {
+                                    up_next_seq,
+                                    reason,
+                                },
+                            };
+                            let _ = tx.send(ack);
+                        }
+                    }
+                    Ok(KeeperControl::LeaseCommitted {
+                        control_epoch,
+                        epoch_end_seq,
+                    }) => {
+                        if let Some(end_seq) = epoch_end_seq {
+                            let mut kept = VecDeque::with_capacity(pending_up_acks.len());
+                            while let Some((seq, tx)) = pending_up_acks.pop_front() {
+                                if seq >= end_seq {
+                                    let _ = tx.send(super::KeeperUpAck::FencedOrDiscarded);
+                                } else {
+                                    kept.push_back((seq, tx));
+                                }
+                            }
+                            pending_up_acks = kept;
+                        }
+                        if let Some(reply) = pending_lease_commits.pop_front() {
+                            let _ = reply.send(Ok((control_epoch, epoch_end_seq)));
                         }
                     }
                     Ok(KeeperControl::Exited {
@@ -2478,8 +2615,13 @@ async fn run_keeper_terminal_pump(
                         exit_code,
                         signal,
                     }) => {
+                        while let Some(reply) = pending_lease_commits.pop_front() {
+                            let _ = reply.send(Err(Error::ExecutionFailed {
+                                reason: "terminal keeper exited".to_owned(),
+                            }));
+                        }
                         while let Some((_, tx)) = pending_up_acks.pop_front() {
-                            let _ = tx.send(Err(std::io::Error::new(
+                            let _ = tx.send(super::KeeperUpAck::Io(std::io::Error::new(
                                 std::io::ErrorKind::BrokenPipe,
                                 "terminal keeper exited",
                             )));
@@ -2494,8 +2636,13 @@ async fn run_keeper_terminal_pump(
                     }
                     Ok(_) => {}
                     Err(_) => {
+                        while let Some(reply) = pending_lease_commits.pop_front() {
+                            let _ = reply.send(Err(Error::ExecutionFailed {
+                                reason: "keeper link closed".to_owned(),
+                            }));
+                        }
                         while let Some((_, tx)) = pending_up_acks.pop_front() {
-                            let _ = tx.send(Err(std::io::Error::new(
+                            let _ = tx.send(super::KeeperUpAck::Io(std::io::Error::new(
                                 std::io::ErrorKind::BrokenPipe,
                                 "keeper link closed",
                             )));
@@ -2525,8 +2672,13 @@ async fn run_keeper_terminal_pump(
         }
     }
 
+    while let Some(reply) = pending_lease_commits.pop_front() {
+        let _ = reply.send(Err(Error::ExecutionFailed {
+            reason: "keeper pump ended".to_owned(),
+        }));
+    }
     while let Some((_, tx)) = pending_up_acks.pop_front() {
-        let _ = tx.send(Err(std::io::Error::new(
+        let _ = tx.send(super::KeeperUpAck::Io(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "keeper pump ended",
         )));
@@ -2619,7 +2771,7 @@ mod tests {
         assert!(ch_rec.keeper.is_some());
         assert!(ch_rec.close_reason.is_none());
 
-        // Acquire an explicit lease and allow the LeaseCommit to reach the keeper.
+        // Acquire an explicit lease; lease_acquire awaits LeaseCommitted synchronously.
         let _lease_resp = registry
             .lease_acquire(
                 &session_id,
@@ -2631,7 +2783,6 @@ mod tests {
                 None,
             )
             .expect("acquire lease");
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Detach cleanly and verify close_all(Interrupted) skips the detached channel.
         let detached = registry.detach_all().await;
@@ -2688,5 +2839,278 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lease_acquire_rolls_back_when_keeper_commit_fails() {
+        let sessions = SessionStore::new();
+        let owner = SessionId("s_owner_rb".to_owned());
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::ChannelOpen {
+                kind: "terminal".to_owned(),
+            },
+            RuntimeCapability::ChannelControl {
+                kind: "terminal".to_owned(),
+                channel_id: None,
+            },
+            RuntimeCapability::ChannelObserve {
+                kind: "terminal".to_owned(),
+                channel_id: None,
+            },
+        ]);
+        let token = crate::auth::CapToken::generate().expect("token");
+        sessions
+            .open(
+                owner.clone(),
+                None,
+                EnforcementTier::DevNone,
+                caps.clone(),
+                token,
+            )
+            .expect("open session");
+
+        let registry = ChannelRegistry::new(sessions.clone(), ChannelLimitsPolicy::default());
+        let (ch, _shutdown_rx) = Channel::new(
+            ChannelId("c_rb".to_owned()),
+            "terminal".to_owned(),
+            owner.clone(),
+            None,
+            ChannelDirections {
+                down: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+                up: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+            },
+            ChannelBindingSpec::ws(),
+            ChannelLimitsPolicy::default(),
+            Arc::new(super::super::KeeperSource),
+            sessions,
+            None,
+            None,
+            true,
+            true,
+        )
+        .expect("create channel");
+        registry.insert_restored(vec![Arc::clone(&ch)]);
+
+        // Attach a keeper bridge whose receiver rejects LeaseCommit by dropping `reply`.
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        ch.set_keeper_bridge(Some(super::super::KeeperChannelBridge::new(cmd_tx)));
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let super::super::KeeperChannelCmd::LeaseCommit { reply, .. } = cmd {
+                    let _ = reply.send(Err(Error::ExecutionFailed {
+                        reason: "simulated keeper commit failure".to_owned(),
+                    }));
+                }
+            }
+        });
+
+        let err = registry
+            .lease_acquire(
+                &owner,
+                &caps,
+                &ChannelId("c_rb".to_owned()),
+                LeaseMode::IfFree,
+                Some(30_000),
+                None,
+                None,
+            )
+            .expect_err("lease_acquire must fail when LeaseCommit fails");
+        assert!(err.to_string().contains("simulated keeper commit failure"));
+
+        let view = ch.status_snapshot(&owner).lease.expect("lease view");
+        assert_eq!(view.status, axp_proto::LeaseStatus::Free);
+        assert_eq!(view.holder, None);
+        assert!(
+            registry
+                .lease_index
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        );
+
+        ch.transition_closed(ChannelCloseReason::Client, None);
+        ch.mark_source_finished();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeper_pump_pipelines_terminal_up_and_resolves_rejection() {
+        use crate::keeper::job_runner::{recv_control_buffered, send_control_async};
+        use crate::keeper::protocol::KeeperControl;
+
+        let sessions = SessionStore::new();
+        let owner = SessionId("s_pipe".to_owned());
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::ChannelOpen {
+                kind: "terminal".to_owned(),
+            },
+            RuntimeCapability::ChannelControl {
+                kind: "terminal".to_owned(),
+                channel_id: None,
+            },
+        ]);
+        let token = crate::auth::CapToken::generate().expect("token");
+        sessions
+            .open(
+                owner.clone(),
+                None,
+                EnforcementTier::DevNone,
+                caps.clone(),
+                token,
+            )
+            .expect("open session");
+
+        let (ch, shutdown_rx) = Channel::new(
+            ChannelId("c_pipe".to_owned()),
+            "terminal".to_owned(),
+            owner.clone(),
+            None,
+            ChannelDirections {
+                down: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+                up: Some(ChannelDirectionSpec {
+                    delivery: DeliveryClass::reliable(),
+                }),
+            },
+            ChannelBindingSpec::ws(),
+            ChannelLimitsPolicy::default(),
+            Arc::new(super::super::KeeperSource),
+            sessions.clone(),
+            None,
+            None,
+            true,
+            true,
+        )
+        .expect("create channel");
+
+        let (server_stream, mut keeper_stream) = tokio::net::UnixStream::pair().expect("unix pair");
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        ch.set_keeper_bridge(Some(super::super::KeeperChannelBridge::new(cmd_tx)));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let active_keepers = Arc::new(AtomicUsize::new(1));
+        let slot_guard = ChannelKeeperSlotGuard(Arc::clone(&active_keepers));
+        let pump_ch = Arc::clone(&ch);
+        let pump_sessions = sessions.clone();
+        let pump_dir = dir.path().to_path_buf();
+        tokio::spawn(async move {
+            run_keeper_terminal_pump(
+                pump_ch,
+                pump_sessions,
+                server_stream,
+                cmd_rx,
+                shutdown_rx,
+                None,
+                pump_dir,
+                None,
+                slot_guard,
+                None,
+            )
+            .await;
+        });
+
+        let ch_attach = Arc::clone(&ch);
+        let attach_handle = tokio::task::spawn_blocking(move || {
+            ch_attach.attach(owner, ChannelRole::Control, None, true, None)
+        });
+
+        // Wait for implicit LeaseCommit from attach and reply LeaseCommitted.
+        let mut read_buf = Vec::new();
+        match recv_control_buffered(&mut keeper_stream, &mut read_buf)
+            .await
+            .expect("recv LeaseCommit")
+        {
+            KeeperControl::LeaseCommit { .. } => {
+                send_control_async(
+                    &mut keeper_stream,
+                    &KeeperControl::LeaseCommitted {
+                        control_epoch: 0,
+                        epoch_end_seq: None,
+                    },
+                )
+                .await
+                .expect("send LeaseCommitted");
+            }
+            other => panic!("expected LeaseCommit, got {other:?}"),
+        }
+
+        let att = attach_handle
+            .await
+            .expect("join attach")
+            .expect("attach control");
+        let up = att.up_writer();
+
+        // Enqueue two TerminalUp frames back-to-back before keeper acks either.
+        let rx0 = match up
+            .try_enqueue_up_data(0, bytes::Bytes::from_static(b"one"))
+            .expect("enqueue 0")
+        {
+            super::super::UpEnqueueOutcome::Queued(rx) => rx,
+            other => panic!("expected Queued, got {other:?}"),
+        };
+        let rx1 = match up
+            .try_enqueue_up_data(1, bytes::Bytes::from_static(b"two"))
+            .expect("enqueue 1")
+        {
+            super::super::UpEnqueueOutcome::Queued(rx) => rx,
+            other => panic!("expected Queued, got {other:?}"),
+        };
+
+        // Both frames must arrive on keeper_stream without serializing on seq 0's ack.
+        let f0 = recv_control_buffered(&mut keeper_stream, &mut read_buf)
+            .await
+            .expect("recv f0");
+        let f1 = recv_control_buffered(&mut keeper_stream, &mut read_buf)
+            .await
+            .expect("recv f1");
+        assert_eq!(
+            f0,
+            KeeperControl::TerminalUp {
+                seq: 0,
+                control_epoch: 1,
+                data: b"one".to_vec(),
+            }
+        );
+        assert_eq!(
+            f1,
+            KeeperControl::TerminalUp {
+                seq: 1,
+                control_epoch: 1,
+                data: b"two".to_vec(),
+            }
+        );
+
+        // Ack seq 0 and reject seq 1; neither waiter may hang.
+        send_control_async(
+            &mut keeper_stream,
+            &KeeperControl::TerminalWritten { ack_seq: 0 },
+        )
+        .await
+        .expect("send written");
+        send_control_async(
+            &mut keeper_stream,
+            &KeeperControl::TerminalUpRejected {
+                seq: 1,
+                up_next_seq: 1,
+                reason: "window_full".to_owned(),
+            },
+        )
+        .await
+        .expect("send rejected");
+
+        assert_eq!(
+            rx0.await.expect("rx0"),
+            super::super::UpApplyOutcome::Applied { seq: 0 }
+        );
+        assert!(matches!(
+            rx1.await.expect("rx1"),
+            super::super::UpApplyOutcome::SourceFailed { .. }
+        ));
+
+        ch.close_and_wait(ChannelCloseReason::Client).await;
     }
 }

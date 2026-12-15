@@ -310,6 +310,17 @@ impl ChannelSource for KeeperSource {
     fn send_hup(&self) {}
 }
 
+/// Acknowledgement outcome for an upstream terminal input frame forwarded to a keeper.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum KeeperUpAck {
+    Written,
+    Duplicate,
+    FencedOrDiscarded,
+    Rejected { up_next_seq: u64, reason: String },
+    Io(std::io::Error),
+}
+
 /// Commands sent from a [`Channel`] to its keeper pump task.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum KeeperChannelCmd {
@@ -317,7 +328,7 @@ pub(crate) enum KeeperChannelCmd {
         seq: u64,
         control_epoch: u64,
         data: Bytes,
-        ack_tx: oneshot::Sender<std::io::Result<()>>,
+        ack_tx: oneshot::Sender<KeeperUpAck>,
     },
     Resize {
         cols: u16,
@@ -331,6 +342,7 @@ pub(crate) enum KeeperChannelCmd {
     LeaseCommit {
         table_json: String,
         new_control_epoch: Option<u64>,
+        reply: oneshot::Sender<crate::error::Result<(u64, Option<u64>)>>,
     },
     Detach {
         ack_tx: oneshot::Sender<()>,
@@ -459,6 +471,7 @@ pub(crate) struct ChannelStateInner {
     pub(crate) up_next_seq: u64,
     pub(crate) last_applied_seq: Option<u64>,
     pub(crate) in_flight_up_seq: Option<u64>,
+    pub(crate) in_flight_up_seqs: VecDeque<u64>,
     pub(crate) up_queued_bytes: u64,
     pub(crate) up_queued_frames: u32,
     pub(crate) up_queue: VecDeque<QueuedUpItem>,
@@ -470,10 +483,9 @@ pub(crate) struct ChannelStateInner {
 }
 
 pub(crate) struct PendingDetach {
-    pub(crate) detach_tx: watch::Sender<Option<ChannelDetachReason>>,
+    pub(crate) att: AttachmentState,
+    pub(crate) was_controller: bool,
     pub(crate) reason: ChannelDetachReason,
-    pub(crate) window_notify: Arc<Notify>,
-    pub(crate) session_id: SessionId,
     pub(crate) role: ChannelRole,
 }
 
@@ -482,6 +494,7 @@ pub(crate) struct LeasePostActions {
     pub(crate) audits: Vec<(SessionId, AuditEventKind)>,
     pub(crate) commands: Vec<(mpsc::UnboundedSender<AttachmentCommand>, AttachmentCommand)>,
     pub(crate) detaches: Vec<PendingDetach>,
+    pub(crate) discarded_up_items: Vec<QueuedUpItem>,
     pub(crate) wake_windows: Vec<Arc<Notify>>,
     pub(crate) wake_source: bool,
     pub(crate) wake_lease_timer: bool,
@@ -522,6 +535,7 @@ pub struct Channel {
     environments: RwLock<Option<crate::environment::EnvironmentRegistry>>,
     keeper_bridge: RwLock<Option<KeeperChannelBridge>>,
     keeper_ref: RwLock<Option<crate::keeper::records::KeeperRef>>,
+    pub(crate) keeper_lease_gate: Arc<tokio::sync::Mutex<()>>,
     detached_for_restart: AtomicBool,
 }
 
@@ -614,6 +628,7 @@ impl Channel {
                 up_next_seq: 0,
                 last_applied_seq: None,
                 in_flight_up_seq: None,
+                in_flight_up_seqs: VecDeque::new(),
                 up_queued_bytes: 0,
                 up_queued_frames: 0,
                 up_queue: VecDeque::new(),
@@ -642,6 +657,7 @@ impl Channel {
             environments: RwLock::new(None),
             keeper_bridge: RwLock::new(None),
             keeper_ref: RwLock::new(None),
+            keeper_lease_gate: Arc::new(tokio::sync::Mutex::new(())),
             detached_for_restart: AtomicBool::new(false),
         });
 
@@ -651,6 +667,14 @@ impl Channel {
         // frames apply unless discarded on a hand-over to another session.
         let weak: Weak<Self> = Arc::downgrade(&channel);
         handle.spawn(async move {
+            let mut pipelined_bytes: u64 = 0;
+            let mut pending_acks: tokio::task::JoinSet<(
+                u64,
+                u64,
+                oneshot::Sender<UpApplyOutcome>,
+                KeeperUpAck,
+            )> = tokio::task::JoinSet::new();
+
             loop {
                 let wake = {
                     let Some(ch) = weak.upgrade() else {
@@ -662,87 +686,219 @@ impl Channel {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                let popped = {
+                enum PopDecision {
+                    Closed,
+                    Empty,
+                    WaitInFlight,
+                    Popped(QueuedUpItem, u64),
+                }
+
+                let has_bridge = {
+                    let Some(ch) = weak.upgrade() else {
+                        break;
+                    };
+                    ch.keeper_bridge().is_some()
+                };
+
+                let decision = {
                     let Some(ch) = weak.upgrade() else {
                         break;
                     };
                     let mut st = ch.lock_state();
                     if st.state == ChannelState::Closed {
-                        break;
-                    }
-                    if let Some(item) = st.up_queue.pop_front() {
-                        st.in_flight_up_seq = Some(item.seq);
-                        Some((item, st.lease.control_epoch))
-                    } else {
-                        None
-                    }
-                };
-                let Some((item, control_epoch)) = popped else {
-                    notified.await;
-                    continue;
-                };
-                let Some(ch) = weak.upgrade() else {
-                    break;
-                };
-                if !ch.is_open() {
-                    let _ = item.ack_tx.send(UpApplyOutcome::Discarded);
-                    break;
-                }
-                let bridge = ch.keeper_bridge();
-                let (res, resize_dims) = match item.kind {
-                    QueuedUpKind::Data(payload) => {
-                        if let Some(bridge) = bridge {
-                            let (ack_tx, ack_rx) = oneshot::channel();
-                            if bridge.send(KeeperChannelCmd::TerminalUp {
-                                seq: item.seq,
-                                control_epoch,
-                                data: payload,
-                                ack_tx,
-                            }) {
-                                let r = ack_rx.await.unwrap_or_else(|_| {
-                                    Err(std::io::Error::other("keeper channel closed"))
-                                });
-                                (r, None)
-                            } else {
-                                (Err(std::io::Error::other("keeper channel closed")), None)
+                        PopDecision::Closed
+                    } else if let Some(front) = st.up_queue.front() {
+                        let can_pop = match &front.kind {
+                            QueuedUpKind::Control(_) => pending_acks.is_empty(),
+                            QueuedUpKind::Data(_) => {
+                                !has_bridge
+                                    || pending_acks.is_empty()
+                                    || pipelined_bytes.saturating_add(front.payload_bytes)
+                                        <= ch.limits.window_bytes
                             }
-                        } else {
-                            (ch.source.write_all(&payload).await, None)
-                        }
-                    }
-                    QueuedUpKind::Control(ctrl) => {
-                        let dims = match ctrl {
-                            TerminalControl::Resize { cols, rows } => Some((cols, rows)),
-                            TerminalControl::Signal(_) => None,
                         };
-                        if let Some(bridge) = bridge {
-                            let (ack_tx, ack_rx) = oneshot::channel();
-                            let sent = match ctrl {
-                                TerminalControl::Resize { cols, rows } => {
-                                    bridge.send(KeeperChannelCmd::Resize { cols, rows, ack_tx })
-                                }
-                                TerminalControl::Signal(signal) => {
-                                    bridge.send(KeeperChannelCmd::Signal { signal, ack_tx })
-                                }
-                            };
-                            if sent {
-                                let r = ack_rx.await.unwrap_or_else(|_| {
-                                    Err(std::io::Error::other("keeper channel closed"))
-                                });
-                                (r, dims)
+                        if can_pop {
+                            if let Some(item) = st.up_queue.pop_front() {
+                                st.in_flight_up_seqs.push_back(item.seq);
+                                st.in_flight_up_seq = st.in_flight_up_seqs.back().copied();
+                                PopDecision::Popped(item, st.lease.control_epoch)
                             } else {
-                                (Err(std::io::Error::other("keeper channel closed")), dims)
+                                PopDecision::Empty
                             }
                         } else {
-                            (ch.source.apply_control(ctrl).await, dims)
+                            PopDecision::WaitInFlight
                         }
+                    } else {
+                        PopDecision::Empty
                     }
                 };
-                let outcome = ch.finish_up_apply(item.seq, item.payload_bytes, res, resize_dims);
-                let is_err = matches!(outcome, UpApplyOutcome::SourceFailed { .. });
-                let _ = item.ack_tx.send(outcome);
-                if is_err {
-                    break;
+
+                match decision {
+                    PopDecision::Closed => break,
+                    PopDecision::Popped(item, control_epoch) => {
+                        let Some(ch) = weak.upgrade() else {
+                            break;
+                        };
+                        if !ch.is_open() {
+                            let _ = item.ack_tx.send(UpApplyOutcome::Discarded);
+                            break;
+                        }
+                        let bridge = ch.keeper_bridge();
+                        match item.kind {
+                            QueuedUpKind::Data(payload) => {
+                                if let Some(bridge) = bridge {
+                                    let (ack_tx, ack_rx) = oneshot::channel();
+                                    let seq = item.seq;
+                                    let payload_bytes = item.payload_bytes;
+                                    if bridge.send(KeeperChannelCmd::TerminalUp {
+                                        seq,
+                                        control_epoch,
+                                        data: payload,
+                                        ack_tx,
+                                    }) {
+                                        pipelined_bytes =
+                                            pipelined_bytes.saturating_add(payload_bytes);
+                                        let item_ack_tx = item.ack_tx;
+                                        pending_acks.spawn(async move {
+                                            let ack = ack_rx.await.unwrap_or_else(|_| {
+                                                KeeperUpAck::Io(std::io::Error::other(
+                                                    "keeper channel closed",
+                                                ))
+                                            });
+                                            (seq, payload_bytes, item_ack_tx, ack)
+                                        });
+                                        continue;
+                                    }
+                                    let outcome = ch
+                                        .finish_keeper_up_ack(
+                                            seq,
+                                            payload_bytes,
+                                            KeeperUpAck::Io(std::io::Error::other(
+                                                "keeper channel closed",
+                                            )),
+                                        )
+                                        .await;
+                                    let _ = item.ack_tx.send(outcome);
+                                    break;
+                                }
+                                let res = ch.source.write_all(&payload).await;
+                                let outcome = ch
+                                    .finish_up_apply_async(item.seq, item.payload_bytes, res, None)
+                                    .await;
+                                let is_err = matches!(outcome, UpApplyOutcome::SourceFailed { .. });
+                                let _ = item.ack_tx.send(outcome);
+                                if is_err {
+                                    break;
+                                }
+                            }
+                            QueuedUpKind::Control(ctrl) => {
+                                let dims = match ctrl {
+                                    TerminalControl::Resize { cols, rows } => Some((cols, rows)),
+                                    TerminalControl::Signal(_) => None,
+                                };
+                                let res = if let Some(bridge) = bridge {
+                                    let (ack_tx, ack_rx) = oneshot::channel();
+                                    let sent = match ctrl {
+                                        TerminalControl::Resize { cols, rows } => bridge
+                                            .send(KeeperChannelCmd::Resize { cols, rows, ack_tx }),
+                                        TerminalControl::Signal(signal) => {
+                                            bridge.send(KeeperChannelCmd::Signal { signal, ack_tx })
+                                        }
+                                    };
+                                    if sent {
+                                        ack_rx.await.unwrap_or_else(|_| {
+                                            Err(std::io::Error::other("keeper channel closed"))
+                                        })
+                                    } else {
+                                        Err(std::io::Error::other("keeper channel closed"))
+                                    }
+                                } else {
+                                    ch.source.apply_control(ctrl).await
+                                };
+                                let outcome = ch
+                                    .finish_up_apply_async(item.seq, item.payload_bytes, res, dims)
+                                    .await;
+                                let is_err = matches!(outcome, UpApplyOutcome::SourceFailed { .. });
+                                let _ = item.ack_tx.send(outcome);
+                                if is_err {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    PopDecision::WaitInFlight => {
+                        tokio::select! {
+                            Some(joined) = pending_acks.join_next() => {
+                                match joined {
+                                    Ok((seq, payload_bytes, item_ack_tx, ack)) => {
+                                        pipelined_bytes =
+                                            pipelined_bytes.saturating_sub(payload_bytes);
+                                        let Some(ch) = weak.upgrade() else {
+                                            let _ = item_ack_tx.send(UpApplyOutcome::Discarded);
+                                            break;
+                                        };
+                                        let outcome = ch
+                                            .finish_keeper_up_ack(seq, payload_bytes, ack)
+                                            .await;
+                                        let is_err =
+                                            matches!(outcome, UpApplyOutcome::SourceFailed { .. });
+                                        let _ = item_ack_tx.send(outcome);
+                                        if is_err {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            _ = notified => {}
+                        }
+                    }
+                    PopDecision::Empty => {
+                        if pending_acks.is_empty() {
+                            notified.await;
+                        } else {
+                            tokio::select! {
+                                Some(joined) = pending_acks.join_next() => {
+                                    match joined {
+                                        Ok((seq, payload_bytes, item_ack_tx, ack)) => {
+                                            pipelined_bytes =
+                                                pipelined_bytes.saturating_sub(payload_bytes);
+                                            let Some(ch) = weak.upgrade() else {
+                                                let _ = item_ack_tx.send(UpApplyOutcome::Discarded);
+                                                break;
+                                            };
+                                            let outcome = ch
+                                                .finish_keeper_up_ack(seq, payload_bytes, ack)
+                                                .await;
+                                            let is_err = matches!(
+                                                outcome,
+                                                UpApplyOutcome::SourceFailed { .. }
+                                            );
+                                            let _ = item_ack_tx.send(outcome);
+                                            if is_err {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                _ = notified => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            while let Some(joined) = pending_acks.join_next().await {
+                if let Ok((seq, payload_bytes, item_ack_tx, ack)) = joined {
+                    if matches!(ack, KeeperUpAck::Written)
+                        && let Some(ch) = weak.upgrade()
+                    {
+                        let outcome = ch.finish_keeper_up_ack(seq, payload_bytes, ack).await;
+                        let _ = item_ack_tx.send(outcome);
+                    } else {
+                        let _ = item_ack_tx.send(UpApplyOutcome::Discarded);
+                    }
                 }
             }
         });
@@ -779,7 +935,7 @@ impl Channel {
                             let now = now_millis();
                             if dl_ms <= now {
                                 if let Some(ch) = weak_timer.upgrade() {
-                                    ch.process_lease_timeouts(now);
+                                    ch.process_lease_timeouts_async(now).await;
                                 } else {
                                     break;
                                 }
@@ -791,7 +947,7 @@ impl Channel {
                                 _ = notified => {}
                                 _ = tokio::time::sleep(wait) => {
                                     if let Some(ch) = weak_timer.upgrade() {
-                                        ch.process_lease_timeouts(now_millis());
+                                        ch.process_lease_timeouts_async(now_millis()).await;
                                     } else {
                                         break;
                                     }
@@ -978,7 +1134,38 @@ impl Channel {
         })
     }
 
-    pub(crate) fn finish_up_apply(
+    fn remove_in_flight_seq_locked(st: &mut ChannelStateInner, seq: u64) {
+        st.in_flight_up_seqs.retain(|&s| s != seq);
+        st.in_flight_up_seq = st.in_flight_up_seqs.back().copied();
+    }
+
+    fn maybe_finish_drain_locked(
+        st: &mut ChannelStateInner,
+        actions: &mut LeasePostActions,
+    ) -> Option<(String, u64)> {
+        if st.up_queue.is_empty() && st.in_flight_up_seqs.is_empty() {
+            actions.wake_up_drain = true;
+            if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
+                st.lease.draining_free_session = None;
+                let epoch_end_seq = st.last_applied_seq.map_or(0, |s| s.saturating_add(1));
+                st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
+                st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+                st.lease.current_epoch_start_seq = st.up_next_seq;
+                st.lease.state_revision = st.lease.state_revision.saturating_add(1);
+                let new_epoch = st.lease.control_epoch;
+                Self::finish_pending_drain_locked(st, new_epoch, epoch_end_seq, actions);
+                if st.lease.enabled {
+                    actions.notify_state_rev = Some(st.lease.state_revision);
+                }
+                if let Ok(json) = serde_json::to_string(&st.lease.to_snapshot()) {
+                    return Some((json, new_epoch));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) async fn finish_up_apply_async(
         &self,
         seq: u64,
         payload_bytes: u64,
@@ -987,37 +1174,25 @@ impl Channel {
     ) -> UpApplyOutcome {
         match res {
             Ok(()) => {
-                let actions = {
+                let (mut actions, commit_info) = {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
-                    st.last_applied_seq = Some(seq);
-                    st.in_flight_up_seq = None;
+                    st.last_applied_seq = Some(st.last_applied_seq.map_or(seq, |p| p.max(seq)));
+                    Self::remove_in_flight_seq_locked(&mut st, seq);
                     let mut actions = LeasePostActions::default();
-                    if st.up_queue.is_empty() {
-                        actions.wake_up_drain = true;
-                        if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
-                            st.lease.draining_free_session = None;
-                            let epoch_end_seq =
-                                st.last_applied_seq.map_or(0, |s| s.saturating_add(1));
-                            st.lease.record_epoch_end(drain_epoch, epoch_end_seq);
-                            st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
-                            st.lease.current_epoch_start_seq = st.up_next_seq;
-                            st.lease.state_revision = st.lease.state_revision.saturating_add(1);
-                            let new_epoch = st.lease.control_epoch;
-                            Self::finish_pending_drain_locked(
-                                &mut st,
-                                new_epoch,
-                                epoch_end_seq,
-                                &mut actions,
-                            );
-                            if st.lease.enabled {
-                                actions.notify_state_rev = Some(st.lease.state_revision);
-                            }
-                        }
-                    }
-                    actions
+                    let commit_info = Self::maybe_finish_drain_locked(&mut st, &mut actions);
+                    (actions, commit_info)
                 };
+                if let Some((table_json, new_epoch)) = commit_info
+                    && self.keeper_bridge().is_some()
+                {
+                    let _gate = Arc::clone(&self.keeper_lease_gate).lock_owned().await;
+                    let _ = self
+                        .commit_lease_to_keeper(table_json, Some(new_epoch))
+                        .await;
+                    actions.skip_keeper_commit = true;
+                }
                 self.emit_post_actions(actions);
                 if let Some((cols, rows)) = resize_dims {
                     let hook = self
@@ -1036,7 +1211,7 @@ impl Channel {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
-                    st.in_flight_up_seq = None;
+                    Self::remove_in_flight_seq_locked(&mut st, seq);
                     st.last_applied_seq
                 };
 
@@ -1049,6 +1224,93 @@ impl Channel {
                 );
                 let _ = self.shutdown_tx.send(Some(ChannelCloseReason::Error));
                 UpApplyOutcome::SourceFailed { last_applied_seq }
+            }
+        }
+    }
+
+    pub(crate) async fn finish_keeper_up_ack(
+        &self,
+        seq: u64,
+        payload_bytes: u64,
+        ack: KeeperUpAck,
+    ) -> UpApplyOutcome {
+        match ack {
+            KeeperUpAck::Written => {
+                self.finish_up_apply_async(seq, payload_bytes, Ok(()), None)
+                    .await
+            }
+            KeeperUpAck::Duplicate => {
+                let (mut actions, commit_info, ack_seq) = {
+                    let mut st = self.lock_state();
+                    st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
+                    st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
+                    Self::remove_in_flight_seq_locked(&mut st, seq);
+                    let mut actions = LeasePostActions::default();
+                    let commit_info = Self::maybe_finish_drain_locked(&mut st, &mut actions);
+                    (actions, commit_info, st.last_applied_seq)
+                };
+                if let Some((table_json, new_epoch)) = commit_info
+                    && self.keeper_bridge().is_some()
+                {
+                    let _gate = Arc::clone(&self.keeper_lease_gate).lock_owned().await;
+                    let _ = self
+                        .commit_lease_to_keeper(table_json, Some(new_epoch))
+                        .await;
+                    actions.skip_keeper_commit = true;
+                }
+                self.emit_post_actions(actions);
+                UpApplyOutcome::Duplicate { ack_seq }
+            }
+            KeeperUpAck::FencedOrDiscarded => {
+                let (mut actions, commit_info) = {
+                    let mut st = self.lock_state();
+                    st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
+                    st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
+                    Self::remove_in_flight_seq_locked(&mut st, seq);
+                    let mut actions = LeasePostActions::default();
+                    let commit_info = Self::maybe_finish_drain_locked(&mut st, &mut actions);
+                    (actions, commit_info)
+                };
+                if let Some((table_json, new_epoch)) = commit_info
+                    && self.keeper_bridge().is_some()
+                {
+                    let _gate = Arc::clone(&self.keeper_lease_gate).lock_owned().await;
+                    let _ = self
+                        .commit_lease_to_keeper(table_json, Some(new_epoch))
+                        .await;
+                    actions.skip_keeper_commit = true;
+                }
+                self.emit_post_actions(actions);
+                UpApplyOutcome::Discarded
+            }
+            KeeperUpAck::Rejected {
+                up_next_seq,
+                reason,
+            } => {
+                let last_applied_seq = {
+                    let mut st = self.lock_state();
+                    st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
+                    st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
+                    Self::remove_in_flight_seq_locked(&mut st, seq);
+                    if up_next_seq > st.up_next_seq {
+                        st.up_next_seq = up_next_seq;
+                    }
+                    st.last_applied_seq
+                };
+                self.transition_closed(
+                    ChannelCloseReason::Error,
+                    Some(serde_json::json!({
+                        "last_applied_seq": last_applied_seq,
+                        "up_next_seq": up_next_seq,
+                        "error": format!("keeper rejected TerminalUp seq={seq}: {reason}"),
+                    })),
+                );
+                let _ = self.shutdown_tx.send(Some(ChannelCloseReason::Error));
+                UpApplyOutcome::SourceFailed { last_applied_seq }
+            }
+            KeeperUpAck::Io(err) => {
+                self.finish_up_apply_async(seq, payload_bytes, Err(err), None)
+                    .await
             }
         }
     }
@@ -1506,6 +1768,7 @@ impl Channel {
                 up_next_seq: record.up_seq,
                 last_applied_seq: None,
                 in_flight_up_seq: None,
+                in_flight_up_seqs: VecDeque::new(),
                 up_queued_bytes: 0,
                 up_queued_frames: 0,
                 up_queue: VecDeque::new(),
@@ -1534,6 +1797,7 @@ impl Channel {
             environments: RwLock::new(None),
             keeper_bridge: RwLock::new(None),
             keeper_ref: RwLock::new(record.keeper),
+            keeper_lease_gate: Arc::new(tokio::sync::Mutex::new(())),
             detached_for_restart: AtomicBool::new(false),
         })
     }
@@ -1660,6 +1924,28 @@ impl Channel {
         }
     }
 
+    pub(crate) fn discard_up_queue_deferred_locked(
+        st: &mut ChannelStateInner,
+        actions: &mut LeasePostActions,
+    ) {
+        while let Some(item) = st.up_queue.pop_front() {
+            st.up_queued_bytes = st.up_queued_bytes.saturating_sub(item.payload_bytes);
+            st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
+            actions.discarded_up_items.push(item);
+        }
+    }
+
+    pub(crate) fn restore_discarded_up_items_locked(
+        st: &mut ChannelStateInner,
+        items: Vec<QueuedUpItem>,
+    ) {
+        for item in items.into_iter().rev() {
+            st.up_queued_bytes = st.up_queued_bytes.saturating_add(item.payload_bytes);
+            st.up_queued_frames = st.up_queued_frames.saturating_add(1);
+            st.up_queue.push_front(item);
+        }
+    }
+
     pub(crate) fn compute_epoch_end_seq(st: &ChannelStateInner) -> u64 {
         st.in_flight_up_seq
             .or(st.last_applied_seq)
@@ -1668,6 +1954,19 @@ impl Channel {
 
     pub(crate) fn end_epoch_handover_locked(st: &mut ChannelStateInner) -> (u64, u64, u64) {
         Self::discard_up_queue_locked(st);
+        let old_epoch = st.lease.control_epoch;
+        let epoch_end_seq = Self::compute_epoch_end_seq(st);
+        st.lease.record_epoch_end(old_epoch, epoch_end_seq);
+        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+        st.lease.current_epoch_start_seq = st.up_next_seq;
+        (old_epoch, st.lease.control_epoch, epoch_end_seq)
+    }
+
+    pub(crate) fn end_epoch_handover_deferred_locked(
+        st: &mut ChannelStateInner,
+        actions: &mut LeasePostActions,
+    ) -> (u64, u64, u64) {
+        Self::discard_up_queue_deferred_locked(st, actions);
         let old_epoch = st.lease.control_epoch;
         let epoch_end_seq = Self::compute_epoch_end_seq(st);
         st.lease.record_epoch_end(old_epoch, epoch_end_seq);
@@ -1722,6 +2021,12 @@ impl Channel {
         } else {
             None
         };
+        let has_keeper = self.keeper_bridge().is_some();
+        let _lease_gate = if role == ChannelRole::Control && has_keeper {
+            Some(self.lock_keeper_lease_gate_blocking())
+        } else {
+            None
+        };
         let (
             id,
             initial_down_next_seq,
@@ -1729,7 +2034,8 @@ impl Channel {
             detach_rx,
             window_notify,
             cmd_rx,
-            post_actions,
+            mut post_actions,
+            commit_snapshot,
         ) = {
             let mut st = self.lock_state();
             let mut actions = LeasePostActions::default();
@@ -1821,9 +2127,15 @@ impl Channel {
             let id = st.next_attachment_id;
             st.next_attachment_id = st.next_attachment_id.saturating_add(1);
 
+            let rollback_snap = if st.lease.enabled && role == ChannelRole::Control && has_keeper {
+                Some(self.capture_lease_rollback_locked(&st))
+            } else {
+                None
+            };
+
             if st.lease.enabled && role == ChannelRole::Control {
                 if st.lease.held.is_none() {
-                    Self::finalize_draining_epoch_locked(
+                    Self::finalize_draining_epoch_deferred_locked(
                         &mut st,
                         &attaching_session_id,
                         &mut actions,
@@ -1908,6 +2220,16 @@ impl Channel {
                     attaching_session_id: attaching_session_id.clone(),
                 },
             ));
+            let commit_info = if has_keeper && actions.notify_state_rev.is_some() {
+                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
+                    Error::ExecutionFailed {
+                        reason: format!("serialize lease table snapshot failed: {e}"),
+                    }
+                })?;
+                Some((json, st.lease.control_epoch, rollback_snap))
+            } else {
+                None
+            };
             (
                 id,
                 start_cursor,
@@ -1916,8 +2238,21 @@ impl Channel {
                 window_notify,
                 cmd_rx,
                 actions,
+                commit_info,
             )
         };
+
+        if let Some((table_json, new_epoch, rollback_snap)) = commit_snapshot {
+            if let Err(err) = self.commit_lease_to_keeper_blocking(table_json, Some(new_epoch)) {
+                let mut st = self.lock_state();
+                st.controller = None;
+                if let Some(snap) = rollback_snap {
+                    self.rollback_lease_locked(&mut st, snap, post_actions);
+                }
+                return Err(err);
+            }
+            post_actions.skip_keeper_commit = true;
+        }
 
         self.emit_post_actions(post_actions);
 

@@ -294,9 +294,16 @@ pub async fn spawn_keeper_job(req: KeeperSpawnRequest) -> Result<KeeperJobConnec
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn spawn_keeper_process(req: KeeperSpawnRequest) -> Result<KeeperJobConnection> {
-    unix_runner::spawn_keeper_process(req).await
+    #[cfg(unix)]
+    {
+        unix_runner::spawn_keeper_process(req).await
+    }
+    #[cfg(windows)]
+    {
+        win_runner::spawn_keeper_process(req).await
+    }
 }
 
 #[cfg(unix)]
@@ -326,13 +333,16 @@ mod unix_runner {
     use crate::keeper::link::{ChallengeStore, ControllerLink, PendingPool};
     use crate::keeper::protocol::{
         FRAME_HEADER_BYTES, FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl,
-        KeeperKind, MAX_AUTH_FRAME_BYTES, MAX_FRAME_BYTES, decode_frame_from_buf, encode_frame,
+        KeeperKind, MAX_AUTH_FRAME_BYTES, MAX_FRAME_BYTES, decode_control_frame,
+        decode_frame_from_buf, encode_control_frame,
     };
     use crate::keeper::records::{
         KeeperIdentity, read_key_file, write_exit_atomic, write_identity_atomic,
     };
 
     const PIPE_READ_BUF_BYTES: usize = 8192;
+    const MAX_PIPE_DRAIN_BYTES_PER_TURN: usize = 64 * 1024;
+    const LOG_SYNC_INTERVAL: Duration = Duration::from_millis(250);
     const TEARDOWN_DRAIN_GRACE: Duration = Duration::from_millis(250);
     const TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_HANDSHAKE_EGRESS_FDS: usize = 4;
@@ -448,10 +458,8 @@ mod unix_runner {
         stream: &mut UnixStream,
         msg: &KeeperControl,
     ) -> Result<()> {
-        let json = serde_json::to_vec(msg).map_err(|e| Error::ExecutionFailed {
-            reason: format!("failed serializing keeper control frame: {e}"),
-        })?;
-        let frame = encode_frame(FrameKind::Control, &json)?;
+        let (kind, payload) = encode_control_frame(msg)?;
+        let frame = crate::keeper::protocol::encode_frame(kind, &payload)?;
         stream
             .write_all(&frame)
             .await
@@ -465,14 +473,7 @@ mod unix_runner {
 
     pub(crate) async fn recv_control_async(stream: &mut UnixStream) -> Result<KeeperControl> {
         let (kind, payload) = recv_frame_exact(stream).await?;
-        if kind != FrameKind::Control {
-            return Err(Error::ExecutionFailed {
-                reason: format!("expected keeper control frame, got {kind:?}"),
-            });
-        }
-        serde_json::from_slice(&payload).map_err(|e| Error::ExecutionFailed {
-            reason: format!("failed parsing keeper control frame: {e}"),
-        })
+        decode_control_frame(kind, &payload)
     }
 
     /// Cancel-safe frame reader for `tokio::select!` loops.
@@ -483,16 +484,9 @@ mod unix_runner {
         let mut tmp = [0u8; 8192];
         loop {
             if let Some((kind, payload, consumed)) = decode_frame_from_buf(read_buf)? {
-                let owned = payload.to_vec();
+                let res = decode_control_frame(kind, payload);
                 read_buf.drain(..consumed);
-                if kind != FrameKind::Control {
-                    return Err(Error::ExecutionFailed {
-                        reason: format!("expected keeper control frame, got {kind:?}"),
-                    });
-                }
-                return serde_json::from_slice(&owned).map_err(|e| Error::ExecutionFailed {
-                    reason: format!("failed parsing keeper control frame: {e}"),
-                });
+                return res;
             }
             let n = stream
                 .read(&mut tmp)
@@ -1204,16 +1198,29 @@ mod unix_runner {
         let mut child_status: Option<std::io::Result<std::process::ExitStatus>> = None;
         let mut stop_reason: Option<KeeperExitReason> = None;
         let mut pending_appended: Option<(u64, u64)> = None;
+        let turn_drain_cap = MAX_PIPE_DRAIN_BYTES_PER_TURN.min(log_cap.max(PIPE_READ_BUF_BYTES));
         let mut buf_out = [0u8; PIPE_READ_BUF_BYTES];
         let mut buf_err = [0u8; PIPE_READ_BUF_BYTES];
+        let mut out_batch = Vec::with_capacity(turn_drain_cap);
+        let mut err_batch = Vec::with_capacity(turn_drain_cap);
+        let mut log_dirty = false;
+        let mut next_log_sync: Option<Instant> = None;
 
         // Step 8: single-threaded event loop.
         loop {
+            let now = Instant::now();
             if let Some(reason) =
-                deadlines.check_expired(Instant::now(), system_time_to_unix_ms(SystemTime::now()))
+                deadlines.check_expired(now, system_time_to_unix_ms(SystemTime::now()))
             {
                 stop_reason = Some(reason);
                 break;
+            }
+            if log_dirty && next_log_sync.is_some_and(|sync_at| now >= sync_at) {
+                if let Err(e) = log_appender.sync_data() {
+                    klog.log(&format!("job log sync_data failed: {e}"));
+                }
+                log_dirty = false;
+                next_log_sync = None;
             }
             if out_done && err_done && child_status.is_some() {
                 break;
@@ -1245,13 +1252,17 @@ mod unix_runner {
                 .as_deref()
                 .is_some_and(ControllerLink::has_pending_write);
             let pending_sleep = (pool.pending_len() > 0).then(|| Duration::from_millis(2));
-            let deadline_sleep = deadlines
-                .next_sleep_duration(Instant::now(), system_time_to_unix_ms(SystemTime::now()));
-            let sleep_dur = match (pending_sleep, deadline_sleep) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
+            let deadline_sleep =
+                deadlines.next_sleep_duration(now, system_time_to_unix_ms(SystemTime::now()));
+            let sync_sleep = if log_dirty {
+                next_log_sync.map(|sync_at| sync_at.saturating_duration_since(now))
+            } else {
+                None
             };
+            let sleep_dur = [pending_sleep, deadline_sleep, sync_sleep]
+                .into_iter()
+                .flatten()
+                .min();
 
             tokio::select! {
                 biased;
@@ -1259,54 +1270,6 @@ mod unix_runner {
                 _ = sigterm.recv() => {
                     stop_reason = Some(KeeperExitReason::Interrupted);
                     break;
-                }
-
-                n = read_opt_pipe(&mut stdout, &mut buf_out), if !out_done => {
-                    match n {
-                        Ok(0) | Err(_) => out_done = true,
-                        Ok(n) => {
-                            match log_appender.append(LogStream::Stdout, &buf_out[..n], SystemTime::now()) {
-                                Ok((seq, log_len)) => pending_appended = Some((seq, log_len)),
-                                Err(Error::LogBufferOverflow { .. }) => {
-                                    stop_reason = Some(KeeperExitReason::LogOverflow);
-                                    out_done = true;
-                                    err_done = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    klog.log(&format!("job log append failed: {e}"));
-                                    stop_reason = Some(KeeperExitReason::Interrupted);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                n = read_opt_pipe(&mut stderr, &mut buf_err), if !err_done => {
-                    match n {
-                        Ok(0) | Err(_) => err_done = true,
-                        Ok(n) => {
-                            match log_appender.append(LogStream::Stderr, &buf_err[..n], SystemTime::now()) {
-                                Ok((seq, log_len)) => pending_appended = Some((seq, log_len)),
-                                Err(Error::LogBufferOverflow { .. }) => {
-                                    stop_reason = Some(KeeperExitReason::LogOverflow);
-                                    out_done = true;
-                                    err_done = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    klog.log(&format!("job log append failed: {e}"));
-                                    stop_reason = Some(KeeperExitReason::Interrupted);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                res = child.wait(), if child_status.is_none() => {
-                    child_status = Some(res);
                 }
 
                 res = listener_async.readable() => {
@@ -1320,7 +1283,9 @@ mod unix_runner {
                             &mut deadlines,
                             &owner,
                             child_status.is_none(),
-                            &log_appender,
+                            &mut log_appender,
+                            &mut log_dirty,
+                            &mut next_log_sync,
                             spec.egress_credential.as_deref(),
                             &egress_listeners,
                         ) {
@@ -1348,7 +1313,17 @@ mod unix_runner {
                                     stop_reason = Some(reason);
                                     break;
                                 }
-                                DrainOutcome::Detached | DrainOutcome::Disconnected => {
+                                DrainOutcome::Detached => {
+                                    if log_dirty {
+                                        let _ = log_appender.sync_data();
+                                        log_dirty = false;
+                                        next_log_sync = None;
+                                    }
+                                    pool.close_controller();
+                                    controller_async = None;
+                                    deadlines.on_disconnect(Instant::now());
+                                }
+                                DrainOutcome::Disconnected => {
                                     pool.close_controller();
                                     controller_async = None;
                                     deadlines.on_disconnect(Instant::now());
@@ -1393,13 +1368,117 @@ mod unix_runner {
                             &mut deadlines,
                             &owner,
                             child_status.is_none(),
-                            &log_appender,
+                            &mut log_appender,
+                            &mut log_dirty,
+                            &mut next_log_sync,
                             spec.egress_credential.as_deref(),
                             &egress_listeners,
                         )
                     {
                         stop_reason = Some(reason);
                         break;
+                    }
+                }
+
+                res = child.wait(), if child_status.is_none() => {
+                    child_status = Some(res);
+                }
+
+                n = read_opt_pipe(&mut stdout, &mut buf_out), if !out_done => {
+                    out_batch.clear();
+                    err_batch.clear();
+                    match n {
+                        Ok(0) | Err(_) => out_done = true,
+                        Ok(n) => {
+                            out_batch.extend_from_slice(&buf_out[..n]);
+                            let first_cap = if err_done {
+                                turn_drain_cap
+                            } else {
+                                (turn_drain_cap / 2).max(n)
+                            };
+                            if !out_done && out_batch.len() < first_cap {
+                                drain_pipe_nonblocking(&mut stdout, &mut out_batch, &mut out_done, first_cap).await;
+                            }
+                            if !err_done && out_batch.len() < turn_drain_cap {
+                                let rem = turn_drain_cap - out_batch.len();
+                                drain_pipe_nonblocking(&mut stderr, &mut err_batch, &mut err_done, rem).await;
+                            }
+                        }
+                    }
+                    match flush_turn_log_batches(
+                        &mut log_appender,
+                        &out_batch,
+                        &err_batch,
+                        false,
+                    ) {
+                        Ok(Some((seq, log_len))) => {
+                            pending_appended = Some((seq, log_len));
+                            log_dirty = true;
+                            if next_log_sync.is_none() {
+                                next_log_sync = Some(Instant::now() + LOG_SYNC_INTERVAL);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(Error::LogBufferOverflow { .. }) => {
+                            stop_reason = Some(KeeperExitReason::LogOverflow);
+                            out_done = true;
+                            err_done = true;
+                            break;
+                        }
+                        Err(e) => {
+                            klog.log(&format!("job log append failed: {e}"));
+                            stop_reason = Some(KeeperExitReason::Interrupted);
+                            break;
+                        }
+                    }
+                }
+
+                n = read_opt_pipe(&mut stderr, &mut buf_err), if !err_done => {
+                    out_batch.clear();
+                    err_batch.clear();
+                    match n {
+                        Ok(0) | Err(_) => err_done = true,
+                        Ok(n) => {
+                            err_batch.extend_from_slice(&buf_err[..n]);
+                            let first_cap = if out_done {
+                                turn_drain_cap
+                            } else {
+                                (turn_drain_cap / 2).max(n)
+                            };
+                            if !err_done && err_batch.len() < first_cap {
+                                drain_pipe_nonblocking(&mut stderr, &mut err_batch, &mut err_done, first_cap).await;
+                            }
+                            if !out_done && err_batch.len() < turn_drain_cap {
+                                let rem = turn_drain_cap - err_batch.len();
+                                drain_pipe_nonblocking(&mut stdout, &mut out_batch, &mut out_done, rem).await;
+                            }
+                        }
+                    }
+                    match flush_turn_log_batches(
+                        &mut log_appender,
+                        &out_batch,
+                        &err_batch,
+                        true,
+                    ) {
+                        Ok(Some((seq, log_len))) => {
+                            pending_appended = Some((seq, log_len));
+                            log_dirty = true;
+                            if next_log_sync.is_none() {
+                                next_log_sync = Some(Instant::now() + LOG_SYNC_INTERVAL);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(Error::LogBufferOverflow { .. }) => {
+                            stop_reason = Some(KeeperExitReason::LogOverflow);
+                            out_done = true;
+                            err_done = true;
+                            break;
+                        }
+                        Err(e) => {
+                            klog.log(&format!("job log append failed: {e}"));
+                            stop_reason = Some(KeeperExitReason::Interrupted);
+                            break;
+                        }
                     }
                 }
             }
@@ -1544,7 +1623,9 @@ mod unix_runner {
         deadlines: &mut StopDeadlines,
         owner: &str,
         running: bool,
-        log_appender: &JobLogAppender,
+        log_appender: &mut JobLogAppender,
+        log_dirty: &mut bool,
+        next_log_sync: &mut Option<Instant>,
         egress_credential: Option<&str>,
         egress_listeners: &[std::net::TcpListener],
     ) -> Option<KeeperExitReason> {
@@ -1585,7 +1666,18 @@ mod unix_runner {
         ) {
             DrainOutcome::Continue => None,
             DrainOutcome::Stop(reason) => Some(reason),
-            DrainOutcome::Detached | DrainOutcome::Disconnected => {
+            DrainOutcome::Detached => {
+                if *log_dirty {
+                    let _ = log_appender.sync_data();
+                    *log_dirty = false;
+                    *next_log_sync = None;
+                }
+                pool.close_controller();
+                *controller_async = None;
+                deadlines.on_disconnect(Instant::now());
+                None
+            }
+            DrainOutcome::Disconnected => {
                 pool.close_controller();
                 *controller_async = None;
                 deadlines.on_disconnect(Instant::now());
@@ -1680,6 +1772,87 @@ mod unix_runner {
         }
     }
 
+    async fn drain_pipe_nonblocking<R>(
+        pipe: &mut Option<R>,
+        out: &mut Vec<u8>,
+        done: &mut bool,
+        max_bytes: usize,
+    ) where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let mut tmp = [0u8; PIPE_READ_BUF_BYTES];
+        while out.len() < max_bytes {
+            let Some(r) = pipe.as_mut() else {
+                *done = true;
+                break;
+            };
+            let max_chunk = tmp.len().min(max_bytes - out.len());
+            let polled = std::future::poll_fn(|cx| {
+                let mut read_buf = tokio::io::ReadBuf::new(&mut tmp[..max_chunk]);
+                match std::pin::Pin::new(&mut *r).poll_read(cx, &mut read_buf) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        std::task::Poll::Ready(Some(Ok(read_buf.filled().len())))
+                    }
+                    std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                }
+            })
+            .await;
+            match polled {
+                Some(Ok(0)) | Some(Err(_)) => {
+                    *done = true;
+                    break;
+                }
+                Some(Ok(n)) => out.extend_from_slice(&tmp[..n]),
+                None => break,
+            }
+        }
+    }
+
+    fn flush_turn_log_batches(
+        log_appender: &mut JobLogAppender,
+        out_batch: &[u8],
+        err_batch: &[u8],
+        stderr_first: bool,
+    ) -> Result<Option<(u64, u64)>> {
+        let now = SystemTime::now();
+        let mut items: [(LogStream, &[u8], SystemTime); 2] =
+            [(LogStream::Stdout, &[], now), (LogStream::Stderr, &[], now)];
+        let mut count = 0usize;
+        if stderr_first {
+            if !err_batch.is_empty() {
+                items[count] = (LogStream::Stderr, err_batch, now);
+                count += 1;
+            }
+            if !out_batch.is_empty() {
+                items[count] = (LogStream::Stdout, out_batch, now);
+                count += 1;
+            }
+        } else {
+            if !out_batch.is_empty() {
+                items[count] = (LogStream::Stdout, out_batch, now);
+                count += 1;
+            }
+            if !err_batch.is_empty() {
+                items[count] = (LogStream::Stderr, err_batch, now);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        match log_appender.append_batch(items[..count].iter().copied()) {
+            Ok(res) => Ok(res),
+            Err(Error::LogBufferOverflow { .. }) if count == 2 => {
+                // Preserve a fitting leading chunk before reporting overflow.
+                let _ = log_appender.append(items[0].0, items[0].1, items[0].2)?;
+                let (seq, len) = log_appender.append(items[1].0, items[1].1, items[1].2)?;
+                Ok(Some((seq, len)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) async fn wait_controller_readable(
         opt: &Option<AsyncFd<OwnedFd>>,
     ) -> std::io::Result<tokio::io::unix::AsyncFdReadyGuard<'_, OwnedFd>> {
@@ -1714,10 +1887,14 @@ pub(crate) use unix_runner::{
 };
 
 #[cfg(windows)]
+pub(crate) use win_runner::send_control;
+
+#[cfg(windows)]
 mod win_runner {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant, SystemTime};
 
@@ -1729,6 +1906,7 @@ mod win_runner {
     };
     use tokio::io::AsyncReadExt as _;
 
+    use super::SPAWN_SPEC_TIMEOUT;
     use super::{KeeperJobConnection, KeeperSpawnRequest, StopDeadlines, system_time_to_unix_ms};
     use crate::error::{Error, Result};
     use crate::job::log::{JobLogAppender, LogStream};
@@ -1736,7 +1914,8 @@ mod win_runner {
     use crate::keeper::link::{ChallengeStore, connect_and_authenticate};
     use crate::keeper::protocol::{
         AuthFrame1, AuthFrame2, FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl,
-        compute_auth2_proof, read_frame, verify_auth1_proof, write_frame,
+        KeeperKind, MAX_PENDING_CONNS, PENDING_TIMEOUT, compute_auth2_proof, decode_control_frame,
+        encode_control_frame, read_frame, verify_auth1_proof, write_frame,
     };
     use crate::keeper::records::{
         KeeperExitReason, KeeperExitRecord, KeeperIdentity, read_key_file, write_exit_atomic,
@@ -1836,21 +2015,31 @@ mod win_runner {
         }
     }
 
-    fn authenticate_pipe_client(
+    fn complete_pipe_auth_after_accept(
         pipe: &mut std::fs::File,
         key: &[u8; 32],
-        challenges: &mut ChallengeStore,
+        verify_and_rotate: impl FnOnce(&AuthFrame1) -> Result<()>,
         job: Option<&WindowsJobObject>,
+        auth_timeout: Option<Duration>,
     ) -> Result<()> {
-        axp_sandbox::keeper_link_os::accept_keeper_named_pipe(pipe).map_err(|e| {
-            Error::InvalidToken {
-                reason: format!("named pipe accept failed: {e}"),
-            }
-        })?;
+        let deadline = auth_timeout.map(|t| Instant::now() + t);
         if !axp_sandbox::verify_windows_pipe_peer(pipe, job).unwrap_or(false) {
             return Err(Error::InvalidToken {
                 reason: "named pipe peer verification failed".to_owned(),
             });
+        }
+        if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::InvalidToken {
+                    reason: "keeper auth handshake timed out before Frame 1".to_owned(),
+                });
+            }
+            axp_sandbox::wait_named_pipe_readable(pipe, remaining).map_err(|e| {
+                Error::InvalidToken {
+                    reason: format!("keeper auth handshake timed out waiting for Frame 1: {e}"),
+                }
+            })?;
         }
         let (kind, payload) = read_frame(pipe)?;
         if kind != FrameKind::Auth {
@@ -1862,12 +2051,14 @@ mod win_runner {
             serde_json::from_slice(&payload).map_err(|e| Error::InvalidToken {
                 reason: format!("invalid AuthFrame1 payload: {e}"),
             })?;
-        if !verify_auth1_proof(key, challenges.current(), &frame1) {
+        verify_and_rotate(&frame1)?;
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
             return Err(Error::InvalidToken {
-                reason: "keeper Frame 1 HMAC verification failed".to_owned(),
+                reason: "keeper auth handshake timed out before Frame 2".to_owned(),
             });
         }
-        challenges.rotate()?;
         let mut keeper_nonce = [0u8; 32];
         getrandom::getrandom(&mut keeper_nonce).map_err(|_| Error::Entropy)?;
         let frame2 = AuthFrame2 {
@@ -1882,11 +2073,37 @@ mod win_runner {
         write_frame(pipe, FrameKind::Auth, &frame2_json)
     }
 
-    fn send_control(pipe: &mut std::fs::File, ctrl: &KeeperControl) -> Result<()> {
-        let payload = serde_json::to_vec(ctrl).map_err(|e| Error::ExecutionFailed {
-            reason: format!("serialize KeeperControl failed: {e}"),
+    fn authenticate_pipe_client(
+        pipe: &mut std::fs::File,
+        key: &[u8; 32],
+        challenges: &mut ChallengeStore,
+        job: Option<&WindowsJobObject>,
+        auth_timeout: Option<Duration>,
+    ) -> Result<()> {
+        axp_sandbox::keeper_link_os::accept_keeper_named_pipe(pipe).map_err(|e| {
+            Error::InvalidToken {
+                reason: format!("named pipe accept failed: {e}"),
+            }
         })?;
-        write_frame(pipe, FrameKind::Control, &payload)
+        complete_pipe_auth_after_accept(
+            pipe,
+            key,
+            |frame1| {
+                if !verify_auth1_proof(key, challenges.current(), frame1) {
+                    return Err(Error::InvalidToken {
+                        reason: "keeper Frame 1 HMAC verification failed".to_owned(),
+                    });
+                }
+                challenges.rotate()
+            },
+            job,
+            auth_timeout,
+        )
+    }
+
+    pub(crate) fn send_control(pipe: &mut std::fs::File, ctrl: &KeeperControl) -> Result<()> {
+        let (kind, payload) = encode_control_frame(ctrl)?;
+        write_frame(pipe, kind, &payload)
     }
 
     enum PipeEvent {
@@ -1895,57 +2112,98 @@ mod win_runner {
         Disconnected,
     }
 
+    struct PendingConnGuard(Arc<AtomicUsize>);
+
+    impl Drop for PendingConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn run_authenticated_pipe_reader(mut reader_pipe: std::fs::File, tx: &mpsc::Sender<PipeEvent>) {
+        while let Ok((kind, bytes)) = read_frame(&mut reader_pipe) {
+            if let Ok(ctrl) = decode_control_frame(kind, &bytes)
+                && tx.send(PipeEvent::Control(ctrl)).is_err()
+            {
+                return;
+            }
+        }
+        let _ = tx.send(PipeEvent::Disconnected);
+    }
+
     fn spawn_pipe_accept_thread(
         pipe_name: String,
         key: [u8; 32],
-        mut challenges: ChallengeStore,
+        challenges: ChallengeStore,
         job_obj: Arc<WindowsJobObject>,
         initial_pipe: std::fs::File,
         tx: mpsc::Sender<PipeEvent>,
     ) {
+        let init_tx = tx.clone();
         std::thread::spawn(move || {
-            let mut current_pipe = Some(initial_pipe);
+            run_authenticated_pipe_reader(initial_pipe, &init_tx);
+        });
+
+        let challenges = Arc::new(Mutex::new(challenges));
+        let pending_conns = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
             loop {
-                let (pipe, already_authed) = match current_pipe.take() {
-                    Some(p) => (p, true),
-                    None => match axp_sandbox::create_keeper_named_pipe(&pipe_name, false) {
-                        Ok(p) => (p, false),
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(50));
-                            continue;
-                        }
-                    },
-                };
-                let mut reader_pipe = match pipe.try_clone() {
+                let mut pipe = match axp_sandbox::create_keeper_named_pipe(&pipe_name, false) {
                     Ok(p) => p,
-                    Err(_) => continue,
-                };
-                if !already_authed {
-                    if authenticate_pipe_client(
-                        &mut reader_pipe,
-                        &key,
-                        &mut challenges,
-                        Some(&job_obj),
-                    )
-                    .is_err()
-                    {
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    let writer = Arc::new(Mutex::new(pipe));
-                    if tx.send(PipeEvent::Connected(writer)).is_err() {
-                        break;
-                    }
+                };
+                if axp_sandbox::keeper_link_os::accept_keeper_named_pipe(&pipe).is_err() {
+                    continue;
                 }
-                while let Ok((FrameKind::Control, bytes)) = read_frame(&mut reader_pipe) {
-                    if let Ok(ctrl) = serde_json::from_slice::<KeeperControl>(&bytes)
-                        && tx.send(PipeEvent::Control(ctrl)).is_err()
-                    {
+                if pending_conns
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < MAX_PENDING_CONNS).then_some(cur + 1)
+                    })
+                    .is_err()
+                {
+                    drop(pipe);
+                    continue;
+                }
+                let guard = PendingConnGuard(Arc::clone(&pending_conns));
+                let challenges_ref = Arc::clone(&challenges);
+                let job_ref = Arc::clone(&job_obj);
+                let conn_tx = tx.clone();
+                std::thread::spawn(move || {
+                    let pending_guard = guard;
+                    let auth_res = complete_pipe_auth_after_accept(
+                        &mut pipe,
+                        &key,
+                        |frame1| {
+                            let mut store =
+                                challenges_ref.lock().map_err(|_| Error::ExecutionFailed {
+                                    reason: "keeper challenge store lock poisoned".to_owned(),
+                                })?;
+                            if !verify_auth1_proof(&key, store.current(), frame1) {
+                                return Err(Error::InvalidToken {
+                                    reason: "keeper Frame 1 HMAC verification failed".to_owned(),
+                                });
+                            }
+                            store.rotate()
+                        },
+                        Some(&job_ref),
+                        Some(PENDING_TIMEOUT),
+                    );
+                    drop(pending_guard);
+                    if auth_res.is_err() {
                         return;
                     }
-                }
-                if tx.send(PipeEvent::Disconnected).is_err() {
-                    break;
-                }
+                    let Ok(reader_pipe) = pipe.try_clone() else {
+                        return;
+                    };
+                    let writer = Arc::new(Mutex::new(pipe));
+                    if conn_tx.send(PipeEvent::Connected(writer)).is_err() {
+                        return;
+                    }
+                    run_authenticated_pipe_reader(reader_pipe, &conn_tx);
+                });
             }
         });
     }
@@ -1986,16 +2244,29 @@ mod win_runner {
         let Ok(mut pipe) = axp_sandbox::create_keeper_named_pipe(&pipe_name, true) else {
             return 1;
         };
-        if authenticate_pipe_client(&mut pipe, &key, &mut challenges, None).is_err() {
+        if authenticate_pipe_client(
+            &mut pipe,
+            &key,
+            &mut challenges,
+            None,
+            Some(SPAWN_SPEC_TIMEOUT),
+        )
+        .is_err()
+        {
             return 1;
         }
 
-        let Ok((FrameKind::Control, payload)) = read_frame(&mut pipe) else {
+        let Ok((kind, payload)) = read_frame(&mut pipe) else {
             return 1;
         };
-        let Ok(KeeperControl::Spawn { spec }) = serde_json::from_slice(&payload) else {
+        let Ok(KeeperControl::Spawn { spec }) = decode_control_frame(kind, &payload) else {
             return 1;
         };
+        if spec.kind() == KeeperKind::Terminal {
+            return crate::keeper::terminal_runner::run_terminal_keeper_loop(
+                keeper_dir, owner, key, pipe_name, challenges, pipe, *spec,
+            );
+        }
 
         let Some(program) = spec.argv.first() else {
             let _ = send_control(
@@ -2152,10 +2423,12 @@ mod win_runner {
             return 1;
         };
 
+        let log_dirty = Arc::new(AtomicBool::new(false));
         let stdout_handle = child.stdout.take().map(|mut out| {
             let log = log.clone();
+            let dirty = Arc::clone(&log_dirty);
             rt.spawn(async move {
-                let mut buf = [0u8; 8192];
+                let mut buf = vec![0u8; 64 * 1024];
                 while let Ok(n) = out.read(&mut buf).await {
                     if n == 0 {
                         break;
@@ -2163,15 +2436,22 @@ mod win_runner {
                     if let Some(l) = log.as_ref()
                         && let Ok(mut guard) = l.lock()
                     {
-                        let _ = guard.append(LogStream::Stdout, &buf[..n], SystemTime::now());
+                        if guard
+                            .append(LogStream::Stdout, &buf[..n], SystemTime::now())
+                            .is_ok()
+                        {
+                            dirty.store(true, Ordering::Release);
+                        }
                     }
+                    tokio::task::yield_now().await;
                 }
             })
         });
         let stderr_handle = child.stderr.take().map(|mut err_r| {
             let log = log.clone();
+            let dirty = Arc::clone(&log_dirty);
             rt.spawn(async move {
-                let mut buf = [0u8; 8192];
+                let mut buf = vec![0u8; 64 * 1024];
                 while let Ok(n) = err_r.read(&mut buf).await {
                     if n == 0 {
                         break;
@@ -2179,8 +2459,14 @@ mod win_runner {
                     if let Some(l) = log.as_ref()
                         && let Ok(mut guard) = l.lock()
                     {
-                        let _ = guard.append(LogStream::Stderr, &buf[..n], SystemTime::now());
+                        if guard
+                            .append(LogStream::Stderr, &buf[..n], SystemTime::now())
+                            .is_ok()
+                        {
+                            dirty.store(true, Ordering::Release);
+                        }
                     }
+                    tokio::task::yield_now().await;
                 }
             })
         });
@@ -2209,6 +2495,7 @@ mod win_runner {
             tokio::time::Instant::now(),
         );
         let mut exit_reason = KeeperExitReason::Exited;
+        let mut last_log_sync = Instant::now();
 
         let exit_code = loop {
             if let Ok(Some(exit)) = child.try_wait() {
@@ -2227,6 +2514,14 @@ mod win_runner {
                 exit_reason = reason;
                 let _ = job_obj.terminate(1);
                 break None;
+            }
+            if last_log_sync.elapsed() >= Duration::from_millis(250)
+                && log_dirty.swap(false, Ordering::AcqRel)
+                && let Some(l) = log.as_ref()
+                && let Ok(guard) = l.lock()
+            {
+                let _ = guard.sync_data();
+                last_log_sync = Instant::now();
             }
             while let Ok(ev) = rx.try_recv() {
                 match ev {
@@ -2276,6 +2571,13 @@ mod win_runner {
                             );
                         }
                         KeeperControl::Detach => {
+                            if log_dirty.swap(false, Ordering::AcqRel)
+                                && let Some(l) = log.as_ref()
+                                && let Ok(guard) = l.lock()
+                            {
+                                let _ = guard.sync_data();
+                                last_log_sync = Instant::now();
+                            }
                             active_writer = None;
                             deadlines.on_disconnect(tokio::time::Instant::now());
                         }
@@ -2841,5 +3143,127 @@ mod tests {
             .expect("signed exit record");
         assert_eq!(exit_rec.reason, KeeperExitReason::Interrupted);
         assert_eq!(exit_record_to_job_status(&exit_rec), JobStatus::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_keeper_handles_kill_and_reconnect_under_heavy_stdout_flood() {
+        use axp_sandbox::{EnforcementTier, SandboxPolicy};
+
+        use crate::job::log::FileJobReplayLog;
+        use crate::keeper::link::connect_and_authenticate;
+        use crate::keeper::records::{
+            create_keeper_dir, generate_keeper_key, read_and_verify_exit, write_key_file,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wrapper = write_test_keeper_wrapper(dir.path());
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let keeper_dir = create_keeper_dir(&state_dir, "j_flood").expect("keeper dir");
+        let key = generate_keeper_key().expect("key");
+        write_key_file(&keeper_dir, &key).expect("write key");
+
+        let log_path = state_dir.join("j_flood.log");
+        drop(FileJobReplayLog::with_cap(&log_path, 128 * 1024 * 1024).expect("init log"));
+
+        let spec = KeeperSpawnSpec {
+            argv: vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "yes 0123456789abcdef0123456789abcdef".to_owned(),
+            ],
+            env: vec![("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned())],
+            cwd: dir.path().to_path_buf(),
+            policy: SandboxPolicy::from_parts(
+                EnforcementTier::DevNone,
+                vec![dir.path().to_path_buf()],
+                vec![dir.path().to_path_buf()],
+                true,
+                false,
+            ),
+            tty: false,
+            cols: 80,
+            rows: 24,
+            log_path: Some(log_path),
+            log_cap_bytes: Some(128 * 1024 * 1024),
+            spawn_log_path: None,
+            terminal_retention_bytes: None,
+            terminal_window_bytes: None,
+            terminal_max_frame_bytes: None,
+            terminal_snapshot: false,
+            reattach_window_ms: 5_000,
+            job_timeout_ms: Some(30_000),
+            session_expires_at_ms: None,
+            session_idle_deadline_ms: None,
+            egress_proxy: false,
+            egress_credential: None,
+            windows_app_container: None,
+        };
+
+        let mut conn = spawn_keeper_job(KeeperSpawnRequest {
+            keeper_exe: wrapper,
+            keeper_dir: keeper_dir.clone(),
+            owner: "j_flood".to_owned(),
+            spec,
+            first_net_grant: "net.connect".to_owned(),
+        })
+        .await
+        .expect("spawn keeper");
+
+        // Let the child flood stdout briefly, then verify Detach + reconnect + Kill
+        // are not starved by stdout pipe reads.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        send_control_async(&mut conn.link, &KeeperControl::Detach)
+            .await
+            .expect("detach");
+        drop(conn.link);
+
+        let kdir_clone = keeper_dir.clone();
+        let mut reattached = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                let mut link = connect_and_authenticate(&kdir_clone, &key)?;
+                let _hello = link.recv_control()?;
+                link.send_control(&KeeperControl::StatusReq)?;
+                let status = loop {
+                    let msg = link.recv_control()?;
+                    if matches!(msg, KeeperControl::StatusResp { .. }) {
+                        break msg;
+                    }
+                };
+                link.send_control(&KeeperControl::Kill {
+                    reason: KeeperExitReason::Killed,
+                })?;
+                Ok::<_, Error>((link, status))
+            }),
+        )
+        .await
+        .expect("reconnect + kill timed out under stdout flood")
+        .expect("join")
+        .expect("reconnect + kill");
+        assert!(matches!(
+            reattached.1,
+            KeeperControl::StatusResp { running: true, .. }
+        ));
+        let _ = reattached.0.recv_control();
+        let _ = dir;
+
+        let wait_dl = Instant::now() + Duration::from_secs(3);
+        loop {
+            if matches!(conn.keeper_child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_dl,
+                "keeper did not exit promptly after Kill under flood"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let exit_rec = read_and_verify_exit(&keeper_dir, &key, "j_flood")
+            .expect("read exit")
+            .expect("signed exit record");
+        assert_eq!(exit_rec.reason, KeeperExitReason::Killed);
     }
 }

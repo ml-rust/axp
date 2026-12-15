@@ -513,6 +513,12 @@ pub struct KeeperTerminalConn {
     /// Inherited first control link connected to the keeper.
     #[cfg(unix)]
     pub link: tokio::net::UnixStream,
+    /// Authenticated named-pipe control link connected to the keeper.
+    #[cfg(windows)]
+    pub link: super::link::AuthenticatedLink,
+    /// Named pipe path for Windows keeper reconnects.
+    #[cfg(windows)]
+    pub pipe_name: Option<String>,
     /// Keeper child handle (never `kill_on_drop`; reaped only on normal exit).
     pub keeper_child: std::process::Child,
 }
@@ -531,7 +537,7 @@ pub async fn spawn_keeper_terminal(req: KeeperSpawnRequest) -> Result<KeeperTerm
             reason: "terminal keeper requires tty=true in KeeperSpawnSpec".to_owned(),
         });
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let conn = super::job_runner::spawn_keeper_process(req).await?;
         Ok(KeeperTerminalConn {
@@ -540,13 +546,15 @@ pub async fn spawn_keeper_terminal(req: KeeperSpawnRequest) -> Result<KeeperTerm
             egress_port: conn.egress_port,
             egress_listeners: conn.egress_listeners,
             link: conn.link,
+            #[cfg(windows)]
+            pipe_name: conn.pipe_name,
             keeper_child: conn.keeper_child,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = req;
-        Err(Error::NotImplemented("windows keeper terminal runner"))
+        Err(Error::NotImplemented("keeper terminal runner"))
     }
 }
 
@@ -559,8 +567,6 @@ mod unix_terminal_runner {
 
     use axp_proto::EnforcementTier;
     use axp_sandbox::{PtyExitStatus, PtyHandle, PtyIo};
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
     use tokio::io::unix::AsyncFd;
     use tokio::net::UnixStream;
     use tokio::signal::unix::Signal;
@@ -574,12 +580,14 @@ mod unix_terminal_runner {
     };
     use crate::keeper::link::{ChallengeStore, ControllerLink, PendingPool};
     use crate::keeper::protocol::{
-        FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl, KeeperKind, KeeperSpawnSpec,
-        MAX_FRAME_BYTES,
+        KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl, KeeperKind, KeeperSpawnSpec,
+        MAX_FRAME_BYTES, decode_control_frame,
     };
     use crate::keeper::records::{KeeperExitReason, KeeperExitRecord, write_exit_atomic};
 
     const PTY_IO_BUF_BYTES: usize = 8192;
+    const MAX_PTY_READ_CHUNKS_PER_TURN: usize = 4;
+    const MAX_PTY_READ_BYTES_PER_TURN: usize = 64 * 1024;
     const TEARDOWN_DRAIN_GRACE: Duration = Duration::from_millis(250);
     const TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
     const EXIT_NOTIFY_FLUSH_BUDGET: Duration = Duration::from_millis(50);
@@ -900,7 +908,8 @@ mod unix_terminal_runner {
             .terminal_max_frame_bytes
             .unwrap_or(crate::channel::DEFAULT_MAX_FRAME_BYTES as usize)
             .clamp(1, MAX_FRAME_BYTES);
-        let read_chunk_cap = max_frame_bytes.clamp(1, (MAX_FRAME_BYTES - 256) * 3 / 4);
+        let read_chunk_cap =
+            max_frame_bytes.clamp(1, MAX_PTY_READ_BYTES_PER_TURN.min(MAX_FRAME_BYTES - 16));
 
         let mut core = TerminalKeeperCore::new(
             spec.cols,
@@ -965,7 +974,7 @@ mod unix_terminal_runner {
                                 live_down_cursor = live_down_cursor.saturating_add(1);
                                 Some(KeeperControl::TerminalDown {
                                     seq,
-                                    data_b64: STANDARD.encode(bytes),
+                                    data: bytes.to_vec(),
                                 })
                             } else {
                                 live_down_cursor = core.down_next_seq();
@@ -1052,68 +1061,6 @@ mod unix_terminal_runner {
                     break;
                 }
 
-                res = pty_io.read(&mut read_buf), if !pty_eof => {
-                    match res {
-                        Ok(0) => pty_eof = true,
-                        Ok(n) => {
-                            core.push_down(read_buf[..n].to_vec());
-                        }
-                        Err(e) => {
-                            klog.log(&format!("PTY read error: {e}"));
-                            pty_eof = true;
-                        }
-                    }
-                }
-
-                res = pty_io.write(&up_buf[..up_len]), if up_len > 0 => {
-                    match res {
-                        Ok(0) => pty_write_failed = true,
-                        Ok(n) => {
-                            if let Some(ack_seq) = core.mark_bytes_written(n) {
-                                pending_written = Some(ack_seq);
-                            }
-                        }
-                        Err(e) => {
-                            klog.log(&format!("PTY write error: {e}"));
-                            pty_write_failed = true;
-                        }
-                    }
-                }
-
-                res = pty_handle.wait(), if pty_status.is_none() => {
-                    pty_status = Some(res);
-                }
-
-                res = listener_async.readable() => {
-                    if let Ok(mut guard) = res {
-                        guard.clear_ready();
-                        if let Some(reason) = drive_pool_step(
-                            &mut pool,
-                            &key,
-                            &mut challenges,
-                            &mut controller_async,
-                            &mut deadlines,
-                            &owner,
-                            !tree_ended,
-                            &mut core,
-                            &pty_io,
-                            max_frame_bytes,
-                            spec.egress_credential.as_deref(),
-                            &egress_listeners,
-                            &mut live_down_cursor,
-                            &mut replay_queue,
-                            &mut pending_written,
-                            &mut post_exit_grace_deadline,
-                            &mut klog,
-                        ) {
-                            if !tree_ended {
-                                stop_reason = Some(reason);
-                            }
-                            break;
-                        }
-                    }
-                }
-
                 res = wait_controller_readable(&controller_async), if controller_async.is_some() => {
                     match res {
                         Ok(mut guard) => {
@@ -1161,6 +1108,36 @@ mod unix_terminal_runner {
                     }
                 }
 
+                res = listener_async.readable() => {
+                    if let Ok(mut guard) = res {
+                        guard.clear_ready();
+                        if let Some(reason) = drive_pool_step(
+                            &mut pool,
+                            &key,
+                            &mut challenges,
+                            &mut controller_async,
+                            &mut deadlines,
+                            &owner,
+                            !tree_ended,
+                            &mut core,
+                            &pty_io,
+                            max_frame_bytes,
+                            spec.egress_credential.as_deref(),
+                            &egress_listeners,
+                            &mut live_down_cursor,
+                            &mut replay_queue,
+                            &mut pending_written,
+                            &mut post_exit_grace_deadline,
+                            &mut klog,
+                        ) {
+                            if !tree_ended {
+                                stop_reason = Some(reason);
+                            }
+                            break;
+                        }
+                    }
+                }
+
                 res = wait_controller_writable(&controller_async), if want_write && controller_async.is_some() => {
                     match res {
                         Ok(mut guard) => {
@@ -1183,6 +1160,66 @@ mod unix_terminal_runner {
                             pending_written = None;
                             post_exit_grace_deadline = None;
                             deadlines.on_disconnect(Instant::now());
+                        }
+                    }
+                }
+
+                res = pty_handle.wait(), if pty_status.is_none() => {
+                    pty_status = Some(res);
+                }
+
+                res = pty_io.write(&up_buf[..up_len]), if up_len > 0 => {
+                    match res {
+                        Ok(0) => pty_write_failed = true,
+                        Ok(n) => {
+                            if let Some(ack_seq) = core.mark_bytes_written(n) {
+                                pending_written = Some(ack_seq);
+                            }
+                        }
+                        Err(e) => {
+                            klog.log(&format!("PTY write error: {e}"));
+                            pty_write_failed = true;
+                        }
+                    }
+                }
+
+                res = pty_io.read(&mut read_buf), if !pty_eof => {
+                    match res {
+                        Ok(0) => pty_eof = true,
+                        Ok(n) => {
+                            core.push_down(read_buf[..n].to_vec());
+                            let mut chunks_read = 1usize;
+                            let mut bytes_read = n;
+                            while chunks_read < MAX_PTY_READ_CHUNKS_PER_TURN
+                                && bytes_read < MAX_PTY_READ_BYTES_PER_TURN
+                            {
+                                match tokio::time::timeout(
+                                    Duration::ZERO,
+                                    pty_io.read(&mut read_buf),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) => {
+                                        pty_eof = true;
+                                        break;
+                                    }
+                                    Ok(Ok(m)) => {
+                                        core.push_down(read_buf[..m].to_vec());
+                                        chunks_read += 1;
+                                        bytes_read += m;
+                                    }
+                                    Ok(Err(e)) => {
+                                        klog.log(&format!("PTY read error: {e}"));
+                                        pty_eof = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            klog.log(&format!("PTY read error: {e}"));
+                            pty_eof = true;
                         }
                     }
                 }
@@ -1396,8 +1433,8 @@ mod unix_terminal_runner {
         loop {
             match ctrl.try_recv_frame() {
                 Ok(None) => return DrainOutcome::Continue,
-                Ok(Some((FrameKind::Control, payload))) => {
-                    let Ok(msg) = serde_json::from_slice::<KeeperControl>(&payload) else {
+                Ok(Some((kind, payload))) => {
+                    let Ok(msg) = decode_control_frame(kind, &payload) else {
                         return DrainOutcome::Disconnected;
                     };
                     match msg {
@@ -1419,18 +1456,24 @@ mod unix_terminal_runner {
                         KeeperControl::TerminalUp {
                             seq,
                             control_epoch,
-                            data_b64,
+                            data,
                         } => {
-                            let Ok(bytes) = STANDARD.decode(&data_b64) else {
-                                klog.log("ignoring TerminalUp with invalid base64");
-                                continue;
-                            };
-                            if bytes.len() > max_frame_bytes {
-                                klog.log("ignoring oversized TerminalUp frame");
+                            if data.len() > max_frame_bytes {
+                                klog.log("rejecting oversized TerminalUp frame");
+                                let rej = KeeperControl::TerminalUpRejected {
+                                    seq,
+                                    up_next_seq: core.up_next_seq(),
+                                    reason: "oversized".to_owned(),
+                                };
+                                if ctrl.queue_control(&rej).is_err()
+                                    || ctrl.try_flush_write().is_err()
+                                {
+                                    return DrainOutcome::Disconnected;
+                                }
                                 continue;
                             }
                             let prev_written = core.last_written_seq();
-                            match core.enqueue_up(seq, control_epoch, bytes) {
+                            match core.enqueue_up(seq, control_epoch, data) {
                                 UpEnqueueResult::Queued => {
                                     if core.last_written_seq() != prev_written
                                         && let Some(ack) = core.last_written_seq()
@@ -1439,14 +1482,53 @@ mod unix_terminal_runner {
                                     }
                                 }
                                 UpEnqueueResult::Duplicate => {
-                                    if let Some(ack) = core.last_written_seq() {
-                                        *pending_written =
-                                            Some(pending_written.map_or(ack, |cur| cur.max(ack)));
+                                    let rej = KeeperControl::TerminalUpRejected {
+                                        seq,
+                                        up_next_seq: core.up_next_seq(),
+                                        reason: "duplicate".to_owned(),
+                                    };
+                                    if ctrl.queue_control(&rej).is_err()
+                                        || ctrl.try_flush_write().is_err()
+                                    {
+                                        return DrainOutcome::Disconnected;
                                     }
                                 }
-                                UpEnqueueResult::StaleEpoch
-                                | UpEnqueueResult::OutOfOrder { .. }
-                                | UpEnqueueResult::WindowFull => {}
+                                UpEnqueueResult::StaleEpoch => {
+                                    let rej = KeeperControl::TerminalUpRejected {
+                                        seq,
+                                        up_next_seq: core.up_next_seq(),
+                                        reason: "stale_epoch".to_owned(),
+                                    };
+                                    if ctrl.queue_control(&rej).is_err()
+                                        || ctrl.try_flush_write().is_err()
+                                    {
+                                        return DrainOutcome::Disconnected;
+                                    }
+                                }
+                                UpEnqueueResult::OutOfOrder { expected } => {
+                                    let rej = KeeperControl::TerminalUpRejected {
+                                        seq,
+                                        up_next_seq: expected,
+                                        reason: format!("out_of_order: expected {expected}"),
+                                    };
+                                    if ctrl.queue_control(&rej).is_err()
+                                        || ctrl.try_flush_write().is_err()
+                                    {
+                                        return DrainOutcome::Disconnected;
+                                    }
+                                }
+                                UpEnqueueResult::WindowFull => {
+                                    let rej = KeeperControl::TerminalUpRejected {
+                                        seq,
+                                        up_next_seq: core.up_next_seq(),
+                                        reason: "window_full".to_owned(),
+                                    };
+                                    if ctrl.queue_control(&rej).is_err()
+                                        || ctrl.try_flush_write().is_err()
+                                    {
+                                        return DrainOutcome::Disconnected;
+                                    }
+                                }
                             }
                         }
                         KeeperControl::TerminalFetch { from_seq } => {
@@ -1458,7 +1540,7 @@ mod unix_terminal_runner {
                                 if seq < *live_down_cursor {
                                     replay_queue.push_back(KeeperControl::TerminalDown {
                                         seq,
-                                        data_b64: STANDARD.encode(&bytes),
+                                        data: bytes,
                                     });
                                 }
                             }
@@ -1543,7 +1625,6 @@ mod unix_terminal_runner {
                         _ => {}
                     }
                 }
-                Ok(Some(_)) => {}
                 Err(_) => return DrainOutcome::Disconnected,
             }
         }
@@ -1552,6 +1633,872 @@ mod unix_terminal_runner {
 
 #[cfg(unix)]
 pub(crate) use unix_terminal_runner::run_terminal_keeper_loop;
+
+#[cfg(windows)]
+mod win_terminal_runner {
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+
+    use axp_proto::TerminalSignal;
+    use axp_sandbox::windows::process::{
+        build_windows_env_block, build_windows_system_path, strip_verbatim_drive_prefix,
+        windows_system_root,
+    };
+    use axp_sandbox::windows::profile::ensure_private_helper_exe;
+    use axp_sandbox::windows::{
+        DEFAULT_CONPTY_SHUTDOWN_GRACE, WindowsAppContainerLaunch, WindowsJobExit, WindowsJobLimits,
+        WindowsJobObject, WindowsPtyHandle, WindowsPtyIo, WindowsPtySpawnSpec,
+    };
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::keeper::job_runner::{StopDeadlines, send_control, system_time_to_unix_ms};
+    use crate::keeper::link::ChallengeStore;
+    use crate::keeper::protocol::{
+        AuthFrame1, AuthFrame2, FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl,
+        KeeperKind, KeeperSpawnSpec, MAX_FRAME_BYTES, compute_auth2_proof, decode_control_frame,
+        read_frame, verify_auth1_proof, write_frame,
+    };
+    use crate::keeper::records::{KeeperExitReason, KeeperExitRecord, write_exit_atomic};
+
+    const PTY_IO_BUF_BYTES: usize = 8192;
+    const MAX_PTY_READ_CHUNKS_PER_TURN: usize = 4;
+    const MAX_PTY_READ_BYTES_PER_TURN: usize = 64 * 1024;
+    const TEARDOWN_DRAIN_GRACE: Duration = Duration::from_millis(250);
+    const POST_EXIT_CONNECTED_GRACE: Duration = Duration::from_millis(250);
+
+    enum PipeEvent {
+        Connected(Arc<Mutex<std::fs::File>>),
+        Control(KeeperControl),
+        Disconnected,
+    }
+
+    fn parse_windows_terminal_signal(name: &str) -> Option<TerminalSignal> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "HUP" | "SIGHUP" => Some(TerminalSignal::Hup),
+            "INT" | "SIGINT" => Some(TerminalSignal::Int),
+            "QUIT" | "SIGQUIT" => Some(TerminalSignal::Quit),
+            "KILL" | "SIGKILL" => Some(TerminalSignal::Kill),
+            "TERM" | "SIGTERM" => Some(TerminalSignal::Term),
+            _ => None,
+        }
+    }
+
+    fn resolve_private_helper_exe(keeper_dir: &Path) -> std::result::Result<PathBuf, String> {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+            && let Some(hex) = name
+                .strip_prefix("axp-")
+                .and_then(|s| s.strip_suffix(".exe"))
+            && hex.len() == 64
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(exe);
+        }
+        let state_root = keeper_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(keeper_dir);
+        ensure_private_helper_exe(state_root).map_err(|e| e.to_string())
+    }
+
+    fn authenticate_pipe_client(
+        pipe: &mut std::fs::File,
+        key: &[u8; 32],
+        challenges: &mut ChallengeStore,
+        job: Option<&WindowsJobObject>,
+    ) -> Result<()> {
+        axp_sandbox::accept_keeper_named_pipe(pipe).map_err(|e| Error::InvalidToken {
+            reason: format!("named pipe accept failed: {e}"),
+        })?;
+        if !axp_sandbox::verify_windows_pipe_peer(pipe, job).unwrap_or(false) {
+            return Err(Error::InvalidToken {
+                reason: "named pipe peer verification failed".to_owned(),
+            });
+        }
+        let (kind, payload) = read_frame(pipe)?;
+        if kind != FrameKind::Auth {
+            return Err(Error::InvalidToken {
+                reason: format!("expected AuthFrame1, got {kind:?}"),
+            });
+        }
+        let frame1: AuthFrame1 =
+            serde_json::from_slice(&payload).map_err(|e| Error::InvalidToken {
+                reason: format!("invalid AuthFrame1 payload: {e}"),
+            })?;
+        if !verify_auth1_proof(key, challenges.current(), &frame1) {
+            return Err(Error::InvalidToken {
+                reason: "keeper Frame 1 HMAC verification failed".to_owned(),
+            });
+        }
+        challenges.rotate()?;
+        let mut keeper_nonce = [0u8; 32];
+        getrandom::getrandom(&mut keeper_nonce).map_err(|_| Error::Entropy)?;
+        let frame2 = AuthFrame2 {
+            keeper_nonce,
+            proof: compute_auth2_proof(key, &frame1.server_nonce, &keeper_nonce),
+            proto_min: KEEPER_PROTO_MIN,
+            proto_max: KEEPER_PROTO_MAX,
+        };
+        let frame2_json = serde_json::to_vec(&frame2).map_err(|e| Error::ExecutionFailed {
+            reason: format!("serialize AuthFrame2 failed: {e}"),
+        })?;
+        write_frame(pipe, FrameKind::Auth, &frame2_json)
+    }
+
+    fn spawn_pipe_accept_thread(
+        pipe_name: String,
+        key: [u8; 32],
+        mut challenges: ChallengeStore,
+        job_obj: Arc<WindowsJobObject>,
+        initial_pipe: std::fs::File,
+        tx: mpsc::UnboundedSender<PipeEvent>,
+    ) {
+        std::thread::spawn(move || {
+            let mut current_pipe = Some(initial_pipe);
+            loop {
+                let (pipe, already_authed) = match current_pipe.take() {
+                    Some(p) => (p, true),
+                    None => match axp_sandbox::create_keeper_named_pipe(&pipe_name, false) {
+                        Ok(p) => (p, false),
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    },
+                };
+                let mut reader_pipe = match pipe.try_clone() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if !already_authed {
+                    if authenticate_pipe_client(
+                        &mut reader_pipe,
+                        &key,
+                        &mut challenges,
+                        Some(&job_obj),
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    let writer = Arc::new(Mutex::new(pipe));
+                    if tx.send(PipeEvent::Connected(writer)).is_err() {
+                        break;
+                    }
+                }
+                while let Ok((kind, bytes)) = read_frame(&mut reader_pipe) {
+                    if let Ok(ctrl) = decode_control_frame(kind, &bytes)
+                        && tx.send(PipeEvent::Control(ctrl)).is_err()
+                    {
+                        return;
+                    }
+                }
+                if tx.send(PipeEvent::Disconnected).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn send_writer_control(
+        active_writer: &mut Option<Arc<Mutex<std::fs::File>>>,
+        msg: &KeeperControl,
+    ) -> bool {
+        let Some(writer_arc) = active_writer.as_ref() else {
+            return false;
+        };
+        let Ok(mut guard) = writer_arc.lock() else {
+            return false;
+        };
+        if send_control(&mut guard, msg).is_err() {
+            drop(guard);
+            *active_writer = None;
+            return false;
+        }
+        true
+    }
+
+    async fn sleep_opt(opt: Option<Duration>) {
+        match opt {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Run the single-threaded Windows ConPTY and lease keeper event loop after
+    /// `KeeperControl::Spawn { spec }` has been received (RFC 0009 §§8–10, §13).
+    pub(crate) fn run_terminal_keeper_loop(
+        keeper_dir: PathBuf,
+        owner: String,
+        key: [u8; 32],
+        pipe_name: String,
+        challenges: ChallengeStore,
+        mut first_pipe: std::fs::File,
+        spec: KeeperSpawnSpec,
+    ) -> i32 {
+        if spec.argv.is_empty() {
+            let _ = send_control(
+                &mut first_pipe,
+                &KeeperControl::SpawnFailed {
+                    error: "keeper SpawnSpec argv cannot be empty".to_owned(),
+                    cause: None,
+                    path: None,
+                },
+            );
+            return 1;
+        }
+        if spec.cols == 0 || spec.rows == 0 {
+            let _ = send_control(
+                &mut first_pipe,
+                &KeeperControl::SpawnFailed {
+                    error: "terminal cols and rows must be greater than 0".to_owned(),
+                    cause: None,
+                    path: None,
+                },
+            );
+            return 1;
+        }
+
+        let limits = WindowsJobLimits::from_policy(&spec.policy);
+        let job_obj = match WindowsJobObject::create(&limits) {
+            Ok(j) => Arc::new(j),
+            Err(err) => {
+                let _ = send_control(
+                    &mut first_pipe,
+                    &KeeperControl::SpawnFailed {
+                        error: format!("create windows job object failed: {err}"),
+                        cause: None,
+                        path: None,
+                    },
+                );
+                return 1;
+            }
+        };
+
+        let (app_container, _ac_profile) = if let Some(ac) = spec.windows_app_container.as_ref() {
+            match WindowsAppContainerLaunch::from_spec(ac) {
+                Ok((launch, profile)) => (Some(launch), Some(profile)),
+                Err(err) => {
+                    let _ = send_control(
+                        &mut first_pipe,
+                        &KeeperControl::SpawnFailed {
+                            error: format!("windows AppContainer setup failed: {err}"),
+                            cause: None,
+                            path: None,
+                        },
+                    );
+                    return 1;
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let sys_root = match windows_system_root() {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = send_control(
+                    &mut first_pipe,
+                    &KeeperControl::SpawnFailed {
+                        error: format!("resolve Windows system root failed: {err}"),
+                        cause: None,
+                        path: None,
+                    },
+                );
+                return 1;
+            }
+        };
+        let sys_path = spec
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| build_windows_system_path(&sys_root, None));
+        let temp_dir = spec
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("TEMP") || k.eq_ignore_ascii_case("TMP"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+        let env_block = build_windows_env_block(&spec.env, &sys_root, &temp_dir, &sys_path);
+
+        let application_name = PathBuf::from(&spec.argv[0]);
+        let command_line = match WindowsPtySpawnSpec::format_shell_command_line(
+            &application_name,
+            Some(&spec.argv),
+        ) {
+            Ok(line) => line,
+            Err(err) => {
+                let _ = send_control(
+                    &mut first_pipe,
+                    &KeeperControl::SpawnFailed {
+                        error: format!("format terminal command line failed: {err}"),
+                        cause: None,
+                        path: Some(spec.argv[0].clone()),
+                    },
+                );
+                return 1;
+            }
+        };
+        let private_helper_exe = match resolve_private_helper_exe(&keeper_dir) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = send_control(
+                    &mut first_pipe,
+                    &KeeperControl::SpawnFailed {
+                        error: format!("resolve ConPTY signal helper failed: {err}"),
+                        cause: None,
+                        path: None,
+                    },
+                );
+                return 1;
+            }
+        };
+        let current_dir =
+            (!spec.cwd.as_os_str().is_empty()).then(|| strip_verbatim_drive_prefix(&spec.cwd));
+
+        let pty_spec = WindowsPtySpawnSpec {
+            application_name,
+            command_line,
+            current_dir,
+            env_block,
+            cols: spec.cols,
+            rows: spec.rows,
+            allow_proc_spawn: limits.allow_proc_spawn,
+            private_helper_exe,
+        };
+
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return 1;
+        };
+
+        rt.block_on(async move {
+            let pty_handle =
+                match WindowsPtyHandle::spawn(pty_spec, Arc::clone(&job_obj), app_container) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = send_control(
+                            &mut first_pipe,
+                            &KeeperControl::SpawnFailed {
+                                error: format!("spawn Windows ConPTY failed: {err}"),
+                                cause: None,
+                                path: None,
+                            },
+                        );
+                        return 1;
+                    }
+                };
+
+            let child_pid = pty_handle.pid();
+            if send_control(
+                &mut first_pipe,
+                &KeeperControl::Spawned {
+                    pid: child_pid,
+                    pgid: None,
+                    egress_port: None,
+                },
+            )
+            .is_err()
+            {
+                let _ = pty_handle.shutdown(DEFAULT_CONPTY_SHUTDOWN_GRACE).await;
+                return 1;
+            }
+
+            let retention_bytes = spec
+                .terminal_retention_bytes
+                .unwrap_or(crate::channel::DEFAULT_REPLAY_BYTES as usize);
+            let window_bytes = spec
+                .terminal_window_bytes
+                .unwrap_or(crate::channel::DEFAULT_WINDOW_BYTES as usize);
+            let max_frame_bytes = spec
+                .terminal_max_frame_bytes
+                .unwrap_or(crate::channel::DEFAULT_MAX_FRAME_BYTES as usize)
+                .clamp(1, MAX_FRAME_BYTES);
+            let read_chunk_cap =
+                max_frame_bytes.clamp(1, MAX_PTY_READ_BYTES_PER_TURN.min(MAX_FRAME_BYTES - 16));
+
+            let mut core = TerminalKeeperCore::new(
+                spec.cols,
+                spec.rows,
+                retention_bytes,
+                window_bytes,
+                spec.terminal_snapshot,
+            );
+            let pty_io: Arc<WindowsPtyIo> = pty_handle.io();
+
+            let (pipe_tx, mut pipe_rx) = mpsc::unbounded_channel();
+            let mut active_writer: Option<Arc<Mutex<std::fs::File>>> =
+                Some(Arc::new(Mutex::new(first_pipe)));
+            if let Some(writer_ref) = active_writer.as_ref()
+                && let Ok(guard) = writer_ref.lock()
+                && let Ok(initial_reader) = guard.try_clone()
+            {
+                spawn_pipe_accept_thread(
+                    pipe_name,
+                    key,
+                    challenges,
+                    Arc::clone(&job_obj),
+                    initial_reader,
+                    pipe_tx,
+                );
+            }
+
+            let mut deadlines = StopDeadlines::new(
+                Duration::from_millis(spec.reattach_window_ms),
+                None,
+                spec.session_expires_at_ms,
+                spec.session_idle_deadline_ms,
+                Instant::now(),
+            );
+            if active_writer.is_none() {
+                deadlines.on_disconnect(Instant::now());
+            }
+
+            let mut pty_eof = false;
+            let mut pty_write_failed = false;
+            let mut pty_status: Option<std::result::Result<WindowsJobExit, _>> = None;
+            let mut stop_reason: Option<KeeperExitReason> = None;
+            let mut post_exit_grace_deadline: Option<Instant> = None;
+
+            let mut live_down_cursor = 0u64;
+            let mut replay_queue: VecDeque<KeeperControl> = VecDeque::new();
+            let mut pending_written: Option<u64> = None;
+
+            let mut read_buf = vec![0u8; read_chunk_cap];
+            let mut up_buf = [0u8; PTY_IO_BUF_BYTES];
+
+            loop {
+                let tree_ended = pty_eof && pty_status.is_some();
+                if let Some(reason) = deadlines
+                    .check_expired(Instant::now(), system_time_to_unix_ms(SystemTime::now()))
+                {
+                    if !tree_ended {
+                        stop_reason = Some(reason);
+                    }
+                    break;
+                }
+
+                if active_writer.is_some() {
+                    loop {
+                        let next_msg = if let Some(msg) = replay_queue.pop_front() {
+                            Some(msg)
+                        } else if let Some(ack_seq) = pending_written.take() {
+                            Some(KeeperControl::TerminalWritten { ack_seq })
+                        } else {
+                            let earliest = core.down_earliest_seq();
+                            if live_down_cursor < earliest {
+                                live_down_cursor = earliest;
+                            }
+                            if live_down_cursor < core.down_next_seq() {
+                                if let Some(bytes) = core.get_down_frame(live_down_cursor) {
+                                    let seq = live_down_cursor;
+                                    live_down_cursor = live_down_cursor.saturating_add(1);
+                                    Some(KeeperControl::TerminalDown {
+                                        seq,
+                                        data: bytes.to_vec(),
+                                    })
+                                } else {
+                                    live_down_cursor = core.down_next_seq();
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        let Some(msg) = next_msg else {
+                            break;
+                        };
+                        if !send_writer_control(&mut active_writer, &msg) {
+                            replay_queue.clear();
+                            pending_written = None;
+                            post_exit_grace_deadline = None;
+                            deadlines.on_disconnect(Instant::now());
+                            break;
+                        }
+                    }
+                }
+
+                if tree_ended {
+                    let all_flushed = replay_queue.is_empty()
+                        && pending_written.is_none()
+                        && (active_writer.is_none() || live_down_cursor >= core.down_next_seq());
+
+                    if !core.has_unconfirmed_down() {
+                        if all_flushed {
+                            break;
+                        }
+                    } else if active_writer.is_some() && all_flushed {
+                        let now = Instant::now();
+                        let grace_dl = *post_exit_grace_deadline.get_or_insert_with(|| {
+                            let grace = POST_EXIT_CONNECTED_GRACE
+                                .min(Duration::from_millis(spec.reattach_window_ms.max(1)));
+                            now + grace
+                        });
+                        if now >= grace_dl {
+                            break;
+                        }
+                    }
+                }
+
+                let up_len = if !pty_write_failed && pty_status.is_none() {
+                    if let Some(slice) = core.front_up_slice() {
+                        let n = slice.len().min(up_buf.len());
+                        up_buf[..n].copy_from_slice(&slice[..n]);
+                        n
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+
+                let deadline_sleep = deadlines
+                    .next_sleep_duration(Instant::now(), system_time_to_unix_ms(SystemTime::now()));
+                let grace_sleep =
+                    post_exit_grace_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+                let sleep_dur = [deadline_sleep, grace_sleep].into_iter().flatten().min();
+
+                tokio::select! {
+                    biased;
+
+                    ev = pipe_rx.recv() => {
+                        match ev {
+                            Some(PipeEvent::Connected(writer)) => {
+                                active_writer = Some(writer);
+                                deadlines.on_authenticated();
+                                post_exit_grace_deadline = None;
+                                replay_queue.clear();
+                                pending_written = None;
+                                live_down_cursor = core.down_next_seq();
+                                let hello = KeeperControl::Hello {
+                                    proto_min: KEEPER_PROTO_MIN,
+                                    proto_max: KEEPER_PROTO_MAX,
+                                    owner: owner.clone(),
+                                    kind: KeeperKind::Terminal,
+                                };
+                                if !send_writer_control(&mut active_writer, &hello) {
+                                    deadlines.on_disconnect(Instant::now());
+                                }
+                            }
+                            Some(PipeEvent::Disconnected) => {
+                                active_writer = None;
+                                replay_queue.clear();
+                                pending_written = None;
+                                post_exit_grace_deadline = None;
+                                deadlines.on_disconnect(Instant::now());
+                            }
+                            Some(PipeEvent::Control(msg)) => {
+                                match msg {
+                                    KeeperControl::Deadlines {
+                                        session_expires_at_ms,
+                                        session_idle_deadline_ms,
+                                    } => {
+                                        deadlines.update_session_deadlines(
+                                            session_expires_at_ms,
+                                            session_idle_deadline_ms,
+                                        );
+                                    }
+                                    KeeperControl::Kill { reason } => {
+                                        if !tree_ended {
+                                            stop_reason = Some(reason);
+                                        }
+                                        break;
+                                    }
+                                    KeeperControl::Detach => {
+                                        active_writer = None;
+                                        replay_queue.clear();
+                                        pending_written = None;
+                                        post_exit_grace_deadline = None;
+                                        deadlines.on_disconnect(Instant::now());
+                                    }
+                                    KeeperControl::TerminalUp {
+                                        seq,
+                                        control_epoch,
+                                        data,
+                                    } => {
+                                        if data.len() > max_frame_bytes {
+                                            let _ = send_writer_control(
+                                                &mut active_writer,
+                                                &KeeperControl::TerminalUpRejected {
+                                                    seq,
+                                                    up_next_seq: core.up_next_seq(),
+                                                    reason: "oversized".to_owned(),
+                                                },
+                                            );
+                                            continue;
+                                        }
+                                        let prev_written = core.last_written_seq();
+                                        match core.enqueue_up(seq, control_epoch, data) {
+                                            UpEnqueueResult::Queued => {
+                                                if core.last_written_seq() != prev_written
+                                                    && let Some(ack) = core.last_written_seq()
+                                                {
+                                                    pending_written = Some(ack);
+                                                }
+                                            }
+                                            UpEnqueueResult::Duplicate => {
+                                                let _ = send_writer_control(
+                                                    &mut active_writer,
+                                                    &KeeperControl::TerminalUpRejected {
+                                                        seq,
+                                                        up_next_seq: core.up_next_seq(),
+                                                        reason: "duplicate".to_owned(),
+                                                    },
+                                                );
+                                            }
+                                            UpEnqueueResult::StaleEpoch => {
+                                                let _ = send_writer_control(
+                                                    &mut active_writer,
+                                                    &KeeperControl::TerminalUpRejected {
+                                                        seq,
+                                                        up_next_seq: core.up_next_seq(),
+                                                        reason: "stale_epoch".to_owned(),
+                                                    },
+                                                );
+                                            }
+                                            UpEnqueueResult::OutOfOrder { expected } => {
+                                                let _ = send_writer_control(
+                                                    &mut active_writer,
+                                                    &KeeperControl::TerminalUpRejected {
+                                                        seq,
+                                                        up_next_seq: expected,
+                                                        reason: format!(
+                                                            "out_of_order: expected {expected}"
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                            UpEnqueueResult::WindowFull => {
+                                                let _ = send_writer_control(
+                                                    &mut active_writer,
+                                                    &KeeperControl::TerminalUpRejected {
+                                                        seq,
+                                                        up_next_seq: core.up_next_seq(),
+                                                        reason: "window_full".to_owned(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    KeeperControl::TerminalFetch { from_seq } => {
+                                        if from_seq > 0 {
+                                            core.confirm_down(from_seq.saturating_sub(1));
+                                        }
+                                        let frames = core.fetch_down_from(from_seq);
+                                        for (seq, bytes) in frames {
+                                            if seq < live_down_cursor {
+                                                replay_queue.push_back(KeeperControl::TerminalDown {
+                                                    seq,
+                                                    data: bytes,
+                                                });
+                                            }
+                                        }
+                                        if from_seq > live_down_cursor {
+                                            live_down_cursor = from_seq.min(core.down_next_seq());
+                                        }
+                                    }
+                                    KeeperControl::TerminalDownAck { seq } => {
+                                        core.confirm_down(seq);
+                                    }
+                                    KeeperControl::TerminalResize { cols, rows } => {
+                                        if cols > 0 && rows > 0 {
+                                            let _ = pty_io.resize(cols, rows);
+                                            core.resize(cols, rows);
+                                        }
+                                    }
+                                    KeeperControl::TerminalSignal { signal } => {
+                                        if let Some(sig) = parse_windows_terminal_signal(&signal) {
+                                            let _ = pty_io.signal(sig).await;
+                                        }
+                                    }
+                                    KeeperControl::TerminalScreenReq => {
+                                        let screen_json = core
+                                            .screen_json()
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or_else(|| "null".to_owned());
+                                        let _ = send_writer_control(
+                                            &mut active_writer,
+                                            &KeeperControl::TerminalScreenResp { screen_json },
+                                        );
+                                    }
+                                    KeeperControl::LeaseCommit {
+                                        table_json,
+                                        new_control_epoch,
+                                    } => {
+                                        let (control_epoch, epoch_end_seq) =
+                                            core.commit_lease(table_json, new_control_epoch);
+                                        let _ = send_writer_control(
+                                            &mut active_writer,
+                                            &KeeperControl::LeaseCommitted {
+                                                control_epoch,
+                                                epoch_end_seq,
+                                            },
+                                        );
+                                    }
+                                    KeeperControl::StatusReq => {
+                                        let _ = send_writer_control(
+                                            &mut active_writer,
+                                            &KeeperControl::StatusResp {
+                                                running: !tree_ended,
+                                                seq: core.down_next_seq(),
+                                                up_next_seq: core.up_next_seq(),
+                                                control_epoch: core.control_epoch(),
+                                                lease_table_json: core
+                                                    .lease_table_json()
+                                                    .map(str::to_owned),
+                                                egress_credential: None,
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            None => {
+                                active_writer = None;
+                                deadlines.on_disconnect(Instant::now());
+                            }
+                        }
+                    }
+
+                    res = pty_handle.wait(), if pty_status.is_none() => {
+                        pty_status = Some(res);
+                    }
+
+                    res = pty_io.write(&up_buf[..up_len]), if up_len > 0 => {
+                        match res {
+                            Ok(0) => pty_write_failed = true,
+                            Ok(n) => {
+                                if let Some(ack_seq) = core.mark_bytes_written(n) {
+                                    pending_written = Some(ack_seq);
+                                }
+                            }
+                            Err(_) => pty_write_failed = true,
+                        }
+                    }
+
+                    res = pty_io.read(&mut read_buf), if !pty_eof => {
+                        match res {
+                            Ok(0) => pty_eof = true,
+                            Ok(n) => {
+                                core.push_down(read_buf[..n].to_vec());
+                                let mut chunks_read = 1usize;
+                                let mut bytes_read = n;
+                                while chunks_read < MAX_PTY_READ_CHUNKS_PER_TURN
+                                    && bytes_read < MAX_PTY_READ_BYTES_PER_TURN
+                                {
+                                    match tokio::time::timeout(
+                                        Duration::ZERO,
+                                        pty_io.read(&mut read_buf),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(0)) => {
+                                            pty_eof = true;
+                                            break;
+                                        }
+                                        Ok(Ok(m)) => {
+                                            core.push_down(read_buf[..m].to_vec());
+                                            chunks_read += 1;
+                                            bytes_read += m;
+                                        }
+                                        Ok(Err(_)) => {
+                                            pty_eof = true;
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            Err(_) => pty_eof = true,
+                        }
+                    }
+
+                    _ = sleep_opt(sleep_dur), if sleep_dur.is_some() => {}
+                }
+            }
+
+            if stop_reason.is_some() {
+                let _ = pty_handle.shutdown(DEFAULT_CONPTY_SHUTDOWN_GRACE).await;
+                if !pty_eof {
+                    let drain_fut = async {
+                        while !pty_eof {
+                            match pty_io.read(&mut read_buf).await {
+                                Ok(0) | Err(_) => pty_eof = true,
+                                Ok(n) => {
+                                    core.push_down(read_buf[..n].to_vec());
+                                }
+                            }
+                        }
+                    };
+                    let _ = tokio::time::timeout(TEARDOWN_DRAIN_GRACE, drain_fut).await;
+                }
+            } else {
+                let _ = pty_handle.shutdown(DEFAULT_CONPTY_SHUTDOWN_GRACE).await;
+            }
+
+            let mut exit_record = match stop_reason {
+                Some(reason) => KeeperExitRecord {
+                    owner: owner.clone(),
+                    exit_code: None,
+                    signal: None,
+                    reason,
+                    retained_frames: core.unconfirmed_retained_frames(),
+                    hmac_hex: String::new(),
+                },
+                None => match pty_status {
+                    Some(Ok(WindowsJobExit::Exited(code))) => KeeperExitRecord {
+                        owner: owner.clone(),
+                        exit_code: Some(code),
+                        signal: None,
+                        reason: KeeperExitReason::Exited,
+                        retained_frames: core.unconfirmed_retained_frames(),
+                        hmac_hex: String::new(),
+                    },
+                    Some(Ok(WindowsJobExit::CpuTimeLimit)) => KeeperExitRecord {
+                        owner: owner.clone(),
+                        exit_code: None,
+                        signal: None,
+                        reason: KeeperExitReason::TimedOut,
+                        retained_frames: core.unconfirmed_retained_frames(),
+                        hmac_hex: String::new(),
+                    },
+                    Some(Err(_)) | None => KeeperExitRecord {
+                        owner: owner.clone(),
+                        exit_code: None,
+                        signal: None,
+                        reason: KeeperExitReason::Interrupted,
+                        retained_frames: core.unconfirmed_retained_frames(),
+                        hmac_hex: String::new(),
+                    },
+                },
+            };
+
+            if write_exit_atomic(&keeper_dir, &key, &mut exit_record).is_err() {
+                return 1;
+            }
+
+            let exited_msg = KeeperControl::Exited {
+                reason: exit_record.reason,
+                exit_code: exit_record.exit_code,
+                signal: exit_record.signal,
+            };
+            let _ = send_writer_control(&mut active_writer, &exited_msg);
+
+            0
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use win_terminal_runner::run_terminal_keeper_loop;
 
 #[cfg(test)]
 mod tests {
@@ -1779,13 +2726,63 @@ mod tests {
         assert_eq!(disabled.screen_json().expect("ok"), None);
     }
 
+    #[test]
+    fn terminal_core_commit_lease_handles_empty_old_epoch_and_in_flight_started() {
+        let mut core = TerminalKeeperCore::new(80, 24, 1024, 1024, false);
+
+        // 1. Fresh core: nothing applied in epoch 0 -> advancing to epoch 1 gives Some(0).
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":1}"#.to_owned(), Some(1));
+        assert_eq!(ep, 1);
+        assert_eq!(end_seq, Some(0));
+
+        // 2. Apply seq 0 and 1 in epoch 1, then advance to epoch 2 (epoch 1 applied 0..=1).
+        assert_eq!(
+            core.enqueue_up(0, 1, b"ab".to_vec()),
+            UpEnqueueResult::Queued
+        );
+        assert_eq!(
+            core.enqueue_up(1, 1, b"cd".to_vec()),
+            UpEnqueueResult::Queued
+        );
+        assert_eq!(core.mark_bytes_written(2), Some(0));
+        assert_eq!(core.mark_bytes_written(2), Some(1));
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":2}"#.to_owned(), Some(2));
+        assert_eq!(ep, 2);
+        assert_eq!(end_seq, Some(2));
+
+        // 3. Nothing applied in epoch 2 -> advancing to epoch 3 yields up_next_seq == 2.
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":3}"#.to_owned(), Some(3));
+        assert_eq!(ep, 3);
+        assert_eq!(end_seq, Some(2));
+        assert_eq!(core.find_epoch_end(2), Some(2));
+
+        // 4. Epoch 3 applies seq 2, starts seq 3 (partial write), and leaves seq 4 unstarted.
+        assert_eq!(
+            core.enqueue_up(2, 3, b"ef".to_vec()),
+            UpEnqueueResult::Queued
+        );
+        assert_eq!(
+            core.enqueue_up(3, 3, b"ghij".to_vec()),
+            UpEnqueueResult::Queued
+        );
+        assert_eq!(
+            core.enqueue_up(4, 3, b"kl".to_vec()),
+            UpEnqueueResult::Queued
+        );
+        assert_eq!(core.mark_bytes_written(2), Some(2));
+        assert_eq!(core.mark_bytes_written(1), None);
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":4}"#.to_owned(), Some(4));
+        assert_eq!(ep, 4);
+        assert_eq!(end_seq, Some(4));
+        assert_eq!(core.up_queue_len(), 1);
+        assert_eq!(core.front_up_slice(), Some(b"hij".as_slice()));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn real_terminal_keeper_subprocess_streams_detaches_fetches_snapshots_commits_lease_and_kills()
      {
         use axp_sandbox::{EnforcementTier, SandboxPolicy, read_spawn_log};
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD;
         use std::time::{Duration, Instant};
 
         use crate::keeper::job_runner::{
@@ -1884,11 +2881,10 @@ mod tests {
             )
             .await
             {
-                Ok(Ok(KeeperControl::TerminalDown { seq, data_b64 })) => {
+                Ok(Ok(KeeperControl::TerminalDown { seq, data })) => {
                     assert_eq!(seq, next_fetch_seq);
                     next_fetch_seq = seq.saturating_add(1);
-                    let decoded = STANDARD.decode(&data_b64).expect("b64");
-                    initial_bytes.extend_from_slice(&decoded);
+                    initial_bytes.extend_from_slice(&data);
                 }
                 Ok(Ok(other)) => panic!("unexpected frame before input: {other:?}"),
                 Ok(Err(e)) => panic!("link error: {e}"),
@@ -1902,7 +2898,7 @@ mod tests {
             &KeeperControl::TerminalUp {
                 seq: 0,
                 control_epoch: 0,
-                data_b64: STANDARD.encode(b"ok\n"),
+                data: b"ok\n".to_vec(),
             },
         )
         .await
@@ -1922,11 +2918,67 @@ mod tests {
                     assert_eq!(ack_seq, 0);
                     saw_written = true;
                 }
-                KeeperControl::TerminalDown { seq, data_b64 } => {
+                KeeperControl::TerminalDown { seq, data } => {
                     next_fetch_seq = next_fetch_seq.max(seq + 1);
-                    initial_bytes.extend_from_slice(&STANDARD.decode(&data_b64).expect("b64"));
+                    initial_bytes.extend_from_slice(&data);
                 }
                 other => panic!("unexpected frame waiting for written: {other:?}"),
+            }
+        }
+
+        // Verify duplicate and out-of-order TerminalUp return explicit TerminalUpRejected.
+        send_control_async(
+            &mut conn.link,
+            &KeeperControl::TerminalUp {
+                seq: 0,
+                control_epoch: 0,
+                data: b"dup".to_vec(),
+            },
+        )
+        .await
+        .expect("send duplicate TerminalUp");
+        send_control_async(
+            &mut conn.link,
+            &KeeperControl::TerminalUp {
+                seq: 9,
+                control_epoch: 0,
+                data: b"gap".to_vec(),
+            },
+        )
+        .await
+        .expect("send gap TerminalUp");
+        let mut saw_dup_rej = false;
+        let mut saw_gap_rej = false;
+        let rej_deadline = Instant::now() + Duration::from_secs(2);
+        while !(saw_dup_rej && saw_gap_rej) {
+            assert!(
+                Instant::now() < rej_deadline,
+                "timed out waiting for TerminalUpRejected"
+            );
+            match recv_control_buffered(&mut conn.link, &mut read_buf)
+                .await
+                .expect("recv rejection")
+            {
+                KeeperControl::TerminalUpRejected {
+                    seq,
+                    up_next_seq,
+                    reason,
+                } => {
+                    if seq == 0 {
+                        assert_eq!(up_next_seq, 1);
+                        assert_eq!(reason, "duplicate");
+                        saw_dup_rej = true;
+                    } else if seq == 9 {
+                        assert_eq!(up_next_seq, 1);
+                        assert!(reason.starts_with("out_of_order"));
+                        saw_gap_rej = true;
+                    }
+                }
+                KeeperControl::TerminalDown { seq, data } => {
+                    next_fetch_seq = next_fetch_seq.max(seq + 1);
+                    initial_bytes.extend_from_slice(&data);
+                }
+                other => panic!("unexpected frame waiting for rejection: {other:?}"),
             }
         }
 
@@ -2026,9 +3078,9 @@ mod tests {
                 "timed out fetching missed frames"
             );
             match reattached.recv_control().expect("recv fetched down") {
-                KeeperControl::TerminalDown { seq, data_b64 } => {
+                KeeperControl::TerminalDown { seq, data } => {
                     assert!(seq >= next_fetch_seq);
-                    fetched_bytes.extend_from_slice(&STANDARD.decode(&data_b64).expect("b64"));
+                    fetched_bytes.extend_from_slice(&data);
                 }
                 other => panic!("unexpected frame during fetch: {other:?}"),
             }
@@ -2131,8 +3183,6 @@ mod tests {
     #[tokio::test]
     async fn real_terminal_keeper_retains_exit_output_for_reconnect_and_records_unconfirmed() {
         use axp_sandbox::{EnforcementTier, SandboxPolicy};
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD;
         use std::time::{Duration, Instant};
 
         use crate::keeper::job_runner::{
@@ -2255,8 +3305,8 @@ mod tests {
         let mut replayed = Vec::new();
         while !String::from_utf8_lossy(&replayed).contains("BYE-OUTPUT") {
             match reattached.recv_control().expect("recv replay") {
-                KeeperControl::TerminalDown { data_b64, .. } => {
-                    replayed.extend_from_slice(&STANDARD.decode(&data_b64).expect("b64"));
+                KeeperControl::TerminalDown { data, .. } => {
+                    replayed.extend_from_slice(&data);
                 }
                 KeeperControl::StatusResp { .. } => {}
                 other => panic!("unexpected frame during replay: {other:?}"),

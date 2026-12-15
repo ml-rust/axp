@@ -1,6 +1,8 @@
 //! Runtime job model: status, log buffering, and the in-memory job store.
 
 mod engine;
+mod env_jobs;
+mod keeper_jobs;
 pub(crate) mod log;
 mod status;
 mod store;

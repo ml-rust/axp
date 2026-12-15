@@ -667,6 +667,15 @@ mod unix_imp {
     /// Returns an OS error if process start time or boot id cannot be read.
     pub fn current_unix_process_identity() -> io::Result<(u32, u64, String)> {
         let pid = std::process::id();
+        #[cfg(target_os = "linux")]
+        if let Err(err) = std::fs::metadata("/proc/self/stat") {
+            return Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "/proc filesystem is required on Linux for keeper process teardown/identity: {err}"
+                ),
+            ));
+        }
         let boot_id = read_boot_id().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "cannot read Unix boot id")
         })?;
@@ -825,6 +834,13 @@ mod unix_imp {
             unsafe {
                 let _ = libc::kill(c_pid, libc::SIGKILL);
             }
+            let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < kill_deadline {
+                if !is_unix_process_alive(pid, expected_start, expected_boot) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         true
     }
@@ -919,6 +935,14 @@ mod unix_imp {
                             0 as libc::c_uint,
                         );
                     }
+                    let kill_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while std::time::Instant::now() < kill_deadline {
+                        if !is_unix_process_alive(pid, expected_start, expected_boot) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                 }
                 return true;
             }
@@ -975,8 +999,9 @@ mod win_imp {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ,
-        GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        ERROR_SEM_TIMEOUT, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
@@ -993,7 +1018,7 @@ mod win_imp {
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -1205,24 +1230,110 @@ mod win_imp {
     ///
     /// Returns any Win32 error opening the named pipe.
     pub fn connect_keeper_named_pipe(pipe_name: &str) -> io::Result<OwnedHandle> {
+        connect_keeper_named_pipe_with_timeout(pipe_name, std::time::Duration::from_secs(2))
+    }
+
+    /// Connect to a keeper named pipe at `pipe_name` bounded by `timeout`
+    /// using `WaitNamedPipeW` on `ERROR_PIPE_BUSY` (RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns `TimedOut` if `timeout` elapses before a pipe instance becomes
+    /// available, or any Win32 error opening the named pipe.
+    pub fn connect_keeper_named_pipe_with_timeout(
+        pipe_name: &str,
+        timeout: std::time::Duration,
+    ) -> io::Result<OwnedHandle> {
         let name_w = to_wide_nul(pipe_name);
-        // SAFETY: `name_w` is NUL-terminated UTF-16.
-        let raw = unsafe {
-            CreateFileW(
-                name_w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                ptr::null_mut(),
-            )
-        };
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            // SAFETY: `name_w` is NUL-terminated UTF-16.
+            let raw = unsafe {
+                CreateFileW(
+                    name_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    ptr::null_mut(),
+                )
+            };
+            if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
+                // SAFETY: `raw` is a newly opened pipe handle owned here.
+                return Ok(unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+                return Err(err);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for keeper named pipe",
+                ));
+            }
+            let wait_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+            // SAFETY: `name_w` is NUL-terminated UTF-16.
+            if unsafe { WaitNamedPipeW(name_w.as_ptr(), wait_ms) } == 0 {
+                let wait_err = io::Error::last_os_error();
+                if wait_err.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32)
+                    || std::time::Instant::now() >= deadline
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for keeper named pipe",
+                    ));
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+            }
         }
-        // SAFETY: `raw` is a newly opened pipe handle owned here.
-        Ok(unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) })
+    }
+
+    /// Poll `pipe` with `PeekNamedPipe` up to `timeout` until at least 1 byte
+    /// is available to read without blocking `ReadFile` indefinitely.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TimedOut` if no data arrives before `timeout`, or any Win32
+    /// pipe error (such as `ERROR_BROKEN_PIPE`).
+    pub fn wait_named_pipe_readable(
+        pipe: &std::fs::File,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let mut avail: u32 = 0;
+            // SAFETY: `pipe` is a valid open named pipe handle and `avail` is writable.
+            if unsafe {
+                PeekNamedPipe(
+                    pipe.as_raw_handle() as HANDLE,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut avail,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if avail > 0 {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for keeper named pipe data",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+        }
     }
 
     /// Verify a connected named pipe peer runs as the current user and is not
@@ -1372,9 +1483,9 @@ mod win_imp {
 
 #[cfg(windows)]
 pub use win_imp::{
-    accept_keeper_named_pipe, connect_keeper_named_pipe, create_keeper_named_pipe,
-    create_keeper_named_pipe_server, stop_windows_process_by_identity, verify_named_pipe_peer,
-    verify_windows_pipe_peer,
+    accept_keeper_named_pipe, connect_keeper_named_pipe, connect_keeper_named_pipe_with_timeout,
+    create_keeper_named_pipe, create_keeper_named_pipe_server, stop_windows_process_by_identity,
+    verify_named_pipe_peer, verify_windows_pipe_peer, wait_named_pipe_readable,
 };
 
 #[cfg(test)]

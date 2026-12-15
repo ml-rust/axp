@@ -84,6 +84,26 @@ pub fn stop_keeper_by_identity(
     signaled
 }
 
+/// Stop the keeper identified by `<keeper_dir>/identity` AND any recorded
+/// process group in `<spawn_dir>/spawn/<owner>` so frozen children cannot
+/// survive (RFC 0009 §12).
+pub fn stop_keeper_and_tree(
+    keeper_dir: &Path,
+    spawn_dir: Option<&Path>,
+    owner: &str,
+    grace: Duration,
+) -> bool {
+    let spawn_log_owner_path = spawn_dir.map(|dir| {
+        let nested = dir.join("spawn").join(owner);
+        if nested.exists() || dir.file_name().is_none_or(|n| n != "spawn") {
+            nested
+        } else {
+            dir.join(owner)
+        }
+    });
+    stop_keeper_by_identity(keeper_dir, spawn_log_owner_path.as_deref(), grace)
+}
+
 /// Gracefully stop a keeper by retrying `KeeperControl::Kill` over its
 /// authenticated link with exponential backoff (`250ms` -> `2s`) up to
 /// `retry_window`, falling back to [`stop_keeper_by_identity`] with
@@ -105,7 +125,14 @@ pub async fn stop_keeper_graceful_with_retry(
             let dir = keeper_dir.to_path_buf();
             let key_copy = *k;
             let sent = tokio::task::spawn_blocking(move || {
-                let mut link = super::link::connect_and_authenticate(&dir, &key_copy)?;
+                let mut link = super::link::connect_and_authenticate_with_timeout(
+                    &dir,
+                    &key_copy,
+                    Duration::from_secs(2),
+                )?;
+                let io_timeout = Duration::from_secs(2);
+                let _ = link.set_write_timeout(Some(io_timeout));
+                let _ = link.set_read_timeout(Some(io_timeout));
                 link.send_control(&super::protocol::KeeperControl::Kill {
                     reason: super::records::KeeperExitReason::Interrupted,
                 })
@@ -217,23 +244,37 @@ fn try_stop_keeper_ref(state_dir: &Path, kref: &KeeperRef) -> bool {
 
     #[cfg(unix)]
     if let Ok(key) = read_and_verify_key(&kref.dir, &kref.key_sha256)
-        && let Ok(mut link) = super::link::connect_and_authenticate(&kref.dir, &key)
-        && link
+        && let Ok(mut link) = super::link::connect_and_authenticate_with_timeout(
+            &kref.dir,
+            &key,
+            Duration::from_secs(2),
+        )
+    {
+        let io_timeout = Duration::from_secs(2);
+        let _ = link.set_write_timeout(Some(io_timeout));
+        let _ = link.set_read_timeout(Some(io_timeout));
+        if link
             .send_control(&super::protocol::KeeperControl::Kill {
                 reason: KeeperExitReason::Interrupted,
             })
             .is_ok()
-    {
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < deadline {
-            if !is_keeper_identity_alive(&id) {
-                let spawn_path = state_dir.join("spawn").join(&kref.owner);
-                if spawn_path.exists() {
-                    let _ = std::fs::remove_file(spawn_path);
+        {
+            while let Ok(msg) = link.recv_control() {
+                if matches!(msg, super::protocol::KeeperControl::Exited { .. }) {
+                    break;
                 }
-                return true;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if !is_keeper_identity_alive(&id) {
+                    let spawn_path = state_dir.join("spawn").join(&kref.owner);
+                    if spawn_path.exists() {
+                        let _ = std::fs::remove_file(spawn_path);
+                    }
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
