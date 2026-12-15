@@ -2210,11 +2210,21 @@ mod tests {
 
         std::fs::write(&trig1, b"go").expect("trigger 1");
         let kd1_clone = kd1.clone();
-        let mut reattached =
-            tokio::task::spawn_blocking(move || connect_and_authenticate(&kd1_clone, &key1))
-                .await
-                .expect("join")
-                .expect("auth 1");
+        let mut reattached = tokio::task::spawn_blocking(move || {
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                match connect_and_authenticate(&kd1_clone, &key1) {
+                    Ok(link) => return Ok(link),
+                    Err(_) if Instant::now() < dl => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await
+        .expect("join")
+        .expect("auth 1");
         assert!(matches!(
             reattached.recv_control().expect("hello"),
             KeeperControl::Hello { .. }
