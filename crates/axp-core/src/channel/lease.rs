@@ -2345,6 +2345,7 @@ impl Channel {
         Ok(())
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn import_lease_table_json_for_reattach(
         &self,
         json: &str,

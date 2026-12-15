@@ -2446,13 +2446,11 @@ mod win_runner {
                     }
                     if let Some(l) = log.as_ref()
                         && let Ok(mut guard) = l.lock()
-                    {
-                        if guard
+                        && guard
                             .append(LogStream::Stdout, &buf[..n], SystemTime::now())
                             .is_ok()
-                        {
-                            dirty.store(true, Ordering::Release);
-                        }
+                    {
+                        dirty.store(true, Ordering::Release);
                     }
                     tokio::task::yield_now().await;
                 }
@@ -2469,13 +2467,11 @@ mod win_runner {
                     }
                     if let Some(l) = log.as_ref()
                         && let Ok(mut guard) = l.lock()
-                    {
-                        if guard
+                        && guard
                             .append(LogStream::Stderr, &buf[..n], SystemTime::now())
                             .is_ok()
-                        {
-                            dirty.store(true, Ordering::Release);
-                        }
+                    {
+                        dirty.store(true, Ordering::Release);
                     }
                     tokio::task::yield_now().await;
                 }

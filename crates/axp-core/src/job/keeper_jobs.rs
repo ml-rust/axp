@@ -2317,6 +2317,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn attach_req(session_id: &SessionId, job_id: &JobId, from_offset: u64) -> JobAttachRequest {
         JobAttachRequest {
             session_id: session_id.clone(),
@@ -2334,6 +2335,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn stdout_of(frames: &[axp_proto::LogEventFrame]) -> Vec<u8> {
         let mut out = Vec::new();
         for f in frames {
