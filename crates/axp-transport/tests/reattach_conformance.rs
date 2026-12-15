@@ -24,6 +24,7 @@ struct TestServer {
     base: String,
     client: Client,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     join: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -70,6 +71,7 @@ impl TestServer {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn shutdown_and_wait(mut self) {
         let client = std::mem::replace(&mut self.client, Client::new());
         drop(client);
@@ -258,6 +260,7 @@ async fn rfc0009_02_reserved_state_dir_rejected_on_open_and_job_start() {
         .expect("try_with_policy");
     let mut server = TestServer::start(state).await;
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut candidate_paths = vec![
         ("parent", parent.clone()),
         ("inside", state_dir.join("keepers").join("j_1").join("key")),
