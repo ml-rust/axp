@@ -8,9 +8,10 @@ use std::time::{Duration, SystemTime};
 use axp_proto::{JobEventFrame, JobStatusProto};
 
 use super::job_runner::exit_record_to_job_status;
+#[cfg(unix)]
+use super::records::KeeperExitReason;
 use super::records::{
-    KeeperExitReason, KeeperRef, is_keeper_identity_alive, read_and_verify_exit,
-    read_and_verify_key, read_identity,
+    KeeperRef, is_keeper_identity_alive, read_and_verify_exit, read_and_verify_key, read_identity,
 };
 use axp_proto::ChannelCloseReason;
 

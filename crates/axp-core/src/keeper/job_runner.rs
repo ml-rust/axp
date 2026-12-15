@@ -2083,7 +2083,7 @@ mod win_runner {
                             &KeeperControl::SpawnFailed {
                                 error: format!("format cmd.exe command line failed: {err}"),
                                 cause: None,
-                                path: Some(PathBuf::from(program)),
+                                path: Some(program.to_owned()),
                             },
                         );
                         return 1;
@@ -2246,7 +2246,7 @@ mod win_runner {
                             let seq = log
                                 .as_ref()
                                 .and_then(|l| l.lock().ok())
-                                .map(|g| g.next_seq().0)
+                                .map(|g| g.next_seq())
                                 .unwrap_or(0);
                             if let Some(w) = active_writer.as_ref()
                                 && let Ok(mut guard) = w.lock()

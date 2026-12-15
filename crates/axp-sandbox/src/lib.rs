@@ -74,16 +74,17 @@ pub mod windows;
 pub use egress_linux::LINUX_PROXY_PORT;
 pub use error::{Result, SandboxError};
 pub use keeper_link_os::keeper_pipe_name;
+#[cfg(windows)]
+pub use keeper_link_os::{
+    accept_keeper_named_pipe, connect_keeper_named_pipe, create_keeper_named_pipe,
+    create_keeper_named_pipe_server, stop_windows_process_by_identity, verify_named_pipe_peer,
+    verify_windows_pipe_peer,
+};
 #[cfg(unix)]
 pub use keeper_link_os::{
     bind_keeper_unix_listener, close_extra_fds_except, connect_keeper_unix_stream,
     current_unix_process_identity, is_unix_process_alive, live_exe_paths_for_pids, recv_fds_unix,
     send_fds_unix, stop_unix_process_by_identity, verify_unix_peer_same_uid,
-};
-#[cfg(windows)]
-pub use keeper_link_os::{
-    connect_keeper_named_pipe, create_keeper_named_pipe_server, stop_windows_process_by_identity,
-    verify_named_pipe_peer,
 };
 pub use keeper_os::{
     configure_keeper_process, install_pdeathsig_hook, teardown_keeper_descendants,

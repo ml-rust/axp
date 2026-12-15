@@ -1322,14 +1322,8 @@ impl JobEngine {
                 &axp_sandbox::windows::process::host_windows_env_values(),
                 "dumb",
             );
-            env_pairs.push((
-                "SystemRoot".to_owned(),
-                system_root.to_string_lossy().into_owned(),
-            ));
-            env_pairs.push((
-                "WINDIR".to_owned(),
-                system_root.to_string_lossy().into_owned(),
-            ));
+            env_pairs.push(("SystemRoot".to_owned(), system_root.clone()));
+            env_pairs.push(("WINDIR".to_owned(), system_root));
             env_pairs.push(("PATH".to_owned(), system_path));
             env_pairs.push(("TEMP".to_owned(), temp_dir.clone()));
             env_pairs.push(("TMP".to_owned(), temp_dir));
@@ -2215,7 +2209,7 @@ impl JobEngine {
             }
 
             let final_status = if let Some(env_handle) = adopted_handle {
-                let mut drain_tasks = Vec::new();
+                let mut drain_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
                 #[cfg(unix)]
                 if let Some((stdout_fd, stderr_fd)) = env_handle.take_kept_tree_fds(&tree_id) {
                     use std::io::Read as _;
