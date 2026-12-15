@@ -1178,7 +1178,7 @@ mod unix_terminal_runner {
                 .controller_mut()
                 .as_deref()
                 .is_some_and(ControllerLink::has_pending_write);
-            let pending_sleep = (pool.pending_len() > 0).then(|| Duration::from_millis(2));
+            let pending_sleep = pool.needs_step().then(|| Duration::from_millis(2));
             let deadline_sleep = deadlines
                 .next_sleep_duration(Instant::now(), system_time_to_unix_ms(SystemTime::now()));
             let grace_sleep =
@@ -1368,7 +1368,7 @@ mod unix_terminal_runner {
                 }
 
                 _ = sleep_opt(sleep_dur), if sleep_dur.is_some() => {
-                    if pool.pending_len() > 0
+                    if pool.needs_step()
                         && let Some(reason) = drive_pool_step(
                             &mut pool,
                             &key,
