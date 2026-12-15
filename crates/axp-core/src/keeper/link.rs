@@ -405,8 +405,18 @@ mod unix_link {
             }
             self.pending = next_pending;
 
-            // 2. Accept at most `MAX_PENDING_CONNS - pending.len()` new connections.
-            while self.pending.len() < MAX_PENDING_CONNS {
+            // 2. Accept up to `MAX_PENDING_CONNS` new connections per step, evicting
+            //    the oldest `read_once` connection before accepting when full.
+            for _ in 0..MAX_PENDING_CONNS {
+                if self.pending.len() >= MAX_PENDING_CONNS {
+                    if let Some(pos) = self.pending.iter().position(|c| c.read_once) {
+                        self.pending.remove(pos);
+                        stats.evicted += 1;
+                        stats.closed += 1;
+                    } else {
+                        break;
+                    }
+                }
                 match self.listener.accept() {
                     Ok((stream, _)) => {
                         let same_uid =
@@ -426,15 +436,6 @@ mod unix_link {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
-                }
-            }
-
-            // 3. When full, evict only the oldest pending connection read at least once.
-            if self.pending.len() >= MAX_PENDING_CONNS {
-                if let Some(pos) = self.pending.iter().position(|c| c.read_once) {
-                    self.pending.remove(pos);
-                    stats.evicted += 1;
-                    stats.closed += 1;
                 }
             }
 
@@ -695,11 +696,137 @@ pub use unix_link::{
     AuthenticatedLink, ControllerLink, PendingConn, PendingPool, connect_and_authenticate,
 };
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod win_link {
+    use super::*;
+    use crate::keeper::protocol::{
+        AuthFrame1, AuthFrame2, FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl,
+        compute_auth1_proof, negotiate_protocol_version, read_frame, verify_auth2_proof,
+        write_frame,
+    };
+
+    /// Authenticated client link to a keeper over a Windows named pipe (RFC 0009 §6).
+    #[derive(Debug)]
+    pub struct AuthenticatedLink {
+        pipe: std::fs::File,
+        proto_version: u16,
+    }
+
+    impl AuthenticatedLink {
+        /// Negotiated keeper protocol version.
+        #[must_use]
+        pub fn proto_version(&self) -> u16 {
+            self.proto_version
+        }
+
+        /// Send a [`KeeperControl`] message over the authenticated pipe.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on serialization or pipe write failure.
+        pub fn send_control(&mut self, msg: &KeeperControl) -> Result<()> {
+            let payload = serde_json::to_vec(msg).map_err(|e| Error::ExecutionFailed {
+                reason: format!("serialize KeeperControl failed: {e}"),
+            })?;
+            write_frame(&mut self.pipe, FrameKind::Control, &payload)
+        }
+
+        /// Read a [`KeeperControl`] message from the authenticated pipe.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::ExecutionFailed`] on EOF, framing error, or decode failure.
+        pub fn recv_control(&mut self) -> Result<KeeperControl> {
+            let (kind, payload) = read_frame(&mut self.pipe)?;
+            if kind != FrameKind::Control {
+                return Err(Error::ExecutionFailed {
+                    reason: format!("expected keeper Control frame, got {kind:?}"),
+                });
+            }
+            serde_json::from_slice(&payload).map_err(|e| Error::ExecutionFailed {
+                reason: format!("invalid KeeperControl payload: {e}"),
+            })
+        }
+    }
+
+    /// Connect to `<keeper_dir>/pipe` and complete mutual HMAC authentication
+    /// with `<keeper_dir>/challenge` (RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] if reading `pipe` or `challenge` or
+    /// connecting fails, [`Error::InvalidToken`] on Frame 2 verification failure,
+    /// or [`Error::ExecutionFailed`] when no common keeper protocol version exists.
+    pub fn connect_and_authenticate(
+        keeper_dir: &Path,
+        key: &[u8; 32],
+    ) -> Result<AuthenticatedLink> {
+        let pipe_path = keeper_dir.join("pipe");
+        let pipe_name = std::fs::read_to_string(&pipe_path)
+            .map_err(|e| Error::DurableState {
+                path: pipe_path.clone(),
+                reason: format!("read keeper pipe path failed: {e}"),
+            })?
+            .trim()
+            .to_owned();
+        let challenge = ChallengeStore::read_challenge(keeper_dir)?;
+        let handle = axp_sandbox::connect_keeper_named_pipe(&pipe_name).map_err(|e| {
+            Error::DurableState {
+                path: pipe_path,
+                reason: format!("connect keeper named pipe `{pipe_name}` failed: {e}"),
+            }
+        })?;
+        let mut pipe = std::fs::File::from(handle);
+
+        let mut server_nonce = [0u8; 32];
+        getrandom::getrandom(&mut server_nonce).map_err(|_| Error::Entropy)?;
+        let frame1 = AuthFrame1 {
+            server_nonce,
+            proof: compute_auth1_proof(key, &challenge, &server_nonce),
+        };
+        let frame1_json = serde_json::to_vec(&frame1).map_err(|e| Error::ExecutionFailed {
+            reason: format!("serialize AuthFrame1 failed: {e}"),
+        })?;
+        write_frame(&mut pipe, FrameKind::Auth, &frame1_json)?;
+
+        let (kind, payload) = read_frame(&mut pipe)?;
+        if kind != FrameKind::Auth {
+            return Err(Error::InvalidToken {
+                reason: format!("expected AuthFrame2, got {kind:?}"),
+            });
+        }
+        let frame2: AuthFrame2 =
+            serde_json::from_slice(&payload).map_err(|e| Error::InvalidToken {
+                reason: format!("invalid AuthFrame2 payload: {e}"),
+            })?;
+        if !verify_auth2_proof(key, &server_nonce, &frame2) {
+            return Err(Error::InvalidToken {
+                reason: "keeper Frame 2 HMAC verification failed".to_owned(),
+            });
+        }
+        let proto_version = negotiate_protocol_version(frame2.proto_min, frame2.proto_max)
+            .ok_or_else(|| Error::ExecutionFailed {
+                reason: format!(
+                    "incompatible keeper protocol range [{}, {}]; server supports [{KEEPER_PROTO_MIN}, {KEEPER_PROTO_MAX}]",
+                    frame2.proto_min, frame2.proto_max
+                ),
+            })?;
+
+        Ok(AuthenticatedLink {
+            pipe,
+            proto_version,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub use win_link::{AuthenticatedLink, connect_and_authenticate};
+
+#[cfg(all(not(unix), not(windows)))]
 mod non_unix_link {
     use super::*;
 
-    /// Placeholder authenticated link on non-Unix targets.
+    /// Placeholder authenticated link on unsupported targets.
     #[derive(Debug)]
     pub struct AuthenticatedLink {
         proto_version: u16,
@@ -713,23 +840,20 @@ mod non_unix_link {
         }
     }
 
-    /// Connect and authenticate against a keeper on non-Unix platforms.
+    /// Connect and authenticate against a keeper on unsupported platforms.
     ///
     /// # Errors
     ///
-    /// Currently returns [`Error::NotImplemented`] until Windows named-pipe
-    /// client handshake wiring lands.
+    /// Returns [`Error::NotImplemented`].
     pub fn connect_and_authenticate(
         _keeper_dir: &Path,
         _key: &[u8; 32],
     ) -> Result<AuthenticatedLink> {
-        Err(Error::NotImplemented(
-            "windows keeper named-pipe link client",
-        ))
+        Err(Error::NotImplemented("keeper link client"))
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 pub use non_unix_link::{AuthenticatedLink, connect_and_authenticate};
 
 #[cfg(test)]

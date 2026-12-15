@@ -291,6 +291,67 @@ impl ChannelSource for EndedSource {
     fn send_hup(&self) {}
 }
 
+/// Placeholder [`ChannelSource`] for keeper-backed terminal channels whose I/O
+/// is routed through [`KeeperChannelBridge`].
+pub(crate) struct KeeperSource;
+
+impl ChannelSource for KeeperSource {
+    fn write_all<'a>(&'a self, _data: &'a [u8]) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async { Err(std::io::Error::other("keeper bridge not attached")) })
+    }
+
+    fn apply_control<'a>(
+        &'a self,
+        _ctrl: TerminalControl,
+    ) -> SourceFuture<'a, std::io::Result<()>> {
+        Box::pin(async { Err(std::io::Error::other("keeper bridge not attached")) })
+    }
+
+    fn send_hup(&self) {}
+}
+
+/// Commands sent from a [`Channel`] to its keeper pump task.
+pub(crate) enum KeeperChannelCmd {
+    TerminalUp {
+        seq: u64,
+        control_epoch: u64,
+        data: Bytes,
+        ack_tx: oneshot::Sender<std::io::Result<()>>,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+        ack_tx: oneshot::Sender<std::io::Result<()>>,
+    },
+    Signal {
+        signal: TerminalSignal,
+        ack_tx: oneshot::Sender<std::io::Result<()>>,
+    },
+    LeaseCommit {
+        table_json: String,
+        new_control_epoch: Option<u64>,
+    },
+    Detach {
+        ack_tx: oneshot::Sender<()>,
+    },
+}
+
+/// Bridge handle connecting a [`Channel`] to a terminal keeper pump task.
+#[derive(Clone)]
+pub(crate) struct KeeperChannelBridge {
+    tx: mpsc::UnboundedSender<KeeperChannelCmd>,
+}
+
+impl KeeperChannelBridge {
+    pub(crate) fn new(tx: mpsc::UnboundedSender<KeeperChannelCmd>) -> Self {
+        Self { tx }
+    }
+
+    pub(crate) fn send(&self, cmd: KeeperChannelCmd) -> bool {
+        self.tx.send(cmd).is_ok()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BackpressureAction {
     Proceed,
@@ -428,6 +489,7 @@ pub(crate) struct LeasePostActions {
     pub(crate) notify_state_removed_rev: Option<u64>,
     pub(crate) added_leases: Vec<LeaseId>,
     pub(crate) removed_leases: Vec<LeaseId>,
+    pub(crate) skip_keeper_commit: bool,
 }
 
 /// Live or retained-closed channel instance managed by [`ChannelRegistry`].
@@ -457,6 +519,9 @@ pub struct Channel {
     closed_notify: Arc<Notify>,
     pub(crate) environment_binding: Option<(String, u64)>,
     environments: RwLock<Option<crate::environment::EnvironmentRegistry>>,
+    keeper_bridge: RwLock<Option<KeeperChannelBridge>>,
+    keeper_ref: RwLock<Option<crate::keeper::records::KeeperRef>>,
+    detached_for_restart: AtomicBool,
 }
 
 impl std::fmt::Debug for Channel {
@@ -574,6 +639,9 @@ impl Channel {
             closed_notify: Arc::new(Notify::new()),
             environment_binding,
             environments: RwLock::new(None),
+            keeper_bridge: RwLock::new(None),
+            keeper_ref: RwLock::new(None),
+            detached_for_restart: AtomicBool::new(false),
         });
 
         // Spawn the channel-owned FIFO upstream writer task. It uses a `Weak`
@@ -593,7 +661,7 @@ impl Channel {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                let item = {
+                let popped = {
                     let Some(ch) = weak.upgrade() else {
                         break;
                     };
@@ -603,12 +671,12 @@ impl Channel {
                     }
                     if let Some(item) = st.up_queue.pop_front() {
                         st.in_flight_up_seq = Some(item.seq);
-                        Some(item)
+                        Some((item, st.lease.control_epoch))
                     } else {
                         None
                     }
                 };
-                let Some(item) = item else {
+                let Some((item, control_epoch)) = popped else {
                     notified.await;
                     continue;
                 };
@@ -619,14 +687,54 @@ impl Channel {
                     let _ = item.ack_tx.send(UpApplyOutcome::Discarded);
                     break;
                 }
+                let bridge = ch.keeper_bridge();
                 let (res, resize_dims) = match item.kind {
-                    QueuedUpKind::Data(payload) => (ch.source.write_all(&payload).await, None),
+                    QueuedUpKind::Data(payload) => {
+                        if let Some(bridge) = bridge {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            if bridge.send(KeeperChannelCmd::TerminalUp {
+                                seq: item.seq,
+                                control_epoch,
+                                data: payload,
+                                ack_tx,
+                            }) {
+                                let r = ack_rx.await.unwrap_or_else(|_| {
+                                    Err(std::io::Error::other("keeper channel closed"))
+                                });
+                                (r, None)
+                            } else {
+                                (Err(std::io::Error::other("keeper channel closed")), None)
+                            }
+                        } else {
+                            (ch.source.write_all(&payload).await, None)
+                        }
+                    }
                     QueuedUpKind::Control(ctrl) => {
                         let dims = match ctrl {
                             TerminalControl::Resize { cols, rows } => Some((cols, rows)),
                             TerminalControl::Signal(_) => None,
                         };
-                        (ch.source.apply_control(ctrl).await, dims)
+                        if let Some(bridge) = bridge {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            let sent = match ctrl {
+                                TerminalControl::Resize { cols, rows } => {
+                                    bridge.send(KeeperChannelCmd::Resize { cols, rows, ack_tx })
+                                }
+                                TerminalControl::Signal(signal) => {
+                                    bridge.send(KeeperChannelCmd::Signal { signal, ack_tx })
+                                }
+                            };
+                            if sent {
+                                let r = ack_rx.await.unwrap_or_else(|_| {
+                                    Err(std::io::Error::other("keeper channel closed"))
+                                });
+                                (r, dims)
+                            } else {
+                                (Err(std::io::Error::other("keeper channel closed")), dims)
+                            }
+                        } else {
+                            (ch.source.apply_control(ctrl).await, dims)
+                        }
                     }
                 };
                 let outcome = ch.finish_up_apply(item.seq, item.payload_bytes, res, resize_dims);
@@ -1069,6 +1177,52 @@ impl Channel {
 
     /// Push a downstream chunk into the ring buffer, wake live attachments, and
     /// invoke any registered `down_chunk_hook` outside the state lock.
+    pub(crate) fn set_keeper_bridge(&self, bridge: Option<KeeperChannelBridge>) {
+        *self
+            .keeper_bridge
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = bridge;
+    }
+
+    pub(crate) fn keeper_bridge(&self) -> Option<KeeperChannelBridge> {
+        self.keeper_bridge
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_keeper_ref(&self, kref: Option<crate::keeper::records::KeeperRef>) {
+        *self.keeper_ref.write().unwrap_or_else(|p| p.into_inner()) = kref;
+    }
+
+    /// Return the keeper reference when this channel is supervised by a keeper.
+    #[must_use]
+    pub(crate) fn keeper_ref(&self) -> Option<crate::keeper::records::KeeperRef> {
+        self.keeper_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn mark_detached_for_restart(&self) {
+        self.detached_for_restart.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_detached_for_restart(&self) -> bool {
+        self.detached_for_restart.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn current_control_epoch(&self) -> u64 {
+        self.lock_state().lease.control_epoch
+    }
+
+    pub(crate) fn sync_up_next_seq(&self, up_next_seq: u64) {
+        let mut st = self.lock_state();
+        if up_next_seq > st.up_next_seq {
+            st.up_next_seq = up_next_seq;
+        }
+    }
+
     pub fn push_down_chunk(&self, payload: Bytes) -> u64 {
         let seq = {
             let mut st = self.lock_state();
@@ -1085,6 +1239,27 @@ impl Channel {
             hook(&self.channel_id, seq, &payload);
         }
         seq
+    }
+
+    pub(crate) fn push_down_chunk_at_seq(&self, seq: u64, payload: Bytes) -> Option<u64> {
+        let assigned = {
+            let mut st = self.lock_state();
+            if seq < st.ring.next_seq() {
+                return None;
+            }
+            st.ring.push(payload.clone())
+        };
+        self.down_wake.notify_waiters();
+
+        let hook = self
+            .down_chunk_hook
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(&self.channel_id, assigned, &payload);
+        }
+        Some(assigned)
     }
 
     fn is_controller_backpressured(&self, st: &ChannelStateInner) -> bool {
@@ -1352,7 +1527,65 @@ impl Channel {
             closed_notify: Arc::new(Notify::new()),
             environment_binding: record.environment_binding,
             environments: RwLock::new(None),
+            keeper_bridge: RwLock::new(None),
+            keeper_ref: RwLock::new(record.keeper),
+            detached_for_restart: AtomicBool::new(false),
         })
+    }
+
+    /// Rebuild an `Open` keeper-backed channel from its durable record after a
+    /// restart so the background reconnect task can reattach it.
+    pub(crate) fn restored_reattachable(
+        record: crate::durable::ChannelRecord,
+        base_limits: &ChannelLimitsPolicy,
+        sessions: SessionStore,
+        down_chunk_hook: Option<DownChunkHook>,
+        resize_hook: Option<TerminalResizeHook>,
+    ) -> crate::Result<(Arc<Self>, watch::Receiver<Option<ChannelCloseReason>>)> {
+        let wire = &record.open.limits;
+        let lease_managed = wire.max_lease_ttl_ms.is_some();
+        let limits = ChannelLimitsPolicy {
+            max_frame_bytes: wire.max_frame_bytes,
+            window_bytes: wire.window_bytes,
+            max_up_frames: wire.max_up_frames,
+            replay_bytes: wire.replay_bytes,
+            max_observers: wire.max_observers,
+            controller_stall_ms: wire.controller_stall_ms,
+            ping_interval_ms: wire.ping_interval_ms,
+            max_lease_ttl_ms: wire
+                .max_lease_ttl_ms
+                .unwrap_or(base_limits.max_lease_ttl_ms),
+            max_lease_depth: wire.max_lease_depth.unwrap_or(base_limits.max_lease_depth),
+            max_lease_requests: wire
+                .max_lease_requests
+                .unwrap_or(base_limits.max_lease_requests),
+            lease_request_timeout_ms: wire
+                .lease_request_timeout_ms
+                .unwrap_or(base_limits.lease_request_timeout_ms),
+            max_takeovers_per_minute: wire
+                .max_takeovers_per_minute
+                .unwrap_or(base_limits.max_takeovers_per_minute),
+            ..base_limits.clone()
+        };
+        let (ch, shutdown_rx) = Self::new_with_environment(
+            record.open.channel_id,
+            record.open.kind,
+            record.owner_session_id,
+            record.resource,
+            record.open.directions,
+            record.open.binding,
+            limits,
+            Arc::new(KeeperSource),
+            sessions,
+            down_chunk_hook,
+            resize_hook,
+            true,
+            lease_managed,
+            record.environment_binding,
+        )?;
+        ch.sync_up_next_seq(record.up_seq);
+        ch.set_keeper_ref(record.keeper);
+        Ok((ch, shutdown_rx))
     }
 
     pub(crate) fn mark_source_finished(&self) {
@@ -1387,6 +1620,9 @@ impl Channel {
     /// Synchronously transition the channel to `Closed`, send `SIGHUP`, and
     /// signal the background pump for grace-period escalation.
     pub(crate) fn close_sync(&self, reason: ChannelCloseReason) {
+        if self.is_detached_for_restart() {
+            return;
+        }
         self.transition_closed(reason, None);
         self.source.send_hup();
         let _ = self.shutdown_tx.send(Some(reason));

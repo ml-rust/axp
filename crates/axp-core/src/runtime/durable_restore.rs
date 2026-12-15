@@ -53,6 +53,46 @@ pub struct RestoredState {
     pub reattached_jobs: usize,
     /// How many running keeper-supervised channels were reattached at startup.
     pub reattached_channels: usize,
+    /// Owners (`j_N` / `c_N`) whose live keeper was retained for reattachment.
+    pub reattached_owners: HashSet<String>,
+}
+
+fn stop_keeper_graceful_sync(
+    keeper_dir: &Path,
+    key: Option<&[u8; 32]>,
+    spawn_log_owner_path: Option<&Path>,
+    kill_grace: Duration,
+) -> bool {
+    let has_endpoint = keeper_dir.join("sock").exists() || keeper_dir.join("pipe").exists();
+    let retry_window = if has_endpoint {
+        Duration::from_secs(30)
+    } else {
+        Duration::ZERO
+    };
+    let run = || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        match rt {
+            Ok(rt) => rt.block_on(crate::keeper::restart::stop_keeper_graceful_with_retry(
+                keeper_dir,
+                key,
+                spawn_log_owner_path,
+                retry_window,
+                kill_grace,
+            )),
+            Err(_) => crate::keeper::restart::stop_keeper_by_identity(
+                keeper_dir,
+                spawn_log_owner_path,
+                kill_grace,
+            ),
+        }
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| s.spawn(run).join().unwrap_or(false))
+    } else {
+        run()
+    }
 }
 
 /// The first id number of each kind this boot issues: above the stored floor
@@ -327,10 +367,14 @@ impl AxpRuntime {
                     }
                 } else {
                     let spawn_path = store.dir().join("spawn").join(&kref.owner);
-                    let _ = crate::keeper::restart::stop_keeper_by_identity(
+                    let key =
+                        crate::keeper::records::read_and_verify_key(&kref.dir, &kref.key_sha256)
+                            .ok();
+                    let _ = stop_keeper_graceful_sync(
                         &kref.dir,
+                        key.as_ref(),
                         Some(&spawn_path),
-                        Duration::from_secs(2),
+                        Duration::from_secs(5),
                     );
                 }
             }
@@ -342,16 +386,30 @@ impl AxpRuntime {
             let id = crate::keeper::records::read_identity(&kref.dir)
                 .ok()
                 .flatten();
-            if id
+            let alive = id
                 .as_ref()
-                .is_some_and(crate::keeper::records::is_keeper_identity_alive)
-            {
-                let spawn_path = store.dir().join("spawn").join(&kref.owner);
-                let _ = crate::keeper::restart::stop_keeper_by_identity(
-                    &kref.dir,
-                    Some(&spawn_path),
-                    Duration::from_secs(2),
-                );
+                .is_some_and(crate::keeper::records::is_keeper_identity_alive);
+            if alive {
+                if live.contains(&record.owner_session_id)
+                    && !reattach_window.is_zero()
+                    && record.close_reason.is_none()
+                {
+                    alive_owners.insert(record.id().as_str().to_owned());
+                    if let Some(id) = id {
+                        live_keeper_pids.push(id.pid);
+                    }
+                } else {
+                    let spawn_path = store.dir().join("spawn").join(&kref.owner);
+                    let key =
+                        crate::keeper::records::read_and_verify_key(&kref.dir, &kref.key_sha256)
+                            .ok();
+                    let _ = stop_keeper_graceful_sync(
+                        &kref.dir,
+                        key.as_ref(),
+                        Some(&spawn_path),
+                        Duration::from_secs(5),
+                    );
+                }
             }
         }
 
@@ -436,14 +494,28 @@ impl AxpRuntime {
         }
         store.remove_orphan_job_files(&kept_jobs);
 
-        // Restore the channels of restored sessions, all closed.
+        // Restore the channels of restored sessions (reattachable when alive, closed otherwise).
         let base_limits = self.channels.policy();
         let mut channels = Vec::new();
+        let mut reattachable_channels = Vec::new();
         {
             let mut map = lock_channel_idempotency(&self.channel_idempotency);
             for record in stored.channels {
                 floors.see(IdKind::Channel, record.id().as_str());
                 if !live.contains(&record.owner_session_id) {
+                    continue;
+                }
+                if alive_owners.contains(record.id().as_str()) {
+                    if let Some((key, fingerprint)) = record.idempotency.clone() {
+                        map.insert(
+                            (record.owner_session_id.clone(), key),
+                            ChannelIdempotencyEntry::Ready(
+                                Box::new(record.open.clone()),
+                                fingerprint,
+                            ),
+                        );
+                    }
+                    reattachable_channels.push(record);
                     continue;
                 }
                 if record.close_reason.is_none() {
@@ -464,8 +536,43 @@ impl AxpRuntime {
                 ));
             }
         }
-        restored.channels = channels.len();
+        for record in reattachable_channels {
+            let channel_id = record.id().clone();
+            if let Err(err) = self.channels.restore_reattachable_channel(
+                &record,
+                Arc::clone(&store),
+                reattach_window,
+            ) {
+                log_line(&format!(
+                    "cannot restore reattachable channel `{}`: {err}",
+                    channel_id.as_str()
+                ));
+                alive_owners.remove(channel_id.as_str());
+                if record.close_reason.is_none() {
+                    restored.interrupted_channels += 1;
+                }
+                if let Some((key, fingerprint)) = record.idempotency.clone() {
+                    let mut open = record.open.clone();
+                    open.state = axp_proto::ChannelState::Closed;
+                    let mut map = lock_channel_idempotency(&self.channel_idempotency);
+                    map.insert(
+                        (record.owner_session_id.clone(), key),
+                        ChannelIdempotencyEntry::Ready(Box::new(open), fingerprint),
+                    );
+                }
+                channels.push(Channel::restored(
+                    record,
+                    &base_limits,
+                    self.sessions.clone(),
+                ));
+            } else {
+                restored.channels += 1;
+                restored.reattached_channels += 1;
+            }
+        }
+        restored.channels += channels.len();
         self.channels.insert_restored(channels);
+        restored.reattached_owners = alive_owners;
 
         // Ids continue above every id an earlier boot may have issued.
         for kind in [IdKind::Session, IdKind::Job, IdKind::Channel, IdKind::Lease] {

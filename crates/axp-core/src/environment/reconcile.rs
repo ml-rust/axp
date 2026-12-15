@@ -48,6 +48,17 @@ impl EnvironmentRegistry {
         durable: bool,
         restored_sessions: &HashSet<SessionId>,
     ) -> Result<()> {
+        self.startup_reconcile_with_trees(host_id, durable, restored_sessions, &HashSet::new())
+            .await
+    }
+
+    pub async fn startup_reconcile_with_trees(
+        &self,
+        host_id: &str,
+        durable: bool,
+        restored_sessions: &HashSet<SessionId>,
+        restored_trees: &HashSet<String>,
+    ) -> Result<()> {
         *self
             .inner
             .host_id
@@ -100,6 +111,7 @@ impl EnvironmentRegistry {
                         &policy,
                         durable,
                         restored_sessions,
+                        restored_trees,
                     )
                     .await;
                 } else {
@@ -107,6 +119,7 @@ impl EnvironmentRegistry {
                         &provider,
                         &record,
                         &policy,
+                        restored_trees,
                         &mut handled_host_envs,
                         &mut min_next_gen_for_host_env,
                     )
@@ -137,6 +150,7 @@ impl EnvironmentRegistry {
         policy: &EnvironmentPolicy,
         durable: bool,
         restored_sessions: &HashSet<SessionId>,
+        restored_trees: &HashSet<String>,
     ) {
         let owner_restored = durable
             && record
@@ -278,7 +292,10 @@ impl EnvironmentRegistry {
         let mut adopt_record = record.clone();
         adopt_record.egress_socket_path = sock_path;
 
-        match provider.adopt(&adopt_record).await {
+        match provider
+            .adopt_with_restored_trees(&adopt_record, restored_trees)
+            .await
+        {
             Ok(handle) => {
                 let validation = handle.validation().clone();
                 let handle_arc: Arc<dyn EnvironmentHandle> = Arc::from(handle);
@@ -383,6 +400,7 @@ impl EnvironmentRegistry {
         provider: &Arc<dyn EnvironmentProvider>,
         record: &EnvironmentRecord,
         policy: &EnvironmentPolicy,
+        restored_trees: &HashSet<String>,
         handled_host_envs: &mut HashSet<String>,
         min_next_gen: &mut HashMap<String, u64>,
     ) {
@@ -489,7 +507,7 @@ impl EnvironmentRegistry {
                     let rec = record.clone();
                     let cfg = host_cfg.clone();
                     tokio::spawn(async move {
-                        reg.retry_host_adopt_loop(prov, rec, cfg, initial_backoff)
+                        reg.retry_host_adopt_loop(prov, rec, cfg, HashSet::new(), initial_backoff)
                             .await;
                     });
                 }
@@ -535,7 +553,10 @@ impl EnvironmentRegistry {
         adopt_record.egress_socket_path = sock_path;
 
         // Try adopting matching host-managed container.
-        match provider.adopt(&adopt_record).await {
+        match provider
+            .adopt_with_restored_trees(&adopt_record, restored_trees)
+            .await
+        {
             Ok(handle) => {
                 let handle_arc: Arc<dyn EnvironmentHandle> = Arc::from(handle);
                 let validation = handle_arc.validation().clone();
@@ -688,8 +709,9 @@ impl EnvironmentRegistry {
                     let prov = Arc::clone(provider);
                     let rec = record.clone();
                     let cfg = host_cfg.clone();
+                    let trees = restored_trees.clone();
                     tokio::spawn(async move {
-                        reg.retry_host_adopt_loop(prov, rec, cfg, initial_backoff)
+                        reg.retry_host_adopt_loop(prov, rec, cfg, trees, initial_backoff)
                             .await;
                     });
                 } else {
@@ -1059,6 +1081,7 @@ impl EnvironmentRegistry {
         provider: Arc<dyn EnvironmentProvider>,
         record: EnvironmentRecord,
         host_cfg: HostEnvironmentConfig,
+        restored_trees: HashSet<String>,
         initial_backoff: u64,
     ) {
         let max_backoff = self
@@ -1106,7 +1129,10 @@ impl EnvironmentRegistry {
                 }
             }
 
-            match provider.adopt(&record).await {
+            match provider
+                .adopt_with_restored_trees(&record, &restored_trees)
+                .await
+            {
                 Ok(handle) => {
                     let handle_arc: Arc<dyn EnvironmentHandle> = Arc::from(handle);
                     let validation = handle_arc.validation().clone();
@@ -1267,5 +1293,67 @@ mod tests {
             registry.remove(&observer_sid, "agent-box").await,
             Err(Error::EnvironmentHostManaged { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_with_trees_forwards_restored_trees_to_provider_adopt() {
+        let sessions = SessionStore::new();
+        let kept_sid = SessionId("s_kept".into());
+        sessions
+            .open(
+                kept_sid.clone(),
+                None,
+                EnforcementTier::KernelLsm,
+                CapabilitySet::default(),
+                CapToken::generate().unwrap(),
+            )
+            .unwrap();
+
+        let policy = EnvironmentPolicy {
+            environment_templates: vec![base_template("dev", vec![])],
+            host_environments: vec![HostEnvironmentConfig {
+                id: "host-box".to_owned(),
+                template: "dev".to_owned(),
+                capabilities: Vec::new(),
+            }],
+            ..EnvironmentPolicy::default()
+        };
+        let host_hash = compute_config_hash(&base_template("dev", vec![]).to_template(), &[]);
+
+        let registry = EnvironmentRegistry::new(sessions, policy);
+        let provider = Arc::new(MockProvider::new("mock"));
+        *provider.existing_records.lock().unwrap() = vec![
+            EnvironmentRecord {
+                environment_id: "env_sess".to_owned(),
+                generation: 1,
+                template: "dev".to_owned(),
+                config_hash: "h".to_owned(),
+                host_managed: false,
+                owner_session_id: Some(kept_sid.clone()),
+                egress_socket_path: None,
+            },
+            EnvironmentRecord {
+                environment_id: "host-box".to_owned(),
+                generation: 1,
+                template: "dev".to_owned(),
+                config_hash: host_hash,
+                host_managed: true,
+                owner_session_id: None,
+                egress_socket_path: None,
+            },
+        ];
+        registry.register_provider(provider.clone()).unwrap();
+
+        let restored_sessions = HashSet::from([kept_sid]);
+        let restored_trees = HashSet::from(["t_keep_1".to_owned(), "t_keep_2".to_owned()]);
+        registry
+            .startup_reconcile_with_trees("host-1", true, &restored_sessions, &restored_trees)
+            .await
+            .unwrap();
+
+        let calls = provider.adopted_trees.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.contains(&("env_sess".to_owned(), restored_trees.clone())));
+        assert!(calls.contains(&("host-box".to_owned(), restored_trees)));
     }
 }

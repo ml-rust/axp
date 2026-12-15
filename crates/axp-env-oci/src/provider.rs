@@ -3,7 +3,6 @@
 //! Uses rootless Podman 4.3+ on Linux. On non-Linux targets, `probe()` reports
 //! unavailable and lifecycle operations return [`Error::EnvironmentBackendUnavailable`].
 
-#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -176,6 +175,30 @@ impl EnvironmentProvider for OciEnvironmentProvider {
         }
     }
 
+    fn adopt_with_restored_trees<'a>(
+        &'a self,
+        record: &'a EnvironmentRecord,
+        restored_tree_ids: &'a HashSet<String>,
+    ) -> BoxFuture<'a, Result<Box<dyn EnvironmentHandle>>> {
+        #[cfg(target_os = "linux")]
+        {
+            Box::pin(async move {
+                let adopted = linux_impl::adopt(&self.config, record, restored_tree_ids).await?;
+                Ok(Box::new(adopted.handle) as Box<dyn EnvironmentHandle>)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (record, restored_tree_ids);
+            Box::pin(async {
+                Err(Error::EnvironmentBackendUnavailable {
+                    reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
+                })
+            })
+        }
+    }
+
     fn remove_unadopted<'a>(&'a self, record: &'a EnvironmentRecord) -> BoxFuture<'a, Result<()>> {
         #[cfg(target_os = "linux")]
         {
@@ -265,6 +288,16 @@ impl OciEnvironmentHandle {
     #[cfg(target_os = "linux")]
     pub async fn list_kept_trees(&self) -> Result<Vec<axp_env_agent::protocol::KeptTreeInfo>> {
         self.inner.control.list_kept_trees().await
+    }
+
+    /// Take the retained `(stdout, stderr)` descriptors re-handed off during adoption
+    /// for kept tree `tree_id`.
+    #[cfg(target_os = "linux")]
+    pub fn take_kept_tree_fds(
+        &self,
+        tree_id: &str,
+    ) -> Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
+        self.inner.control.take_kept_tree_fds(tree_id)
     }
 
     /// Acknowledge a retained exit record for `tree_id`.

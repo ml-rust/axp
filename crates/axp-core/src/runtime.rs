@@ -1885,7 +1885,7 @@ impl AxpRuntime {
             detail: None,
             down_seq: 0,
             up_seq: 0,
-            keeper: None,
+            keeper: channel.keeper_ref(),
         };
         if let Err(err) = store.put_channel(&record) {
             channel
@@ -2215,7 +2215,7 @@ impl AxpRuntime {
         Ok(guard.audit_events().iter().cloned().collect())
     }
 
-    /// Cancel all active jobs and close all channels across all sessions.
+    /// Cancel all active jobs and close all non-detached channels across all sessions.
     pub fn shutdown(&self) -> usize {
         for handle in self
             .expiry_tasks

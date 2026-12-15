@@ -63,16 +63,18 @@ where
 {
     state.init_windows_sandbox_if_needed().await;
     if state.runtime.environments().has_environments_or_templates() {
+        let (restored_sessions, restored_trees) = state
+            .restored_state()
+            .map(|r| (r.session_ids.clone(), r.reattached_owners.clone()))
+            .unwrap_or_default();
         let _ = state
             .runtime
             .environments()
-            .startup_reconcile(
+            .startup_reconcile_with_trees(
                 &state.policy.host_id,
                 state.runtime.is_durable(),
-                &state
-                    .restored_state()
-                    .map(|r| r.session_ids.clone())
-                    .unwrap_or_default(),
+                &restored_sessions,
+                &restored_trees,
             )
             .await;
     }
@@ -97,6 +99,7 @@ where
         state.close_all_mcp_sessions().await;
         if !state.policy.reattach_window.is_zero() {
             let _ = state.runtime.engine().detach_all().await;
+            let _ = state.runtime.channels().detach_all().await;
         }
         state.runtime.shutdown();
         state.cleanup_all_ephemeral_workspaces();

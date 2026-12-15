@@ -245,6 +245,7 @@ mod unix_imp {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            // `keeper_dir` is created with mode 0700, restricting socket access to the owner.
             UnixStream::connect(keeper_dir.join("sock"))
         }
     }
@@ -971,8 +972,8 @@ mod win_imp {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-        LocalFree,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
@@ -985,7 +986,7 @@ mod win_imp {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-        GENERIC_READ, GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows_sys::Win32::System::Pipes::{
         CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
@@ -1194,7 +1195,7 @@ mod win_imp {
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 ptr::null_mut(),
             )
         };
@@ -1215,6 +1216,61 @@ mod win_imp {
     ///
     /// Returns an OS error if `GetNamedPipeClientProcessId` or querying the
     /// peer token fails.
+    /// Create a synchronous keeper named pipe instance as [`std::fs::File`] with
+    /// an owner-only DACL, `PIPE_REJECT_REMOTE_CLIENTS`, and optional
+    /// `FILE_FLAG_FIRST_PIPE_INSTANCE` (RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns any Win32 error building the owner-only DACL or creating the pipe.
+    pub fn create_keeper_named_pipe(
+        pipe_name: &str,
+        first_instance: bool,
+    ) -> io::Result<std::fs::File> {
+        let mut sec = OwnerOnlySecurity::new()?;
+        let sa = sec.security_attributes();
+        let name_w = to_wide_nul(pipe_name);
+        let first_flag = if first_instance {
+            FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            0
+        };
+        // SAFETY: `name_w` is NUL-terminated and `sa` owns valid SD/ACL for the call.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                name_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX | first_flag,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                64,
+                64 * 1024,
+                64 * 1024,
+                0,
+                &sa,
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a freshly created valid pipe handle owned here.
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+        Ok(std::fs::File::from(owned))
+    }
+
+    /// Verify a connected named pipe [`std::fs::File`] peer runs as the current
+    /// user and is not inside `child_job` (RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns an OS error if `GetNamedPipeClientProcessId` or querying the
+    /// peer token fails.
+    pub fn verify_windows_pipe_peer(
+        pipe: &std::fs::File,
+        child_job: Option<&WindowsJobObject>,
+    ) -> io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        verify_named_pipe_peer(pipe.as_raw_handle(), child_job)
+    }
+
     pub fn verify_named_pipe_peer(
         pipe_handle: RawHandle,
         job: Option<&WindowsJobObject>,
@@ -1297,8 +1353,8 @@ mod win_imp {
 
 #[cfg(windows)]
 pub use win_imp::{
-    connect_keeper_named_pipe, create_keeper_named_pipe_server, stop_windows_process_by_identity,
-    verify_named_pipe_peer,
+    connect_keeper_named_pipe, create_keeper_named_pipe, create_keeper_named_pipe_server,
+    stop_windows_process_by_identity, verify_named_pipe_peer, verify_windows_pipe_peer,
 };
 
 #[cfg(test)]

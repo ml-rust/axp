@@ -227,6 +227,9 @@ pub struct KeeperJobConnection {
     /// Inherited first control link connected to the keeper.
     #[cfg(unix)]
     pub link: tokio::net::UnixStream,
+    /// Authenticated named-pipe control link connected to the keeper.
+    #[cfg(windows)]
+    pub link: super::link::AuthenticatedLink,
     /// Keeper child handle (never `kill_on_drop`; reaped only on normal exit).
     pub keeper_child: std::process::Child,
 }
@@ -249,7 +252,11 @@ where
     {
         unix_runner::run_keeper(args)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win_runner::run_keeper(args)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = args.into_iter().count();
         eprintln!("keeper mode is not yet implemented on this platform");
@@ -271,10 +278,14 @@ pub async fn spawn_keeper_job(req: KeeperSpawnRequest) -> Result<KeeperJobConnec
     {
         unix_runner::spawn_keeper_process(req).await
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win_runner::spawn_keeper_process(req).await
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = req;
-        Err(Error::NotImplemented("windows keeper job runner"))
+        Err(Error::NotImplemented("keeper job runner"))
     }
 }
 
@@ -684,7 +695,7 @@ mod unix_runner {
                     .await
                     {
                         Ok(Ok(pair)) => pair,
-                        Ok(Err(err)) => {
+                        Ok(Err(_err)) => {
                             let _ = keeper_child.kill();
                             cleanup_failed_keeper_spawn(
                                 &mut keeper_child,
@@ -692,7 +703,7 @@ mod unix_runner {
                             );
                             return Err(Error::grant_unenforced_with_cause(
                                 &req.first_net_grant,
-                                format!("egress_setup_failed:{err}"),
+                                "egress_setup_failed",
                             ));
                         }
                         Err(_) => {
@@ -1696,6 +1707,409 @@ pub(crate) use unix_runner::{
     sandbox_err_to_spawn_failed, send_control_async, send_fds_retry, sleep_opt,
     wait_controller_readable, wait_controller_writable,
 };
+
+#[cfg(windows)]
+mod win_runner {
+    use std::io::Read as _;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use axp_sandbox::windows::{WindowsAppContainerLaunch, WindowsJobObject};
+
+    use super::{KeeperJobConnection, KeeperSpawnRequest, StopDeadlines, system_time_to_unix_ms};
+    use crate::error::{Error, Result};
+    use crate::job::log::JobLogAppender;
+    use crate::keeper::KEEPER_RUN_ARG;
+    use crate::keeper::link::{ChallengeStore, connect_and_authenticate};
+    use crate::keeper::protocol::{
+        AuthFrame1, AuthFrame2, FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl,
+        compute_auth2_proof, read_frame, verify_auth1_proof, write_frame,
+    };
+    use crate::keeper::records::{
+        KeeperExitReason, KeeperExitRecord, KeeperIdentity, read_key_file,
+        write_exit_record_atomic, write_identity_atomic,
+    };
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    fn random_hex_16() -> Result<String> {
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).map_err(|_| Error::Entropy)?;
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn spawn_keeper_process(
+        req: KeeperSpawnRequest,
+    ) -> Result<KeeperJobConnection> {
+        let key = read_key_file(&req.keeper_dir)?;
+        let pipe_name = axp_sandbox::keeper_pipe_name(&random_hex_16()?);
+        let pipe_file = req.keeper_dir.join("pipe");
+        std::fs::write(&pipe_file, pipe_name.as_bytes()).map_err(|e| Error::DurableState {
+            path: pipe_file,
+            reason: format!("write keeper pipe path failed: {e}"),
+        })?;
+
+        let mut cmd = Command::new(&req.keeper_exe);
+        cmd.arg(KEEPER_RUN_ARG)
+            .arg(&req.keeper_dir)
+            .arg(&req.owner)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+            );
+        let mut keeper_child = cmd.spawn().map_err(|e| Error::JobSpawn {
+            reason: format!("spawn keeper `{}` failed: {e}", req.keeper_exe.display()),
+        })?;
+
+        let keeper_dir = req.keeper_dir.clone();
+        let spec = req.spec.clone();
+        let connect_res = tokio::task::spawn_blocking(move || -> Result<_> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut link = loop {
+                match connect_and_authenticate(&keeper_dir, &key) {
+                    Ok(link) => break link,
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            return Err(err);
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            };
+            link.send_control(&KeeperControl::Spawn {
+                spec: Box::new(spec),
+            })?;
+            match link.recv_control()? {
+                KeeperControl::Spawned {
+                    pid,
+                    pgid,
+                    egress_port,
+                } => Ok((link, pid, pgid, egress_port)),
+                KeeperControl::SpawnFailed { reason, .. } => Err(Error::JobSpawn { reason }),
+                other => Err(Error::ExecutionFailed {
+                    reason: format!("unexpected keeper control after Spawn: {other:?}"),
+                }),
+            }
+        })
+        .await
+        .map_err(|e| Error::ExecutionFailed {
+            reason: format!("keeper spawn task failed: {e}"),
+        })?;
+
+        match connect_res {
+            Ok((link, pid, pgid, egress_port)) => Ok(KeeperJobConnection {
+                pid,
+                pgid,
+                egress_port,
+                egress_listeners: Vec::new(),
+                link,
+                keeper_child,
+            }),
+            Err(err) => {
+                let _ = keeper_child.kill();
+                let _ = keeper_child.wait();
+                Err(err)
+            }
+        }
+    }
+
+    fn authenticate_pipe_client(
+        pipe: &mut std::fs::File,
+        key: &[u8; 32],
+        challenges: &mut ChallengeStore,
+        job: Option<&WindowsJobObject>,
+    ) -> Result<()> {
+        if !axp_sandbox::verify_windows_pipe_peer(pipe, job).unwrap_or(false) {
+            return Err(Error::InvalidToken {
+                reason: "named pipe peer verification failed".to_owned(),
+            });
+        }
+        let (kind, payload) = read_frame(pipe)?;
+        if kind != FrameKind::Auth {
+            return Err(Error::InvalidToken {
+                reason: format!("expected AuthFrame1, got {kind:?}"),
+            });
+        }
+        let frame1: AuthFrame1 =
+            serde_json::from_slice(&payload).map_err(|e| Error::InvalidToken {
+                reason: format!("invalid AuthFrame1 payload: {e}"),
+            })?;
+        if !verify_auth1_proof(key, challenges.current(), &frame1) {
+            return Err(Error::InvalidToken {
+                reason: "keeper Frame 1 HMAC verification failed".to_owned(),
+            });
+        }
+        challenges.rotate()?;
+        let frame2 = AuthFrame2 {
+            proto_min: KEEPER_PROTO_MIN,
+            proto_max: KEEPER_PROTO_MAX,
+            proof: compute_auth2_proof(
+                key,
+                &frame1.server_nonce,
+                KEEPER_PROTO_MIN,
+                KEEPER_PROTO_MAX,
+            ),
+        };
+        let frame2_json = serde_json::to_vec(&frame2).map_err(|e| Error::ExecutionFailed {
+            reason: format!("serialize AuthFrame2 failed: {e}"),
+        })?;
+        write_frame(pipe, FrameKind::Auth, &frame2_json)
+    }
+
+    fn send_control(pipe: &mut std::fs::File, ctrl: &KeeperControl) -> Result<()> {
+        let payload = serde_json::to_vec(ctrl).map_err(|e| Error::ExecutionFailed {
+            reason: format!("serialize KeeperControl failed: {e}"),
+        })?;
+        write_frame(pipe, FrameKind::Control, &payload)
+    }
+
+    pub(super) fn run_keeper<I, S>(args: I) -> i32
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        let mut it = args.into_iter().map(Into::into);
+        let _exe = it.next();
+        let _flag = it.next();
+        let Some(keeper_dir_os) = it.next() else {
+            return 2;
+        };
+        let keeper_dir = Path::new(&keeper_dir_os).to_path_buf();
+
+        let Ok(key) = read_key_file(&keeper_dir) else {
+            return 1;
+        };
+        let Ok(pipe_name_raw) = std::fs::read_to_string(keeper_dir.join("pipe")) else {
+            return 1;
+        };
+        let pipe_name = pipe_name_raw.trim().to_owned();
+        let Ok(mut challenges) = ChallengeStore::init(&keeper_dir) else {
+            return 1;
+        };
+        let identity = KeeperIdentity {
+            pid: std::process::id(),
+            start_time: system_time_to_unix_ms(SystemTime::now()),
+            boot_id: None,
+        };
+        if write_identity_atomic(&keeper_dir, &identity).is_err() {
+            return 1;
+        }
+        let Ok(job_obj) = WindowsJobObject::new_kill_on_close(None) else {
+            return 1;
+        };
+        let Ok(mut pipe) = axp_sandbox::create_keeper_named_pipe(&pipe_name, true) else {
+            return 1;
+        };
+        if authenticate_pipe_client(&mut pipe, &key, &mut challenges, Some(&job_obj)).is_err() {
+            return 1;
+        }
+
+        let Ok((FrameKind::Control, payload)) = read_frame(&mut pipe) else {
+            return 1;
+        };
+        let Ok(KeeperControl::Spawn { spec }) = serde_json::from_slice(&payload) else {
+            return 1;
+        };
+
+        let Some(program) = spec.argv.first() else {
+            let _ = send_control(
+                &mut pipe,
+                &KeeperControl::SpawnFailed {
+                    reason: "keeper spawn spec has empty argv".to_owned(),
+                    cause: None,
+                },
+            );
+            return 1;
+        };
+
+        let mut cmd = if let Some(ac) = spec.windows_app_container.as_ref() {
+            match WindowsAppContainerLaunch::from_spec(ac) {
+                Ok(launch) => {
+                    let mut c = Command::new(program);
+                    launch.configure_std_command(&mut c);
+                    c
+                }
+                Err(err) => {
+                    let _ = send_control(
+                        &mut pipe,
+                        &KeeperControl::SpawnFailed {
+                            reason: format!("windows AppContainer setup failed: {err}"),
+                            cause: None,
+                        },
+                    );
+                    return 1;
+                }
+            }
+        } else {
+            Command::new(program)
+        };
+        cmd.args(&spec.argv[1..])
+            .env_clear()
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&spec.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = send_control(
+                    &mut pipe,
+                    &KeeperControl::SpawnFailed {
+                        reason: format!("spawn `{program}` failed: {err}"),
+                        cause: None,
+                    },
+                );
+                return 1;
+            }
+        };
+        let _ = job_obj.assign_process_handle(child.as_raw_handle());
+        let child_pid = child.id();
+        let _ = send_control(
+            &mut pipe,
+            &KeeperControl::Spawned {
+                pid: child_pid,
+                pgid: None,
+                egress_port: None,
+            },
+        );
+
+        let log = spec.log_path.as_deref().map(|p| {
+            Arc::new(Mutex::new(JobLogAppender::open(
+                p,
+                spec.log_cap_bytes
+                    .unwrap_or(crate::job::DEFAULT_LOG_BYTE_CAP),
+            )))
+        });
+        let stdout_handle = child.stdout.take().map(|mut out| {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(l) = log.as_ref()
+                        && let Ok(mut guard) = l.lock()
+                    {
+                        guard.append_bytes(&buf[..n]);
+                    }
+                }
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut err_r| {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = err_r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(l) = log.as_ref()
+                        && let Ok(mut guard) = l.lock()
+                    {
+                        guard.append_bytes(&buf[..n]);
+                    }
+                }
+            })
+        });
+
+        let mut deadlines = StopDeadlines::from_spec(&spec, Instant::now(), SystemTime::now());
+        let mut exit_reason = KeeperExitReason::Exited;
+
+        let exit_code = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break status.code();
+            }
+            if let Some(reason) = deadlines.expired_reason(Instant::now(), SystemTime::now()) {
+                exit_reason = reason;
+                let _ = child.kill();
+                let _ = job_obj.terminate(1);
+                break child.wait().ok().and_then(|s| s.code());
+            }
+            if let Ok((FrameKind::Control, ctrl_bytes)) = read_frame(&mut pipe) {
+                if let Ok(ctrl) = serde_json::from_slice::<KeeperControl>(&ctrl_bytes) {
+                    match ctrl {
+                        KeeperControl::Kill { reason } => {
+                            exit_reason = reason;
+                            let _ = child.kill();
+                            let _ = job_obj.terminate(1);
+                            break child.wait().ok().and_then(|s| s.code());
+                        }
+                        KeeperControl::StatusReq => {
+                            let bytes_written = log
+                                .as_ref()
+                                .and_then(|l| l.lock().ok())
+                                .map(|g| g.bytes_written())
+                                .unwrap_or(0);
+                            let _ = send_control(
+                                &mut pipe,
+                                &KeeperControl::Status {
+                                    pid: child_pid,
+                                    alive: true,
+                                    bytes_written,
+                                },
+                            );
+                        }
+                        KeeperControl::Deadlines {
+                            timeout_at_ms,
+                            idle_at_ms,
+                            hard_ttl_at_ms,
+                            reattach_expires_at_ms,
+                        } => {
+                            deadlines.update_from_wall_ms(
+                                timeout_at_ms,
+                                idle_at_ms,
+                                hard_ttl_at_ms,
+                                reattach_expires_at_ms,
+                                Instant::now(),
+                                SystemTime::now(),
+                            );
+                        }
+                        KeeperControl::Detach | KeeperControl::Spawn { .. } => {}
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        let bytes_written = log
+            .as_ref()
+            .and_then(|l| l.lock().ok())
+            .map(|g| g.bytes_written())
+            .unwrap_or(0);
+        let record = KeeperExitRecord {
+            exit_code,
+            signal: None,
+            reason: exit_reason,
+            finished_at_ms: system_time_to_unix_ms(SystemTime::now()),
+            bytes_written,
+            hmac: None,
+        };
+        let _ = write_exit_record_atomic(&keeper_dir, &record, &key);
+        0
+    }
+}
 
 #[cfg(all(test, unix))]
 pub(crate) fn write_test_keeper_wrapper(dir: &std::path::Path) -> PathBuf {

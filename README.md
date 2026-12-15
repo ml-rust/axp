@@ -182,16 +182,16 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 
 ### Keeping sessions across a restart
 
-Without `--state-dir`, a restart ends every session and job. With it, `session.open` reports `lifecycle.durable: true`, and after a restart:
+Without `--state-dir`, a restart ends every session and job. With `--state-dir` and `--reattach-window-secs 0` (the default), `session.open` reports `lifecycle.durable: true` and unfinished jobs and open terminal channels end as `interrupted` at restart or shutdown. With `--reattach-window-secs <N>` (`N > 0`), keeper-backed command jobs and terminal channels keep running across restarts within the window:
 
 | Before the restart | After the restart |
 | ------------------ | ----------------- |
 | Open session | Continues with the same id and token. |
 | Closed, expired or idle-timed-out session | Stays ended. Its token fails. |
 | Finished job | Keeps its status and logs. |
-| Running or waiting job | Reports `interrupted`. It never runs again. |
+| Running or waiting job | Reports `interrupted` when `--reattach-window-secs 0`; keeper-backed command jobs keep running when `> 0`. |
 | `job.start` with a known `idempotency_key` | Returns the recorded job. A changed request under the same key fails with `idempotency_conflict`. |
-| Open terminal channel | Reports `closed` with `close_reason: "interrupted"`. |
+| Open terminal channel | Reports `closed` (`close_reason: "interrupted"`) when `--reattach-window-secs 0`; keeper-backed terminals keep running when `> 0`. |
 | Artifact | Readable by id. |
 
 Session, job and channel ids are never issued twice. MCP sessions end at a restart. Time the server is down counts toward a session's idle timeout.

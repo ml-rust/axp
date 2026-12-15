@@ -58,6 +58,8 @@ use super::log::{AppendLogEvent, DEFAULT_LOG_BYTE_CAP, InMemoryJobReplayLog};
 use super::store::KeyedJobs;
 #[cfg(target_os = "windows")]
 use super::windows_profile;
+#[cfg(any(unix, windows))]
+use crate::egress::{EgressProxyHandle, generate_proxy_password};
 use crate::{
     ArtifactStore, Error, Result,
     builtins::validate_read_file_path,
@@ -78,10 +80,7 @@ use crate::{
     workspace::Workspace,
 };
 #[cfg(not(target_os = "windows"))]
-use crate::{
-    capability::NetConnectTarget,
-    egress::{EgressProxyHandle, FdBudgetGuard, generate_proxy_password},
-};
+use crate::{capability::NetConnectTarget, egress::FdBudgetGuard};
 
 /// Read buffer size for draining a child's stdout/stderr pipes.
 const DRAIN_BUF_SIZE: usize = 8192;
@@ -169,27 +168,27 @@ impl Default for ReattachConfig {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct KeeperSlotGuard(Arc<AtomicUsize>);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for KeeperSlotGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct KeeperDirGuard(Option<PathBuf>);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl KeeperDirGuard {
     fn disarm(&mut self) {
         self.0 = None;
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for KeeperDirGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
@@ -434,7 +433,7 @@ impl JobEngine {
         self.active_keepers.load(Ordering::Acquire)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn try_acquire_keeper_slot(&self, max_keepers: usize) -> Option<KeeperSlotGuard> {
         let mut cur = self.active_keepers.load(Ordering::Acquire);
         loop {
@@ -855,6 +854,35 @@ impl JobEngine {
                         &effective_caps,
                         implicit_workspace_read,
                     );
+                    let reattach_cfg = self
+                        .reattach
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if !reattach_cfg.reattach_window.is_zero()
+                        && policy.tier != EnforcementTier::Container
+                        && let Some(keeper_exe) = reattach_cfg.keeper_exe
+                        && let Some(store) = self.sessions.durable_for(&req.session_id)
+                        && let Some(slot_guard) =
+                            self.try_acquire_keeper_slot(reattach_cfg.max_keepers)
+                    {
+                        let mut cmd = tokio::process::Command::new(&cmd_exe);
+                        cmd.args(["/d", "/s", "/c", command]);
+                        return self
+                            .spawn_host_job_via_keeper(
+                                req,
+                                cmd,
+                                policy,
+                                workspace,
+                                Some(cmd_cwd.to_path_buf()),
+                                effective_caps,
+                                store,
+                                keeper_exe,
+                                reattach_cfg.reattach_window,
+                                slot_guard,
+                            )
+                            .await;
+                    }
                     return self
                         .start_windows_process_job(
                             req,
@@ -970,6 +998,35 @@ impl JobEngine {
                                 &resolved_prog.to_string_lossy(),
                                 &resolved.args,
                             );
+                            let reattach_cfg = self
+                                .reattach
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            if !reattach_cfg.reattach_window.is_zero()
+                                && policy.tier != EnforcementTier::Container
+                                && let Some(keeper_exe) = reattach_cfg.keeper_exe
+                                && let Some(store) = self.sessions.durable_for(&req.session_id)
+                                && let Some(slot_guard) =
+                                    self.try_acquire_keeper_slot(reattach_cfg.max_keepers)
+                            {
+                                let mut cmd = tokio::process::Command::new(&resolved_prog);
+                                cmd.args(&resolved.args);
+                                return self
+                                    .spawn_host_job_via_keeper(
+                                        req,
+                                        cmd,
+                                        policy,
+                                        workspace,
+                                        cwd,
+                                        effective_caps,
+                                        store,
+                                        keeper_exe,
+                                        reattach_cfg.reattach_window,
+                                        slot_guard,
+                                    )
+                                    .await;
+                            }
                             return self
                                 .start_windows_process_job(
                                     req,
@@ -1136,7 +1193,7 @@ impl JobEngine {
         Ok(id)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     async fn spawn_host_job_via_keeper(
         &self,
@@ -1165,7 +1222,9 @@ impl JobEngine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let use_egress = policy.egress_proxy && policy.tier != EnforcementTier::DevNone;
+        let use_egress = !cfg!(target_os = "windows")
+            && policy.egress_proxy
+            && policy.tier != EnforcementTier::DevNone;
         let (fd_guard, password) = if use_egress {
             let fd_guard = self
                 .egress_state
@@ -1188,6 +1247,96 @@ impl JobEngine {
 
         let job_id = self.next_job_id()?;
         let owner = job_id.as_str().to_owned();
+
+        #[cfg(target_os = "windows")]
+        let (windows_app_container, windows_profile, windows_dev_none_tmp, env) = {
+            let mut profile: Option<Arc<windows_profile::SharedProfile>> = None;
+            let mut sandbox = self.windows_sandbox_of(&req.session_id)?;
+            if sandbox.is_none()
+                && matches!(
+                    policy.tier,
+                    EnforcementTier::ProcessToken | EnforcementTier::DevNone
+                )
+            {
+                self.prepare_windows_session(&req.session_id, None, None)
+                    .await?;
+                sandbox = self.windows_sandbox_of(&req.session_id)?;
+            }
+            let (session_profile, dev_none_tmp) = sandbox.unwrap_or((None, None));
+            let mut ac_spec = None;
+            if policy.tier == EnforcementTier::ProcessToken {
+                let session_profile = session_profile.ok_or_else(|| Error::JobSpawn {
+                    reason: "the session has no AppContainer profile".to_owned(),
+                })?;
+                let fs_key = windows_profile::FsKey::new(&policy.fs_read, &policy.fs_write);
+                let active_profile = if fs_key == session_profile.fs_key {
+                    session_profile
+                } else {
+                    let job_profile = windows_profile::create_profile(
+                        &policy.fs_read,
+                        &policy.fs_write,
+                        req.session_id.as_str(),
+                        Some(job_id.0.as_str()),
+                        None,
+                        Some(session_profile),
+                        Self::windows_lpac(),
+                    )
+                    .await?;
+                    job_profile.set_keep_on_drop(true);
+                    self.audit_windows_partials(&req.session_id, &job_profile);
+                    job_profile
+                };
+                let profile_name =
+                    active_profile
+                        .profile_name()
+                        .ok_or_else(|| Error::JobSpawn {
+                            reason: "the AppContainer profile handle has already been released"
+                                .to_owned(),
+                        })?;
+                ac_spec = Some(axp_sandbox::WindowsAppContainerSpec {
+                    profile_name,
+                    lpac: active_profile.launch.lpac,
+                });
+                profile = Some(active_profile);
+            }
+            let system_root = axp_sandbox::windows::process::windows_system_root()
+                .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
+            let system_path = axp_sandbox::windows::process::build_windows_system_path(
+                &system_root,
+                std::env::var("PATH").ok().as_deref(),
+            );
+            let temp_dir = match (&profile, &dev_none_tmp) {
+                (Some(p), _) => p.temp_dir.clone(),
+                (None, Some(t)) => t.path().to_string_lossy().into_owned(),
+                (None, None) => std::env::temp_dir().to_string_lossy().into_owned(),
+            };
+            let home = workspace.as_ref().map(|ws| {
+                axp_sandbox::windows::process::strip_verbatim_drive_prefix(ws.root())
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            let mut env_pairs = axp_sandbox::windows::process::with_windows_tree_defaults(
+                Vec::new(),
+                home.as_deref(),
+                &axp_sandbox::windows::process::host_windows_env_values(),
+                "dumb",
+            );
+            env_pairs.push((
+                "SystemRoot".to_owned(),
+                system_root.to_string_lossy().into_owned(),
+            ));
+            env_pairs.push((
+                "WINDIR".to_owned(),
+                system_root.to_string_lossy().into_owned(),
+            ));
+            env_pairs.push(("PATH".to_owned(), system_path));
+            env_pairs.push(("TEMP".to_owned(), temp_dir.clone()));
+            env_pairs.push(("TMP".to_owned(), temp_dir));
+            (ac_spec, profile, dev_none_tmp, env_pairs)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (windows_app_container, env) = (None, sanitized_env_pairs(workspace.as_ref()));
+
         let key = generate_keeper_key()?;
         let key_sha256 = sha256_hex(&key);
         let keeper_dir = create_keeper_dir(store.dir(), &owner)?;
@@ -1233,7 +1382,6 @@ impl JobEngine {
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned()),
         );
-        let env = sanitized_env_pairs(workspace.as_ref());
         let spawn_log_path = if cfg!(any(target_os = "linux", target_os = "macos")) {
             Some(store.dir().join("spawn").join(&owner))
         } else {
@@ -1265,18 +1413,32 @@ impl JobEngine {
             session_idle_deadline_ms,
             egress_proxy: use_egress,
             egress_credential: password.clone(),
-            windows_app_container: None,
+            windows_app_container,
         };
 
-        let mut conn: KeeperJobConnection = spawn_keeper_job(KeeperSpawnRequest {
+        let mut conn: KeeperJobConnection = match spawn_keeper_job(KeeperSpawnRequest {
             keeper_exe,
             keeper_dir: keeper_dir.clone(),
             owner: owner.clone(),
             spec,
             first_net_grant: first_net_grant.clone(),
         })
-        .await?;
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                #[cfg(target_os = "windows")]
+                {
+                    if let Some(p) = windows_profile {
+                        p.release().await;
+                    }
+                    drop(windows_dev_none_tmp);
+                }
+                return Err(err);
+            }
+        };
 
+        #[cfg(unix)]
         let egress_proxy = if use_egress {
             let mut tokio_listeners = Vec::with_capacity(conn.egress_listeners.len());
             for std_listener in conn.egress_listeners.drain(..) {
@@ -1288,7 +1450,8 @@ impl JobEngine {
                         },
                     )
                     .await;
-                    let _ = conn.keeper_child.wait();
+                    let mut child = conn.keeper_child;
+                    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
                     return Err(Error::grant_unenforced_with_cause(
                         &first_net_grant,
                         "egress_setup_failed",
@@ -1318,6 +1481,11 @@ impl JobEngine {
                 fd_guard,
             ))
         } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let egress_proxy: Option<EgressProxyHandle> = {
+            let _ = (fd_guard, password, egress_policy);
             None
         };
 
@@ -1371,6 +1539,7 @@ impl JobEngine {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&job_id);
             self.jobs.remove(&job_id);
+            #[cfg(unix)]
             let _ = crate::keeper::job_runner::send_control_async(
                 &mut conn.link,
                 &KeeperControl::Kill {
@@ -1378,10 +1547,28 @@ impl JobEngine {
                 },
             )
             .await;
+            #[cfg(windows)]
+            {
+                let mut link = conn.link;
+                let _ = tokio::task::spawn_blocking(move || {
+                    link.send_control(&KeeperControl::Kill {
+                        reason: KeeperExitReason::Killed,
+                    })
+                })
+                .await;
+            }
             if let Some(proxy) = egress_proxy {
                 proxy.shutdown().await;
             }
-            let _ = conn.keeper_child.wait();
+            let mut child = conn.keeper_child;
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(p) = windows_profile {
+                    p.release().await;
+                }
+                drop(windows_dev_none_tmp);
+            }
             return Err(Error::SessionNotFound(req.session_id.clone()));
         }
 
@@ -1412,6 +1599,10 @@ impl JobEngine {
                     cancel_rx,
                     detach_rx,
                     egress_proxy,
+                    #[cfg(target_os = "windows")]
+                    windows_profile,
+                    #[cfg(target_os = "windows")]
+                    windows_dev_none_tmp,
                     slot_guard,
                 )
                 .await;
@@ -1420,7 +1611,7 @@ impl JobEngine {
         Ok(job_id)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn session_deadline_snapshot(&self, session_id: &SessionId) -> (Option<u64>, Option<u64>) {
         use crate::keeper::job_runner::system_time_to_unix_ms;
 
@@ -1429,15 +1620,88 @@ impl JobEngine {
         };
         let s = session_handle.read().unwrap_or_else(|p| p.into_inner());
         let exp_ms = s.expires_at.map(system_time_to_unix_ms);
-        let idle_ms = s.idle_timeout.and_then(|_| {
-            s.remaining_lifetime().map(|rem| {
-                system_time_to_unix_ms(SystemTime::now() + rem + Duration::from_secs(30))
-            })
+        let idle_ms = s.idle_timeout.map(|_| {
+            let rec = s.to_record();
+            rec.last_activity_ms
+                .saturating_add(rec.idle_timeout_ms.unwrap_or(0))
+                .saturating_add(30_000)
         });
         (exp_ms, idle_ms)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
+    fn should_send_deadlines(
+        last: (Option<u64>, Option<u64>),
+        current: (Option<u64>, Option<u64>),
+        last_sent_at: tokio::time::Instant,
+    ) -> bool {
+        if current == last {
+            return false;
+        }
+        let only_idle_extended = current.0 == last.0
+            && matches!((last.1, current.1), (Some(prev), Some(next)) if next > prev);
+        !(only_idle_extended && last_sent_at.elapsed() < Duration::from_secs(30))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn sync_tail_reader_into_job_unlocked(
+        reader: &mut crate::keeper::tail_reader::JobLogTailReader,
+        handle: &Arc<RwLock<Job>>,
+        job_id: &JobId,
+    ) -> Result<()> {
+        let events = reader.poll()?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+        let mut existing_log_frames = job
+            .structured_events
+            .iter()
+            .filter(|f| matches!(f, JobEventFrame::Log { .. }))
+            .count() as u64;
+        for ev in events {
+            let expected = job.replay_log.next_seq();
+            if ev.seq < expected {
+                continue;
+            }
+            if ev.seq != expected {
+                return Err(Error::ReplayLogCorrupt {
+                    path: PathBuf::from(job_id.as_str()),
+                    offset: ev.seq,
+                    reason: format!("tail sync seq gap: expected {expected}, found {}", ev.seq),
+                });
+            }
+            let ts_millis = ev
+                .timestamp
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let stream_proto = match ev.stream {
+                LogStream::Stdout => axp_proto::LogStreamProto::Stdout,
+                LogStream::Stderr => axp_proto::LogStreamProto::Stderr,
+            };
+            let raw_copy = ev.data.clone();
+            job.replay_log.append(AppendLogEvent {
+                stream: ev.stream,
+                data: ev.data,
+                timestamp: ev.timestamp,
+            })?;
+            if ev.seq >= existing_log_frames {
+                let encoded = general_purpose::STANDARD.encode(&raw_copy);
+                job.push_structured_event(|jid, seq, _| JobEventFrame::Log {
+                    job_id: jid.clone(),
+                    seq,
+                    ts_millis,
+                    stream: stream_proto,
+                    data: encoded,
+                });
+                existing_log_frames = existing_log_frames.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     async fn run_keeper_job_to_completion(
         &self,
@@ -1450,13 +1714,15 @@ impl JobEngine {
         mut cancel_rx: oneshot::Receiver<()>,
         mut detach_rx: oneshot::Receiver<()>,
         egress_proxy: Option<EgressProxyHandle>,
+        #[cfg(target_os = "windows")] windows_profile: Option<Arc<windows_profile::SharedProfile>>,
+        #[cfg(target_os = "windows")] windows_dev_none_tmp: Option<
+            Arc<windows_profile::DevNoneTmp>,
+        >,
         slot_guard: KeeperSlotGuard,
     ) {
-        use crate::keeper::job_runner::{
-            exit_record_to_job_status, recv_control_buffered, send_control_async,
-        };
+        use crate::keeper::job_runner::exit_record_to_job_status;
         use crate::keeper::protocol::KeeperControl;
-        use crate::keeper::records::{KeeperExitReason, KeeperExitRecord, read_and_verify_exit};
+        use crate::keeper::records::{KeeperExitReason, read_and_verify_exit};
         use crate::keeper::tail_reader::JobLogTailReader;
 
         let JobTask {
@@ -1477,105 +1743,239 @@ impl JobEngine {
             }
         };
 
-        let mut read_buf = Vec::new();
         let mut cancel_sent: Option<KeeperExitReason> = None;
         let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let mut detached = false;
         let mut final_status: Option<JobStatus> = None;
+        let mut last_deadline_sent_at = tokio::time::Instant::now();
         let mut deadline_tick = tokio::time::interval(Duration::from_secs(15));
         deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let _ = deadline_tick.tick().await;
 
-        loop {
-            tokio::select! {
-                biased;
+        #[cfg(unix)]
+        {
+            use crate::keeper::job_runner::{recv_control_buffered, send_control_async};
+            use crate::keeper::records::KeeperExitRecord;
 
-                _ = &mut detach_rx => {
-                    let _ = send_control_async(&mut conn.link, &KeeperControl::Detach).await;
-                    detached = true;
-                    break;
-                }
+            let mut read_buf = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
 
-                _ = &mut cancel_rx, if cancel_sent.is_none() => {
-                    let reason = if self.shutting_down.load(Ordering::SeqCst) {
-                        KeeperExitReason::Interrupted
-                    } else {
-                        KeeperExitReason::Killed
-                    };
-                    cancel_sent = Some(reason);
-                    if send_control_async(&mut conn.link, &KeeperControl::Kill { reason })
-                        .await
-                        .is_err()
-                    {
-                        final_status = Some(if reason == KeeperExitReason::Interrupted {
-                            JobStatus::Interrupted
+                    _ = &mut detach_rx => {
+                        let _ = send_control_async(&mut conn.link, &KeeperControl::Detach).await;
+                        detached = true;
+                        break;
+                    }
+
+                    _ = &mut cancel_rx, if cancel_sent.is_none() => {
+                        let reason = if self.shutting_down.load(Ordering::SeqCst) {
+                            KeeperExitReason::Interrupted
                         } else {
-                            JobStatus::Killed
+                            KeeperExitReason::Killed
+                        };
+                        cancel_sent = Some(reason);
+                        if send_control_async(&mut conn.link, &KeeperControl::Kill { reason })
+                            .await
+                            .is_err()
+                        {
+                            final_status = Some(if reason == KeeperExitReason::Interrupted {
+                                JobStatus::Interrupted
+                            } else {
+                                JobStatus::Killed
+                            });
+                            break;
+                        }
+                        cancel_deadline = Some(Box::pin(tokio::time::sleep(
+                            WAIT_TIMEOUT + Duration::from_secs(1),
+                        )));
+                    }
+
+                    _ = sleep_or_pending(&mut cancel_deadline), if cancel_deadline.is_some() => {
+                        let _ = conn.keeper_child.kill();
+                        final_status = Some(match cancel_sent {
+                            Some(KeeperExitReason::Interrupted) => JobStatus::Interrupted,
+                            _ => JobStatus::Killed,
                         });
                         break;
                     }
-                    cancel_deadline = Some(Box::pin(tokio::time::sleep(
-                        WAIT_TIMEOUT + Duration::from_secs(1),
-                    )));
-                }
 
-                _ = sleep_or_pending(&mut cancel_deadline), if cancel_deadline.is_some() => {
-                    let _ = conn.keeper_child.kill();
-                    final_status = Some(match cancel_sent {
-                        Some(KeeperExitReason::Interrupted) => JobStatus::Interrupted,
-                        _ => JobStatus::Killed,
-                    });
-                    break;
-                }
-
-                msg = recv_control_buffered(&mut conn.link, &mut read_buf) => {
-                    match msg {
-                        Ok(KeeperControl::Appended { .. }) => {
-                            if let Some(reader) = tail_reader.as_mut() {
-                                let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
-                                if let Err(err) = reader.sync_into_job(&mut job) {
+                    msg = recv_control_buffered(&mut conn.link, &mut read_buf) => {
+                        match msg {
+                            Ok(KeeperControl::Appended { .. }) => {
+                                if let Some(reader) = tail_reader.as_mut()
+                                    && let Err(err) = Self::sync_tail_reader_into_job_unlocked(
+                                        reader,
+                                        &handle,
+                                        &job_id,
+                                    )
+                                {
                                     crate::durable::log_line(&format!(
                                         "tail reader error on job `{}`: {err}",
                                         job_id.as_str()
                                     ));
                                 }
                             }
-                        }
-                        Ok(KeeperControl::Exited {
-                            reason,
-                            exit_code,
-                            signal,
-                        }) => {
-                            if let Some(reader) = tail_reader.as_mut() {
-                                let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
-                                let _ = reader.sync_into_job(&mut job);
+                            Ok(KeeperControl::Exited {
+                                reason,
+                                exit_code,
+                                signal,
+                            }) => {
+                                if let Some(reader) = tail_reader.as_mut() {
+                                    let _ = Self::sync_tail_reader_into_job_unlocked(
+                                        reader,
+                                        &handle,
+                                        &job_id,
+                                    );
+                                }
+                                let record = match read_and_verify_exit(&keeper_dir, &key, &owner) {
+                                    Ok(Some(rec)) => rec,
+                                    _ => KeeperExitRecord {
+                                        owner: owner.clone(),
+                                        exit_code,
+                                        signal,
+                                        reason,
+                                        retained_frames: Vec::new(),
+                                        hmac_hex: String::new(),
+                                    },
+                                };
+                                final_status = Some(exit_record_to_job_status(&record));
+                                break;
                             }
-                            let record = match read_and_verify_exit(&keeper_dir, &key, &owner) {
-                                Ok(Some(rec)) => rec,
-                                _ => KeeperExitRecord {
-                                    owner: owner.clone(),
-                                    exit_code,
-                                    signal,
-                                    reason,
-                                    retained_frames: Vec::new(),
-                                    hmac_hex: String::new(),
+                            Ok(_) => {}
+                            Err(_) => {
+                                let reap_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                                while tokio::time::Instant::now() < reap_deadline {
+                                    if matches!(conn.keeper_child.try_wait(), Ok(Some(_))) {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                if let Some(reader) = tail_reader.as_mut() {
+                                    let _ = Self::sync_tail_reader_into_job_unlocked(
+                                        reader,
+                                        &handle,
+                                        &job_id,
+                                    );
+                                }
+                                final_status = Some(match read_and_verify_exit(&keeper_dir, &key, &owner) {
+                                    Ok(Some(rec)) => exit_record_to_job_status(&rec),
+                                    _ => match cancel_sent {
+                                        Some(KeeperExitReason::Killed) => JobStatus::Killed,
+                                        _ => JobStatus::Interrupted,
+                                    },
+                                });
+                                break;
+                            }
+                        }
+                    }
+
+                    _ = deadline_tick.tick() => {
+                        let current = self.session_deadline_snapshot(&session_id);
+                        if Self::should_send_deadlines(last_deadlines, current, last_deadline_sent_at) {
+                            last_deadlines = current;
+                            last_deadline_sent_at = tokio::time::Instant::now();
+                            let _ = send_control_async(
+                                &mut conn.link,
+                                &KeeperControl::Deadlines {
+                                    session_expires_at_ms: current.0,
+                                    session_idle_deadline_ms: current.1,
                                 },
-                            };
-                            final_status = Some(exit_record_to_job_status(&record));
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let mut link = Some(conn.link);
+            let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+
+                    _ = &mut detach_rx => {
+                        if let Some(mut l) = link.take() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                l.send_control(&KeeperControl::Detach)
+                            })
+                            .await;
+                        }
+                        detached = true;
+                        break;
+                    }
+
+                    _ = &mut cancel_rx, if cancel_sent.is_none() => {
+                        let reason = if self.shutting_down.load(Ordering::SeqCst) {
+                            KeeperExitReason::Interrupted
+                        } else {
+                            KeeperExitReason::Killed
+                        };
+                        cancel_sent = Some(reason);
+                        let send_ok = if let Some(mut l) = link.take() {
+                            let (l_back, res) = tokio::task::spawn_blocking(move || {
+                                let res = l.send_control(&KeeperControl::Kill { reason });
+                                (l, res)
+                            })
+                            .await
+                            .ok()
+                            .unzip();
+                            if let (Some(l_back), Some(Ok(()))) = (l_back, res) {
+                                link = Some(l_back);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !send_ok {
+                            let _ = conn.keeper_child.kill();
+                            final_status = Some(if reason == KeeperExitReason::Interrupted {
+                                JobStatus::Interrupted
+                            } else {
+                                JobStatus::Killed
+                            });
                             break;
                         }
-                        Ok(_) => {}
-                        Err(_) => {
-                            let reap_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-                            while tokio::time::Instant::now() < reap_deadline {
-                                if matches!(conn.keeper_child.try_wait(), Ok(Some(_))) {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(5)).await;
-                            }
+                        cancel_deadline = Some(Box::pin(tokio::time::sleep(
+                            WAIT_TIMEOUT + Duration::from_secs(1),
+                        )));
+                    }
+
+                    _ = sleep_or_pending(&mut cancel_deadline), if cancel_deadline.is_some() => {
+                        let _ = conn.keeper_child.kill();
+                        final_status = Some(match cancel_sent {
+                            Some(KeeperExitReason::Interrupted) => JobStatus::Interrupted,
+                            _ => JobStatus::Killed,
+                        });
+                        break;
+                    }
+
+                    _ = poll_tick.tick() => {
+                        if let Some(reader) = tail_reader.as_mut()
+                            && let Err(err) = Self::sync_tail_reader_into_job_unlocked(
+                                reader,
+                                &handle,
+                                &job_id,
+                            )
+                        {
+                            crate::durable::log_line(&format!(
+                                "tail reader error on job `{}`: {err}",
+                                job_id.as_str()
+                            ));
+                        }
+                        if matches!(conn.keeper_child.try_wait(), Ok(Some(_))) {
                             if let Some(reader) = tail_reader.as_mut() {
-                                let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
-                                let _ = reader.sync_into_job(&mut job);
+                                let _ = Self::sync_tail_reader_into_job_unlocked(
+                                    reader,
+                                    &handle,
+                                    &job_id,
+                                );
                             }
                             final_status = Some(match read_and_verify_exit(&keeper_dir, &key, &owner) {
                                 Ok(Some(rec)) => exit_record_to_job_status(&rec),
@@ -1587,23 +1987,32 @@ impl JobEngine {
                             break;
                         }
                     }
-                }
 
-                _ = deadline_tick.tick() => {
-                    let current = self.session_deadline_snapshot(&session_id);
-                    if current != last_deadlines {
-                        last_deadlines = current;
-                        let _ = send_control_async(
-                            &mut conn.link,
-                            &KeeperControl::Deadlines {
-                                session_expires_at_ms: current.0,
-                                session_idle_deadline_ms: current.1,
-                            },
-                        )
-                        .await;
+                    _ = deadline_tick.tick() => {
+                        let current = self.session_deadline_snapshot(&session_id);
+                        if Self::should_send_deadlines(last_deadlines, current, last_deadline_sent_at)
+                            && let Some(mut l) = link.take()
+                        {
+                            last_deadlines = current;
+                            last_deadline_sent_at = tokio::time::Instant::now();
+                            let (l_back, res) = tokio::task::spawn_blocking(move || {
+                                let res = l.send_control(&KeeperControl::Deadlines {
+                                    session_expires_at_ms: current.0,
+                                    session_idle_deadline_ms: current.1,
+                                });
+                                (l, res)
+                            })
+                            .await
+                            .ok()
+                            .unzip();
+                            if let (Some(l_back), Some(Ok(()))) = (l_back, res) {
+                                link = Some(l_back);
+                            }
+                        }
                     }
                 }
             }
+            drop(link);
         }
 
         self.detach_senders
@@ -1612,9 +2021,17 @@ impl JobEngine {
             .remove(&job_id);
 
         if detached {
+            #[cfg(unix)]
             drop(conn.link);
             if let Some(proxy) = egress_proxy {
                 proxy.shutdown().await;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(p) = windows_profile {
+                    p.set_keep_on_drop(true);
+                }
+                drop(windows_dev_none_tmp);
             }
             self.cancels().remove(&job_id);
             if let Some(done_tx) = self
@@ -1644,6 +2061,13 @@ impl JobEngine {
 
         let status = final_status.unwrap_or(JobStatus::Interrupted);
         self.finish_job(job_id, session_id, handle, status);
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(p) = windows_profile {
+                p.release().await;
+            }
+            drop(windows_dev_none_tmp);
+        }
         drop(slot_guard);
     }
 
@@ -1701,7 +2125,7 @@ impl JobEngine {
             session_id,
             handle,
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let slot_guard = KeeperSlotGuard(Arc::clone(&self.active_keepers));
             rt.spawn(async move {
@@ -1721,7 +2145,7 @@ impl JobEngine {
                     .await;
             });
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (
                 store,
@@ -1745,7 +2169,7 @@ impl JobEngine {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn cleanup_detached_reattach(&self, job_id: &JobId, slot_guard: KeeperSlotGuard) {
         self.detach_senders
             .lock()
@@ -1763,7 +2187,7 @@ impl JobEngine {
         drop(slot_guard);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     fn finalize_reattached_job(
         &self,
@@ -1773,6 +2197,7 @@ impl JobEngine {
         log_path: &std::path::Path,
         mut tail_reader: Option<crate::keeper::tail_reader::JobLogTailReader>,
         fallback_status: JobStatus,
+        prefer_exit_record: bool,
         slot_guard: KeeperSlotGuard,
     ) {
         self.detach_senders
@@ -1780,25 +2205,27 @@ impl JobEngine {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&task.job_id);
         if let Some(reader) = tail_reader.as_mut() {
-            let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
-            let _ = reader.sync_into_job(&mut job);
+            let _ = Self::sync_tail_reader_into_job_unlocked(reader, &task.handle, &task.job_id);
         } else if log_path.exists() {
             let _ = crate::job::FileJobReplayLog::open_recovering(log_path, self.log_byte_cap);
         }
-        let status = key
-            .and_then(|k| {
+        let status = if prefer_exit_record {
+            key.and_then(|k| {
                 crate::keeper::records::read_and_verify_exit(&kref.dir, k, &kref.owner)
                     .ok()
                     .flatten()
             })
             .map_or(fallback_status, |rec| {
                 crate::keeper::job_runner::exit_record_to_job_status(&rec)
-            });
+            })
+        } else {
+            fallback_status
+        };
         self.finish_job(task.job_id, task.session_id, task.handle, status);
         drop(slot_guard);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     async fn reattach_keeper_job_task(
         &self,
@@ -1813,53 +2240,74 @@ impl JobEngine {
         mut detach_rx: oneshot::Receiver<()>,
         slot_guard: KeeperSlotGuard,
     ) {
-        use crate::keeper::job_runner::{
-            exit_record_to_job_status, recv_control_buffered, send_control_async,
-        };
+        use crate::keeper::job_runner::exit_record_to_job_status;
         use crate::keeper::link::connect_and_authenticate;
         use crate::keeper::protocol::KeeperControl;
         use crate::keeper::records::{
-            KeeperExitReason, KeeperExitRecord, is_keeper_identity_alive, read_and_verify_exit,
-            read_and_verify_key, read_identity,
+            KeeperExitReason, is_keeper_identity_alive, read_and_verify_exit, read_and_verify_key,
+            read_identity,
         };
         use crate::keeper::restart::stop_keeper_by_identity;
 
         let spawn_log_path = store.dir().join("spawn").join(&kref.owner);
 
-        let permit = tokio::select! {
-            biased;
-            _ = &mut detach_rx => {
-                self.cleanup_detached_reattach(&task.job_id, slot_guard);
-                return;
-            }
-            _ = &mut cancel_rx => {
-                let _ = stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(2));
-                let key = read_and_verify_key(&kref.dir, &kref.key_sha256).ok();
-                self.finalize_reattached_job(
-                    task,
-                    &kref,
-                    key.as_ref(),
-                    &log_path,
-                    tail_reader,
-                    JobStatus::Killed,
-                    slot_guard,
-                );
-                return;
-            }
-            res = reconnect_sem.acquire() => {
-                match res {
-                    Ok(p) => p,
-                    Err(_) => {
+        let permit = {
+            let mut tail_poll = tokio::time::interval(Duration::from_millis(100));
+            tail_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let acquire_fut = reconnect_sem.acquire();
+            tokio::pin!(acquire_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut detach_rx => {
+                        self.cleanup_detached_reattach(&task.job_id, slot_guard);
+                        return;
+                    }
+                    _ = &mut cancel_rx => {
+                        let _ = stop_keeper_by_identity(
+                            &kref.dir,
+                            Some(&spawn_log_path),
+                            Duration::from_secs(5),
+                        );
+                        let key = read_and_verify_key(&kref.dir, &kref.key_sha256).ok();
                         self.finalize_reattached_job(
                             task,
                             &kref,
-                            None,
+                            key.as_ref(),
                             &log_path,
                             tail_reader,
-                            JobStatus::Interrupted,
+                            JobStatus::Killed,
+                            false,
                             slot_guard,
                         );
                         return;
+                    }
+                    res = &mut acquire_fut => {
+                        match res {
+                            Ok(p) => break p,
+                            Err(_) => {
+                                self.finalize_reattached_job(
+                                    task,
+                                    &kref,
+                                    None,
+                                    &log_path,
+                                    tail_reader,
+                                    JobStatus::Interrupted,
+                                    true,
+                                    slot_guard,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    _ = tail_poll.tick(), if tail_reader.is_some() => {
+                        if let Some(reader) = tail_reader.as_mut() {
+                            let _ = Self::sync_tail_reader_into_job_unlocked(
+                                reader,
+                                &task.handle,
+                                &task.job_id,
+                            );
+                        }
                     }
                 }
             }
@@ -1867,7 +2315,7 @@ impl JobEngine {
 
         let Ok(key) = read_and_verify_key(&kref.dir, &kref.key_sha256) else {
             let _ =
-                stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(2));
+                stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(5));
             self.finalize_reattached_job(
                 task,
                 &kref,
@@ -1875,22 +2323,31 @@ impl JobEngine {
                 &log_path,
                 tail_reader,
                 JobStatus::Interrupted,
+                true,
                 slot_guard,
             );
             return;
         };
 
+        enum ReattachedLink {
+            #[cfg(unix)]
+            Unix(
+                tokio::net::UnixStream,
+                Option<String>,
+                Vec<std::net::TcpListener>,
+            ),
+            #[cfg(windows)]
+            Windows(crate::keeper::link::AuthenticatedLink),
+        }
+
         let deadline = tokio::time::Instant::now() + reattach_window;
         let mut backoff = Duration::from_millis(250);
-        let mut connected: Option<(
-            tokio::net::UnixStream,
-            bool,
-            Option<String>,
-            Vec<std::net::TcpListener>,
-        )> = None;
+        let mut connected: Option<ReattachedLink> = None;
+        let mut prefer_exit_record = true;
 
         loop {
             let dir = kref.dir.clone();
+            let owner_for_log = kref.owner.clone();
             let attempt = tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut link = connect_and_authenticate(&dir, &key)?;
                 let hello = link.recv_control()?;
@@ -1911,21 +2368,38 @@ impl JobEngine {
                         reason: format!("expected keeper StatusResp, got {status:?}"),
                     });
                 };
-                let mut listeners = Vec::new();
-                if egress_credential.is_some() {
-                    if let Ok(fds) = link.recv_fds(4) {
-                        for fd in fds {
-                            listeners.push(std::net::TcpListener::from(fd));
+                #[cfg(unix)]
+                {
+                    let mut listeners = Vec::new();
+                    if egress_credential.is_some() {
+                        match link.recv_fds(4) {
+                            Ok(fds) => {
+                                for fd in fds {
+                                    listeners.push(std::net::TcpListener::from(fd));
+                                }
+                            }
+                            Err(err) => {
+                                crate::durable::log_line(&format!(
+                                    "egress FD handoff failed on reattached job `{owner_for_log}`: {err}"
+                                ));
+                            }
                         }
                     }
+                    let std_stream = link.into_stream();
+                    std_stream
+                        .set_nonblocking(true)
+                        .map_err(|e| Error::ExecutionFailed {
+                            reason: format!(
+                                "failed setting reattached keeper stream nonblocking: {e}"
+                            ),
+                        })?;
+                    Ok((std_stream, running, egress_credential, listeners))
                 }
-                let std_stream = link.into_stream();
-                std_stream
-                    .set_nonblocking(true)
-                    .map_err(|e| Error::ExecutionFailed {
-                        reason: format!("failed setting reattached keeper stream nonblocking: {e}"),
-                    })?;
-                Ok((std_stream, running, egress_credential, listeners))
+                #[cfg(windows)]
+                {
+                    let _ = (running, egress_credential, owner_for_log);
+                    Ok(link)
+                }
             });
 
             tokio::select! {
@@ -1937,7 +2411,11 @@ impl JobEngine {
                 }
                 _ = &mut cancel_rx => {
                     drop(permit);
-                    let _ = stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(2));
+                    let _ = stop_keeper_by_identity(
+                        &kref.dir,
+                        Some(&spawn_log_path),
+                        Duration::from_secs(5),
+                    );
                     self.finalize_reattached_job(
                         task,
                         &kref,
@@ -1945,19 +2423,44 @@ impl JobEngine {
                         &log_path,
                         tail_reader,
                         JobStatus::Killed,
+                        false,
                         slot_guard,
                     );
                     return;
                 }
                 res = attempt => {
                     match res {
-                        Ok(Ok((std_stream, running, egress_cred, listeners))) => {
+                        #[cfg(unix)]
+                        Ok(Ok((std_stream, _running, egress_cred, listeners))) => {
                             if let Ok(tokio_stream) = tokio::net::UnixStream::from_std(std_stream) {
-                                connected = Some((tokio_stream, running, egress_cred, listeners));
+                                connected = Some(ReattachedLink::Unix(
+                                    tokio_stream,
+                                    egress_cred,
+                                    listeners,
+                                ));
                                 break;
                             }
                         }
+                        #[cfg(windows)]
+                        Ok(Ok(link)) => {
+                            connected = Some(ReattachedLink::Windows(link));
+                            break;
+                        }
                         Ok(Err(Error::InvalidToken { .. })) => {
+                            eprintln!(
+                                "[axp-keeper] auth failed (frame 2) for `{}` — stopping by identity",
+                                task.job_id.as_str()
+                            );
+                            prefer_exit_record = false;
+                            break;
+                        }
+                        Ok(Err(Error::ExecutionFailed { ref reason }))
+                            if reason.contains("incompatible keeper protocol range") =>
+                        {
+                            eprintln!(
+                                "[axp-keeper] protocol version mismatch for `{}` ({reason}) — stopping by identity",
+                                task.job_id.as_str()
+                            );
                             break;
                         }
                         Ok(Err(_)) | Err(_) => {}
@@ -1975,37 +2478,57 @@ impl JobEngine {
 
             let sleep_dur =
                 backoff.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-            tokio::select! {
-                biased;
-                _ = &mut detach_rx => {
-                    drop(permit);
-                    self.cleanup_detached_reattach(&task.job_id, slot_guard);
-                    return;
+            let sleep_fut = tokio::time::sleep(sleep_dur);
+            tokio::pin!(sleep_fut);
+            let mut retry_poll = tokio::time::interval(Duration::from_millis(100));
+            retry_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut detach_rx => {
+                        drop(permit);
+                        self.cleanup_detached_reattach(&task.job_id, slot_guard);
+                        return;
+                    }
+                    _ = &mut cancel_rx => {
+                        drop(permit);
+                        let _ = stop_keeper_by_identity(
+                            &kref.dir,
+                            Some(&spawn_log_path),
+                            Duration::from_secs(5),
+                        );
+                        self.finalize_reattached_job(
+                            task,
+                            &kref,
+                            Some(&key),
+                            &log_path,
+                            tail_reader,
+                            JobStatus::Killed,
+                            false,
+                            slot_guard,
+                        );
+                        return;
+                    }
+                    _ = &mut sleep_fut => break,
+                    _ = retry_poll.tick(), if tail_reader.is_some() => {
+                        if let Some(reader) = tail_reader.as_mut() {
+                            let _ = Self::sync_tail_reader_into_job_unlocked(
+                                reader,
+                                &task.handle,
+                                &task.job_id,
+                            );
+                        }
+                    }
                 }
-                _ = &mut cancel_rx => {
-                    drop(permit);
-                    let _ = stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(2));
-                    self.finalize_reattached_job(
-                        task,
-                        &kref,
-                        Some(&key),
-                        &log_path,
-                        tail_reader,
-                        JobStatus::Killed,
-                        slot_guard,
-                    );
-                    return;
-                }
-                _ = tokio::time::sleep(sleep_dur) => {}
             }
             backoff = (backoff * 2).min(Duration::from_secs(5));
         }
 
         drop(permit);
 
-        let Some((mut stream, _running, egress_cred, listeners)) = connected else {
+        let Some(reattached_link) = connected else {
             let _ =
-                stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(2));
+                stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(5));
             self.finalize_reattached_job(
                 task,
                 &kref,
@@ -2013,214 +2536,428 @@ impl JobEngine {
                 &log_path,
                 tail_reader,
                 JobStatus::Interrupted,
+                prefer_exit_record,
                 slot_guard,
             );
             return;
         };
 
         if let Some(reader) = tail_reader.as_mut() {
-            let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
-            let _ = reader.sync_into_job(&mut job);
+            let _ = Self::sync_tail_reader_into_job_unlocked(reader, &task.handle, &task.job_id);
         }
 
-        let egress_proxy = if let Some(password) = egress_cred
-            && !listeners.is_empty()
-        {
-            let mut tokio_listeners = Vec::with_capacity(listeners.len());
-            for std_listener in listeners {
-                if let Ok(l) = tokio::net::TcpListener::from_std(std_listener) {
-                    tokio_listeners.push(l);
-                }
-            }
-            if let Some(fd_guard) = self.egress_state.try_reserve_tree(tokio_listeners.len()) {
-                let grants = self
-                    .sessions
-                    .get(&task.session_id)
-                    .map(|s| {
-                        s.read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .capabilities
-                            .grants()
-                            .iter()
-                            .filter_map(|g| match g {
-                                RuntimeCapability::NetConnect(t) => Some(t.clone()),
-                                _ => None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let egress_policy = self
-                    .egress_policy
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                let resolver = self.egress_state.resolver();
-                Some(EgressProxyHandle::spawn(
-                    tokio_listeners,
-                    EgressOwner::Job(task.job_id.clone()),
-                    task.session_id.clone(),
-                    self.sessions.clone(),
-                    grants,
-                    password,
-                    egress_policy,
-                    (*self.egress_state).clone(),
-                    resolver,
-                    Some(fd_guard),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        match reattached_link {
+            #[cfg(unix)]
+            ReattachedLink::Unix(mut stream, egress_cred, listeners) => {
+                use crate::keeper::job_runner::{recv_control_buffered, send_control_async};
+                use crate::keeper::records::KeeperExitRecord;
 
-        let mut last_deadlines = self.session_deadline_snapshot(&task.session_id);
-        let _ = send_control_async(
-            &mut stream,
-            &KeeperControl::Deadlines {
-                session_expires_at_ms: last_deadlines.0,
-                session_idle_deadline_ms: last_deadlines.1,
-            },
-        )
-        .await;
-
-        let mut read_buf = Vec::new();
-        let mut cancel_sent: Option<KeeperExitReason> = None;
-        let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
-        let mut detached = false;
-        let mut final_status: Option<JobStatus> = None;
-        let mut deadline_tick = tokio::time::interval(Duration::from_secs(15));
-        deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let _ = deadline_tick.tick().await;
-
-        loop {
-            tokio::select! {
-                biased;
-
-                _ = &mut detach_rx => {
-                    let _ = send_control_async(&mut stream, &KeeperControl::Detach).await;
-                    detached = true;
-                    break;
-                }
-
-                _ = &mut cancel_rx, if cancel_sent.is_none() => {
-                    let reason = if self.shutting_down.load(Ordering::SeqCst) {
-                        KeeperExitReason::Interrupted
+                let egress_proxy = if let Some(password) = egress_cred {
+                    if listeners.is_empty() {
+                        crate::durable::log_line(&format!(
+                            "reattached job `{}` reported egress credential with no handoff listeners",
+                            task.job_id.as_str()
+                        ));
+                        None
                     } else {
-                        KeeperExitReason::Killed
-                    };
-                    cancel_sent = Some(reason);
-                    if send_control_async(&mut stream, &KeeperControl::Kill { reason })
-                        .await
-                        .is_err()
-                    {
-                        final_status = Some(if reason == KeeperExitReason::Interrupted {
-                            JobStatus::Interrupted
-                        } else {
-                            JobStatus::Killed
-                        });
-                        break;
-                    }
-                    cancel_deadline = Some(Box::pin(tokio::time::sleep(
-                        WAIT_TIMEOUT + Duration::from_secs(1),
-                    )));
-                }
-
-                _ = sleep_or_pending(&mut cancel_deadline), if cancel_deadline.is_some() => {
-                    let _ = stop_keeper_by_identity(&kref.dir, Some(&spawn_log_path), Duration::from_secs(1));
-                    final_status = Some(match cancel_sent {
-                        Some(KeeperExitReason::Interrupted) => JobStatus::Interrupted,
-                        _ => JobStatus::Killed,
-                    });
-                    break;
-                }
-
-                msg = recv_control_buffered(&mut stream, &mut read_buf) => {
-                    match msg {
-                        Ok(KeeperControl::Appended { .. }) => {
-                            if let Some(reader) = tail_reader.as_mut() {
-                                let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
-                                let _ = reader.sync_into_job(&mut job);
+                        let mut tokio_listeners = Vec::with_capacity(listeners.len());
+                        for std_listener in listeners {
+                            match tokio::net::TcpListener::from_std(std_listener) {
+                                Ok(l) => tokio_listeners.push(l),
+                                Err(err) => {
+                                    crate::durable::log_line(&format!(
+                                        "failed converting handoff listener on reattached job `{}`: {err}",
+                                        task.job_id.as_str()
+                                    ));
+                                }
                             }
                         }
-                        Ok(KeeperControl::Exited {
-                            reason,
-                            exit_code,
-                            signal,
-                        }) => {
-                            if let Some(reader) = tail_reader.as_mut() {
-                                let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
-                                let _ = reader.sync_into_job(&mut job);
-                            }
-                            let record = match read_and_verify_exit(&kref.dir, &key, &kref.owner) {
-                                Ok(Some(rec)) => rec,
-                                _ => KeeperExitRecord {
-                                    owner: kref.owner.clone(),
-                                    exit_code,
-                                    signal,
-                                    reason,
-                                    retained_frames: Vec::new(),
-                                    hmac_hex: String::new(),
-                                },
-                            };
-                            final_status = Some(exit_record_to_job_status(&record));
+                        if tokio_listeners.is_empty() {
+                            None
+                        } else if let Some(fd_guard) =
+                            self.egress_state.try_reserve_tree(tokio_listeners.len())
+                        {
+                            let grants = self
+                                .sessions
+                                .get(&task.session_id)
+                                .map(|s| {
+                                    s.read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .capabilities
+                                        .grants()
+                                        .iter()
+                                        .filter_map(|g| match g {
+                                            RuntimeCapability::NetConnect(t) => Some(t.clone()),
+                                            _ => None,
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let egress_policy = self
+                                .egress_policy
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            let resolver = self.egress_state.resolver();
+                            Some(EgressProxyHandle::spawn(
+                                tokio_listeners,
+                                EgressOwner::Job(task.job_id.clone()),
+                                task.session_id.clone(),
+                                self.sessions.clone(),
+                                grants,
+                                password,
+                                egress_policy,
+                                (*self.egress_state).clone(),
+                                resolver,
+                                Some(fd_guard),
+                            ))
+                        } else {
+                            crate::durable::log_line(&format!(
+                                "cannot reserve egress FD budget on reattached job `{}` (egress_limit)",
+                                task.job_id.as_str()
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let mut last_deadlines = self.session_deadline_snapshot(&task.session_id);
+                let mut last_deadline_sent_at = tokio::time::Instant::now();
+                let _ = send_control_async(
+                    &mut stream,
+                    &KeeperControl::Deadlines {
+                        session_expires_at_ms: last_deadlines.0,
+                        session_idle_deadline_ms: last_deadlines.1,
+                    },
+                )
+                .await;
+
+                let mut read_buf = Vec::new();
+                let mut cancel_sent: Option<KeeperExitReason> = None;
+                let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+                let mut detached = false;
+                let mut final_status: Option<JobStatus> = None;
+                let mut deadline_tick = tokio::time::interval(Duration::from_secs(15));
+                deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let _ = deadline_tick.tick().await;
+
+                loop {
+                    tokio::select! {
+                        biased;
+
+                        _ = &mut detach_rx => {
+                            let _ = send_control_async(&mut stream, &KeeperControl::Detach).await;
+                            detached = true;
                             break;
                         }
-                        Ok(_) => {}
-                        Err(_) => {
-                            if let Some(reader) = tail_reader.as_mut() {
-                                let mut job = task.handle.write().unwrap_or_else(|p| p.into_inner());
-                                let _ = reader.sync_into_job(&mut job);
+
+                        _ = &mut cancel_rx, if cancel_sent.is_none() => {
+                            let reason = if self.shutting_down.load(Ordering::SeqCst) {
+                                KeeperExitReason::Interrupted
+                            } else {
+                                KeeperExitReason::Killed
+                            };
+                            cancel_sent = Some(reason);
+                            if send_control_async(&mut stream, &KeeperControl::Kill { reason })
+                                .await
+                                .is_err()
+                            {
+                                final_status = Some(if reason == KeeperExitReason::Interrupted {
+                                    JobStatus::Interrupted
+                                } else {
+                                    JobStatus::Killed
+                                });
+                                break;
                             }
-                            final_status = Some(match read_and_verify_exit(&kref.dir, &key, &kref.owner) {
-                                Ok(Some(rec)) => exit_record_to_job_status(&rec),
-                                _ => match cancel_sent {
-                                    Some(KeeperExitReason::Killed) => JobStatus::Killed,
-                                    _ => JobStatus::Interrupted,
-                                },
+                            cancel_deadline = Some(Box::pin(tokio::time::sleep(
+                                WAIT_TIMEOUT + Duration::from_secs(1),
+                            )));
+                        }
+
+                        _ = sleep_or_pending(&mut cancel_deadline), if cancel_deadline.is_some() => {
+                            let _ = stop_keeper_by_identity(
+                                &kref.dir,
+                                Some(&spawn_log_path),
+                                Duration::from_secs(5),
+                            );
+                            final_status = Some(match cancel_sent {
+                                Some(KeeperExitReason::Interrupted) => JobStatus::Interrupted,
+                                _ => JobStatus::Killed,
                             });
                             break;
                         }
+
+                        msg = recv_control_buffered(&mut stream, &mut read_buf) => {
+                            match msg {
+                                Ok(KeeperControl::Appended { .. }) => {
+                                    if let Some(reader) = tail_reader.as_mut() {
+                                        let _ = Self::sync_tail_reader_into_job_unlocked(
+                                            reader,
+                                            &task.handle,
+                                            &task.job_id,
+                                        );
+                                    }
+                                }
+                                Ok(KeeperControl::Exited {
+                                    reason,
+                                    exit_code,
+                                    signal,
+                                }) => {
+                                    if let Some(reader) = tail_reader.as_mut() {
+                                        let _ = Self::sync_tail_reader_into_job_unlocked(
+                                            reader,
+                                            &task.handle,
+                                            &task.job_id,
+                                        );
+                                    }
+                                    let record = match read_and_verify_exit(&kref.dir, &key, &kref.owner) {
+                                        Ok(Some(rec)) => rec,
+                                        _ => KeeperExitRecord {
+                                            owner: kref.owner.clone(),
+                                            exit_code,
+                                            signal,
+                                            reason,
+                                            retained_frames: Vec::new(),
+                                            hmac_hex: String::new(),
+                                        },
+                                    };
+                                    final_status = Some(exit_record_to_job_status(&record));
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    if let Some(reader) = tail_reader.as_mut() {
+                                        let _ = Self::sync_tail_reader_into_job_unlocked(
+                                            reader,
+                                            &task.handle,
+                                            &task.job_id,
+                                        );
+                                    }
+                                    final_status = Some(match read_and_verify_exit(&kref.dir, &key, &kref.owner) {
+                                        Ok(Some(rec)) => exit_record_to_job_status(&rec),
+                                        _ => match cancel_sent {
+                                            Some(KeeperExitReason::Killed) => JobStatus::Killed,
+                                            _ => JobStatus::Interrupted,
+                                        },
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+
+                        _ = deadline_tick.tick() => {
+                            let current = self.session_deadline_snapshot(&task.session_id);
+                            if Self::should_send_deadlines(last_deadlines, current, last_deadline_sent_at) {
+                                last_deadlines = current;
+                                last_deadline_sent_at = tokio::time::Instant::now();
+                                let _ = send_control_async(
+                                    &mut stream,
+                                    &KeeperControl::Deadlines {
+                                        session_expires_at_ms: current.0,
+                                        session_idle_deadline_ms: current.1,
+                                    },
+                                )
+                                .await;
+                            }
+                        }
                     }
                 }
 
-                _ = deadline_tick.tick() => {
-                    let current = self.session_deadline_snapshot(&task.session_id);
-                    if current != last_deadlines {
-                        last_deadlines = current;
-                        let _ = send_control_async(
-                            &mut stream,
-                            &KeeperControl::Deadlines {
-                                session_expires_at_ms: current.0,
-                                session_idle_deadline_ms: current.1,
-                            },
-                        )
-                        .await;
+                if detached {
+                    drop(stream);
+                    if let Some(proxy) = egress_proxy {
+                        proxy.shutdown().await;
+                    }
+                    self.cleanup_detached_reattach(&task.job_id, slot_guard);
+                    return;
+                }
+
+                self.detach_senders
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&task.job_id);
+                if let Some(proxy) = egress_proxy {
+                    proxy.shutdown().await;
+                }
+                drop(store);
+                let status = final_status.unwrap_or(JobStatus::Interrupted);
+                self.finish_job(task.job_id, task.session_id, task.handle, status);
+                drop(slot_guard);
+            }
+            #[cfg(windows)]
+            ReattachedLink::Windows(link) => {
+                let mut link = Some(link);
+                let mut last_deadlines = self.session_deadline_snapshot(&task.session_id);
+                let mut last_deadline_sent_at = tokio::time::Instant::now();
+                if let Some(mut l) = link.take() {
+                    let (l_back, res) = tokio::task::spawn_blocking(move || {
+                        let res = l.send_control(&KeeperControl::Deadlines {
+                            session_expires_at_ms: last_deadlines.0,
+                            session_idle_deadline_ms: last_deadlines.1,
+                        });
+                        (l, res)
+                    })
+                    .await
+                    .ok()
+                    .unzip();
+                    if let (Some(l_back), Some(Ok(()))) = (l_back, res) {
+                        link = Some(l_back);
                     }
                 }
+
+                let mut cancel_sent: Option<KeeperExitReason> = None;
+                let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+                let mut detached = false;
+                let mut final_status: Option<JobStatus> = None;
+                let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
+                poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut deadline_tick = tokio::time::interval(Duration::from_secs(15));
+                deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let _ = deadline_tick.tick().await;
+
+                loop {
+                    tokio::select! {
+                        biased;
+
+                        _ = &mut detach_rx => {
+                            if let Some(mut l) = link.take() {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    l.send_control(&KeeperControl::Detach)
+                                })
+                                .await;
+                            }
+                            detached = true;
+                            break;
+                        }
+
+                        _ = &mut cancel_rx, if cancel_sent.is_none() => {
+                            let reason = if self.shutting_down.load(Ordering::SeqCst) {
+                                KeeperExitReason::Interrupted
+                            } else {
+                                KeeperExitReason::Killed
+                            };
+                            cancel_sent = Some(reason);
+                            let send_ok = if let Some(mut l) = link.take() {
+                                let (l_back, res) = tokio::task::spawn_blocking(move || {
+                                    let res = l.send_control(&KeeperControl::Kill { reason });
+                                    (l, res)
+                                })
+                                .await
+                                .ok()
+                                .unzip();
+                                if let (Some(l_back), Some(Ok(()))) = (l_back, res) {
+                                    link = Some(l_back);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !send_ok {
+                                let _ = stop_keeper_by_identity(
+                                    &kref.dir,
+                                    Some(&spawn_log_path),
+                                    Duration::from_secs(5),
+                                );
+                                final_status = Some(if reason == KeeperExitReason::Interrupted {
+                                    JobStatus::Interrupted
+                                } else {
+                                    JobStatus::Killed
+                                });
+                                break;
+                            }
+                            cancel_deadline = Some(Box::pin(tokio::time::sleep(
+                                WAIT_TIMEOUT + Duration::from_secs(1),
+                            )));
+                        }
+
+                        _ = sleep_or_pending(&mut cancel_deadline), if cancel_deadline.is_some() => {
+                            let _ = stop_keeper_by_identity(
+                                &kref.dir,
+                                Some(&spawn_log_path),
+                                Duration::from_secs(5),
+                            );
+                            final_status = Some(match cancel_sent {
+                                Some(KeeperExitReason::Interrupted) => JobStatus::Interrupted,
+                                _ => JobStatus::Killed,
+                            });
+                            break;
+                        }
+
+                        _ = poll_tick.tick() => {
+                            if let Some(reader) = tail_reader.as_mut() {
+                                let _ = Self::sync_tail_reader_into_job_unlocked(
+                                    reader,
+                                    &task.handle,
+                                    &task.job_id,
+                                );
+                            }
+                            if let Ok(Some(rec)) = read_and_verify_exit(&kref.dir, &key, &kref.owner) {
+                                final_status = Some(exit_record_to_job_status(&rec));
+                                break;
+                            }
+                            let alive = read_identity(&kref.dir)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|id| is_keeper_identity_alive(&id));
+                            if !alive {
+                                final_status = Some(
+                                    match read_and_verify_exit(&kref.dir, &key, &kref.owner) {
+                                        Ok(Some(rec)) => exit_record_to_job_status(&rec),
+                                        _ => match cancel_sent {
+                                            Some(KeeperExitReason::Killed) => JobStatus::Killed,
+                                            _ => JobStatus::Interrupted,
+                                        },
+                                    },
+                                );
+                                break;
+                            }
+                        }
+
+                        _ = deadline_tick.tick() => {
+                            let current = self.session_deadline_snapshot(&task.session_id);
+                            if Self::should_send_deadlines(last_deadlines, current, last_deadline_sent_at)
+                                && let Some(mut l) = link.take()
+                            {
+                                last_deadlines = current;
+                                last_deadline_sent_at = tokio::time::Instant::now();
+                                let (l_back, res) = tokio::task::spawn_blocking(move || {
+                                    let res = l.send_control(&KeeperControl::Deadlines {
+                                        session_expires_at_ms: current.0,
+                                        session_idle_deadline_ms: current.1,
+                                    });
+                                    (l, res)
+                                })
+                                .await
+                                .ok()
+                                .unzip();
+                                if let (Some(l_back), Some(Ok(()))) = (l_back, res) {
+                                    link = Some(l_back);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                drop(link);
+                if detached {
+                    self.cleanup_detached_reattach(&task.job_id, slot_guard);
+                    return;
+                }
+
+                self.detach_senders
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&task.job_id);
+                drop(store);
+                let status = final_status.unwrap_or(JobStatus::Interrupted);
+                self.finish_job(task.job_id, task.session_id, task.handle, status);
+                drop(slot_guard);
             }
         }
-
-        if detached {
-            drop(stream);
-            if let Some(proxy) = egress_proxy {
-                proxy.shutdown().await;
-            }
-            self.cleanup_detached_reattach(&task.job_id, slot_guard);
-            return;
-        }
-
-        self.detach_senders
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&task.job_id);
-        if let Some(proxy) = egress_proxy {
-            proxy.shutdown().await;
-        }
-        drop(store);
-        let status = final_status.unwrap_or(JobStatus::Interrupted);
-        self.finish_job(task.job_id, task.session_id, task.handle, status);
-        drop(slot_guard);
     }
 
     fn register_running_job(
@@ -9056,6 +9793,235 @@ mod tests {
             .expect("cancel");
         assert!(cancel_resp.ok);
         assert_eq!(poll_terminal(&engine, &id3).await, JobStatus::Killed);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn session_deadline_snapshot_keeps_expiry_and_idle_independent() {
+        let sessions = SessionStore::new();
+        let sid_both = SessionId("s_dl_both".to_owned());
+        let handle = sessions
+            .open_with_options(
+                sid_both.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                fresh_token(),
+                crate::SessionOptions {
+                    idle_timeout: Some(Duration::from_secs(120)),
+                    ..crate::SessionOptions::default()
+                },
+            )
+            .expect("open session");
+        let exp = SystemTime::now() + Duration::from_secs(5);
+        handle.write().unwrap().expires_at = Some(exp);
+
+        let sid_exp_only = SessionId("s_dl_exp".to_owned());
+        let handle_exp = sessions
+            .open(
+                sid_exp_only.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                fresh_token(),
+            )
+            .expect("open exp-only session");
+        handle_exp.write().unwrap().expires_at = Some(exp);
+
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            Arc::new(RwLock::new(crate::ProviderRegistry::new())),
+        );
+
+        let (exp_ms, idle_ms) = engine.session_deadline_snapshot(&sid_both);
+        let exp_ms = exp_ms.expect("expires_at_ms");
+        let idle_ms = idle_ms.expect("idle_deadline_ms");
+        // Idle deadline (~150s ahead) must stay independent of shorter expires_at (~5s ahead).
+        assert!(
+            idle_ms >= exp_ms + 90_000,
+            "idle_ms={idle_ms} collapsed toward exp_ms={exp_ms}"
+        );
+
+        let (exp2, idle2) = engine.session_deadline_snapshot(&sid_exp_only);
+        assert!(exp2.is_some());
+        assert_eq!(idle2, None);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn should_send_deadlines_rate_limits_idle_extensions_only() {
+        let now = tokio::time::Instant::now();
+        let last = (Some(10_000), Some(20_000));
+
+        assert!(!JobEngine::should_send_deadlines(last, last, now));
+        assert!(!JobEngine::should_send_deadlines(
+            last,
+            (Some(10_000), Some(25_000)),
+            now,
+        ));
+
+        if let Some(twenty_nine_secs_ago) = now.checked_sub(Duration::from_secs(29)) {
+            assert!(!JobEngine::should_send_deadlines(
+                last,
+                (Some(10_000), Some(25_000)),
+                twenty_nine_secs_ago,
+            ));
+        }
+
+        // Expiry changes are sent immediately even within the 30s window.
+        assert!(JobEngine::should_send_deadlines(
+            last,
+            (Some(12_000), Some(25_000)),
+            now,
+        ));
+
+        if let Some(thirty_secs_ago) = now.checked_sub(Duration::from_secs(30)) {
+            assert!(JobEngine::should_send_deadlines(
+                last,
+                (Some(10_000), Some(25_000)),
+                thirty_secs_ago,
+            ));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn finalize_reattached_job_respects_prefer_exit_record() {
+        use crate::keeper::records::{
+            KeeperExitReason, KeeperExitRecord, KeeperRef, create_keeper_dir, generate_keeper_key,
+            sha256_hex, write_exit_atomic, write_key_file,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let h = harness();
+        let make_job = |id: &str| -> (JobTask, KeeperRef, [u8; 32], PathBuf) {
+            let job_id = JobId(id.to_owned());
+            let kdir = create_keeper_dir(dir.path(), id).expect("kdir");
+            let key = generate_keeper_key().expect("key");
+            write_key_file(&kdir, &key).expect("write key");
+            let mut rec = KeeperExitRecord {
+                owner: id.to_owned(),
+                exit_code: None,
+                signal: None,
+                reason: KeeperExitReason::Interrupted,
+                retained_frames: Vec::new(),
+                hmac_hex: String::new(),
+            };
+            write_exit_atomic(&kdir, &key, &mut rec).expect("write exit");
+            let kref = KeeperRef {
+                owner: id.to_owned(),
+                dir: kdir,
+                key_sha256: sha256_hex(&key),
+                pipe_name: None,
+            };
+            let log_path = dir.path().join(format!("{id}.log"));
+            let mut job = Job::new(
+                job_id.clone(),
+                h.session_id.clone(),
+                JobPayload::Command {
+                    command: "sleep 30".to_owned(),
+                },
+                dir.path().to_path_buf(),
+                Box::new(InMemoryJobReplayLog::with_cap(1024)),
+            );
+            job.status = JobStatus::Running;
+            let handle = h.engine.jobs.insert(job);
+            h.engine.active_keepers.fetch_add(1, Ordering::AcqRel);
+            (
+                JobTask {
+                    job_id,
+                    session_id: h.session_id.clone(),
+                    handle,
+                },
+                kref,
+                key,
+                log_path,
+            )
+        };
+
+        // Cancel / untrusted keeper: fallback status wins over exit record.
+        let (t1, kref1, key1, lp1) = make_job("j_fin_1");
+        let slot1 = KeeperSlotGuard(Arc::clone(&h.engine.active_keepers));
+        h.engine.finalize_reattached_job(
+            t1,
+            &kref1,
+            Some(&key1),
+            &lp1,
+            None,
+            JobStatus::Killed,
+            false,
+            slot1,
+        );
+        assert_eq!(
+            h.engine
+                .jobs
+                .get(&JobId("j_fin_1".to_owned()))
+                .unwrap()
+                .read()
+                .unwrap()
+                .status,
+            JobStatus::Killed
+        );
+
+        // Normal completion / window expiry: verified exit record wins over fallback.
+        let (t2, kref2, key2, lp2) = make_job("j_fin_2");
+        let slot2 = KeeperSlotGuard(Arc::clone(&h.engine.active_keepers));
+        h.engine.finalize_reattached_job(
+            t2,
+            &kref2,
+            Some(&key2),
+            &lp2,
+            None,
+            JobStatus::Killed,
+            true,
+            slot2,
+        );
+        assert_eq!(
+            h.engine
+                .jobs
+                .get(&JobId("j_fin_2".to_owned()))
+                .unwrap()
+                .read()
+                .unwrap()
+                .status,
+            JobStatus::Interrupted
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn sync_tail_reader_into_job_unlocked_appends_frames() {
+        use crate::job::log::{FileJobReplayLog, JobLogAppender};
+        use crate::keeper::tail_reader::JobLogTailReader;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("j_tail.log");
+        drop(FileJobReplayLog::with_cap(&log_path, 64 * 1024).expect("init log"));
+
+        let mut appender = JobLogAppender::open(&log_path, 64 * 1024).expect("open appender");
+        appender
+            .append(LogStream::Stdout, b"hello tail\n", SystemTime::now())
+            .expect("append");
+        appender.sync_all().expect("sync");
+
+        let mut reader = JobLogTailReader::open(&log_path, 64 * 1024).expect("open reader");
+        let job_id = JobId("j_tail".to_owned());
+        let job = Job::new(
+            job_id.clone(),
+            SessionId("s_tail".to_owned()),
+            JobPayload::Command {
+                command: "echo".to_owned(),
+            },
+            dir.path().to_path_buf(),
+            Box::new(InMemoryJobReplayLog::with_cap(64 * 1024)),
+        );
+        let handle = Arc::new(RwLock::new(job));
+        JobEngine::sync_tail_reader_into_job_unlocked(&mut reader, &handle, &job_id)
+            .expect("sync unlocked");
+        let guard = handle.read().unwrap();
+        assert_eq!(guard.replay_log.next_seq(), 1);
+        assert_eq!(guard.structured_events.len(), 1);
     }
 
     #[test]

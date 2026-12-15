@@ -111,6 +111,28 @@ fn is_proxy_env_key(key: &str) -> bool {
         || key.eq_ignore_ascii_case("NO_PROXY")
 }
 
+#[cfg(unix)]
+pub(crate) fn build_keeper_env_pairs(
+    workspace: &Workspace,
+    validated: &ValidatedTerminalParams,
+    use_egress: bool,
+) -> Vec<(String, String)> {
+    let mut tmp_cmd = tokio::process::Command::new(&validated.argv[0]);
+    crate::job::sanitize_env(&mut tmp_cmd, Some(workspace));
+    tmp_cmd.env("TERM", &validated.term);
+    for (k, v) in &validated.env {
+        if use_egress && is_proxy_env_key(k) {
+            continue;
+        }
+        tmp_cmd.env(k, v);
+    }
+    tmp_cmd
+        .as_std()
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+        .collect()
+}
+
 /// Returns `true` for environment variable names blocked by terminal host policy.
 fn is_blocked_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();

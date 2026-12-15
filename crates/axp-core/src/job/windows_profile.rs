@@ -126,6 +126,14 @@ impl SharedProfile {
         }
     }
 
+    pub(crate) fn profile_name(&self) -> Option<axp_sandbox::windows::WindowsProfileId> {
+        self.handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|handle| handle.profile_name().clone())
+    }
+
     fn take_handle(&mut self) -> Option<WindowsProfileHandle> {
         self.handle
             .get_mut()

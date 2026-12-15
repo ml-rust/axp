@@ -283,10 +283,16 @@ impl DurableStore {
     /// runtime holds the database, or if the schema version is unknown.
     pub(crate) fn open_for_maintenance(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
+        let db_path = dir.join(DB_FILE);
+        if !dir.is_dir() || !db_path.is_file() {
+            return Err(db_err(
+                &db_path,
+                format!("state directory `{}` is not initialized", dir.display()),
+            ));
+        }
         create_private_dir(&dir)?;
         create_private_dir(&dir.join(JOBS_DIR))?;
         create_private_dir(&dir.join(SPAWN_DIR))?;
-        let db_path = dir.join(DB_FILE);
         create_private_file(&db_path)?;
         let db = Database::create(&db_path).map_err(|e| match e {
             redb::DatabaseError::DatabaseAlreadyOpen => db_err(
