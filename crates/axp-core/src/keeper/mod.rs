@@ -14,7 +14,9 @@ pub mod terminal_runner;
 
 pub use crate::job::log::JobLogAppender;
 
-use crate::error::{Error, Result};
+#[cfg(unix)]
+use crate::error::Error;
+use crate::error::Result;
 
 /// CLI flag passed to the keeper binary to verify keeper mode is wired.
 pub const KEEPER_PROBE_ARG: &str = "--axp-keeper-probe";

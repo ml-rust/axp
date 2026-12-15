@@ -382,9 +382,12 @@ mod unix_imp {
             unsafe {
                 (*cmsg).cmsg_level = libc::SOL_SOCKET;
                 (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-                (*cmsg).cmsg_len = cmsg_len.try_into().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "cmsg_len overflow")
-                })?;
+                #[allow(clippy::useless_conversion)]
+                {
+                    (*cmsg).cmsg_len = cmsg_len.try_into().map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "cmsg_len overflow")
+                    })?;
+                }
                 let data = libc::CMSG_DATA(cmsg);
                 for (idx, &fd) in fds.iter().enumerate() {
                     let raw: libc::c_int = fd;
