@@ -1307,6 +1307,9 @@ async fn server_answers_before_it_reconnects_256_keepers() {
             .await
             .expect("gate task")
             .expect("open the gate");
+    // On macOS a reader that wakes after the last writer closed waits again, so
+    // give all of them time to see this one.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     drop(gate);
     let deadline = Instant::now() + Duration::from_secs(60);
     for job in &jobs {
