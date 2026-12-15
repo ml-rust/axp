@@ -1011,6 +1011,9 @@ async fn reused_process_id_is_not_taken_for_the_keeper() {
     server.crash();
 
     // The keeper's id now belongs to a process that has nothing to do with AXP.
+    // Linux counts start times in 10 ms ticks, and an id cannot come around
+    // again within one. Started at once, the two can share a tick.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut bystander = std::process::Command::new("sleep")
         .arg("300")
         .spawn()
