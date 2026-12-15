@@ -214,6 +214,7 @@ impl Client {
         // Keep connect bounded while leaving SSE attach streams untimed.
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
+            .tcp_nodelay(true)
             .build()?;
         Ok(Self {
             base_url,
@@ -314,7 +315,7 @@ impl Client {
     ) -> Result<SessionOpenResponse> {
         rpc::call_with_bearer(
             &self.http,
-            self.base_url.clone(),
+            self.base_url.as_str(),
             "session.open",
             request,
             Some(bootstrap_token),
@@ -1001,7 +1002,7 @@ impl Client {
         T: serde::Serialize + ?Sized,
         R: serde::de::DeserializeOwned,
     {
-        rpc::call(&self.http, self.base_url.clone(), method, params).await
+        rpc::call(&self.http, self.base_url.as_str(), method, params).await
     }
 
     async fn send_attach_request(

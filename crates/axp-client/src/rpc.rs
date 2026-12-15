@@ -2,7 +2,6 @@
 
 use axp_proto::LogEventFrame;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::json;
 
 use crate::{Error, Result, RpcError};
 
@@ -18,11 +17,14 @@ struct RpcRequest<'a, T: ?Sized> {
     params: &'a T,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: DeserializeOwned"))]
 struct RpcResponse<T> {
     jsonrpc: String,
     id: serde_json::Value,
+    #[serde(default)]
     result: Option<T>,
+    #[serde(default)]
     error: Option<RpcError>,
 }
 
@@ -33,7 +35,7 @@ struct HttpErrorBody {
 
 pub(crate) async fn call<T, R>(
     http: &reqwest::Client,
-    base_url: reqwest::Url,
+    base_url: &str,
     method: &'static str,
     params: &T,
 ) -> Result<R>
@@ -46,7 +48,7 @@ where
 
 pub(crate) async fn call_with_bearer<P, R>(
     http: &reqwest::Client,
-    base_url: reqwest::Url,
+    base_url: &str,
     method: &'static str,
     params: &P,
     bearer: Option<&str>,
@@ -69,33 +71,9 @@ where
     if !response.status().is_success() {
         return Err(Error::HttpStatus(response.status().as_u16()));
     }
-    let value = response.json::<serde_json::Value>().await?;
-    let rpc = decode_rpc_value(value)?;
+    let bytes = response.bytes().await?;
+    let rpc: RpcResponse<R> = serde_json::from_slice(&bytes)?;
     decode_rpc_response(rpc)
-}
-
-fn decode_rpc_value<T: DeserializeOwned>(value: serde_json::Value) -> Result<RpcResponse<T>> {
-    #[derive(Deserialize)]
-    struct RawResponse {
-        jsonrpc: String,
-        id: serde_json::Value,
-        #[serde(default)]
-        result: Option<serde_json::Value>,
-        #[serde(default)]
-        error: Option<RpcError>,
-    }
-
-    let raw: RawResponse = serde_json::from_value(value)?;
-    let result = match raw.result {
-        Some(value) => Some(serde_json::from_value(value)?),
-        None => None,
-    };
-    Ok(RpcResponse {
-        jsonrpc: raw.jsonrpc,
-        id: raw.id,
-        result,
-        error: raw.error,
-    })
 }
 
 fn decode_rpc_response<T>(response: RpcResponse<T>) -> Result<T> {
@@ -105,7 +83,7 @@ fn decode_rpc_response<T>(response: RpcResponse<T>) -> Result<T> {
             response.jsonrpc
         )));
     }
-    let valid_id = response.id == json!(1)
+    let valid_id = response.id == 1
         || (response.id.is_null() && response.error.is_some() && response.result.is_none());
     if !valid_id {
         return Err(Error::InvalidRpcResponse(format!(
@@ -287,6 +265,7 @@ fn decode_sse_event<T: DeserializeOwned>(event: &[u8], frames: &mut Vec<T>) -> R
 #[cfg(test)]
 mod tests {
     use axp_proto::{JobId, LogStreamProto};
+    use serde_json::json;
 
     use super::*;
 
