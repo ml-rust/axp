@@ -8,6 +8,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  audit:
+    name: Security audit
+    uses: ./.github/workflows/audit.yml
+
+  minimum-rust:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build with the minimum Rust version
+        run: cargo check --locked --workspace --all-features
+
   fmt-clippy-test:
     name: Format, Clippy & Test (Linux)
     runs-on: ubuntu-latest
@@ -19,57 +42,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: nextest,cargo-audit
-      - name: Security audit (axp-env-agent)
-        run: |
-          python3 - <<'PY'
-          import json, subprocess, sys
-
-          meta = json.loads(subprocess.check_output(
-              ["cargo", "metadata", "--format-version", "1"],
-              text=True,
-          ))
-          pkgs = {p["id"]: p for p in meta["packages"]}
-          resolve = meta["resolve"]
-          nodes = {n["id"]: n for n in resolve["nodes"]}
-          root_id = next(
-              p["id"] for p in meta["packages"] if p["name"] == "axp-env-agent"
-          )
-
-          seen = set()
-          stack = [root_id]
-          agent_crates = set()
-          while stack:
-              pid = stack.pop()
-              if pid in seen:
-                  continue
-              seen.add(pid)
-              agent_crates.add(pkgs[pid]["name"])
-              for dep in nodes[pid].get("deps", []):
-                  stack.append(dep["pkg"])
-
-          audit_proc = subprocess.run(
-              ["cargo", "audit", "--json"],
-              capture_output=True,
-              text=True,
-          )
-          audit = json.loads(audit_proc.stdout)
-          vulns = audit.get("vulnerabilities", {}).get("list", [])
-          matched = [
-              v for v in vulns if v.get("package", {}).get("name") in agent_crates
-          ]
-          if matched:
-              for v in matched:
-                  adv = v.get("advisory", {})
-                  pkg = v.get("package", {})
-                  print(
-                      f"Vulnerability in axp-env-agent dep {pkg.get('name')} "
-                      f"{pkg.get('version')}: {adv.get('id')} - {adv.get('title')}",
-                      file=sys.stderr,
-                  )
-              sys.exit(1)
-          print(f"cargo audit: 0 vulnerabilities in axp-env-agent ({len(agent_crates)} crates)")
-          PY
+          tool: nextest
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy

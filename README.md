@@ -45,13 +45,20 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 
 ## Install
 
-Rust 1.85 or later is required.
+Rust 1.88 or later is required.
 
 ```bash
 cargo install axp-cli
 ```
 
 This installs the `axp` binary: the server (`axp serve`) and a command-line client.
+
+The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS-axp     # macOS: shasum -a 256
+gh attestation verify axp-linux-x86_64 -R ml-rust/axp # needs a recent GitHub CLI
+```
 
 To embed AXP or call it from Rust, add the crates you need:
 
@@ -276,6 +283,10 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 | Release `0.10.1` | The crates and the CLI. |
 | Protocol `0.2.0` | The wire contract a client sends as `protocol_version` in `session.open`. A `0.2.0` server also accepts `0.1.0` clients. |
 | Profile `0.2` | One protocol profile, such as `axp.core` or `axp.execution`. Each profile has its own version. |
+
+## Security
+
+Report a vulnerability privately. See [SECURITY.md](SECURITY.md), which also lists the supported versions.
 
 ## Contributing
 

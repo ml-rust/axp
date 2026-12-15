@@ -15,6 +15,8 @@ this is a good time to help shape it.
   real implementations surface real problems.
 - **Improve docs.** Clarifications, examples, and corrections to `docs/` are appreciated.
 
+Report a vulnerability privately, never in a public issue or pull request. See [SECURITY.md](SECURITY.md).
+
 ## RFC process
 
 1. **Open an issue first** to sketch the idea and gauge interest, so effort isn't wasted on something
@@ -42,7 +44,7 @@ AXP aims to be **safe by default, lean on context, and interoperable**. Proposal
 
 ## Development setup
 
-The runtime is written in **Rust**. Use Rust 1.85 or later. Run these commands from the repo root. The root `Cargo.toml` defines the whole workspace.
+The runtime is written in **Rust**. Use Rust 1.88 or later. Run these commands from the repo root. The root `Cargo.toml` defines the whole workspace.
 
 ```bash
 cargo build

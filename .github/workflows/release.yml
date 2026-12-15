@@ -434,6 +434,10 @@ jobs:
             bin_name: axp.exe
             artifact_name: axp-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -504,6 +508,11 @@ jobs:
           mkdir -p dist
           cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.artifact_name }}"
 
+      - name: Attest release binary build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ matrix.artifact_name }}
+
       - name: Upload release binary artifact
         uses: actions/upload-artifact@v4
         with:
@@ -530,6 +539,17 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
+
+      # `SHA256SUMS` is the name of the guest kit's own list.
+      - name: Write checksums of the release binaries
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts/checksums
+          cd release-artifacts
+          for name in axp-linux-x86_64 axp-macos-aarch64 axp-windows-x86_64.exe; do
+            (cd "$name" && sha256sum "$name")
+          done > checksums/SHA256SUMS-axp
+          cat checksums/SHA256SUMS-axp
 
       # The changelog is the release notes. Auto-generated notes list commit
       # subjects, which describe what was done to the code; the changelog
