@@ -19,7 +19,7 @@ axum = { workspace = true, features = ["ws"] }
 base64 = { workspace = true }
 
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 sonic-rs = { workspace = true, optional = true }

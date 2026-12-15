@@ -1391,18 +1391,190 @@ pub(crate) async fn session_audit(
     to_value(&resp)
 }
 
+fn resolve_session_id(
+    from_params: Option<SessionId>,
+    session_header: Option<&str>,
+) -> Result<SessionId, TransportError> {
+    from_params
+        .or_else(|| session_header.map(|s| SessionId(s.to_owned())))
+        .ok_or_else(|| TransportError::InvalidParams("missing field `session_id`".into()))
+}
+
+fn resolve_cap_token(
+    from_params: Option<String>,
+    bearer: Option<&str>,
+) -> Result<String, TransportError> {
+    from_params
+        .or_else(|| bearer.map(str::to_owned))
+        .ok_or_else(|| TransportError::InvalidParams("missing field `cap_token`".into()))
+}
+
+fn effective_raw_params_bytes(
+    params: Option<&serde_json::value::RawValue>,
+    has_header_auth: bool,
+) -> &[u8] {
+    match params {
+        Some(raw) => {
+            let trimmed = raw.get().trim_ascii_start();
+            if has_header_auth && trimmed == "null" {
+                b"{}"
+            } else {
+                raw.get().as_bytes()
+            }
+        }
+        None if has_header_auth => b"{}",
+        None => b"null",
+    }
+}
+
+pub(crate) fn parse_index_raw(
+    params: Option<&serde_json::value::RawValue>,
+    bearer: Option<&str>,
+    session_header: Option<&str>,
+) -> Result<IndexRequest, TransportError> {
+    let has_header_auth = bearer.is_some() || session_header.is_some();
+    let bytes = effective_raw_params_bytes(params, has_header_auth);
+    if !has_header_auth {
+        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
+    }
+    #[derive(serde::Deserialize)]
+    struct IndexParamsOptionalAuth {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cap_token: Option<String>,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        cursor: Option<String>,
+    }
+    let p: IndexParamsOptionalAuth =
+        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
+    Ok(IndexRequest {
+        session_id: resolve_session_id(p.session_id, session_header)?,
+        cap_token: resolve_cap_token(p.cap_token, bearer)?,
+        namespace: p.namespace,
+        query: p.query,
+        limit: p.limit,
+        cursor: p.cursor,
+    })
+}
+
+pub(crate) fn parse_state_read_raw(
+    params: Option<&serde_json::value::RawValue>,
+    bearer: Option<&str>,
+    session_header: Option<&str>,
+) -> Result<StateReadRequest, TransportError> {
+    let has_header_auth = bearer.is_some() || session_header.is_some();
+    let bytes = effective_raw_params_bytes(params, has_header_auth);
+    if !has_header_auth {
+        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
+    }
+    #[derive(serde::Deserialize)]
+    struct StateReadParamsOptionalAuth {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cap_token: Option<String>,
+        uri: String,
+    }
+    let p: StateReadParamsOptionalAuth =
+        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
+    Ok(StateReadRequest {
+        session_id: resolve_session_id(p.session_id, session_header)?,
+        cap_token: resolve_cap_token(p.cap_token, bearer)?,
+        uri: p.uri,
+    })
+}
+
+pub(crate) fn parse_describe_raw(
+    params: Option<&serde_json::value::RawValue>,
+    bearer: Option<&str>,
+    session_header: Option<&str>,
+) -> Result<DescribeRequest, TransportError> {
+    let has_header_auth = bearer.is_some() || session_header.is_some();
+    let bytes = effective_raw_params_bytes(params, has_header_auth);
+    if !has_header_auth {
+        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
+    }
+    #[derive(serde::Deserialize)]
+    struct DescribeParamsOptionalAuth {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cap_token: Option<String>,
+        name: String,
+    }
+    let p: DescribeParamsOptionalAuth =
+        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
+    Ok(DescribeRequest {
+        session_id: resolve_session_id(p.session_id, session_header)?,
+        cap_token: resolve_cap_token(p.cap_token, bearer)?,
+        name: p.name,
+    })
+}
+
+pub(crate) fn parse_job_start_raw(
+    params: Option<&serde_json::value::RawValue>,
+    bearer: Option<&str>,
+    session_header: Option<&str>,
+) -> Result<JobStartRequest, TransportError> {
+    let has_header_auth = bearer.is_some() || session_header.is_some();
+    let bytes = effective_raw_params_bytes(params, has_header_auth);
+    if !has_header_auth {
+        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
+    }
+    #[derive(serde::Deserialize)]
+    struct JobStartParamsOptionalAuth {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cap_token: Option<String>,
+        #[serde(flatten)]
+        payload: JobPayload,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        capabilities: Vec<axp_proto::Capability>,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        expected_revision: Option<String>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+    }
+    let p: JobStartParamsOptionalAuth =
+        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
+    Ok(JobStartRequest {
+        session_id: resolve_session_id(p.session_id, session_header)?,
+        cap_token: resolve_cap_token(p.cap_token, bearer)?,
+        payload: p.payload,
+        cwd: p.cwd,
+        capabilities: p.capabilities,
+        idempotency_key: p.idempotency_key,
+        dry_run: p.dry_run,
+        expected_revision: p.expected_revision,
+        wait_ms: p.wait_ms,
+    })
+}
+
 /// Handle `axp.index`: return the capability catalog for a session.
 ///
 /// The caller is authenticated first (unknown session or invalid capability
 /// token → `UNAUTHORIZED`, indistinguishably). The returned catalog is scoped
 /// to the session grants and optional namespace, keyword query, and pagination.
-pub(crate) async fn index(
+pub(crate) async fn index_typed(
     state: &AppState,
-    params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
-    let req = parse_params::<IndexRequest>(params)?;
+    req: IndexRequest,
+) -> Result<axp_proto::IndexResponse, TransportError> {
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    let resp = state
+    state
         .runtime
         .index_filtered_with_query(
             &req.session_id,
@@ -1411,7 +1583,15 @@ pub(crate) async fn index(
             req.cursor.as_deref(),
             req.limit,
         )
-        .map_err(map_session_missing_to_unauthorized)?;
+        .map_err(map_session_missing_to_unauthorized)
+}
+
+pub(crate) async fn index(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<IndexRequest>(params)?;
+    let resp = index_typed(state, req).await?;
     to_value(&resp)
 }
 
@@ -1431,17 +1611,24 @@ pub(crate) async fn state_list(
 }
 
 /// Handle `state.read`: read one host state entry by URI.
+pub(crate) async fn state_read_typed(
+    state: &AppState,
+    req: StateReadRequest,
+) -> Result<axp_proto::StateReadResponse, TransportError> {
+    require_authorized_session(state, &req.session_id, &req.cap_token)?;
+    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
+    state
+        .runtime
+        .read_state(&req.session_id, &req.uri)
+        .map_err(map_session_missing_to_unauthorized)
+}
+
 pub(crate) async fn state_read(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<StateReadRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
-    let resp = state
-        .runtime
-        .read_state(&req.session_id, &req.uri)
-        .map_err(map_session_missing_to_unauthorized)?;
+    let resp = state_read_typed(state, req).await?;
     to_value(&resp)
 }
 
@@ -1466,14 +1653,21 @@ pub(crate) async fn state_read_batch(
 /// token → `UNAUTHORIZED`, indistinguishably). The capability name is then
 /// resolved within the session-scoped catalog (unknown or ungranted name →
 /// `NOT_FOUND`).
+pub(crate) async fn describe_typed(
+    state: &AppState,
+    req: DescribeRequest,
+) -> Result<axp_proto::CapabilityDetail, TransportError> {
+    let capabilities = authenticated_session_capabilities(state, &req.session_id, &req.cap_token)?;
+    let reg = state.registry.read().unwrap_or_else(|p| p.into_inner());
+    Ok(reg.describe_for_capabilities(&req.name, &capabilities)?)
+}
+
 pub(crate) async fn describe(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
     let req = parse_params::<DescribeRequest>(params)?;
-    let capabilities = authenticated_session_capabilities(state, &req.session_id, &req.cap_token)?;
-    let reg = state.registry.read().unwrap_or_else(|p| p.into_inner());
-    let detail = reg.describe_for_capabilities(&req.name, &capabilities)?;
+    let detail = describe_typed(state, req).await?;
     to_value(&detail)
 }
 
@@ -1502,11 +1696,10 @@ pub(crate) async fn describe_batch(
 /// token → `UNAUTHORIZED`, indistinguishably) BEFORE any engine delegation.
 /// On success, delegates to [`JobEngine::start`]; the engine performs all
 /// capability/cwd validation.
-pub(crate) async fn job_start(
+pub(crate) async fn job_start_typed(
     state: &AppState,
-    params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
-    let req = parse_params::<JobStartRequest>(params)?;
+    req: JobStartRequest,
+) -> Result<axp_proto::JobStartResponse, TransportError> {
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
     require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let member = match &req.payload {
@@ -1529,22 +1722,30 @@ pub(crate) async fn job_start(
         .start_job_idempotent(&req, req.idempotency_key.as_deref())
         .await
         .map_err(map_session_missing_to_unauthorized)?;
-    let resp = if let Some(wait_ms) = req.wait_ms {
+    if let Some(wait_ms) = req.wait_ms {
         state
             .runtime
             .wait_job_response(&req.session_id, &job_id, wait_ms)
             .await
-            .map_err(map_session_missing_to_unauthorized)?
+            .map_err(map_session_missing_to_unauthorized)
     } else {
-        axp_proto::JobStartResponse {
+        Ok(axp_proto::JobStartResponse {
             job_id,
             status: None,
             result: None,
             revision: None,
             undo_token: None,
             artifacts: Vec::new(),
-        }
-    };
+        })
+    }
+}
+
+pub(crate) async fn job_start(
+    state: &AppState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TransportError> {
+    let req = parse_params::<JobStartRequest>(params)?;
+    let resp = job_start_typed(state, req).await?;
     to_value(&resp)
 }
 

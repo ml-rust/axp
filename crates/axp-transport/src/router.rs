@@ -20,8 +20,8 @@ use crate::{
     discovery::PreparedDiscovery,
     handlers,
     jsonrpc::{
-        INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND,
-        PARSE_ERROR,
+        INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse,
+        METHOD_NOT_FOUND, parse_raw_envelope,
     },
     state::AppState,
 };
@@ -31,8 +31,30 @@ use crate::{
 /// This is the single place that calls `axum::serve`, keeping `axum` an
 /// implementation detail of `axp-transport`.  Callers (e.g. `axp-cli`) bind
 /// the [`tokio::net::TcpListener`] and delegate to this function.
+struct NoDelayTcpListener(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        let _ = io.set_nodelay(true);
+        (io, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
-    serve_listener_with_shutdown(listener, state, std::future::pending::<()>()).await
+    serve_listener_with_shutdown(
+        NoDelayTcpListener(listener),
+        state,
+        std::future::pending::<()>(),
+    )
+    .await
 }
 
 /// Bind `listener` and serve the AXP router until `shutdown` resolves.
@@ -48,7 +70,7 @@ pub async fn serve_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_listener_with_shutdown(listener, state, shutdown).await
+    serve_listener_with_shutdown(NoDelayTcpListener(listener), state, shutdown).await
 }
 
 async fn serve_listener_with_shutdown<L, F>(
@@ -430,7 +452,7 @@ async fn security_middleware(
     let Some(host) = normalize_host_header(raw_host) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if !is_allowed_host(&host, &state.policy.allowed_hosts) {
+    if !is_allowed_host(host, &state.policy.allowed_hosts) {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -461,7 +483,7 @@ async fn security_middleware(
     next.run(req).await
 }
 
-fn normalize_host_header(raw: &str) -> Option<String> {
+fn normalize_host_header(raw: &str) -> Option<&str> {
     if raw.is_empty() || !raw.is_ascii() {
         return None;
     }
@@ -480,7 +502,7 @@ fn normalize_host_header(raw: &str) -> Option<String> {
                 return None;
             }
         }
-        return Some(bracketed.to_ascii_lowercase());
+        return Some(bracketed);
     }
 
     if raw.contains('[') || raw.contains(']') {
@@ -507,11 +529,13 @@ fn normalize_host_header(raw: &str) -> Option<String> {
         return None;
     }
 
-    Some(host.to_ascii_lowercase())
+    Some(host)
 }
 
 fn is_allowed_host(host: &str, allowed_hosts: &[String]) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
         || allowed_hosts
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(host))
@@ -573,27 +597,32 @@ pub(crate) fn extract_session_id_header(headers: &HeaderMap) -> Option<&str> {
 /// Parses the raw request bytes as a JSON-RPC 2.0 request and delegates to
 /// [`dispatch_with_headers`].  Parse failures return a JSON-RPC PARSE_ERROR with
 /// id `null` (HTTP 200 — protocol errors are in-body per JSON-RPC spec).
+fn direct_rpc_response<R: serde::Serialize>(
+    id: serde_json::Value,
+    res: Result<R, crate::TransportError>,
+) -> Response {
+    match res {
+        Ok(result) => {
+            let envelope = JsonRpcSuccessResponse {
+                jsonrpc: "2.0",
+                id: &id,
+                result: &result,
+            };
+            crate::codec::json_response(StatusCode::OK, &envelope)
+        }
+        Err(te) => crate::codec::json_response(
+            StatusCode::OK,
+            &JsonRpcResponse::error(id, te.to_jsonrpc_error()),
+        ),
+    }
+}
+
 async fn rpc_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let value: serde_json::Value = match crate::codec::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            let resp = JsonRpcResponse::error(
-                serde_json::Value::Null,
-                JsonRpcError {
-                    code: PARSE_ERROR,
-                    message: format!("parse error: {e}"),
-                    data: None,
-                },
-            );
-            return crate::codec::json_response(StatusCode::OK, &resp);
-        }
-    };
-
-    let req = match JsonRpcRequest::from_value(value) {
+    let parsed = match parse_raw_envelope(&body) {
         Ok(r) => r,
         Err((id, err)) => {
             return crate::codec::json_response(StatusCode::OK, &JsonRpcResponse::error(id, err));
@@ -602,6 +631,66 @@ async fn rpc_handler(
 
     let bearer = extract_bearer_token(&headers);
     let session_header = extract_session_id_header(&headers);
+    let id = parsed.id.unwrap_or(serde_json::Value::Null);
+
+    match parsed.method.as_ref() {
+        "axp.index" => {
+            let res = match handlers::parse_index_raw(parsed.params, bearer, session_header) {
+                Ok(req) => handlers::index_typed(&state, req).await,
+                Err(err) => Err(err),
+            };
+            return direct_rpc_response(id, res);
+        }
+        "axp.describe" => {
+            let res = match handlers::parse_describe_raw(parsed.params, bearer, session_header) {
+                Ok(req) => handlers::describe_typed(&state, req).await,
+                Err(err) => Err(err),
+            };
+            return direct_rpc_response(id, res);
+        }
+        "state.read" => {
+            let res = match handlers::parse_state_read_raw(parsed.params, bearer, session_header) {
+                Ok(req) => handlers::state_read_typed(&state, req).await,
+                Err(err) => Err(err),
+            };
+            return direct_rpc_response(id, res);
+        }
+        "job.start" => {
+            let res = match handlers::parse_job_start_raw(parsed.params, bearer, session_header) {
+                Ok(req) => handlers::job_start_typed(&state, req).await,
+                Err(err) => Err(err),
+            };
+            return direct_rpc_response(id, res);
+        }
+        _ => {}
+    }
+
+    let params = match parsed.params {
+        None => serde_json::Value::Null,
+        Some(raw) => match crate::codec::from_slice(raw.get().as_bytes()) {
+            Ok(v) => v,
+            Err(e) => {
+                return crate::codec::json_response(
+                    StatusCode::OK,
+                    &JsonRpcResponse::error(
+                        id,
+                        JsonRpcError {
+                            code: crate::jsonrpc::INVALID_PARAMS,
+                            message: e,
+                            data: None,
+                        },
+                    ),
+                );
+            }
+        },
+    };
+
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: Some(id),
+        method: parsed.method.into_owned(),
+        params,
+    };
     let resp = dispatch_with_headers(&state, req, bearer, session_header).await;
     crate::codec::json_response(StatusCode::OK, &resp)
 }
@@ -806,6 +895,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::jsonrpc::PARSE_ERROR;
 
     #[tokio::test]
     async fn completely_unknown_method_returns_method_not_found() {
@@ -1841,5 +1931,157 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(non_utf8.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn raw_fast_path_preserves_header_auth_and_error_codes() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_bootstrap_token("boot-secret")
+            .expect("token");
+        let router = build_router(AppState::new().with_policy(policy));
+
+        // Open a session first.
+        let open_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "workspace": dir.path().to_string_lossy(),
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        })
+        .to_string();
+        let open_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer boot-secret")
+                    .body(Body::from(open_body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let open_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(open_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        let session_id = open_json["result"]["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+        let cap_token = open_json["result"]["cap_token"]
+            .as_str()
+            .expect("cap_token")
+            .to_owned();
+
+        // 1. axp.index with omitted params + header auth succeeds via raw fast path.
+        let index_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {cap_token}"))
+                    .header("x-axp-session-id", &session_id)
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":2,"method":"axp.index"}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let index_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(index_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(index_json["id"], 2);
+        assert!(
+            index_json.get("result").is_some(),
+            "expected result: {index_json}"
+        );
+
+        // 2. state.read with header auth + missing uri returns INVALID_PARAMS.
+        let bad_state = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {cap_token}"))
+                    .header("x-axp-session-id", &session_id)
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":"s1","method":"state.read","params":{}}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let bad_state_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(bad_state.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(bad_state_json["id"], "s1");
+        assert_eq!(
+            bad_state_json["error"]["code"],
+            crate::jsonrpc::INVALID_PARAMS
+        );
+
+        // 3. Non-object JSON body returns INVALID_REQUEST.
+        let arr_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"[1, 2, 3]"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let arr_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(arr_resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(arr_json["id"], serde_json::Value::Null);
+        assert_eq!(arr_json["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn no_delay_tcp_listener_enables_tcp_nodelay() {
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mut listener = NoDelayTcpListener(raw);
+        let addr = axum::serve::Listener::local_addr(&listener).expect("local_addr");
+
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let accept_fut = axum::serve::Listener::accept(&mut listener);
+        let (client_res, (accepted_io, _)) = tokio::join!(client_fut, accept_fut);
+        let _client = client_res.expect("connect");
+
+        assert_eq!(accepted_io.nodelay().ok(), Some(true));
     }
 }

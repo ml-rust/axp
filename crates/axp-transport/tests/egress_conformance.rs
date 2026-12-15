@@ -1050,8 +1050,8 @@ async fn rfc0005_03_framing_and_tls_sni_and_server_first() {
 
     let session = sessions.get(&sid).unwrap();
     let guard = session.read().unwrap();
-    let reasons: Vec<&str> = guard
-        .audit_events()
+    let events = guard.audit_events();
+    let reasons: Vec<&str> = events
         .iter()
         .filter_map(|e| match &e.kind {
             AuditEventKind::EgressDenied { reason, .. } => Some(reason.as_str()),
@@ -1360,7 +1360,8 @@ async fn rfc0005_04_limits_audit_dedup_truncation_and_session_cap() {
         .count();
     assert_eq!(dup_denied_count, 1);
 
-    let summary = guard_d.audit_events().back().unwrap();
+    let events_d = guard_d.audit_events();
+    let summary = events_d.back().unwrap();
     match &summary.kind {
         AuditEventKind::EgressSummary {
             destinations,
@@ -1383,7 +1384,7 @@ async fn rfc0005_04_limits_audit_dedup_truncation_and_session_cap() {
     let sid_e = open_test_session_with_id(&sessions_e, "s_audit_cap");
     {
         let sess_h = sessions_e.get(&sid_e).unwrap();
-        let mut s = sess_h.write().unwrap();
+        let s = sess_h.read().unwrap();
         s.set_max_egress_audit_events(2);
         for i in 0..5 {
             s.record_audit(AuditEventKind::EgressDenied {
