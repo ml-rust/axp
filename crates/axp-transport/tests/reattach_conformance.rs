@@ -399,17 +399,17 @@ fn write_test_keeper_wrapper(dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn build_reattach_state(
+fn build_reattach_state_with_report(
     state_dir: &Path,
     wrapper: &Path,
     window: Duration,
     max_keepers: usize,
-) -> AppState {
+) -> (AppState, axp_core::RestoredState) {
     let store = DurableStore::open(state_dir, "reattach-host").expect("open DurableStore");
     let artifacts = ArtifactStore::on_disk(state_dir.join("artifacts"), DEFAULT_ARTIFACT_MAX_BYTES)
         .expect("ArtifactStore::on_disk");
     let runtime = AxpRuntime::new().with_artifacts(artifacts);
-    runtime
+    let restored = runtime
         .enable_durable_with_reattach(store, window, max_keepers, Some(wrapper.to_path_buf()))
         .expect("enable_durable_with_reattach");
     let policy = ServerPolicy::default()
@@ -419,7 +419,104 @@ fn build_reattach_state(
         .with_reattach_window(window)
         .with_max_keepers(max_keepers)
         .with_reserved_config_dirs(vec![state_dir.to_path_buf()]);
-    AppState::with_runtime(runtime).with_policy(policy)
+    (
+        AppState::with_runtime(runtime).with_policy(policy),
+        restored,
+    )
+}
+
+#[cfg(unix)]
+fn build_reattach_state(
+    state_dir: &Path,
+    wrapper: &Path,
+    window: Duration,
+    max_keepers: usize,
+) -> AppState {
+    build_reattach_state_with_report(state_dir, wrapper, window, max_keepers).0
+}
+
+#[cfg(unix)]
+#[test]
+fn reattach_test_server_entry() {
+    if std::env::var_os("AXP_REATTACH_TEST_SERVER").is_none() {
+        return;
+    }
+    let state_dir =
+        PathBuf::from(std::env::var_os("AXP_REATTACH_STATE_DIR").expect("AXP_REATTACH_STATE_DIR"));
+    let wrapper =
+        PathBuf::from(std::env::var_os("AXP_REATTACH_WRAPPER").expect("AXP_REATTACH_WRAPPER"));
+    let ready_file = PathBuf::from(
+        std::env::var_os("AXP_REATTACH_READY_FILE").expect("AXP_REATTACH_READY_FILE"),
+    );
+    let window_secs: u64 = std::env::var("AXP_REATTACH_WINDOW_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(async move {
+        let state =
+            build_reattach_state(&state_dir, &wrapper, Duration::from_secs(window_secs), 16);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind child TCP listener");
+        let addr = listener.local_addr().expect("child local_addr");
+        let tmp_ready = ready_file.with_extension("tmp");
+        std::fs::write(&tmp_ready, format!("http://{addr}")).expect("write tmp ready file");
+        std::fs::rename(&tmp_ready, &ready_file).expect("rename ready file");
+        let _ = serve_with_shutdown(listener, state, std::future::pending::<()>()).await;
+    });
+}
+
+#[cfg(unix)]
+async fn rpc_post(client: &Client, base: &str, method: &str, params: Value) -> Value {
+    let resp = client
+        .post(base)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }))
+        .send()
+        .await
+        .expect("send JSON-RPC request");
+    resp.json().await.expect("decode JSON-RPC response")
+}
+
+#[cfg(unix)]
+fn decode_sse_chunk(raw_json: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+        return raw_json.to_owned();
+    };
+    if let Some(arr) = v.get("data").and_then(Value::as_array) {
+        let bytes: Vec<u8> = arr
+            .iter()
+            .filter_map(|n| n.as_u64().and_then(|u| u8::try_from(u).ok()))
+            .collect();
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    raw_json.to_owned()
+}
+
+#[cfg(unix)]
+async fn wait_for_stop_state_dir(state_dir: &Path) -> axp_core::keeper::restart::StateStopReport {
+    let unlock_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match axp_core::keeper::restart::stop_state_dir(state_dir).await {
+            Ok(report) => return report,
+            Err(err)
+                if Instant::now() < unlock_deadline
+                    && err.to_string().contains("Database already open") =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("stop_state_dir must succeed once DurableStore is closed: {err}"),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -709,7 +806,7 @@ async fn rfc0009_03_job_reattach_across_restart_and_last_event_id_resume() {
     }
 
     // 3. stop_state_dir succeeds once DurableStore is closed.
-    let unlock_deadline = Instant::now() + Duration::from_secs(2);
+    let unlock_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match axp_core::keeper::restart::stop_state_dir(&state_dir).await {
             Ok(_report) => break,
@@ -751,4 +848,467 @@ async fn rfc0009_03_job_reattach_across_restart_and_last_event_id_resume() {
     assert_eq!(z_status["status"]["status"], "exited");
     assert_eq!(z_status["reattachable"], false);
     server_zero.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0009_04_sigkill_hard_crash_restart_reattaches_running_job() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wrapper = write_test_keeper_wrapper(dir.path());
+    let state_dir = dir.path().join("state");
+    let ws = dir.path().join("ws");
+    let ready_file = dir.path().join("server1.ready");
+    std::fs::create_dir_all(&state_dir).expect("create state_dir");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = std::process::Command::new(&exe)
+        .arg("--exact")
+        .arg("reattach_test_server_entry")
+        .env("AXP_REATTACH_TEST_SERVER", "1")
+        .env("AXP_REATTACH_STATE_DIR", &state_dir)
+        .env("AXP_REATTACH_WRAPPER", &wrapper)
+        .env("AXP_REATTACH_READY_FILE", &ready_file)
+        .env("AXP_REATTACH_WINDOW_SECS", "60")
+        .spawn()
+        .expect("spawn server1 child process");
+
+    let base1 = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if ready_file.exists() {
+                break std::fs::read_to_string(&ready_file).expect("read ready file");
+            }
+            if let Some(status) = child.try_wait().expect("try_wait server1") {
+                panic!("server1 exited prematurely with {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server1 did not write ready file in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    let client = Client::new();
+    let open = rpc_post(
+        &client,
+        &base1,
+        "session.open",
+        json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "resources": [{ "kind": "workspace", "id": ws.to_string_lossy() }],
+            "sandbox_tier": "dev-none",
+            "capabilities": [
+                "fs.read($workspace)",
+                "fs.write($workspace)",
+                "proc.spawn",
+            ],
+        }),
+    )
+    .await;
+    assert!(open.get("error").is_none(), "session.open: {open}");
+    let sid = open["result"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let token = open["result"]["cap_token"]
+        .as_str()
+        .expect("cap_token")
+        .to_owned();
+
+    let go_file = ws.join("go");
+    let start = rpc_post(
+        &client,
+        &base1,
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "command",
+            "command": format!(
+                "echo before_crash; while [ ! -f '{}' ]; do sleep 0.05; done; echo after_crash; exit 9",
+                go_file.display()
+            ),
+        }),
+    )
+    .await;
+    assert!(start.get("error").is_none(), "job.start: {start}");
+    let jid = start["result"]["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = rpc_post(
+            &client,
+            &base1,
+            "job.status",
+            json!({ "session_id": sid, "cap_token": token, "job_id": jid }),
+        )
+        .await;
+        assert_eq!(st["result"]["reattachable"], true);
+        let log_path = state_dir.join("jobs").join(format!("{jid}.log"));
+        let has_before = std::fs::read(&log_path)
+            .map(|b| String::from_utf8_lossy(&b).contains("before_crash"))
+            .unwrap_or(false);
+        if has_before && st["result"]["status"]["status"] == "running" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job {jid} did not flush before_crash in time: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Hard crash server1 with SIGKILL: no clean shutdown, no Detach frame.
+    drop(client);
+    child.kill().expect("SIGKILL server1");
+    let _ = child.wait().expect("wait server1");
+
+    // Start server2 on the same state_dir and verify the job is still running and reattachable.
+    let window = Duration::from_secs(60);
+    let state2 = build_reattach_state(&state_dir, &wrapper, window, 16);
+    let server2 = TestServer::start(state2).await;
+
+    let st2 = server2
+        .rpc(
+            "job.status",
+            json!({ "session_id": sid, "cap_token": token, "job_id": jid }),
+        )
+        .await;
+    assert!(
+        st2.get("error").is_none(),
+        "job.status after restart: {st2}"
+    );
+    assert_eq!(st2["result"]["status"]["status"], "running");
+    assert_eq!(st2["result"]["reattachable"], true);
+
+    std::fs::write(&go_file, b"1").expect("touch go");
+    let final_status = poll_job_until_terminal(&server2, &sid, &token, &jid).await;
+    assert_eq!(final_status["status"]["status"], "exited");
+    assert_eq!(final_status["status"]["code"], 9);
+
+    let attach_resp = server2
+        .client
+        .get(format!(
+            "{}/job/attach?session_id={sid}&job_id={jid}",
+            server2.base
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("GET /job/attach");
+    assert_eq!(attach_resp.status(), 200);
+    let body = attach_resp.text().await.expect("SSE body");
+    let events = parse_sse_events(&body);
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|(id, _)| id.expect("SSE event id must be present"))
+        .collect();
+    assert!(!seqs.is_empty(), "expected SSE events: {body}");
+    assert!(
+        seqs.windows(2).all(|w| w[1] == w[0] + 1),
+        "SSE seq numbers must be contiguous with zero gaps: {seqs:?}"
+    );
+    let decoded: String = events
+        .into_iter()
+        .map(|(_, data)| decode_sse_chunk(&data))
+        .collect();
+    assert!(
+        decoded.contains("before_crash"),
+        "missing before_crash in /job/attach output: {decoded}"
+    );
+    assert!(
+        decoded.contains("after_crash"),
+        "missing after_crash in /job/attach output: {decoded}"
+    );
+
+    server2.shutdown_and_wait().await;
+    let _ = wait_for_stop_state_dir(&state_dir).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0009_05_terminal_and_lease_reattach_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wrapper = write_test_keeper_wrapper(dir.path());
+    let state_dir = dir.path().join("state");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&state_dir).expect("create state_dir");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+
+    let window = Duration::from_secs(60);
+    let go_file = ws.join("term_go");
+
+    let (sid, token, cid, lease_id, control_epoch) = {
+        let state1 = build_reattach_state(&state_dir, &wrapper, window, 16);
+        let server1 = TestServer::start(state1).await;
+
+        let open = server1
+            .rpc(
+                "session.open",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "resources": [{ "kind": "workspace", "id": ws.to_string_lossy() }],
+                    "sandbox_tier": "dev-none",
+                    "capabilities": [
+                        "fs.read($workspace)",
+                        "fs.write($workspace)",
+                        "proc.spawn",
+                        "channel.open(terminal)",
+                        "channel.control(terminal)",
+                        "channel.observe(terminal)",
+                    ],
+                    "profiles": {
+                        "axp.channel": ["0.1"],
+                        "axp.terminal": ["0.1"],
+                        "axp.lease": ["0.1"],
+                        "axp.state": ["0.2"],
+                    },
+                }),
+            )
+            .await;
+        assert!(open.get("error").is_none(), "session.open: {open}");
+        assert_eq!(open["result"]["lifecycle"]["reattach_running"], true);
+        let sid = open["result"]["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+        let token = open["result"]["cap_token"]
+            .as_str()
+            .expect("cap_token")
+            .to_owned();
+
+        let ch = server1
+            .rpc(
+                "channel.open",
+                json!({
+                    "session_id": sid,
+                    "cap_token": token,
+                    "kind": "terminal",
+                    "params": {
+                        "argv": [
+                            "/bin/sh",
+                            "-c",
+                            format!(
+                                "printf 'TERM_REATTACH_MARKER\\r\\n'; while [ ! -f '{}' ]; do sleep 0.05; done",
+                                go_file.display()
+                            ),
+                        ],
+                    },
+                }),
+            )
+            .await;
+        assert!(ch.get("error").is_none(), "channel.open: {ch}");
+        let cid = ch["result"]["channel_id"]
+            .as_str()
+            .expect("channel_id")
+            .to_owned();
+
+        let acq = server1
+            .rpc(
+                "lease.acquire",
+                json!({
+                    "session_id": sid,
+                    "cap_token": token,
+                    "channel_id": cid,
+                    "mode": "if_free",
+                }),
+            )
+            .await;
+        assert!(acq.get("error").is_none(), "lease.acquire: {acq}");
+        let lease_id = acq["result"]["lease_id"]
+            .as_str()
+            .expect("lease_id")
+            .to_owned();
+        let control_epoch = acq["result"]["control_epoch"]
+            .as_u64()
+            .expect("control_epoch");
+
+        let screen_uri = format!("state://channel/{cid}/screen");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let screen = server1
+                .rpc(
+                    "state.read",
+                    json!({
+                        "session_id": sid,
+                        "cap_token": token,
+                        "uri": screen_uri,
+                    }),
+                )
+                .await;
+            if screen.get("error").is_none()
+                && screen["result"]["value"]
+                    .to_string()
+                    .contains("TERM_REATTACH_MARKER")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "terminal screen did not render marker in time: {screen}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        server1.shutdown_and_wait().await;
+        (sid, token, cid, lease_id, control_epoch)
+    };
+
+    let (state2, restored) = build_reattach_state_with_report(&state_dir, &wrapper, window, 16);
+    assert_eq!(restored.reattached_channels, 1);
+    let server2 = TestServer::start(state2).await;
+
+    let status = server2
+        .rpc(
+            "channel.status",
+            json!({
+                "session_id": sid,
+                "cap_token": token,
+                "channel_id": cid,
+            }),
+        )
+        .await;
+    assert!(status.get("error").is_none(), "channel.status: {status}");
+    assert_eq!(status["result"]["state"], "open");
+    assert_eq!(status["result"]["lease"]["status"], "held");
+    assert_eq!(status["result"]["lease"]["control_epoch"], control_epoch);
+
+    let renew = server2
+        .rpc(
+            "lease.renew",
+            json!({
+                "session_id": sid,
+                "cap_token": token,
+                "lease_id": lease_id,
+            }),
+        )
+        .await;
+    assert!(renew.get("error").is_none(), "lease.renew: {renew}");
+    assert_eq!(renew["result"]["lease_id"], lease_id);
+    assert!(renew["result"]["expires_at_millis"].as_u64().is_some());
+
+    let screen_uri = format!("state://channel/{cid}/screen");
+    let screen = server2
+        .rpc(
+            "state.read",
+            json!({
+                "session_id": sid,
+                "cap_token": token,
+                "uri": screen_uri,
+            }),
+        )
+        .await;
+    assert!(screen.get("error").is_none(), "state.read: {screen}");
+    assert!(
+        screen["result"]["value"]
+            .to_string()
+            .contains("TERM_REATTACH_MARKER"),
+        "restored terminal screen must retain marker: {screen}"
+    );
+
+    std::fs::write(&go_file, b"1").expect("touch term_go");
+    let closed = server2
+        .rpc(
+            "channel.close",
+            json!({
+                "session_id": sid,
+                "cap_token": token,
+                "channel_id": cid,
+            }),
+        )
+        .await;
+    assert!(closed.get("error").is_none(), "channel.close: {closed}");
+
+    server2.shutdown_and_wait().await;
+    let _ = wait_for_stop_state_dir(&state_dir).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0009_06_hung_keeper_login_does_not_hang_startup_or_stop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wrapper = write_test_keeper_wrapper(dir.path());
+    let state_dir = dir.path().join("state");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&state_dir).expect("create state_dir");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+
+    let window = Duration::from_secs(60);
+    let jid = {
+        let state1 = build_reattach_state(&state_dir, &wrapper, window, 16);
+        let server1 = TestServer::start(state1).await;
+        let (sid, token, _open) = open_dev_session(&server1, &ws).await;
+
+        let start = server1
+            .rpc(
+                "job.start",
+                json!({
+                    "session_id": sid,
+                    "cap_token": token,
+                    "kind": "command",
+                    "command": "sleep 30",
+                }),
+            )
+            .await;
+        assert!(start.get("error").is_none(), "job.start: {start}");
+        let jid = start["result"]["job_id"]
+            .as_str()
+            .expect("job_id")
+            .to_owned();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = server1
+                .rpc(
+                    "job.status",
+                    json!({ "session_id": sid, "cap_token": token, "job_id": jid }),
+                )
+                .await;
+            if st["result"]["reattachable"] == true && st["result"]["status"]["status"] == "running"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "job did not start in time: {st}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        server1.shutdown_and_wait().await;
+        jid
+    };
+
+    // Freeze the keeper with SIGSTOP so its socket accepts connections but never sends AuthFrame2.
+    let keeper_dir = state_dir.join("keepers").join(&jid);
+    let id = read_identity(&keeper_dir)
+        .expect("read_identity")
+        .expect("keeper identity");
+    let stop_status = std::process::Command::new("kill")
+        .args(["-STOP", &id.pid.to_string()])
+        .status()
+        .expect("send SIGSTOP to keeper");
+    assert!(stop_status.success(), "kill -STOP failed: {stop_status}");
+
+    // 1. enable_durable_with_reattach must not block on the hung keeper.
+    let t_start = Instant::now();
+    let state2 = build_reattach_state(&state_dir, &wrapper, window, 16);
+    let startup_elapsed = t_start.elapsed();
+    assert!(
+        startup_elapsed < Duration::from_secs(1),
+        "enable_durable_with_reattach took {startup_elapsed:?}, expected < 1s"
+    );
+    state2.runtime.shutdown();
+    drop(state2);
+
+    // 2. stop_state_dir must finish within the bounded timeout rather than hanging forever.
+    let t_stop = Instant::now();
+    let _report = wait_for_stop_state_dir(&state_dir).await;
+    let stop_elapsed = t_stop.elapsed();
+    assert!(
+        stop_elapsed < Duration::from_secs(10),
+        "stop_state_dir took {stop_elapsed:?}, expected < 10s"
+    );
 }

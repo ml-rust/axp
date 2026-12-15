@@ -822,6 +822,28 @@ mod unix_terminal_runner {
             let _ = listener.set_nonblocking(true);
         }
 
+        // Open the listen socket and challenge file ONLY AFTER the PTY spawned
+        // and BEFORE sending `Spawned` so callers can connect as soon as the
+        // spawn handshake completes (RFC 0009 §4).
+        let listener = match axp_sandbox::bind_keeper_unix_listener(&keeper_dir) {
+            Ok(l) => l,
+            Err(e) => {
+                klog.log(&format!("failed binding keeper listen socket: {e}"));
+                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
+                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+                return 1;
+            }
+        };
+        let mut challenges = match ChallengeStore::init(&keeper_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                klog.log(&format!("failed initializing challenge store: {e}"));
+                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
+                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+                return 1;
+            }
+        };
+
         if let Err(e) = send_control_async(
             &mut first_link,
             &KeeperControl::Spawned {
@@ -857,26 +879,6 @@ mod unix_terminal_runner {
                 return 1;
             }
         }
-
-        // Open the listen socket ONLY AFTER the PTY spawned (RFC 0009 §4).
-        let listener = match axp_sandbox::bind_keeper_unix_listener(&keeper_dir) {
-            Ok(l) => l,
-            Err(e) => {
-                klog.log(&format!("failed binding keeper listen socket: {e}"));
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
-                return 1;
-            }
-        };
-        let mut challenges = match ChallengeStore::init(&keeper_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                klog.log(&format!("failed initializing challenge store: {e}"));
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
-                return 1;
-            }
-        };
 
         let mut pool = PendingPool::new(listener);
         if first_link_std.set_nonblocking(true).is_ok() {
@@ -3260,21 +3262,11 @@ mod tests {
 
         std::fs::write(&trig1, b"go").expect("trigger 1");
         let kd1_clone = kd1.clone();
-        let mut reattached = tokio::task::spawn_blocking(move || {
-            let dl = Instant::now() + Duration::from_secs(3);
-            loop {
-                match connect_and_authenticate(&kd1_clone, &key1) {
-                    Ok(link) => return Ok(link),
-                    Err(_) if Instant::now() < dl => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        })
-        .await
-        .expect("join")
-        .expect("auth 1");
+        let mut reattached =
+            tokio::task::spawn_blocking(move || connect_and_authenticate(&kd1_clone, &key1))
+                .await
+                .expect("join")
+                .expect("auth 1");
         assert!(matches!(
             reattached.recv_control().expect("hello"),
             KeeperControl::Hello { .. }
