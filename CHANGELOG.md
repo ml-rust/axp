@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `SECURITY.md` says how to report a vulnerability privately and which versions get fixes.
+- Each release has a checksum file, `SHA256SUMS-axp`, and a signed build record for the `axp` program of each platform. The README shows how to check a download.
+
+### Changed
+
+- Rust 1.88 or later is required. Earlier releases stated 1.85, but did not build with it.
+- `axp-env-oci`, `axp-env-vm`, `axp-env-vz` and `axp-env-hcs` no longer turn on the `codemode` feature of `axp-core`. An embedder that disables it now builds without `wasmtime`. Code that depends on `axp-core` with default features is not affected.
+- `wrap_async_fd`, `AsyncFdReader::new` and `AsyncFdWriter::new` in `axp_env_oci::sys_linux` use `axp_sandbox::OwnedAsyncFd` in place of `AsyncFd<OwnedFd>`. Create one with `OwnedAsyncFd::new`.
+
+### Security
+
+- `code` jobs run on `wasmtime` 36.0.24. Every earlier release uses 34.0.2, which has known sandbox escapes: a crafted WebAssembly component can take over the server process on ARM64 hosts, such as Macs with Apple silicon (CVE-2026-115893). A second escape needs a very large function and concerns every host (CVE-2026-115889). A `code` job needs no special grant, so any client that can open a session can send one. Upgrade every server. Until then, give access only to clients that you trust with the server's own user account.
+- The Windows error that 0.10.1 fixed, where a `kernel-lsm` job ran with no confinement, is in 0.8.0, 0.9.0 and 0.10.0.
+- `tokio`, `url` and `rustix` are updated to versions without known vulnerabilities.
+
 ## [0.10.1] - 2026-12-16
 
 ### Changed

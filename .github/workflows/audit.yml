@@ -1,0 +1,31 @@
+# Dependency audit against the RustSec database. CI calls it for every change.
+# It also runs daily, because a new advisory needs no change in this repo.
+
+name: Security audit
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: Audit all dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit the workspace
+        run: cargo audit --deny warnings
+      - name: Audit the fuzz targets
+        if: ${{ !cancelled() }}
+        run: cargo audit --deny warnings --file fuzz/Cargo.lock
