@@ -1116,26 +1116,34 @@ async fn client_that_disconnects_during_a_start_leaves_nothing_behind() {
             }));
             let _ = tokio::time::timeout(patience, server.client.channel_open(&terminal)).await;
         }
-        // A tree that started late writes its file by then.
+        // A slow machine needs seconds to start the first tree.
+        eventually("a tree starts", || {
+            ["job", "terminal"]
+                .iter()
+                .any(|name| (0..30).any(|round| host.ws(&format!("{name}{round}")).exists()))
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         server
             .client
             .close_session(&session.with(json!({})))
             .await
             .expect("session.close");
-        let mut started = 0;
+        // A tree that outlived the close writes its file by then.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         for name in ["job", "terminal"] {
             for round in 0..30 {
                 let Ok(text) = std::fs::read_to_string(host.ws(&format!("{name}{round}"))) else {
                     continue;
                 };
-                let pid = text.trim().parse::<i32>().expect("pid");
-                started += 1;
+                // The close can end a tree before it writes its id.
+                let Ok(pid) = text.trim().parse::<i32>() else {
+                    continue;
+                };
                 let what = format!("{name} {round} ends with its session, window {window_secs}");
                 eventually(&what, || !alive(pid)).await;
             }
         }
-        assert!(started > 0, "no round started a tree");
         server.crash();
     }
 }
@@ -1521,13 +1529,39 @@ async fn tree_that_kills_its_keeper_ends_interrupted() {
     let job = server
         .start_job(
             &session,
-            json!({ "command": "kill -KILL $PPID; sleep 300" }),
+            json!({
+                "command": "until [ -e go ]; do sleep 0.05; done; kill -KILL $PPID; sleep 300",
+            }),
         )
         .await;
+    host.touch("go");
     assert_eq!(
         server.job_end(&session, &job).await,
         JobStatusProto::Interrupted
     );
+}
+
+/// The tree can kill its keeper before the keeper reports the start. The start
+/// then fails, and no process stays behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn tree_that_kills_its_keeper_at_once_leaves_nothing() {
+    let host = Host::new();
+    let server = host.start(120, &[]).await;
+    let session = server.open(&host).await;
+    for round in 0..20 {
+        let request = session.with(json!({
+            "kind": "command",
+            "command": format!("echo $$ > pid{round}; kill -KILL $PPID; sleep 300"),
+        }));
+        if let Ok(started) = server.client.start_job(&request).await {
+            assert_eq!(
+                server.job_end(&session, &started.job_id).await,
+                JobStatusProto::Interrupted
+            );
+        }
+        let pid = read_pid(&host.ws(&format!("pid{round}"))).await;
+        eventually("the tree ends with its keeper", || !alive(pid)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
