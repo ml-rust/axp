@@ -1169,6 +1169,7 @@ mod tests {
             idempotency: key.map(|k| (k.to_owned(), "fp".to_owned())),
             released_log_seq: None,
             keeper: None,
+            env_tree_id: None,
         }
     }
 

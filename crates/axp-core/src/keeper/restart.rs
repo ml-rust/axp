@@ -478,6 +478,7 @@ mod tests {
                     key_sha256: sha256_hex(&key),
                     pipe_name: None,
                 }),
+                env_tree_id: None,
             };
             store.admit_job(&record).expect("admit job");
         }

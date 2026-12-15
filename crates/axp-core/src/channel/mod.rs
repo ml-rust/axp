@@ -1247,6 +1247,9 @@ impl Channel {
             if seq < st.ring.next_seq() {
                 return None;
             }
+            if seq > st.ring.next_seq() {
+                st.ring.advance_to(seq);
+            }
             st.ring.push(payload.clone())
         };
         self.down_wake.notify_waiters();

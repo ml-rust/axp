@@ -601,6 +601,7 @@ impl JobEngine {
                 .map(|key| (key, crate::runtime::request_fingerprint(req))),
             released_log_seq: None,
             keeper: None,
+            env_tree_id: None,
         };
         store.admit_job(&record)?;
         Ok(Admission {
@@ -1362,6 +1363,7 @@ impl JobEngine {
                 key_sha256,
                 pipe_name: None,
             }),
+            env_tree_id: None,
         };
         store.admit_job(&record)?;
         let admission = Admission {
@@ -2069,6 +2071,122 @@ impl JobEngine {
             drop(windows_dev_none_tmp);
         }
         drop(slot_guard);
+    }
+
+    /// Restore an unfinished reattachable environment job as `Running` and
+    /// spawn a background task that waits briefly for environment adoption,
+    /// drains recovered stream FDs into the replay log, and finalizes the job
+    /// (RFC 0009 §11).
+    pub fn restore_reattachable_env_job(
+        &self,
+        record: &crate::durable::JobRecord,
+        store: Arc<crate::durable::DurableStore>,
+    ) -> Result<()> {
+        let Some(tree_id) = record.env_tree_id.clone() else {
+            return Err(Error::InvalidParams {
+                reason: "job record has no env_tree_id".to_owned(),
+            });
+        };
+        let log_path = store.job_log_path(&record.id)?;
+        let log = crate::job::log::FileJobReplayLog::open_recovering(&log_path, self.log_byte_cap)?;
+        let (events, _recovered) =
+            crate::durable::JobEventFile::open_recovering(&store.job_events_path(&record.id)?)?;
+        let mut job = Job::new(
+            record.id.clone(),
+            record.session_id.clone(),
+            record.payload.clone(),
+            record.cwd.clone(),
+            Box::new(log),
+        );
+        job.reattachable = true;
+        job.event_file = Some(events);
+        let job_id = job.id.clone();
+        let session_id = job.session_id.clone();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.cancels().insert(
+            job_id.clone(),
+            CancelEntry {
+                signal: cancel_tx,
+                #[cfg(feature = "codemode")]
+                code_interrupt: None,
+                #[cfg(feature = "codemode")]
+                host_capability_cancel: None,
+                cancel_token: None,
+                environment_binding: record.environment_binding.clone(),
+                env_stop_mode: None,
+            },
+        );
+        let handle = self.jobs.insert(job);
+        let engine = self.clone();
+        let env_binding = record.environment_binding.clone();
+        let env_reg = self
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        tokio::spawn(async move {
+            drop(cancel_rx);
+            let mut adopted_handle: Option<Arc<dyn crate::environment::EnvironmentHandle>> = None;
+            if let (Some(reg), Some((env_id, _gen))) = (env_reg.as_ref(), env_binding.as_ref()) {
+                for _ in 0..40 {
+                    if let Some(h) = reg.get_handle(env_id) {
+                        adopted_handle = Some(h);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            if let Some(env_handle) = adopted_handle {
+                #[cfg(unix)]
+                if let Some((stdout_fd, stderr_fd)) = env_handle.take_kept_tree_fds(&tree_id) {
+                    use std::io::Read as _;
+                    let mut tasks = Vec::new();
+                    if let Some(fd) = stdout_fd {
+                        let job_handle = Arc::clone(&handle);
+                        let eng = engine.clone();
+                        tasks.push(tokio::task::spawn_blocking(move || {
+                            let mut file = std::fs::File::from(fd);
+                            let mut buf = [0u8; 8192];
+                            while let Ok(n) = file.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let _ = eng.push_log(
+                                    &job_handle,
+                                    LogStream::Stdout,
+                                    Bytes::copy_from_slice(&buf[..n]),
+                                );
+                            }
+                        }));
+                    }
+                    if let Some(fd) = stderr_fd {
+                        let job_handle = Arc::clone(&handle);
+                        let eng = engine.clone();
+                        tasks.push(tokio::task::spawn_blocking(move || {
+                            let mut file = std::fs::File::from(fd);
+                            let mut buf = [0u8; 8192];
+                            while let Ok(n) = file.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let _ = eng.push_log(
+                                    &job_handle,
+                                    LogStream::Stderr,
+                                    Bytes::copy_from_slice(&buf[..n]),
+                                );
+                            }
+                        }));
+                    }
+                    for t in tasks {
+                        let _ = t.await;
+                    }
+                }
+                let _ = env_handle.lost().await;
+            }
+            engine.finish_job(job_id.clone(), session_id, handle, JobStatus::Interrupted);
+            engine.cancels().remove(&job_id);
+        });
+        Ok(())
     }
 
     /// Register a restored keeper-supervised job as `Running` and enqueue its
@@ -3011,18 +3129,38 @@ impl JobEngine {
             (None, None)
         };
 
-        let mut proc = match env
-            .spawn(EnvironmentExec {
-                argv: vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()],
-                env: env_vars,
-                cwd: env_cwd.clone(),
-                tty: false,
-                terminal_size: None,
-                stdin: false,
-                proxy_password,
-            })
-            .await
-        {
+        let reattach_window = self.reattach_window();
+        let reattach_env = !reattach_window.is_zero()
+            && admission.store.is_some()
+            && env.handle.supports_reattach_trees();
+        let exec_spec = EnvironmentExec {
+            argv: vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()],
+            env: env_vars,
+            cwd: env_cwd.clone(),
+            tty: false,
+            terminal_size: None,
+            stdin: false,
+            proxy_password,
+        };
+        let spawn_res = if reattach_env {
+            let (session_expires_at_ms, session_idle_deadline_ms) =
+                self.session_deadline_snapshot(&req.session_id);
+            let reattach_spec = crate::environment::provider::TreeReattachSpec {
+                reattach: true,
+                reattach_window_secs: Some(reattach_window.as_secs()),
+                session_expires_at_ms,
+                session_idle_deadline_ms,
+                job_timeout_ms: self
+                    .job_timeout
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            };
+            env.handle
+                .spawn_with_reattach(exec_spec, reattach_spec)
+                .await
+        } else {
+            env.spawn(exec_spec).await
+        };
+        let mut proc = match spawn_res {
             Ok(p) => p,
             Err(e) => {
                 if let Some(guard) = tree_guard {
@@ -3030,6 +3168,11 @@ impl JobEngine {
                 }
                 return Err(e);
             }
+        };
+        let env_tree_id = if reattach_env {
+            proc.tree_id().map(str::to_owned)
+        } else {
+            None
         };
 
         let mut job = match self.new_job(&admission, req, env_cwd) {
@@ -3042,6 +3185,14 @@ impl JobEngine {
                 return Err(err);
             }
         };
+        if let Some(tree_id) = &env_tree_id {
+            job.reattachable = true;
+            if let Some((store, record)) = &admission.store {
+                let mut updated = record.clone();
+                updated.env_tree_id = Some(tree_id.clone());
+                let _ = store.admit_job(&updated);
+            }
+        }
         let env_stop_mode = Arc::new(Mutex::new(None));
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancels().insert(

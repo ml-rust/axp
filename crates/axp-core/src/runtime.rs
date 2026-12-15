@@ -196,6 +196,7 @@ impl AxpRuntime {
         state.register_provider("channel_leases", Arc::new(channels.lease_state_provider()));
         let terminal_screens = Arc::new(TerminalScreenStore::new(state.clone()));
         state.register_provider("terminal_screens", terminal_screens.clone());
+        channels.set_terminal_screens(Arc::clone(&terminal_screens));
 
         {
             let screens = Arc::clone(&terminal_screens);

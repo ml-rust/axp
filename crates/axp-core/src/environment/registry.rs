@@ -641,6 +641,16 @@ impl EnvironmentRegistry {
         )
     }
 
+    /// Return the live provider handle for `env_id`, if present and running.
+    pub fn get_handle(&self, env_id: &str) -> Option<Arc<dyn EnvironmentHandle>> {
+        self.inner
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(env_id)
+            .and_then(|e| e.handle.clone())
+    }
+
     /// Replace the active [`EnvironmentPolicy`], invalidating any stale probe cache entries.
     pub fn set_policy(&self, policy: EnvironmentPolicy) {
         let creating_permits = policy.max_environments_creating.max(1);

@@ -25,7 +25,7 @@ pub use provider::{
     BoxFuture, EnvironmentExec, EnvironmentHandle, EnvironmentLoss, EnvironmentProcess,
     EnvironmentProvider, EnvironmentRecord, EnvironmentSpec, EnvironmentTemplate, ExitStatus,
     ImagePullPolicy, InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, RootfsMode,
-    ShareSpec, ShareVerification, TerminalSize,
+    ShareSpec, ShareVerification, TerminalSize, TreeReattachSpec,
 };
 pub use registry::{
     BoundEnvironmentInfo, EnvironmentBindingSnapshot, EnvironmentChannelsHook,

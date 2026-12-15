@@ -120,6 +120,9 @@ pub struct JobRecord {
     /// Reattachable keeper reference when supervised by a keeper (RFC 0009 §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeper: Option<KeeperRef>,
+    /// Provider-assigned kept tree identifier for reattachable environment jobs (RFC 0009 §11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_tree_id: Option<String>,
 }
 
 /// One stored `(session_id, idempotency_key)` entry.
@@ -188,6 +191,7 @@ mod tests {
             idempotency: None,
             released_log_seq: None,
             keeper: None,
+            env_tree_id: None,
         };
         let json_without_keeper = serde_json::to_string(&job).expect("serialize job");
         assert!(!json_without_keeper.contains("\"keeper\""));

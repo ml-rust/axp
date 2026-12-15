@@ -12,7 +12,7 @@ use axp_core::Result;
 use axp_core::environment::{
     BoxFuture, EnvironmentExec, EnvironmentHandle, EnvironmentLoss, EnvironmentProcess,
     EnvironmentProvider, EnvironmentRecord, EnvironmentSpec, EnvironmentTemplate, ExitStatus,
-    InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, TerminalSize,
+    InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, TerminalSize, TreeReattachSpec,
 };
 
 /// Configuration for [`OciEnvironmentProvider`].
@@ -367,6 +367,54 @@ impl EnvironmentHandle for OciEnvironmentHandle {
             Box::pin(async { Ok(()) })
         }
     }
+
+    fn supports_reattach_trees(&self) -> bool {
+        self.supports_reattach_trees()
+    }
+
+    fn spawn_with_reattach(
+        &self,
+        spec: EnvironmentExec,
+        reattach: TreeReattachSpec,
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentProcess>>> {
+        #[cfg(target_os = "linux")]
+        {
+            let opts = crate::control::TreeReattachOptions {
+                reattach: reattach.reattach,
+                window_secs: reattach.reattach_window_secs,
+                session_expires_at_ms: reattach.session_expires_at_ms,
+                session_idle_deadline_ms: reattach.session_idle_deadline_ms,
+                job_timeout_ms: reattach.job_timeout_ms,
+            };
+            Box::pin(self.inner.spawn_with_reattach(spec, opts))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (spec, reattach);
+            Box::pin(async {
+                Err(Error::EnvironmentBackendUnavailable {
+                    reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
+                })
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn take_kept_tree_fds(
+        &self,
+        tree_id: &str,
+    ) -> Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.control.take_kept_tree_fds(tree_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = tree_id;
+            None
+        }
+    }
 }
 
 /// Handle to one isolated process tree inside an OCI container environment.
@@ -458,6 +506,17 @@ impl EnvironmentProcess for OciEnvironmentProcess {
                     cause: None,
                 })
             })
+        }
+    }
+
+    fn tree_id(&self) -> Option<&str> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(&self.inner.tree_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 }
@@ -793,7 +852,7 @@ mod linux_impl {
     }
 
     pub(super) struct LinuxProcess {
-        tree_id: String,
+        pub(super) tree_id: String,
         tty: bool,
         pub(super) stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
         output: Option<ProcessOutput>,

@@ -345,9 +345,26 @@ impl AxpRuntime {
             .collect();
         // RFC 0009 §12 Steps 1-2: classify live keepers before sweeping spawn logs.
         let mut alive_owners: HashSet<String> = HashSet::new();
+        let mut reattached_env_trees: HashSet<String> = HashSet::new();
         let mut live_keeper_pids: Vec<u32> = Vec::new();
         for record in &stored.jobs {
             let Some(kref) = &record.keeper else {
+                if let Some(tree_id) = &record.env_tree_id
+                    && live.contains(&record.session_id)
+                    && !reattach_window.is_zero()
+                    && record.released_log_seq.is_none()
+                    && store
+                        .job_events_path(&record.id)
+                        .ok()
+                        .and_then(|p| crate::durable::JobEventFile::open_recovering(&p).ok())
+                        .is_none_or(|(_, evs)| {
+                            !evs.iter()
+                                .any(|e| matches!(e, axp_proto::JobEventFrame::Terminal { .. }))
+                        })
+                {
+                    alive_owners.insert(record.id.as_str().to_owned());
+                    reattached_env_trees.insert(tree_id.clone());
+                }
                 continue;
             };
             let id = crate::keeper::records::read_identity(&kref.dir)
@@ -573,6 +590,7 @@ impl AxpRuntime {
         restored.channels += channels.len();
         self.channels.insert_restored(channels);
         restored.reattached_owners = alive_owners;
+        restored.reattached_owners.extend(reattached_env_trees);
 
         // Ids continue above every id an earlier boot may have issued.
         for kind in [IdKind::Session, IdKind::Job, IdKind::Channel, IdKind::Lease] {
@@ -635,6 +653,24 @@ impl AxpRuntime {
         reconnect_sem: Arc<tokio::sync::Semaphore>,
     ) -> Result<bool> {
         let Some(kref) = record.keeper.clone() else {
+            if !reattach_window.is_zero()
+                && record.env_tree_id.is_some()
+                && record.released_log_seq.is_none()
+            {
+                let (_events, frames) =
+                    JobEventFile::open_recovering(&store.job_events_path(&record.id)?)?;
+                let terminal = frames.iter().rev().find_map(|f| match f {
+                    JobEventFrame::Terminal {
+                        status, ts_millis, ..
+                    } => Some((status.clone(), *ts_millis)),
+                    _ => None,
+                });
+                if terminal.is_none() {
+                    self.engine
+                        .restore_reattachable_env_job(&record, Arc::clone(store))?;
+                    return Ok(true);
+                }
+            }
             return self.restore_job(store, record).map(|_| false);
         };
         let log_path = store.job_log_path(&record.id)?;
@@ -871,6 +907,7 @@ mod tests {
             idempotency: Some(("k".to_owned(), "fp".to_owned())),
             released_log_seq: None,
             keeper: None,
+            env_tree_id: None,
         }
     }
 
