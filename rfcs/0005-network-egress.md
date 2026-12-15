@@ -213,9 +213,10 @@ The time before a decision is therefore bounded by the sum of the request, resol
 | Range | Rule |
 | --- | --- |
 | `::ffff:0:0/96`, `::/96` | Judged by the embedded IPv4 address |
-| `64:ff9b::/96`, `64:ff9b:1::/48` | Judged by the embedded IPv4 address |
+| `64:ff9b::/96` | Judged by the embedded IPv4 address |
+| `64:ff9b:1::/48` | Judged by the embedded IPv4 address. The network picks the prefix length, so the address is public only when its `/48`, `/56`, `/64` and `/96` readings (RFC 6052) are all public. When bits 48 to 95 are zero, only the `/96` reading counts. |
 | `2002::/16` (6to4) | Judged by the embedded IPv4 address |
-| `2001::/32` (Teredo) | Always non-public |
+| `2001::/23`, which holds Teredo (`2001::/32`) | Non-public, except `2001:1::1` to `2001:1::3`, `2001:3::/32` and `2001:4:112::/48` |
 
 Examples of non-public ranges: loopback, RFC 1918 private ranges, `fc00::/7`, link-local (`169.254.0.0/16`, which holds cloud metadata services, and `fe80::/10`), `100.64.0.0/10`, the documentation ranges, `fec0::/10`, multicast and broadcast.
 

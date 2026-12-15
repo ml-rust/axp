@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- `JobRecord` gained `net_grants` and `LeaseTableSnapshot`, `StatusResp` and `LeaseCommit` gained input position fields. `TerminalKeeperCore::commit_lease` gained a parameter. Add them to struct literals and calls.
+
+### Fixed
+
+- A job whose in-process handler panics before it returns its future reports `failed`. Before, it stayed `running` until the session closed or the server stopped.
+- `job.start` with `wait_ms` responds on time when an in-process handler blocks without yielding. Before, the response came only after the handler ended.
+- A server and a keeper stay connected when a message close to 1 MiB arrives together with the next one. Before, the link closed.
+- A reattachable terminal stays open when another session takes control while input is queued. Before, the first input of the new holder could close the terminal with `error`. A terminal opened by 0.10.0 keeps the old behaviour until it closes.
+- A reattachable terminal keeps its queued input when a client reconnects or the server restarts, and control goes to no other session. Before, the input was dropped although the client received an `ack` for it. A terminal opened by 0.10.0 keeps the old behaviour until it closes.
+- A lease held by a session that expired while no server ran ends at the restart. Before, it blocked control until its TTL ran out.
+- A terminal that opens while its session closes ends with the session. Before, it could keep running with no owner.
+- The server finishes a request whose client disconnects. Before, a disconnect during `channel.open` could leave a terminal that no session owned, and `session.close` could stop halfway. A `job.start` or MCP tool call whose client disconnects now runs on until it ends, is cancelled, or its session closes.
+- A reattachable Windows job that writes more than its log cap (64 MiB by default) ends and reports `failed` with `log buffer overflow`, as on Linux and macOS. Before, it kept running, lost its output silently, and reported `exited`.
+- A client can reconnect to a reattachable Windows terminal that retains more than 8 MiB of output. Before, the server lost its link to the terminal on each attempt. The default retention of 1 MiB is not affected.
+- A Windows host accepts `hcs` environment templates. Before, it refused a Linux `workdir` such as `/workspace`, which every template needs, with `environment_cwd_invalid`. Working directories and workspace subdirectories inside the guest now use guest paths, such as `/c/work/app` for `C:\work\app`.
+- A durable Windows host recovers a job log that a crash left incomplete. Before, the recovery failed with `Access is denied`.
+- `read_file` on Windows accepts an `fs.read` grant that covers the file. Before, it was denied in a session without implicit workspace read.
+- A process tree that ends in an environment with a shared egress proxy closes all its tunnels. Before, a tunnel that opened at that moment could stay open and delay the end of the job or terminal.
+
+### Security
+
+- On Windows, a job or terminal under the `kernel-lsm` tier, or under `container` without an environment, fails. Before, a client with `proc.spawn` that asked for one of these tiers ran a job with no file or network confinement, also on a host that refuses `dev-none`. Upgrade every Windows host. Until then, give its bootstrap token only to clients that you trust with the server's own user account.
+- After a server restart, no session can take control of a reattached terminal before its keeper returns the lease table. Before, a session with `channel.control` could take control past a lease that another session held. Until you upgrade, start the server with `--reattach-window-secs 0` when sessions that do not trust each other share a terminal.
+- A job that starts with fewer `net.connect` grants than its session keeps its own grants after a server restart. Before, it got every `net.connect` grant of the session. A job started by 0.10.0 still gets the session's grants after a restart: cancel it before you upgrade, or open a session with only the grants that the job needs.
+- On Windows, a job or terminal fails with `resource_unavailable` when another directory replaced the session's workspace at the same path, as on Linux and macOS. Before, it ran in the new directory.
+- The egress proxy refuses a DNS name that resolves to an unassigned part of `2001::/23`, or to a `64:ff9b:1::/48` address that holds a private IPv4 address behind a prefix shorter than `/96`. Before, it treated both as public.
+
 ## [0.10.0] - 2026-12-15
 
 ### Added

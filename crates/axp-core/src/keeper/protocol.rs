@@ -525,6 +525,26 @@ impl KeeperSpawnSpec {
     }
 }
 
+/// The point where a hand-over of control cut the terminal input
+/// (RFC 0004 §4). Input of an older epoch is discarded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputFence {
+    /// Oldest control epoch whose input still applies.
+    pub epoch: u64,
+    /// First `seq` of that epoch. The numbers below it are used up, also
+    /// those the keeper never received.
+    pub first_seq: u64,
+}
+
+/// Input a terminal keeper holds and has not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInput {
+    /// Highest queued `seq`.
+    pub last_seq: u64,
+    /// Unwritten bytes.
+    pub bytes: u64,
+}
+
 /// Control messages exchanged over `FrameKind::Control` on the keeper link
 /// (RFC 0009 §§5–13).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,6 +700,10 @@ pub enum KeeperControl {
         table_json: String,
         /// New control epoch when holder changes.
         new_control_epoch: Option<u64>,
+        /// Which input stays valid. Absent from a runtime before 0.10.1: the
+        /// new epoch then discards all queued input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<InputFence>,
     },
     /// Keeper confirmation of committed lease table and fence.
     LeaseCommitted {
@@ -702,6 +726,9 @@ pub enum KeeperControl {
         /// keeper knows it after a server restart.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_written_seq: Option<u64>,
+        /// Input the keeper holds and has not written, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_queued: Option<QueuedInput>,
         /// Active control epoch.
         control_epoch: u64,
         /// Stored lease table JSON, if any.
@@ -910,6 +937,10 @@ mod tests {
             KeeperControl::LeaseCommit {
                 table_json: "{}".to_owned(),
                 new_control_epoch: Some(3),
+                input: Some(InputFence {
+                    epoch: 3,
+                    first_seq: 12,
+                }),
             },
             KeeperControl::LeaseCommitted {
                 control_epoch: 3,
@@ -921,6 +952,10 @@ mod tests {
                 seq: 10,
                 up_next_seq: 5,
                 last_written_seq: Some(2),
+                up_queued: Some(QueuedInput {
+                    last_seq: 4,
+                    bytes: 9,
+                }),
                 control_epoch: 3,
                 lease_table_json: Some("{}".to_owned()),
                 egress_credential: Some("cred".to_owned()),

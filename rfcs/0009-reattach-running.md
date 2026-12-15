@@ -289,7 +289,7 @@ The keeper owns the terminal's data path. The server relays frames between attac
 - **Pipelining:** the server sends `up` frames to the keeper without waiting for a reply. A keystroke costs one local message to the keeper and one coalesced `written` back.
 - **`up_next_seq`:** the keeper owns it. `hello.up_next_seq` after a restart comes from the keeper, together with the highest written `seq`. Every queued frame stays queued across a server restart, so the client never resends it.
 - **Partial writes:** a terminal that takes part of a frame keeps the rest at the head of the queue. The keeper writes the rest before any later frame.
-- **Epochs:** each `up` frame carries its `control_epoch`. A `fence` with a new epoch discards every queued frame of an older epoch that has not started. A started frame completes. The keeper returns `epoch_end_seq` as RFC 0004 defines it: one past the highest frame of the old epoch that applied. It keeps `epoch_end_seq` for the last 16 epochs.
+- **Epochs:** each `up` frame carries its `control_epoch`. A hand-over to another session discards every queued frame of an older epoch that has not started. A started frame completes. The numbers of discarded frames stay used, also those the keeper never received. A new epoch that gives control to no other session discards nothing (RFC 0004 §4). The keeper returns `epoch_end_seq` as RFC 0004 defines it: one past the highest frame of the old epoch that applied. It keeps `epoch_end_seq` for the last 16 epochs.
 - **Keeper loss:** a killed keeper loses its queue. Those frames were never acknowledged, and the channel ends (§12).
 
 **Screen:** when the channel offers `snapshot`, the keeper holds the only screen model. That model is the full terminal parser state: modes, the alternate screen, the cursor and any partial escape sequence. The server reads `state://channel/<id>/screen` from the keeper on each request. No parser state crosses a restart, so none is lost.
@@ -308,7 +308,7 @@ A channel whose keeper reattaches keeps its explicit leases. This replaces "leas
 
 **One owner:** the keeper stores the lease table, never the database. A reattachable channel lives exactly as long as its keeper, so its leases need no other store. The server keeps the lease logic. The keeper stores the server's table as an opaque value, next to the epoch it fences.
 
-**Transition:** every lease change is one `lease_commit` message: the new table, and the new `control_epoch` when the holder changes.
+**Transition:** every lease change is one `lease_commit` message: the new table, the new `control_epoch` when the holder changes, and the input fence. The fence is the oldest epoch whose input still applies and its first `seq`. Only a hand-over to another session moves it.
 
 1. The server sends `lease_commit`. It grants nothing yet.
 2. The keeper applies the fence, if any, and stores the table. Both happen in one step of its single-thread loop.
@@ -320,8 +320,8 @@ A server crash before step 2 leaves the old table and the old epoch. A crash aft
 **At restart:**
 
 - **Deadlines:** lease and request deadlines are wall-clock times. Time passes during the downtime as it does during any disconnect.
-- **Expired leases:** a lease whose deadline passed ends with `expired`. The server applies it as a normal `lease_commit`, with a fence when the holder changes.
-- **Implicit leases:** an implicit lease belongs to a control attachment. Every attachment drops at a restart, so implicit leases end as they do on any disconnect. The server commits that change before it accepts attachments.
+- **Expired leases:** a lease whose deadline passed ends with `expired`. The server applies it as a normal `lease_commit`, with a fence when the holder changes. A lease whose session ended during the downtime ends with `session_ended`.
+- **Implicit leases:** an implicit lease belongs to a control attachment. Every attachment drops at a restart, so implicit leases end as they do on any disconnect. The server commits that change before it accepts a `control` attachment or a `lease` request. The input queued in the keeper still applies.
 - **Interrupted channels:** a channel that ends as `interrupted` ends its leases, as today.
 
 ### 10. Egress
@@ -337,6 +337,7 @@ The keeper holds a tree's proxy listeners. The proxy itself stays in the server,
 
 - **Handoff:** the keeper passes duplicates of its listeners to each authenticated server with `SCM_RIGHTS`.
 - **Credentials:** the keeper returns the tree's proxy credential after authentication. The server never stores it.
+- **Grants:** the job record stores the `net.connect` grants that the job started with. The restored proxy uses them, so a job that narrowed its session's grants stays narrow. A record from release `0.10.0` has none, and its job gets the session's grants.
 - **During downtime:** no proxy accepts connections. A new connection from the tree waits in the listener's backlog, or fails when the backlog is full. No traffic leaves the tree.
 - **Open tunnels:** they close at the restart. This is the one effect of a restart that a process inside the tree can see.
 - **Accounting:** connection counts restart at zero, which matches, because every tunnel closed. Connection-rate buckets restart full. A tree can therefore open one extra burst after a restart.

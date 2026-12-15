@@ -41,13 +41,16 @@ pub(crate) fn validate_read_file_path(
     } else {
         cwd.join(requested)
     };
-    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+    let Ok(canonical) = crate::workspace::canonicalize(&candidate) else {
         return Err(Error::WorkspaceViolation {
             path: PathBuf::from(raw_path),
         });
     };
+    // A Windows grant can name a drive path with or without its `\\?\` prefix.
+    let granted = |path: PathBuf| capabilities.permits(&RuntimeCapability::FsRead(path));
     if (implicit_workspace_read && workspace.contains(&canonical))
-        || capabilities.permits(&RuntimeCapability::FsRead(canonical.clone()))
+        || granted(canonical.clone())
+        || (cfg!(windows) && std::fs::canonicalize(&canonical).is_ok_and(granted))
     {
         Ok(canonical)
     } else {
@@ -229,7 +232,7 @@ mod tests {
         let caps = CapabilitySet::default();
 
         let resolved = validate_read_file_path("note.txt", &ws, &cwd, &caps, true).unwrap();
-        assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
+        assert_eq!(resolved, crate::workspace::canonicalize(&file).unwrap());
     }
 
     #[test]
@@ -255,7 +258,10 @@ mod tests {
             std::fs::canonicalize(outside.path()).unwrap(),
         )]);
         let allowed = validate_read_file_path(&raw, &ws, &cwd, &with_grant, true).unwrap();
-        assert_eq!(allowed, secret_canon);
+        assert_eq!(
+            allowed,
+            crate::workspace::canonicalize(&secret_canon).unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -327,6 +333,6 @@ mod tests {
             CapabilitySet::new(vec![RuntimeCapability::FsRead(ws.root().to_path_buf())]);
         let allowed =
             validate_read_file_path("note.txt", &ws, ws.root(), &with_grant, false).unwrap();
-        assert_eq!(allowed, std::fs::canonicalize(&file).unwrap());
+        assert_eq!(allowed, crate::workspace::canonicalize(&file).unwrap());
     }
 }

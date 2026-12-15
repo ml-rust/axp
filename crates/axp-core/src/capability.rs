@@ -607,6 +607,17 @@ impl CapabilitySet {
         &self.grants
     }
 
+    /// The targets of every `net.connect` grant in this set.
+    pub(crate) fn net_connect_targets(&self) -> Vec<NetConnectTarget> {
+        self.grants
+            .iter()
+            .filter_map(|g| match g {
+                RuntimeCapability::NetConnect(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Returns `true` if any grant in this set permits `requested`.
     pub fn permits(&self, requested: &RuntimeCapability) -> bool {
         self.grants.iter().any(|g| g.permits(requested))
@@ -2600,7 +2611,13 @@ mod tests {
         .unwrap();
         assert_eq!(ok_reports[0].enforced_by, axp_proto::EnforcedBy::None);
         assert_eq!(ok_reports[1].enforced_by, axp_proto::EnforcedBy::Runtime);
-        assert_eq!(ok_reports[1].guarantees, vec!["proc.spawn_gate"]);
+        let spawn_guarantees: &[&str] = if cfg!(windows) {
+            // A Job Object ends the tree on every Windows tier.
+            &["proc.spawn_gate", "proc.tree_teardown"]
+        } else {
+            &["proc.spawn_gate"]
+        };
+        assert_eq!(ok_reports[1].guarantees, spawn_guarantees);
         assert_eq!(ok_reports[2].enforced_by, axp_proto::EnforcedBy::Runtime);
         assert_eq!(ok_reports[2].guarantees, vec!["tool.gate"]);
         assert_eq!(ok_reports[3].enforced_by, axp_proto::EnforcedBy::Runtime);
@@ -2777,9 +2794,9 @@ mod tests {
         let unexpanded = expand_channel_capabilities(&caps, false);
         assert_eq!(unexpanded.grants(), caps.grants());
 
-        // With terminal profile on unix, pty.open expands and deduplicates.
+        // With terminal profile, pty.open expands and deduplicates.
         let expanded = expand_channel_capabilities(&caps, true);
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             assert_eq!(
                 expanded.grants(),
                 &[

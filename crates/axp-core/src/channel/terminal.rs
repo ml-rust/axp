@@ -576,6 +576,7 @@ pub(crate) async fn spawn_terminal_pty(
         implicit_workspace_read,
     )
     .with_tty(true);
+    crate::job::require_windows_tier(tier)?;
     let argv = resolve_windows_argv(&validated.argv, &resolved_cwd)?;
     let application_name = PathBuf::from(&argv[0]);
     let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);

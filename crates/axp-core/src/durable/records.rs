@@ -128,6 +128,11 @@ pub struct JobRecord {
     /// Provider-assigned kept tree identifier for reattachable environment jobs (RFC 0009 §11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_tree_id: Option<String>,
+    /// The `net.connect` targets the job was admitted with. A job can hold
+    /// fewer than its session. Absent on a job without its own egress proxy,
+    /// and on a record that release `0.10.0` wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_grants: Option<Vec<String>>,
 }
 
 /// One stored `(session_id, idempotency_key)` entry.
@@ -201,6 +206,7 @@ mod tests {
             released_log_seq: None,
             keeper: None,
             env_tree_id: None,
+            net_grants: None,
         };
         let json_without_keeper = serde_json::to_string(&job).expect("serialize job");
         assert!(!json_without_keeper.contains("\"keeper\""));

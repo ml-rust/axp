@@ -121,6 +121,10 @@ pub(crate) async fn mcp_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    crate::router::run_to_end(handle_mcp_post(state, headers, body)).await
+}
+
+async fn handle_mcp_post(state: AppState, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !accept_allows_json(&headers) {
         return (
             StatusCode::NOT_ACCEPTABLE,
@@ -300,6 +304,10 @@ pub(crate) async fn mcp_delete_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
+    crate::router::run_to_end(handle_mcp_delete(state, headers)).await
+}
+
+async fn handle_mcp_delete(state: AppState, headers: HeaderMap) -> Response {
     if headers.contains_key("x-axp-session-id") {
         return artifact_error_response(
             StatusCode::BAD_REQUEST,

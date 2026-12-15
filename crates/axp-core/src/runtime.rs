@@ -1450,17 +1450,6 @@ impl AxpRuntime {
 
     /// Start a job and wait for inline completion when `req.wait_ms` is set.
     pub async fn start_job_response(&self, req: &JobStartRequest) -> Result<JobStartResponse> {
-        if let Some(wait_ms) = req.wait_ms
-            && wait_ms > 0
-            && !req.dry_run
-            && req.idempotency_key.is_none()
-            && let Some(resp) = self
-                .engine
-                .start_in_process_and_wait_inline(req, wait_ms)
-                .await?
-        {
-            return Ok(resp);
-        }
         let job_id = self.start_job(req).await?;
         if let Some(wait_ms) = req.wait_ms {
             self.wait_job_response(&req.session_id, &job_id, wait_ms)
@@ -2072,7 +2061,8 @@ impl AxpRuntime {
             ws.verify_identity()?;
         }
 
-        self.channels
+        let opened = self
+            .channels
             .open_terminal_channel(
                 session_id,
                 workspace.as_ref(),
@@ -2087,7 +2077,14 @@ impl AxpRuntime {
                 bound_env,
                 reserved_id,
             )
-            .await
+            .await?;
+        // A session that closed while the terminal started did not see it, so
+        // the terminal ends here. One that closes later finds it.
+        if let Err(err) = self.active_session(session_id) {
+            self.channels.on_session_closed_and_wait(session_id).await;
+            return Err(err);
+        }
+        Ok(opened)
     }
 
     /// Return current status for a reachable channel covered by a `channel.observe`
@@ -4138,6 +4135,113 @@ mod tests {
         );
     }
 
+    /// A runtime with one capability `run` and a session that may call it.
+    fn runtime_with_run_capability<H>(handler: H) -> (AxpRuntime, SessionId)
+    where
+        H: for<'a> Fn(
+                &'a serde_json::Value,
+                crate::InvocationContext,
+            ) -> crate::InProcessFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let provider = InProcessProvider::builder("sync")
+            .capability(
+                "run",
+                "Run synchronous work",
+                "run(): string",
+                serde_json::json!({"type": "object", "additionalProperties": false}),
+                handler,
+            )
+            .build()
+            .expect("valid provider");
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(Arc::new(provider))
+            .expect("register provider");
+        let (session_id, _token) = runtime
+            .open_session(
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::new(vec![RuntimeCapability::Tool("run".into())]),
+                SessionOptions {
+                    allow_in_process_providers: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open session");
+        (runtime, session_id)
+    }
+
+    fn run_request(session_id: &SessionId, wait_ms: Option<u64>) -> JobStartRequest {
+        JobStartRequest {
+            session_id: session_id.clone(),
+            cap_token: String::new(),
+            payload: JobPayload::Capability {
+                name: "run".into(),
+                params: serde_json::json!({}),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            dry_run: false,
+            wait_ms,
+            idempotency_key: None,
+            expected_revision: None,
+        }
+    }
+
+    /// A handler can panic before it returns its future. The job must fail, not
+    /// stay `running` for ever.
+    #[tokio::test]
+    async fn in_process_handler_that_panics_before_its_future_fails_the_job() {
+        let (runtime, session_id) = runtime_with_run_capability(|_params, _ctx| {
+            panic!("panicked before the future");
+        });
+
+        let job_id = runtime
+            .start_job(&run_request(&session_id, None))
+            .await
+            .expect("start job");
+        match wait_for_terminal(&runtime, &job_id).await {
+            JobStatus::Failed { reason, .. } => {
+                assert!(reason.contains("panicked before the future"), "{reason}");
+            }
+            other => panic!("expected failed, got {other:?}"),
+        }
+    }
+
+    /// `wait_ms` bounds the response even when the handler never yields.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_ms_bounds_the_response_for_a_handler_that_never_yields() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let (runtime, session_id) = runtime_with_run_capability(move |_params, _ctx| {
+            // The timeout only ends the test when `wait_ms` is not honoured.
+            let released = gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok();
+            Box::pin(async move { Ok(InProcessOutput::text(format!("released={released}"))) })
+        });
+
+        let pending = runtime
+            .start_job_response(&run_request(&session_id, Some(20)))
+            .await
+            .expect("start job");
+        assert_eq!(
+            pending.status, None,
+            "the response came only after the handler ended"
+        );
+
+        release.send(()).expect("handler still waits");
+        assert_eq!(
+            wait_for_terminal(&runtime, &pending.job_id).await,
+            JobStatus::Exited { code: 0 }
+        );
+    }
+
     #[tokio::test]
     async fn start_job_response_with_wait_ms_returns_early_on_awaiting_approval() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4448,6 +4552,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn delegated_session_ttl_expiry_cancels_running_job() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::new(dir.path()).expect("workspace");

@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_sandbox::windows::WindowsJobObject;
-use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::io::{AsyncWrite, AsyncWriteExt as _, ReadHalf};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::error::{Error, Result};
@@ -33,6 +33,11 @@ use crate::keeper::protocol::{
 /// Most bytes queued for one link before the keeper drops it. The keeper
 /// keeps its own retention, so a dropped server reconnects and fetches.
 const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Queued bytes from which [`ActiveLink::has_room`] is `false`. A terminal
+/// keeper then holds its output back, so a long replay cannot reach
+/// [`MAX_QUEUED_BYTES`] and drop the link.
+const QUEUE_HIGH_WATER: usize = 1024 * 1024;
 
 /// Wait before retrying a failed pipe instance creation.
 const CREATE_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -55,6 +60,8 @@ pub(crate) struct LinkWriter {
     id: u64,
     tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     queued: Arc<AtomicUsize>,
+    /// Signalled after each write.
+    written: Arc<Notify>,
     reader: AbortHandle,
     writer: Option<JoinHandle<()>>,
 }
@@ -231,11 +238,18 @@ pub(crate) fn start_link(
     let reader = tokio::spawn(run_reader(id, read_half, events)).abort_handle();
     let (tx, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
-    let writer = tokio::spawn(run_writer(write_half, rx, Arc::clone(&queued)));
+    let written = Arc::new(Notify::new());
+    let writer = tokio::spawn(run_writer(
+        write_half,
+        rx,
+        Arc::clone(&queued),
+        Arc::clone(&written),
+    ));
     LinkWriter {
         id,
         tx: Some(tx),
         queued,
+        written,
         reader,
         writer: Some(writer),
     }
@@ -262,11 +276,14 @@ async fn run_reader(
     }
 }
 
-async fn run_writer(
-    mut write_half: WriteHalf<NamedPipeServer>,
+async fn run_writer<W>(
+    mut write_half: W,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
     queued: Arc<AtomicUsize>,
-) {
+    written: Arc<Notify>,
+) where
+    W: AsyncWrite + Unpin,
+{
     while let Some(bytes) = rx.recv().await {
         let len = bytes.len();
         if write_half.write_all(&bytes).await.is_err() {
@@ -274,6 +291,7 @@ async fn run_writer(
             return;
         }
         queued.fetch_sub(len, Ordering::AcqRel);
+        written.notify_one();
     }
 }
 
@@ -388,6 +406,22 @@ impl ActiveLink {
         self.current.is_some()
     }
 
+    /// Whether the current link takes more output now.
+    pub(crate) fn has_room(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|w| w.queued.load(Ordering::Acquire) < QUEUE_HIGH_WATER)
+    }
+
+    /// Wait until the current link wrote a message. Pends while no link is
+    /// connected.
+    pub(crate) async fn wrote(&self) {
+        match self.current.as_ref() {
+            Some(w) => w.written.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Apply `event`. A new link closes the one it replaces (RFC 0009 §6).
     pub(crate) fn apply(&mut self, event: LinkEvent) -> LinkChange {
         match event {
@@ -454,6 +488,7 @@ mod tests {
                 id,
                 tx: Some(tx),
                 queued: Arc::new(AtomicUsize::new(0)),
+                written: Arc::new(Notify::new()),
                 reader,
                 writer: Some(writer),
             },
@@ -503,6 +538,51 @@ mod tests {
         let mut link = ActiveLink::new(Some(w));
         assert!(!link.send(&KeeperControl::StatusReq));
         assert!(!link.is_connected());
+    }
+
+    #[tokio::test]
+    async fn link_has_no_room_until_its_queue_drains() {
+        let (keeper, server) = tokio::io::duplex(64 * 1024);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let written = Arc::new(Notify::new());
+        let writer = tokio::spawn(run_writer(
+            keeper,
+            rx,
+            Arc::clone(&queued),
+            Arc::clone(&written),
+        ));
+        let mut link = ActiveLink::new(Some(LinkWriter {
+            id: 1,
+            tx: Some(tx),
+            queued,
+            written,
+            reader: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+            writer: Some(writer),
+        }));
+
+        let frame = KeeperControl::TerminalDown {
+            seq: 0,
+            data: vec![b'x'; 64 * 1024],
+        };
+        // Twice the byte cap, which dropped the link before it had a limit.
+        let mut left = 2 * MAX_QUEUED_BYTES / (64 * 1024);
+        let reader = tokio::spawn(async move {
+            let mut server = server;
+            tokio::io::copy(&mut server, &mut tokio::io::sink()).await
+        });
+        while left > 0 {
+            while left > 0 && link.has_room() {
+                assert!(link.send(&frame), "the link dropped");
+                left -= 1;
+            }
+            if left > 0 {
+                link.wrote().await;
+            }
+        }
+        link.finish(Duration::from_secs(10)).await;
+        let sent = reader.await.expect("join").expect("read");
+        assert!(sent > 2 * MAX_QUEUED_BYTES as u64);
     }
 
     #[tokio::test]

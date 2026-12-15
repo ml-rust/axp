@@ -1442,8 +1442,9 @@ async fn rfc0009_08_egress_waits_for_the_next_server() {
     std::fs::create_dir_all(&ws).expect("create workspace");
     let window = Duration::from_secs(60);
 
-    // Asks the proxy for a host no grant covers, at each `askN` file. `403`
-    // means that a proxy answered and knew the credential.
+    // Asks the proxy for a host that the session can reach and the job cannot,
+    // at each `askN` file. `403` means that a proxy answered, knew the
+    // credential and applied the job's own grants.
     let script = r#"
 import base64, os, socket, time, urllib.parse
 u = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
@@ -1453,7 +1454,7 @@ for n in range(3):
         time.sleep(0.02)
     try:
         s = socket.create_connection((u.hostname, u.port), timeout=1)
-        s.sendall(f'CONNECT denied.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n'.encode())
+        s.sendall(f'CONNECT session-only.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n'.encode())
         reply = s.recv(64).decode().split(' ')[1]
         s.close()
     except OSError as e:
@@ -1473,14 +1474,25 @@ for n in range(3):
 
     let state = build_reattach_state(&state_dir, &wrapper, window, 16);
     let server = TestServer::start(state).await;
-    let (sid, token) =
-        open_sandboxed_session(&server, &ws, &["net.connect(allowed.example:443)"]).await;
+    let (sid, token) = open_sandboxed_session(
+        &server,
+        &ws,
+        &[
+            "net.connect(allowed.example:443)",
+            "net.connect(session-only.example:443)",
+        ],
+    )
+    .await;
     let job = server
         .rpc(
             "job.start",
             json!({
                 "session_id": sid, "cap_token": token,
                 "kind": "command", "command": "/usr/bin/python3 ask.py",
+                "capabilities": [
+                    "fs.read($workspace)", "fs.write($workspace)", "proc.spawn",
+                    "net.connect(allowed.example:443)",
+                ],
             }),
         )
         .await;

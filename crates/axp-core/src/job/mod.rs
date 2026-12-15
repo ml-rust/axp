@@ -13,7 +13,7 @@ mod windows_profile;
 #[cfg(windows)]
 pub(crate) use windows_profile::{
     DevNoneTmp, FsKey, SessionSandboxes, SharedProfile, create_profile, hand_profile_to_keeper,
-    held_sandbox, remove_keeper_profile,
+    held_sandbox, remove_keeper_profile, require_windows_tier,
 };
 
 #[cfg(any(unix, windows))]

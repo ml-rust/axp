@@ -105,7 +105,6 @@ pub(crate) struct JobEmitterParts {
     pub(crate) sessions: SessionStore,
     pub(crate) approvals: SharedApprovals,
     pub(crate) cancel_token: CancellationToken,
-    pub(crate) inline_approval_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct ApprovalWaitGuard<'a> {
@@ -135,7 +134,6 @@ pub struct JobEmitter {
     approvals: SharedApprovals,
     cancel_token: CancellationToken,
     next_approval_seq: Arc<AtomicU64>,
-    inline_approval_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl JobEmitter {
@@ -149,7 +147,6 @@ impl JobEmitter {
             approvals: parts.approvals,
             cancel_token: parts.cancel_token,
             next_approval_seq: Arc::new(AtomicU64::new(1)),
-            inline_approval_notify: parts.inline_approval_notify,
         }
     }
 
@@ -249,9 +246,6 @@ impl JobEmitter {
                         input_schema,
                     }
                 });
-                if let Some(notify) = &self.inline_approval_notify {
-                    notify.notify_one();
-                }
                 false
             }
         };

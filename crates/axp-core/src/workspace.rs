@@ -15,19 +15,46 @@ use crate::{Error, Result};
 #[derive(Debug, Clone)]
 pub struct Workspace {
     root: PathBuf,
-    #[cfg(unix)]
-    dev_ino: (u64, u64),
+    #[cfg(any(unix, windows))]
+    identity: DirIdentity,
     #[cfg(unix)]
     _pinned_dir: Option<std::sync::Arc<std::fs::File>>,
 }
 
+/// Device and inode.
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+/// Volume serial number and file id.
+#[cfg(windows)]
+type DirIdentity = (u32, u64);
+
+#[cfg(unix)]
+fn dir_identity(_path: &Path, meta: &std::fs::Metadata) -> std::io::Result<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn dir_identity(path: &Path, _meta: &std::fs::Metadata) -> std::io::Result<DirIdentity> {
+    axp_sandbox::windows::file_object_id(path)
+}
+
+/// Canonicalize `path`, without the `\\?\` prefix that Windows adds to a drive
+/// path. Grants and workspace roots are stored without it.
+pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    #[cfg(target_os = "windows")]
+    let canonical = axp_sandbox::windows::process::strip_verbatim_drive_prefix(&canonical);
+    Ok(canonical)
+}
+
 impl PartialEq for Workspace {
     fn eq(&self, other: &Self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            self.root == other.root && self.dev_ino == other.dev_ino
+            self.root == other.root && self.identity == other.identity
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             self.root == other.root
         }
@@ -45,22 +72,20 @@ impl Workspace {
     /// [`Error::InvalidWorkspace`] is returned rather than panicking.
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
         let original = path.as_ref().to_path_buf();
-        let canonical = std::fs::canonicalize(&original).map_err(|e| Error::InvalidWorkspace {
+        let canonical = canonicalize(&original).map_err(|e| Error::InvalidWorkspace {
             path: original.clone(),
             reason: e.to_string(),
         })?;
         #[cfg(target_os = "windows")]
-        let canonical = {
-            let stripped = axp_sandbox::windows::process::strip_verbatim_drive_prefix(&canonical);
-            let s = stripped.to_string_lossy();
+        {
+            let s = canonical.to_string_lossy();
             if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\Volume{") {
                 return Err(Error::InvalidWorkspace {
                     path: original,
                     reason: format!("unsupported Windows verbatim workspace path: {s}"),
                 });
             }
-            stripped
-        };
+        }
 
         // Defensive check: canonicalize should always produce an absolute path,
         // but verify to catch hypothetical platform quirks.
@@ -83,11 +108,11 @@ impl Workspace {
             });
         }
 
-        #[cfg(unix)]
-        let dev_ino = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
+        #[cfg(any(unix, windows))]
+        let identity = dir_identity(&canonical, &meta).map_err(|e| Error::InvalidWorkspace {
+            path: original.clone(),
+            reason: e.to_string(),
+        })?;
 
         Ok(Self {
             #[cfg(unix)]
@@ -95,8 +120,8 @@ impl Workspace {
                 .ok()
                 .map(std::sync::Arc::new),
             root: canonical,
-            #[cfg(unix)]
-            dev_ino,
+            #[cfg(any(unix, windows))]
+            identity,
         })
     }
 
@@ -126,8 +151,7 @@ impl Workspace {
     }
 
     /// Verify that the workspace directory still exists, is a directory, and
-    /// (on Unix) retains the same filesystem `(dev, ino)` identity captured at
-    /// construction time.
+    /// retains the filesystem identity captured at construction time.
     pub fn verify_identity(&self) -> Result<()> {
         let meta = std::fs::metadata(&self.root).map_err(|e| Error::ResourceUnavailable {
             reason: format!("bound workspace is unavailable: {e}"),
@@ -137,11 +161,13 @@ impl Workspace {
                 reason: "bound workspace is no longer a directory".to_owned(),
             });
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            use std::os::unix::fs::MetadataExt;
-            let current = (meta.dev(), meta.ino());
-            if current != self.dev_ino {
+            let current =
+                dir_identity(&self.root, &meta).map_err(|e| Error::ResourceUnavailable {
+                    reason: format!("bound workspace is unavailable: {e}"),
+                })?;
+            if current != self.identity {
                 return Err(Error::ResourceUnavailable {
                     reason: "bound workspace identity changed; rebinding is forbidden".to_owned(),
                 });
@@ -172,7 +198,7 @@ mod tests {
         let ws = Workspace::new(dir.path()).unwrap();
         // tempfile may itself return a symlinked path on some systems; canonical
         // should match canonical.
-        let expected = std::fs::canonicalize(dir.path()).unwrap();
+        let expected = canonicalize(dir.path()).unwrap();
         assert_eq!(ws.root(), expected);
     }
 

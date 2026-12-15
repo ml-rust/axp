@@ -219,9 +219,9 @@ jobs:
           cargo clippy -p axp-transport --no-default-features --features sonic --all-targets -- -D warnings
       - name: Test axp-sandbox
         run: cargo nextest run -p axp-sandbox
-      - name: Test Windows process tree teardown
+      - name: Test axp-core (Windows)
         if: matrix.os == 'windows-latest'
-        run: cargo nextest run -p axp-core -E 'test(windows_tree_teardown)'
+        run: cargo nextest run --no-fail-fast -p axp-core
       - name: Check and test vz provider (macOS)
         if: matrix.os == 'macos-latest'
         run: |

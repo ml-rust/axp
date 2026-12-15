@@ -355,6 +355,7 @@ impl SingleTreeAuth {
             tunnels: Arc::clone(&self.tunnels),
             tree_limits: Arc::clone(&self.tree_limits),
             audit: self.audit.clone(),
+            finished: None,
             _tree_in_flight: None,
         }
     }
@@ -379,6 +380,7 @@ impl RegisteredTree {
             tunnels: Arc::clone(&self.tunnels),
             tree_limits: Arc::clone(&self.tree_limits),
             audit: self.audit.clone(),
+            finished: Some(Arc::clone(&self.finished)),
             _tree_in_flight: Some(tree_in_flight),
         }
     }
@@ -398,6 +400,8 @@ struct TreeDispatch {
     tunnels: Arc<Mutex<Vec<RegisteredTunnel>>>,
     tree_limits: Arc<TreeLimits>,
     audit: AuditTracker,
+    /// Set when the tree ended. A dedicated proxy ends with its tree instead.
+    finished: Option<Arc<AtomicBool>>,
     _tree_in_flight: Option<InFlightGuard>,
 }
 
@@ -1617,6 +1621,15 @@ fn register_if_granted(
     let id = ctx.next_tunnel_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(TunnelCancel::new());
     let mut tunnels = tree.tunnels.lock().unwrap_or_else(|p| p.into_inner());
+    // A tree that ends sets `finished` and then cancels the tunnels in this
+    // list. A tunnel that comes after that pass has nobody to cancel it.
+    if tree
+        .finished
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Acquire))
+    {
+        cancel.cancel();
+    }
     tunnels.push(RegisteredTunnel {
         id,
         host: host.clone(),
@@ -2070,6 +2083,46 @@ mod tests {
             None,
         );
         (proxy, addr, sessions, sid)
+    }
+
+    #[tokio::test]
+    async fn tunnel_of_a_tree_that_ends_is_cancelled_at_registration() {
+        let (sessions, sid) = open_test_session();
+        let policy = EgressPolicy::default();
+        let runtime_state = EgressRuntimeState::with_soft_nofile(&policy, None);
+        let proxy = EgressProxyHandle::spawn_in_process(
+            vec![NetConnectTarget::parse("allowed.example").unwrap()],
+            policy,
+            runtime_state,
+            MockDns::fixed(Vec::new()),
+            None,
+        );
+        let (password, guard) = proxy
+            .register_tree(EgressOwner::Job(JobId("j_1".into())), sid, sessions)
+            .unwrap();
+
+        // The client authenticates, then its tree ends before the proxy
+        // registers the tunnel.
+        let tree = authenticate_http(Some(&basic_auth_header(&password)), &proxy.auth_mode)
+            .expect("known credential");
+        let finish = tokio::spawn(guard.finish());
+        while !proxy_trees(&proxy).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let host = NormalizedHost::Dns("allowed.example".to_owned());
+        let (cancel, registration) =
+            register_if_granted(&proxy.context, &tree, &host, 443).expect("granted");
+        assert!(cancel.is_cancelled());
+
+        drop((registration, tree));
+        finish.await.unwrap();
+    }
+
+    fn proxy_trees(proxy: &EgressProxyHandle) -> Vec<String> {
+        match &proxy.auth_mode {
+            ProxyAuthMode::Single(_) => Vec::new(),
+            ProxyAuthMode::Shared(map) => map.read().unwrap().keys().cloned().collect(),
+        }
     }
 
     async fn socks5_handshake_and_connect(

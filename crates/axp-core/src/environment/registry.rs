@@ -33,6 +33,7 @@ use crate::{
 };
 
 use super::config::{EnvironmentPolicy, EnvironmentTemplateConfig, validate_create_grants};
+use super::guest::{guest_join, guest_join_host, guest_share_path};
 use super::lifecycle::OwnedTempDir;
 use super::provider::{
     EnvironmentExec, EnvironmentHandle, EnvironmentProvider, EnvironmentSpec, EnvironmentTemplate,
@@ -160,16 +161,16 @@ pub fn resolve_environment_cwd(
         if rel.is_empty() {
             return Ok(container_ws);
         }
-        return Ok(container_ws.join(rel));
+        return Ok(guest_join(&container_ws, rel));
     }
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        Ok(p.to_path_buf())
+    if raw.starts_with('/') {
+        Ok(PathBuf::from(raw))
     } else {
-        Ok(bound.default_cwd.join(p))
+        Ok(guest_join(&bound.default_cwd, raw))
     }
 }
 
+/// Path inside the environment of `host`, which a share covers.
 fn container_path_for_host(host: &Path, shares: &[ShareSpec]) -> Option<PathBuf> {
     let mut best: Option<&ShareSpec> = None;
     for s in shares {
@@ -182,10 +183,11 @@ fn container_path_for_host(host: &Path, shares: &[ShareSpec]) -> Option<PathBuf>
     }
     let share = best?;
     let rel = host.strip_prefix(&share.host_path).ok()?;
+    let mount = guest_share_path(&share.container_path);
     if rel.as_os_str().is_empty() {
-        Some(share.container_path.clone())
+        Some(mount)
     } else {
-        Some(share.container_path.join(rel))
+        Some(guest_join_host(&mount, rel))
     }
 }
 
@@ -2788,12 +2790,17 @@ pub(super) mod tests {
             );
         }
 
-        for allowed in [
-            "/var/data",
-            "/tmp/project",
-            "/workspace/sub",
-            "/projects/app",
-        ] {
+        let allowed_paths: &[&str] = if cfg!(windows) {
+            &[r"C:\data", r"C:\workspace\sub"]
+        } else {
+            &[
+                "/var/data",
+                "/tmp/project",
+                "/workspace/sub",
+                "/projects/app",
+            ]
+        };
+        for allowed in allowed_paths {
             assert!(
                 validate_environment_share_path(Path::new(allowed)).is_ok(),
                 "expected `{allowed}` to be allowed"

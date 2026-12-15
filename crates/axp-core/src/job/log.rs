@@ -337,7 +337,8 @@ impl FileJobReplayLog {
     pub fn with_cap(path: impl AsRef<Path>, byte_cap: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut opts = OpenOptions::new();
-        opts.read(true).append(true).create(true);
+        // Not append mode: on Windows its handle cannot cut a torn frame.
+        opts.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -404,7 +405,7 @@ impl FileJobReplayLog {
         let path = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .open(&path)
             .map_err(|source| io_err(&path, source))?;
         let len = file

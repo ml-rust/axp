@@ -192,26 +192,21 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     }
     // 64:ff9b:1::/48 (NAT64 Local-Use Prefix, RFC 8215)
     if seg[0..3] == [0x0064, 0xff9b, 0x0001] {
-        return is_public_ipv4(embedded_v4);
+        return is_public_local_nat64(ip, embedded_v4);
     }
     // 100::/64 (Discard-Only, RFC 6666) and 100:0:0:1::/64 (Dummy, RFC 9780)
     if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && (seg[3] == 0 || seg[3] == 1) {
         return false;
     }
-    // 2001::/32 (Teredo, RFC 4380) — always non-public
-    if seg[0] == 0x2001 && seg[1] == 0x0000 {
-        return false;
-    }
-    // 2001:2::/48 (Benchmarking, RFC 5180)
-    if seg[0..3] == [0x2001, 0x0002, 0x0000] {
-        return false;
+    // 2001::/23 (IETF Protocol Assignments, RFC 2928): Globally Reachable:
+    // False, except PCP, TURN and DNS-SD anycast, AMT and AS112-v6.
+    if seg[0] == 0x2001 && seg[1] < 0x0200 {
+        return (seg[1..7] == [1, 0, 0, 0, 0, 0] && matches!(seg[7], 1..=3))
+            || seg[1] == 3
+            || seg[1..3] == [4, 0x0112];
     }
     // 2001:db8::/32 (Documentation, RFC 3849)
     if seg[0] == 0x2001 && seg[1] == 0x0db8 {
-        return false;
-    }
-    // 2001:10::/28 (ORCHID), 2001:20::/28 (ORCHIDv2), 2001:30::/28 (DETS)
-    if seg[0] == 0x2001 && matches!(seg[1] & 0xfff0, 0x0010 | 0x0020 | 0x0030) {
         return false;
     }
     // 2002::/16 (6to4, RFC 3056) — judge embedded IPv4 in segments 1..3
@@ -245,6 +240,27 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     }
 
     true
+}
+
+/// Whether an address in the local-use NAT64 prefix `64:ff9b:1::/48` reaches a
+/// public IPv4 address. An operator picks the translator's prefix length
+/// (RFC 6052 §2.2), and this host cannot see which. An address with no bits
+/// between the `/48` and the last 32 bits has one reading. For any other, every
+/// reading must be public.
+fn is_public_local_nat64(ip: Ipv6Addr, last_32: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if o[6..12] == [0; 6] {
+        return is_public_ipv4(last_32);
+    }
+    // Octet 8 carries no address bits for the /48, /56 and /64 lengths.
+    [
+        Ipv4Addr::new(o[6], o[7], o[9], o[10]),
+        Ipv4Addr::new(o[7], o[9], o[10], o[11]),
+        Ipv4Addr::new(o[9], o[10], o[11], o[12]),
+        last_32,
+    ]
+    .into_iter()
+    .all(is_public_ipv4)
 }
 
 #[cfg(test)]
@@ -360,6 +376,11 @@ mod tests {
             "64:ff9b::192.168.1.1",
             "64:ff9b:1::127.0.0.1",
             "64:ff9b:1:ff::10.0.0.1",
+            // A `/48`, `/56` or `/64` translator reads 192.168.1.1 here, and
+            // the last 32 bits are a public address.
+            "64:ff9b:1:c0a8:1:100:808:808",
+            "64:ff9b:1:c0:a8:101:808:808",
+            "64:ff9b:1:0:c0:a801:108:808",
             "100::1",
             "2001::1",
             "2001:0:4136:e378:8000:63bf:3fff:fdd2",
@@ -368,6 +389,10 @@ mod tests {
             "2001:10::1",
             "2001:20::1",
             "2001:30::1",
+            "2001:40::1",
+            "2001:1ff::1",
+            "2001:1::4",
+            "2001:4:113::1",
             "2002:7f00:1::1",
             "2002:0a00:0001::1",
             "2002:a9fe:a9fe::1",
@@ -393,7 +418,10 @@ mod tests {
             "64:ff9b::1.1.1.1",
             "64:ff9b:1::1.1.1.1",
             "2002:0808:0808::1",
-            "2001:40::1",
+            "2001:1::1",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:200::1",
             "4000::1",
         ];
         for s in public {

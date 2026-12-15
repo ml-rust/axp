@@ -130,11 +130,8 @@ where
                 reason: "keeper link closed".to_owned(),
             });
         }
-        if read_buf.len() + n > FRAME_HEADER_BYTES + MAX_FRAME_BYTES {
-            return Err(Error::ExecutionFailed {
-                reason: "keeper link frame exceeded maximum size".to_owned(),
-            });
-        }
+        // `decode_frame_from_buf` rejects an oversized frame by its header, so
+        // the buffer holds at most one frame and one read.
         read_buf.extend_from_slice(&tmp[..n]);
     }
 }
@@ -142,6 +139,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn buffered_read_accepts_a_largest_frame_with_the_next_one_behind_it() {
+        let msg = KeeperControl::StatusReq;
+        let (kind, payload) = encode_control_frame(&msg).expect("encode");
+        // JSON allows trailing spaces, so the padded frame stays valid.
+        let mut largest = payload.clone();
+        largest.resize(MAX_FRAME_BYTES, b' ');
+        let mut wire = encode_frame(kind, &largest).expect("largest frame");
+        wire.extend(encode_frame(kind, &payload).expect("next frame"));
+
+        let mut stream = wire.as_slice();
+        let mut read_buf = Vec::new();
+        for _ in 0..2 {
+            let got = recv_control_buffered(&mut stream, &mut read_buf)
+                .await
+                .expect("frame");
+            assert!(matches!(got, KeeperControl::StatusReq));
+        }
+    }
 
     #[tokio::test]
     async fn buffered_reader_survives_partial_frames_and_rejects_oversize() {

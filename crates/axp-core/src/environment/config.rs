@@ -321,8 +321,7 @@ impl EnvironmentTemplateConfig {
             });
         }
         validate_uid_gid(&self.user)?;
-        let wd = Path::new(&self.workdir);
-        if !wd.is_absolute() || wd.components().any(|c| c == Component::ParentDir) {
+        if !super::guest::is_guest_directory(&self.workdir) {
             return Err(Error::EnvironmentCwdInvalid {
                 cwd: self.workdir.clone(),
             });

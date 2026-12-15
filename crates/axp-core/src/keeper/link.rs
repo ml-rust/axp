@@ -285,13 +285,9 @@ mod unix_link {
                         });
                     }
                     Ok(n) => {
-                        if self.read_buf.len() + n
-                            > FRAME_HEADER_BYTES + super::super::protocol::MAX_FRAME_BYTES
-                        {
-                            return Err(Error::ExecutionFailed {
-                                reason: "keeper controller frame exceeded maximum size".to_owned(),
-                            });
-                        }
+                        // `decode_frame_from_buf` rejects an oversized frame by
+                        // its header, so the buffer holds at most one frame and
+                        // one read.
                         self.read_buf.extend_from_slice(&tmp[..n]);
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
@@ -1102,6 +1098,36 @@ pub use non_unix_link::{
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn controller_link_accepts_a_largest_frame_with_the_next_one_behind_it() {
+        use super::super::protocol::{FrameKind, MAX_FRAME_BYTES, encode_frame};
+        use std::io::Write as _;
+
+        let (mut server, keeper) = std::os::unix::net::UnixStream::pair().expect("pair");
+        keeper.set_nonblocking(true).expect("nonblocking");
+        let mut wire =
+            encode_frame(FrameKind::Control, &vec![b' '; MAX_FRAME_BYTES]).expect("largest");
+        wire.extend(encode_frame(FrameKind::Control, b"{}").expect("next"));
+        let writer = std::thread::spawn(move || {
+            server.write_all(&wire).expect("write");
+            server
+        });
+
+        let mut link = ControllerLink::new(keeper);
+        let mut sizes = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sizes.len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "got only {sizes:?}");
+            match link.try_recv_frame().expect("link stays open") {
+                Some((_, payload)) => sizes.push(payload.len()),
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(sizes, [MAX_FRAME_BYTES, 2]);
+        drop(writer.join().expect("writer"));
+    }
+
     #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
