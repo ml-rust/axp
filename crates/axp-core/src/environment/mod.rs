@@ -2,6 +2,7 @@
 //! share pinning, state provider, and lifecycle registry.
 
 pub mod config;
+mod guest;
 #[cfg(unix)]
 pub(crate) mod kept_tree;
 mod lifecycle;

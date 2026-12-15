@@ -33,6 +33,8 @@ use super::keeper_link::{EnvJobTree, KeeperLink, LinkEnd};
 #[cfg(target_os = "windows")]
 use super::windows_profile;
 #[cfg(unix)]
+use crate::capability::NetConnectTarget;
+#[cfg(unix)]
 use crate::egress::EgressOwner;
 #[cfg(any(unix, windows))]
 use crate::egress::{EgressProxyHandle, generate_proxy_password};
@@ -45,11 +47,7 @@ use crate::job::{Job, JobStatus};
 #[cfg(any(unix, windows))]
 use crate::session::AuditEventKind;
 #[cfg(any(unix, windows))]
-use crate::{
-    Error, Result,
-    capability::{CapabilitySet, RuntimeCapability},
-    workspace::Workspace,
-};
+use crate::{Error, Result, capability::CapabilitySet, workspace::Workspace};
 
 #[cfg(any(unix, windows))]
 pub(super) struct KeeperSlotGuard(pub(super) Arc<AtomicUsize>);
@@ -207,20 +205,17 @@ impl JobEngine {
             (None, None)
         };
 
-        let first_net_grant = effective_caps
-            .grants()
-            .iter()
-            .find_map(|g| match g {
-                RuntimeCapability::NetConnect(t) => Some(format!("net.connect({t})")),
-                _ => None,
-            })
-            .unwrap_or_else(|| "net.connect".to_owned());
+        let net_grants = effective_caps.net_connect_targets();
+        let first_net_grant = net_grants
+            .first()
+            .map_or_else(|| "net.connect".to_owned(), |t| format!("net.connect({t})"));
 
         let job_id = self.next_job_id()?;
         let owner = job_id.as_str().to_owned();
 
         #[cfg(target_os = "windows")]
         let (windows_app_container, windows_profile, windows_dedicated_profile, env) = {
+            windows_profile::require_windows_tier(policy.tier)?;
             let mut profile: Option<Arc<windows_profile::SharedProfile>> = None;
             let mut dedicated = false;
             let mut sandbox = self.windows_sandbox_of(&req.session_id)?;
@@ -328,6 +323,7 @@ impl JobEngine {
                 windows_profile: None,
             }),
             env_tree_id: None,
+            net_grants: Some(net_grants.iter().map(ToString::to_string).collect()),
         };
         store.admit_job(&record)?;
         #[cfg(windows)]
@@ -454,21 +450,13 @@ impl JobEngine {
                 };
                 tokio_listeners.push(l);
             }
-            let grants = effective_caps
-                .grants()
-                .iter()
-                .filter_map(|g| match g {
-                    RuntimeCapability::NetConnect(t) => Some(t.clone()),
-                    _ => None,
-                })
-                .collect();
             let resolver = self.egress_state.resolver();
             Some(EgressProxyHandle::spawn(
                 tokio_listeners,
                 EgressOwner::Job(job_id.clone()),
                 req.session_id.clone(),
                 self.sessions.clone(),
-                grants,
+                net_grants,
                 password.unwrap_or_default(),
                 egress_policy,
                 (*self.egress_state).clone(),
@@ -1092,6 +1080,43 @@ impl JobEngine {
             }
         }
         drop(slot_guard);
+    }
+
+    /// The `net.connect` targets of a restored job: the ones it was admitted
+    /// with. A record of release `0.10.0` holds none, and its job gets the
+    /// targets of its session, as that release gave it.
+    #[cfg(unix)]
+    fn restored_net_grants(&self, task: &JobTask) -> Vec<NetConnectTarget> {
+        let stored = task
+            .handle
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .net_grants
+            .clone();
+        if let Some(stored) = stored {
+            return stored
+                .iter()
+                .filter_map(|raw| match NetConnectTarget::parse(raw) {
+                    Ok(target) => Some(target),
+                    Err(err) => {
+                        crate::durable::log_line(&format!(
+                            "job `{}` loses its stored grant net.connect({raw}): {err}",
+                            task.job_id.as_str()
+                        ));
+                        None
+                    }
+                })
+                .collect();
+        }
+        self.sessions
+            .get(&task.session_id)
+            .map(|s| {
+                s.read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .capabilities
+                    .net_connect_targets()
+            })
+            .unwrap_or_default()
     }
 
     /// Register a restored keeper-supervised job as `Running` and enqueue its
@@ -1739,22 +1764,7 @@ impl JobEngine {
                         } else if let Some(fd_guard) =
                             self.egress_state.try_reserve_tree(tokio_listeners.len())
                         {
-                            let grants = self
-                                .sessions
-                                .get(&task.session_id)
-                                .map(|s| {
-                                    s.read()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .capabilities
-                                        .grants()
-                                        .iter()
-                                        .filter_map(|g| match g {
-                                            RuntimeCapability::NetConnect(t) => Some(t.clone()),
-                                            _ => None,
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                            let grants = self.restored_net_grants(&task);
                             let egress_policy = self
                                 .egress_policy
                                 .read()
@@ -2571,6 +2581,7 @@ mod tests {
             seq: 0,
             up_next_seq: 0,
             last_written_seq: None,
+            up_queued: None,
             control_epoch: 0,
             lease_table_json: None,
             egress_credential: None,

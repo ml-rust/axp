@@ -371,6 +371,66 @@ async fn reattached_job_still_runs_and_can_be_cancelled() {
     eventually("the keeper ends", || !host.keeper_alive(job.as_str())).await;
 }
 
+/// RFC 0009 §7: output past the log byte cap kills the tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_past_the_log_cap_fails_the_job() {
+    let host = Host::new();
+    std::fs::write(host.path("ws").join("big"), vec![b'x'; 1 << 20]).expect("output file");
+    let server = host.start(120).await;
+    let session = server.open(&host, "dev-none").await;
+    let job = server
+        .start_job(&session, "for /l %i in (1,0,2) do @type big")
+        .await;
+    let status = server.job_end(&session, &job).await;
+    assert!(
+        matches!(&status, JobStatusProto::Failed { reason, .. } if reason == "log buffer overflow"),
+        "{status:?}"
+    );
+    eventually("the keeper ends", || !host.keeper_alive(job.as_str())).await;
+}
+
+/// Windows cannot enforce `kernel-lsm` or a `container` without an environment.
+/// Nothing starts under them, with or without a keeper.
+#[tokio::test(flavor = "multi_thread")]
+async fn tier_that_windows_cannot_enforce_starts_nothing() {
+    for window_secs in [0, 120] {
+        let host = Host::new();
+        let server = host.start(window_secs).await;
+        for (tier, version) in [
+            ("kernel-lsm", PROTOCOL_VERSION),
+            ("kernel-lsm", "0.1.0"),
+            ("container", PROTOCOL_VERSION),
+            ("container", "0.1.0"),
+        ] {
+            let case = format!("{tier} {version}, window {window_secs}");
+            let mut request = json!({
+                "protocol_version": version,
+                "sandbox_tier": tier,
+                "capabilities": ["proc.spawn"],
+            });
+            if version == PROTOCOL_VERSION {
+                request["resources"] = json!([{ "kind": "workspace", "id": host.path("ws") }]);
+            } else {
+                request["workspace"] = json!(host.path("ws"));
+            }
+            let open = server
+                .client
+                .open_session_with_token(&from(request), TOKEN)
+                .await
+                .unwrap_or_else(|err| panic!("{case}: {err}"));
+            let session =
+                Session(json!({ "session_id": open.session_id, "cap_token": open.cap_token }));
+            let job = server
+                .client
+                .start_job(&session.with(json!({ "kind": "command", "command": "echo x> ran" })))
+                .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!host.path("ws").join("ran").exists(), "{case}: a job ran");
+            assert!(job.is_err(), "{case}: {job:?}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn window_end_and_state_stop_end_the_keepers() {
     let host = Host::new();

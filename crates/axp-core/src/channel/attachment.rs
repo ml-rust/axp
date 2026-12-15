@@ -302,9 +302,10 @@ impl ChannelUpWriter {
                     let ack_seq = st.last_applied_seq.filter(|&s| s >= up_ack_min_seq);
                     return Ok(UpEnqueueOutcome::Duplicate { ack_seq });
                 }
+                let queued_bytes = st.up_queued_bytes.saturating_add(st.restored_input_bytes());
                 if st.up_queued_frames >= self.channel.limits.max_up_frames
-                    || (st.up_queued_bytes > 0
-                        && st.up_queued_bytes.saturating_add(payload_bytes)
+                    || (queued_bytes > 0
+                        && queued_bytes.saturating_add(payload_bytes)
                             > self.channel.limits.window_bytes)
                 {
                     return Err(UpFrameError::UpWindowFull {

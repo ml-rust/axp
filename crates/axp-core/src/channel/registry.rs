@@ -1541,6 +1541,9 @@ impl ChannelRegistry {
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         channel.set_keeper_bridge(Some(super::KeeperChannelBridge::new(cmd_tx)));
+        // No session takes control or a lease before the keeper returned the
+        // lease table. Nothing else holds the gate of a new channel.
+        let lease_gate = Arc::clone(&channel.keeper_lease_gate).try_lock_owned().ok();
 
         {
             let mut map = self.channels.write().unwrap_or_else(|p| p.into_inner());
@@ -1578,7 +1581,14 @@ impl ChannelRegistry {
 
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (store, kref, reattach_window, cmd_rx, shutdown_rx);
+            let _ = (
+                store,
+                kref,
+                reattach_window,
+                cmd_rx,
+                shutdown_rx,
+                lease_gate,
+            );
             channel.transition_closed(ChannelCloseReason::Interrupted, None);
             channel.mark_source_finished();
             Ok(())
@@ -1602,6 +1612,7 @@ impl ChannelRegistry {
                             cmd_rx,
                             shutdown_rx,
                             slot_guard,
+                            lease_gate,
                         )
                         .await;
                 });
@@ -1621,6 +1632,7 @@ impl ChannelRegistry {
                                 cmd_rx,
                                 shutdown_rx,
                                 slot_guard,
+                                lease_gate,
                             ));
                         }
                     });

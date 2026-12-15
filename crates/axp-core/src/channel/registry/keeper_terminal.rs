@@ -7,6 +7,7 @@ use std::path::Path;
 use super::*;
 #[cfg(unix)]
 use crate::environment::kept_tree::KeptEnvTree;
+use crate::keeper::protocol::QueuedInput;
 use crate::keeper::restart::stop_keeper_by_identity_async;
 
 /// The runtime's end of a terminal keeper link.
@@ -77,6 +78,7 @@ struct ReattachedKeeper {
     read_buf: Vec<u8>,
     up_next_seq: u64,
     last_written_seq: Option<u64>,
+    up_queued: Option<QueuedInput>,
     lease_table_json: Option<String>,
     egress_credential: Option<String>,
     listeners: Vec<std::net::TcpListener>,
@@ -117,6 +119,7 @@ async fn reattach_attempt(
         let KeeperControl::StatusResp {
             up_next_seq,
             last_written_seq,
+            up_queued,
             lease_table_json,
             egress_credential,
             ..
@@ -147,6 +150,7 @@ async fn reattach_attempt(
             std_stream,
             up_next_seq,
             last_written_seq,
+            up_queued,
             lease_table_json,
             egress_credential,
             listeners,
@@ -156,8 +160,15 @@ async fn reattach_attempt(
     .map_err(|e| Error::ExecutionFailed {
         reason: format!("keeper reconnect task failed: {e}"),
     })??;
-    let (std_stream, up_next_seq, last_written_seq, lease_table_json, egress_credential, listeners) =
-        res;
+    let (
+        std_stream,
+        up_next_seq,
+        last_written_seq,
+        up_queued,
+        lease_table_json,
+        egress_credential,
+        listeners,
+    ) = res;
     let stream =
         tokio::net::UnixStream::from_std(std_stream).map_err(|e| Error::ExecutionFailed {
             reason: format!("failed registering reattached keeper stream: {e}"),
@@ -167,6 +178,7 @@ async fn reattach_attempt(
         read_buf: Vec::new(),
         up_next_seq,
         last_written_seq,
+        up_queued,
         lease_table_json,
         egress_credential,
         listeners,
@@ -210,6 +222,7 @@ async fn reattach_attempt(keeper_dir: PathBuf, key: [u8; 32]) -> Result<Reattach
     let KeeperControl::StatusResp {
         up_next_seq,
         last_written_seq,
+        up_queued,
         lease_table_json,
         egress_credential,
         ..
@@ -224,6 +237,7 @@ async fn reattach_attempt(keeper_dir: PathBuf, key: [u8; 32]) -> Result<Reattach
         read_buf,
         up_next_seq,
         last_written_seq,
+        up_queued,
         lease_table_json,
         egress_credential,
         listeners: Vec::new(),
@@ -337,6 +351,7 @@ impl ChannelRegistry {
         validated: &terminal::ValidatedTerminalParams,
     ) -> Result<WindowsKeeperSandbox> {
         const GRANT: &str = "channel.open(terminal)";
+        crate::job::require_windows_tier(policy.tier)?;
         let sandboxes = self
             .sandboxes
             .read()
@@ -620,14 +635,7 @@ impl ChannelRegistry {
                     "egress_setup_failed",
                 ));
             }
-            let grants = capabilities
-                .grants()
-                .iter()
-                .filter_map(|g| match g {
-                    RuntimeCapability::NetConnect(t) => Some(t.clone()),
-                    _ => None,
-                })
-                .collect();
+            let grants = capabilities.net_connect_targets();
             let resolver = egress_state.resolver();
             Some(EgressProxyHandle::spawn(
                 tokio_listeners,
@@ -1034,6 +1042,7 @@ impl ChannelRegistry {
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::channel::KeeperChannelCmd>,
         shutdown_rx: tokio::sync::watch::Receiver<Option<ChannelCloseReason>>,
         slot_guard: ChannelKeeperSlotGuard,
+        lease_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) {
         #[cfg(unix)]
         let env_tree = channel.env_tree_id().and_then(|tree_id| {
@@ -1056,6 +1065,7 @@ impl ChannelRegistry {
             cmd_rx,
             shutdown_rx,
             slot_guard,
+            lease_gate,
             #[cfg(unix)]
             env_tree.clone(),
         )
@@ -1081,6 +1091,7 @@ impl ChannelRegistry {
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::channel::KeeperChannelCmd>,
         mut shutdown_rx: tokio::sync::watch::Receiver<Option<ChannelCloseReason>>,
         slot_guard: ChannelKeeperSlotGuard,
+        lease_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
         #[cfg(unix)] env_tree: Option<Arc<KeptEnvTree>>,
     ) {
         use crate::keeper::frame_io::{recv_control_buffered, send_control_async};
@@ -1188,6 +1199,7 @@ impl ChannelRegistry {
             mut read_buf,
             up_next_seq,
             last_written_seq,
+            up_queued,
             lease_table_json,
             egress_credential: egress_cred,
             listeners,
@@ -1204,10 +1216,7 @@ impl ChannelRegistry {
 
         // The input position comes first: the import can end a control epoch,
         // and the epoch ends where the written input ends.
-        channel.sync_up_next_seq(up_next_seq);
-        if let Some(seq) = last_written_seq {
-            channel.note_up_written(seq);
-        }
+        channel.restore_input(up_next_seq, last_written_seq, up_queued);
         let pending_reattach_lease_commit = if let Some(table_json) = lease_table_json {
             channel
                 .import_lease_table_json_for_reattach(&table_json)
@@ -1217,12 +1226,13 @@ impl ChannelRegistry {
             None
         };
 
-        if let Some((table_json, new_epoch)) = pending_reattach_lease_commit.as_ref() {
+        if let Some(commit) = pending_reattach_lease_commit.as_ref() {
             let _ = send_control_async(
                 &mut stream,
                 &KeeperControl::LeaseCommit {
-                    table_json: table_json.clone(),
-                    new_control_epoch: Some(*new_epoch),
+                    table_json: commit.table_json.clone(),
+                    new_control_epoch: Some(commit.control_epoch),
+                    input: Some(commit.input),
                 },
             )
             .await;
@@ -1369,16 +1379,10 @@ impl ChannelRegistry {
                         h.read()
                             .unwrap_or_else(|p| p.into_inner())
                             .capabilities
-                            .grants()
-                            .iter()
-                            .filter_map(|g| match g {
-                                RuntimeCapability::NetConnect(t) => Some(t.clone()),
-                                _ => None,
-                            })
-                            .collect()
+                            .net_connect_targets()
                     })
                     .unwrap_or_default();
-                let fd_guard = egress_state.try_reserve_tree(3);
+                let fd_guard = egress_state.try_reserve_tree(tokio_listeners.len());
                 let resolver = egress_state.resolver();
                 Some(EgressProxyHandle::spawn(
                     tokio_listeners,
@@ -1412,6 +1416,7 @@ impl ChannelRegistry {
             #[cfg(windows)]
             windows_profile,
         };
+        drop(lease_gate);
         run_keeper_terminal_pump(pump, stream, read_buf).await;
     }
 }
@@ -1624,16 +1629,13 @@ async fn run_keeper_terminal_pump(
                         }
                         let _ = ack_tx.send(res);
                     }
-                    crate::channel::KeeperChannelCmd::LeaseCommit {
-                        table_json,
-                        new_control_epoch,
-                        reply,
-                    } => {
+                    crate::channel::KeeperChannelCmd::LeaseCommit { commit, reply } => {
                         if let Err(e) = send_control_async(
                             &mut stream,
                             &KeeperControl::LeaseCommit {
-                                table_json,
-                                new_control_epoch,
+                                table_json: commit.table_json,
+                                new_control_epoch: Some(commit.control_epoch),
+                                input: Some(commit.input),
                             },
                         )
                         .await

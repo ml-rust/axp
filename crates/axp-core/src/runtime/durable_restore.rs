@@ -779,6 +779,7 @@ impl AxpRuntime {
         job.reattachable = true;
         job.environment_binding = record.environment_binding;
         job.env_tree_id = record.env_tree_id;
+        job.net_grants = record.net_grants;
         job.keyed = record.idempotency.is_some();
         job.next_event_seq = frames.last().map_or(1, |f| f.seq().saturating_add(1));
         job.set_structured_events(frames);
@@ -974,6 +975,7 @@ mod tests {
             released_log_seq: None,
             keeper: None,
             env_tree_id: None,
+            net_grants: None,
         }
     }
 

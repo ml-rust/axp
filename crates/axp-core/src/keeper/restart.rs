@@ -565,6 +565,7 @@ mod tests {
                     windows_profile: None,
                 }),
                 env_tree_id: None,
+                net_grants: None,
             };
             store.admit_job(&record).expect("admit job");
         }

@@ -830,6 +830,344 @@ async fn held_lease_survives_a_crash() {
     assert_eq!(now.control_epoch, epoch.control_epoch);
 }
 
+// ── Queued input at a change of control ─────────────────────────────────────
+
+/// Reads nothing until `go` exists, then copies its input to `got`.
+const READS_LATE: &str = "stty raw -echo; echo READY; \
+                          while [ ! -e go ]; do sleep 0.02; done; exec cat > got";
+/// More input than any terminal buffers for a program that does not read.
+const QUEUED_FRAMES: u64 = 32;
+
+/// Frame `n` of the input a busy terminal leaves queued.
+fn queued_frame(n: u64) -> Vec<u8> {
+    let mut frame = format!("<{n}>").into_bytes();
+    frame.resize(8 * 1024, b'.');
+    frame
+}
+
+/// Open a terminal that reads late and queue `QUEUED_FRAMES` data frames, a
+/// resize and one more data frame behind it. Returns the next free `seq`.
+async fn queue_input(server: &Server, session: &Session) -> (ChannelId, Terminal, u64) {
+    let channel = server.open_terminal(session, READS_LATE).await;
+    let mut terminal = server.attach(session, &channel, ChannelRole::Control).await;
+    terminal.until_output("READY").await;
+    for seq in 0..QUEUED_FRAMES {
+        terminal
+            .conn
+            .send_data(seq, &queued_frame(seq))
+            .await
+            .expect("send input");
+    }
+    let resize = QUEUED_FRAMES;
+    terminal
+        .conn
+        .send_resize(resize, 100, 40)
+        .await
+        .expect("send resize");
+    terminal
+        .conn
+        .send_data(resize + 1, &queued_frame(resize + 1))
+        .await
+        .expect("send input");
+    let next = resize + 2;
+    let deadline = Instant::now() + WAIT;
+    while server.channel(session, &channel).await.up_seq < next {
+        assert!(Instant::now() < deadline, "the server read no input");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (channel, terminal, next)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_holder_types_after_a_takeover_discards_queued_input() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let agent = server
+        .open_with(&host, &["channel.takeover(terminal)"])
+        .await;
+    let (channel, _agent_terminal, next) = queue_input(&server, &agent).await;
+
+    let child = server
+        .client
+        .delegate_session(&agent.with(json!({
+            "capabilities": [
+                "channel.control(terminal)",
+                "channel.observe(terminal)",
+                "channel.takeover(terminal)",
+            ],
+            "ttl_secs": 600,
+        })))
+        .await
+        .expect("session.delegate");
+    let human = Session(json!({ "session_id": child.session_id, "cap_token": child.cap_token }));
+    server
+        .client
+        .lease_acquire(&human.with(json!({ "channel_id": channel, "mode": "takeover" })))
+        .await
+        .expect("lease.acquire");
+    let mut terminal = server.attach(&human, &channel, ChannelRole::Control).await;
+    assert_eq!(terminal.conn.hello().up_next_seq, next);
+    host.touch("go");
+    terminal.type_line(next, "<human>").await;
+
+    eventually("the new holder's input", || {
+        std::fs::read_to_string(host.ws("got")).is_ok_and(|got| got.contains("<human>"))
+    })
+    .await;
+    let got = std::fs::read_to_string(host.ws("got")).expect("got");
+    assert!(!got.contains(&format!("<{}>", next - 1)), "discarded input");
+    assert_eq!(
+        server.channel(&human, &channel).await.state,
+        ChannelState::Open
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_keeps_the_input_a_busy_terminal_has_queued() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let session = server.open(&host).await;
+    let (channel, terminal, next) = queue_input(&server, &session).await;
+    drop(terminal);
+    let deadline = Instant::now() + WAIT;
+    while !server
+        .channel(&session, &channel)
+        .await
+        .attachments
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the attachment did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut terminal = server
+        .attach(&session, &channel, ChannelRole::Control)
+        .await;
+    assert_eq!(terminal.conn.hello().up_next_seq, next);
+    host.touch("go");
+    terminal.type_line(next, "<after>").await;
+
+    eventually("the input after the reconnect", || {
+        std::fs::read_to_string(host.ws("got")).is_ok_and(|got| got.contains("<after>"))
+    })
+    .await;
+    let got = std::fs::read_to_string(host.ws("got")).expect("got");
+    let lost: Vec<u64> = (0..next)
+        .filter(|&n| n != QUEUED_FRAMES && !got.contains(&format!("<{n}>")))
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "acknowledged input never arrived: {lost:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_keeps_the_input_a_busy_terminal_has_queued() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let session = server.open(&host).await;
+    let channel = server.open_terminal(&session, READS_LATE).await;
+    let mut terminal = server
+        .attach(&session, &channel, ChannelRole::Control)
+        .await;
+    terminal.until_output("READY").await;
+    for seq in 0..QUEUED_FRAMES {
+        terminal
+            .conn
+            .send_data(seq, &queued_frame(seq))
+            .await
+            .expect("send input");
+    }
+    let deadline = Instant::now() + WAIT;
+    while server.channel(&session, &channel).await.up_seq < QUEUED_FRAMES {
+        assert!(Instant::now() < deadline, "the server read no input");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The relay to the keeper is one local message behind `up_seq`.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let epoch = terminal.conn.control_epoch();
+    server.crash();
+
+    let server = host.start(60, &[]).await;
+    let mut terminal = server
+        .attach_after(&session, &channel, ChannelRole::Control, epoch)
+        .await;
+    let next = terminal.conn.hello().up_next_seq;
+    assert_eq!(next, QUEUED_FRAMES);
+    assert_eq!(terminal.conn.hello().prior_epoch_end_seq, Some(next));
+    host.touch("go");
+    terminal.type_line(next, "<after>").await;
+    eventually("the input after the crash", || {
+        std::fs::read_to_string(host.ws("got")).is_ok_and(|got| got.contains("<after>"))
+    })
+    .await;
+    let got = std::fs::read_to_string(host.ws("got")).expect("got");
+    let lost: Vec<u64> = (0..next)
+        .filter(|n| !got.contains(&format!("<{n}>")))
+        .collect();
+    assert!(lost.is_empty(), "input `hello` called applied: {lost:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_session_takes_control_before_the_keeper_returns_the_lease() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let holder = server.open(&host).await;
+    let channel = server.open_terminal(&holder, "sleep 300").await;
+    server
+        .client
+        .lease_acquire(&holder.with(json!({ "channel_id": channel, "mode": "if_free" })))
+        .await
+        .expect("lease.acquire");
+    let child = server
+        .client
+        .delegate_session(&holder.with(json!({
+            "capabilities": ["channel.control(terminal)", "channel.observe(terminal)"],
+            "ttl_secs": 600,
+        })))
+        .await
+        .expect("session.delegate");
+    let other = Session(json!({ "session_id": child.session_id, "cap_token": child.cap_token }));
+    let keeper = host.keeper_pid(channel.as_str());
+    server.crash();
+
+    // The keeper answers one second after the other session asks for control.
+    signal("-STOP", keeper);
+    let server = host.start(60, &[]).await;
+    let resume = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        signal("-CONT", keeper);
+    });
+    let (sid, token) = other.parts();
+    let attached = server
+        .client
+        .channel_attach_with_epoch(&sid, &token, &channel, ChannelRole::Control, Some(0), None)
+        .await;
+    resume.await.expect("resume the keeper");
+    assert!(attached.is_err(), "control went past the held lease");
+    let lease = server
+        .channel(&holder, &channel)
+        .await
+        .lease
+        .expect("lease");
+    assert_eq!(lease.status, axp_proto::LeaseStatus::Held);
+    assert_eq!(
+        lease.holder,
+        Some(axp_proto::LeaseHolderRelation::SelfHolder)
+    );
+}
+
+/// A terminal takes longer to start than its session takes to close. The close
+/// cannot see the terminal yet, so the open must end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_that_closes_during_an_open_leaves_no_terminal() {
+    for window_secs in [0, 60] {
+        let host = Host::new();
+        let server = host.start(window_secs, &[]).await;
+        for round in 0..20 {
+            let session = server.open(&host).await;
+            let pid_file = host.ws(&format!("pid{round}"));
+            let script = format!("echo $$ > {}; exec sleep 600", pid_file.display());
+            let request = session.with(json!({
+                "kind": "terminal",
+                "params": { "argv": ["/bin/sh", "-c", script] },
+            }));
+            let open = server.client.channel_open(&request);
+            let close = async {
+                tokio::time::sleep(Duration::from_micros(500 * round)).await;
+                server.client.close_session(&session.with(json!({}))).await
+            };
+            let (_opened, closed) = tokio::join!(open, close);
+            closed.expect("session.close");
+        }
+        // A terminal that started late writes its file by then.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for round in 0..20 {
+            let Ok(text) = std::fs::read_to_string(host.ws(&format!("pid{round}"))) else {
+                continue;
+            };
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                eventually("the terminal of a closed session ends", || !alive(pid)).await;
+            }
+        }
+        server.crash();
+    }
+}
+
+/// The server drops a request whose client disconnects. What the request
+/// started must still belong to its session.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_that_disconnects_during_a_start_leaves_nothing_behind() {
+    for window_secs in [0, 60] {
+        let host = Host::new();
+        let server = host.start(window_secs, &[]).await;
+        let session = server.open(&host).await;
+        let script = |name: &str, round: u64| {
+            let file = host.ws(&format!("{name}{round}"));
+            format!("echo $$ > {}; exec sleep 600", file.display())
+        };
+        for round in 0..30 {
+            let patience = Duration::from_millis(round);
+            let job = session.with(json!({ "kind": "command", "command": script("job", round) }));
+            let _ = tokio::time::timeout(patience, server.client.start_job(&job)).await;
+            let terminal = session.with(json!({
+                "kind": "terminal",
+                "params": { "argv": ["/bin/sh", "-c", script("terminal", round)] },
+            }));
+            let _ = tokio::time::timeout(patience, server.client.channel_open(&terminal)).await;
+        }
+        // A tree that started late writes its file by then.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server
+            .client
+            .close_session(&session.with(json!({})))
+            .await
+            .expect("session.close");
+        let mut started = 0;
+        for name in ["job", "terminal"] {
+            for round in 0..30 {
+                let Ok(text) = std::fs::read_to_string(host.ws(&format!("{name}{round}"))) else {
+                    continue;
+                };
+                let pid = text.trim().parse::<i32>().expect("pid");
+                started += 1;
+                let what = format!("{name} {round} ends with its session, window {window_secs}");
+                eventually(&what, || !alive(pid)).await;
+            }
+        }
+        assert!(started > 0, "no round started a tree");
+        server.crash();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_of_a_session_that_expired_while_no_server_runs_ends() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let owner = server.open(&host).await;
+    let channel = server.open_terminal(&owner, "sleep 300").await;
+    let child = server
+        .client
+        .delegate_session(&owner.with(json!({
+            "capabilities": ["channel.control(terminal)", "channel.observe(terminal)"],
+            "ttl_secs": 3,
+        })))
+        .await
+        .expect("session.delegate");
+    let child = Session(json!({ "session_id": child.session_id, "cap_token": child.cap_token }));
+    server
+        .client
+        .lease_acquire(&child.with(json!({ "channel_id": channel, "mode": "if_free" })))
+        .await
+        .expect("lease.acquire");
+    server.crash();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let server = host.start(60, &[]).await;
+    // `attach` fails the test when the ended session keeps control.
+    let _terminal = server.attach(&owner, &channel, ChannelRole::Control).await;
+}
+
 // ── Deadlines and identity with no server ───────────────────────────────────
 
 impl Server {

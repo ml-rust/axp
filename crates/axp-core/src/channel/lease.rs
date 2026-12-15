@@ -84,6 +84,7 @@ pub(crate) struct KeeperHeldActions {
 
 use crate::StateProvider;
 use crate::error::{Error, Result};
+use crate::keeper::protocol::{InputFence, QueuedInput};
 use crate::session::AuditEventKind;
 
 /// Content type used for channel control-lease host state entries (`state://channel/<id>/lease`).
@@ -241,6 +242,18 @@ pub struct LeaseTableSnapshot {
     pub state_revision: u64,
     /// First upstream `seq` belonging to `control_epoch`.
     pub current_epoch_start_seq: u64,
+    /// Where the last hand-over cut the input. Absent in a table written
+    /// before 0.10.1, where every epoch change cut it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputFence>,
+}
+
+/// One `LeaseCommit`: the table, its epoch and its input fence, read under
+/// one lock (RFC 0009 §9).
+pub(crate) struct KeeperLeaseCommit {
+    pub(crate) table_json: String,
+    pub(crate) control_epoch: u64,
+    pub(crate) input: InputFence,
 }
 
 /// Per-channel control-lease state machine stored inside `ChannelStateInner`.
@@ -257,6 +270,9 @@ pub(crate) struct LeaseTable {
     pub(crate) draining_free_session: Option<SessionId>,
     pub(crate) draining_finish: Option<PendingDrainFinish>,
     pub(crate) current_epoch_start_seq: u64,
+    /// Where the last hand-over cut the input. A change that gives control
+    /// to no other session leaves it, so the queued input still applies.
+    pub(crate) input: InputFence,
 }
 
 impl LeaseTable {
@@ -273,7 +289,21 @@ impl LeaseTable {
             draining_free_session: None,
             draining_finish: None,
             current_epoch_start_seq: 0,
+            input: InputFence::default(),
         }
+    }
+
+    /// The table as one `LeaseCommit`.
+    pub(crate) fn keeper_commit(&self) -> Result<KeeperLeaseCommit> {
+        let table_json =
+            serde_json::to_string(&self.to_snapshot()).map_err(|e| Error::ExecutionFailed {
+                reason: format!("serialize lease table snapshot failed: {e}"),
+            })?;
+        Ok(KeeperLeaseCommit {
+            table_json,
+            control_epoch: self.control_epoch,
+            input: self.input,
+        })
     }
 
     pub(crate) fn record_epoch_end(&mut self, epoch: u64, epoch_end_seq: u64) {
@@ -402,6 +432,7 @@ impl LeaseTable {
                 .collect(),
             state_revision: self.state_revision,
             current_epoch_start_seq: self.current_epoch_start_seq,
+            input: Some(self.input),
         }
     }
 }
@@ -557,10 +588,30 @@ impl Channel {
             let free_epoch = st.lease.control_epoch;
             st.lease.record_epoch_end(free_epoch, epoch_end_seq);
             st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
+            if !same_session {
+                Self::cut_input_locked(st);
+            }
             free_epoch
         } else {
             Self::end_epoch_handover_deferred_locked(st, actions).0
         }
+    }
+
+    /// End the current epoch when control passes to no session. Queued input
+    /// applies first, and the epoch then ends with it. Returns the epoch when
+    /// it ended here.
+    fn end_epoch_to_free_locked(st: &mut ChannelStateInner, ended: &SessionId) -> Option<u64> {
+        let epoch = st.lease.control_epoch;
+        if Self::has_unapplied_input(st) {
+            st.lease.draining_free_epoch = Some(epoch);
+            st.lease.draining_free_session = Some(ended.clone());
+            return None;
+        }
+        let epoch_end_seq = Self::compute_epoch_end_seq(st);
+        st.lease.record_epoch_end(epoch, epoch_end_seq);
+        st.lease.control_epoch = epoch.saturating_add(1);
+        st.lease.current_epoch_start_seq = st.up_next_seq;
+        Some(epoch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -893,15 +944,8 @@ impl Channel {
                                     now,
                                     &mut actions,
                                 );
-                            } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
-                                let old_epoch = st.lease.control_epoch;
-                                let epoch_end_seq = Self::compute_epoch_end_seq(st);
-                                st.lease.record_epoch_end(old_epoch, epoch_end_seq);
-                                st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
-                                st.lease.current_epoch_start_seq = st.up_next_seq;
                             } else {
-                                st.lease.draining_free_epoch = Some(st.lease.control_epoch);
-                                st.lease.draining_free_session = Some(ended.session_id.clone());
+                                Self::end_epoch_to_free_locked(st, &ended.session_id);
                             }
                             state_changed = true;
                         }
@@ -918,18 +962,35 @@ impl Channel {
         actions
     }
 
+    /// Take the gate that orders lease changes on a keeper channel. A
+    /// restored channel holds it until its keeper returned the lease table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ExecutionFailed`] when the gate stays taken for
+    /// `KEEPER_LEASE_COMMIT_TIMEOUT`.
+    pub(crate) async fn lock_keeper_lease(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = Arc::clone(&self.keeper_lease_gate).lock_owned();
+        tokio::time::timeout(KEEPER_LEASE_COMMIT_TIMEOUT, gate)
+            .await
+            .map_err(|_| Error::ExecutionFailed {
+                reason: format!(
+                    "the keeper of channel `{}` has not answered yet; retry",
+                    self.channel_id
+                ),
+            })
+    }
+
     pub(crate) async fn commit_lease_to_keeper(
         &self,
-        table_json: String,
-        new_control_epoch: Option<u64>,
+        commit: KeeperLeaseCommit,
     ) -> Result<(u64, Option<u64>)> {
         let Some(bridge) = self.keeper_bridge() else {
-            return Ok((new_control_epoch.unwrap_or(0), None));
+            return Ok((commit.control_epoch, None));
         };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if !bridge.send(super::KeeperChannelCmd::LeaseCommit {
-            table_json,
-            new_control_epoch,
+            commit,
             reply: reply_tx,
         }) {
             return Err(Error::ExecutionFailed {
@@ -973,6 +1034,7 @@ impl Channel {
         }
         LeaseTransitionRollback {
             lease: st.lease.clone(),
+            restored_input: st.restored_input,
             next_unstack_seq: st.next_unstack_seq,
             controller_id: st.controller.as_ref().map(|c| c.id),
             attachment_meta,
@@ -986,6 +1048,9 @@ impl Channel {
         actions: LeasePostActions,
     ) {
         st.lease = snap.lease;
+        st.restored_input = snap
+            .restored_input
+            .filter(|r| st.last_applied_seq.is_none_or(|s| s < r.last_seq));
         st.next_unstack_seq = snap.next_unstack_seq;
         Self::restore_discarded_up_items_locked(st, actions.discarded_up_items);
         for detach in actions.detaches {
@@ -1040,7 +1105,7 @@ impl Channel {
         );
     }
 
-    fn reconcile_keeper_epoch_end_locked(
+    pub(crate) fn reconcile_keeper_epoch_end_locked(
         st: &mut ChannelStateInner,
         actions: &mut LeasePostActions,
         ended_epoch: u64,
@@ -1054,6 +1119,11 @@ impl Channel {
             .find(|(e, _)| *e == ended_epoch)
         {
             *end_seq = keeper_end_seq;
+        }
+        // An epoch that ended while its input was still queued recorded that
+        // input as applied. This hand-over discarded it.
+        for (_, end_seq) in &mut st.lease.epoch_history {
+            *end_seq = (*end_seq).min(keeper_end_seq);
         }
         let target_new_epoch = ended_epoch.saturating_add(1);
         for (_, cmd) in &mut actions.commands {
@@ -1188,7 +1258,7 @@ impl Channel {
     async fn commit_held_lease_actions(
         self: Arc<Self>,
         gate: Option<tokio::sync::OwnedMutexGuard<()>>,
-        held: KeeperHeldActions,
+        mut held: KeeperHeldActions,
     ) {
         let _gate = match gate {
             Some(g) => g,
@@ -1196,22 +1266,30 @@ impl Channel {
         };
         let mut backoff = KEEPER_COMMIT_RETRY_MIN;
         loop {
-            let table = {
+            let commit = {
                 let st = self.lock_state();
                 if st.state != ChannelState::Open {
                     return;
                 }
-                serde_json::to_string(&st.lease.to_snapshot())
-                    .map(|json| (json, st.lease.control_epoch))
+                st.lease.keeper_commit()
             };
-            let Ok((table_json, control_epoch)) = table else {
+            let Ok(commit) = commit else {
                 return;
             };
-            if self
-                .commit_lease_to_keeper(table_json, Some(control_epoch))
-                .await
-                .is_ok()
-            {
+            if let Ok((epoch, end_seq)) = self.commit_lease_to_keeper(commit).await {
+                if let Some(end_seq) = end_seq {
+                    let mut actions = LeasePostActions {
+                        commands: std::mem::take(&mut held.commands),
+                        ..Default::default()
+                    };
+                    Self::reconcile_keeper_epoch_end_locked(
+                        &mut self.lock_state(),
+                        &mut actions,
+                        epoch.saturating_sub(1),
+                        end_seq,
+                    );
+                    held.commands = actions.commands;
+                }
                 break;
             }
             let link_alive = self.keeper_bridge().is_some_and(|b| !b.is_closed());
@@ -1307,16 +1385,8 @@ impl Channel {
                         now,
                         &mut actions,
                     );
-                } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
-                    let old_epoch = st.lease.control_epoch;
-                    let epoch_end_seq = Self::compute_epoch_end_seq(&st);
-                    st.lease.record_epoch_end(old_epoch, epoch_end_seq);
-                    st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
-                    st.lease.current_epoch_start_seq = st.up_next_seq;
-                    ended_epoch = Some(old_epoch);
                 } else {
-                    st.lease.draining_free_epoch = Some(st.lease.control_epoch);
-                    st.lease.draining_free_session = Some(held.session_id.clone());
+                    ended_epoch = Self::end_epoch_to_free_locked(&mut st, &held.session_id);
                 }
             }
 
@@ -1326,20 +1396,18 @@ impl Channel {
             st.lease.state_revision = st.lease.state_revision.saturating_add(1);
             actions.notify_state_rev = Some(st.lease.state_revision);
             let commit_info = if has_keeper {
-                serde_json::to_string(&st.lease.to_snapshot())
+                st.lease
+                    .keeper_commit()
                     .ok()
-                    .map(|json| (json, st.lease.control_epoch, ended_epoch, rollback_snap))
+                    .map(|commit| (commit, ended_epoch, rollback_snap))
             } else {
                 None
             };
             (actions, commit_info)
         };
 
-        if let Some((table_json, new_epoch, ended_epoch, rollback_snap)) = commit_info {
-            match self
-                .commit_lease_to_keeper(table_json, Some(new_epoch))
-                .await
-            {
+        if let Some((commit, ended_epoch, rollback_snap)) = commit_info {
+            match self.commit_lease_to_keeper(commit).await {
                 Ok((_, Some(k_end))) => {
                     if let Some(old_ep) = ended_epoch {
                         let mut st = self.lock_state();
@@ -1452,15 +1520,8 @@ impl Channel {
                             now,
                             &mut actions,
                         );
-                    } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
-                        let old_epoch = st.lease.control_epoch;
-                        let epoch_end_seq = Self::compute_epoch_end_seq(&st);
-                        st.lease.record_epoch_end(old_epoch, epoch_end_seq);
-                        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
-                        st.lease.current_epoch_start_seq = st.up_next_seq;
                     } else {
-                        st.lease.draining_free_epoch = Some(st.lease.control_epoch);
-                        st.lease.draining_free_session = Some(held.session_id.clone());
+                        Self::end_epoch_to_free_locked(&mut st, &held.session_id);
                     }
                 }
 
@@ -1488,7 +1549,7 @@ impl Channel {
         let claimed_lease = self.claim_lease_id()?;
         let has_keeper = self.keeper_bridge().is_some();
         let _lease_gate = if has_keeper {
-            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+            Some(self.lock_keeper_lease().await?)
         } else {
             None
         };
@@ -1842,23 +1903,15 @@ impl Channel {
                 }
             };
             let commit_info = if has_keeper && actions.notify_state_rev.is_some() {
-                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
-                    Error::ExecutionFailed {
-                        reason: format!("serialize lease table snapshot failed: {e}"),
-                    }
-                })?;
-                Some((json, st.lease.control_epoch, ended_epoch, rollback_snap))
+                Some((st.lease.keeper_commit()?, ended_epoch, rollback_snap))
             } else {
                 None
             };
             (resp, consumed_takeover, actions, commit_info)
         };
 
-        if let Some((table_json, new_epoch, ended_epoch, rollback_snap)) = commit_info {
-            match self
-                .commit_lease_to_keeper(table_json, Some(new_epoch))
-                .await
-            {
+        if let Some((commit, ended_epoch, rollback_snap)) = commit_info {
+            match self.commit_lease_to_keeper(commit).await {
                 Ok((_, Some(k_end))) => {
                     if let Some(old_ep) = ended_epoch {
                         let mut st = self.lock_state();
@@ -1904,7 +1957,7 @@ impl Channel {
     ) -> Result<LeaseRenewResponse> {
         let has_keeper = self.keeper_bridge().is_some();
         let _lease_gate = if has_keeper {
-            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+            Some(self.lock_keeper_lease().await?)
         } else {
             None
         };
@@ -1970,12 +2023,7 @@ impl Channel {
                 ..Default::default()
             };
             let commit_info = if has_keeper {
-                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
-                    Error::ExecutionFailed {
-                        reason: format!("serialize lease table snapshot failed: {e}"),
-                    }
-                })?;
-                Some((json, st.lease.control_epoch, rollback_snap))
+                Some((st.lease.keeper_commit()?, rollback_snap))
             } else {
                 None
             };
@@ -1988,11 +2036,8 @@ impl Channel {
                 commit_info,
             )
         };
-        if let Some((table_json, control_epoch, rollback_snap)) = commit_info {
-            if let Err(err) = self
-                .commit_lease_to_keeper(table_json, Some(control_epoch))
-                .await
-            {
+        if let Some((commit, rollback_snap)) = commit_info {
+            if let Err(err) = self.commit_lease_to_keeper(commit).await {
                 if let Some(snap) = rollback_snap {
                     let mut st = self.lock_state();
                     self.rollback_lease_locked(&mut st, snap, actions);
@@ -2014,7 +2059,7 @@ impl Channel {
         let claimed_lease = self.claim_lease_id()?;
         let has_keeper = self.keeper_bridge().is_some();
         let _lease_gate = if has_keeper {
-            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+            Some(self.lock_keeper_lease().await?)
         } else {
             None
         };
@@ -2243,7 +2288,7 @@ impl Channel {
                         },
                         actions,
                     )
-                } else if st.up_queue.is_empty() && st.in_flight_up_seq.is_none() {
+                } else if !Self::has_unapplied_input(&st) {
                     // Release to free with nothing queued: finalize immediately.
                     let old_epoch = st.lease.control_epoch;
                     ended_epoch = Some(old_epoch);
@@ -2316,23 +2361,15 @@ impl Channel {
                 }
             };
             let commit_info = if has_keeper && actions.notify_state_rev.is_some() {
-                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
-                    Error::ExecutionFailed {
-                        reason: format!("serialize lease table snapshot failed: {e}"),
-                    }
-                })?;
-                Some((json, st.lease.control_epoch, ended_epoch, rollback_snap))
+                Some((st.lease.keeper_commit()?, ended_epoch, rollback_snap))
             } else {
                 None
             };
             (resp, actions, commit_info)
         };
 
-        if let Some((table_json, new_epoch, ended_epoch, rollback_snap)) = commit_info {
-            match self
-                .commit_lease_to_keeper(table_json, Some(new_epoch))
-                .await
-            {
+        if let Some((commit, ended_epoch, rollback_snap)) = commit_info {
+            match self.commit_lease_to_keeper(commit).await {
                 Ok((_, Some(k_end))) => {
                     if let Some(old_ep) = ended_epoch {
                         let mut st = self.lock_state();
@@ -2395,7 +2432,7 @@ impl Channel {
     pub(crate) fn import_lease_table_json_for_reattach(
         &self,
         json: &str,
-    ) -> Result<Option<(String, u64)>> {
+    ) -> Result<Option<KeeperLeaseCommit>> {
         self.import_lease_table_json_internal(json, now_millis(), true)
     }
 
@@ -2410,7 +2447,7 @@ impl Channel {
         json: &str,
         now: u64,
         defer_keeper_commit: bool,
-    ) -> Result<Option<(String, u64)>> {
+    ) -> Result<Option<KeeperLeaseCommit>> {
         let snap: LeaseTableSnapshot =
             serde_json::from_str(json).map_err(|e| Error::InvalidParams {
                 reason: format!("invalid lease table snapshot JSON: {e}"),
@@ -2456,6 +2493,10 @@ impl Channel {
             }
             st.lease.state_revision = snap.state_revision.max(1);
             st.lease.current_epoch_start_seq = snap.current_epoch_start_seq;
+            st.lease.input = snap.input.unwrap_or(InputFence {
+                epoch: snap.control_epoch,
+                first_seq: snap.current_epoch_start_seq,
+            });
             st.lease.draining_free_epoch = None;
             st.lease.draining_free_session = None;
             st.lease.draining_finish = None;
@@ -2528,22 +2569,27 @@ impl Channel {
                             &mut actions,
                         );
                     } else {
-                        let old_epoch = st.lease.control_epoch;
-                        let epoch_end_seq = Self::compute_epoch_end_seq(&st);
-                        st.lease.record_epoch_end(old_epoch, epoch_end_seq);
-                        st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
-                        st.lease.current_epoch_start_seq = st.up_next_seq;
+                        Self::end_epoch_to_free_locked(&mut st, &held.session_id);
                     }
                 }
                 Some(held) => {
-                    if held.expires_at_millis.is_some_and(|exp| exp <= now) {
+                    let end_reason = if held.expires_at_millis.is_some_and(|exp| exp <= now) {
+                        Some(LeaseEndReason::Expired)
+                    } else if !self.is_session_active_with_control(&held.session_id) {
+                        // The session ended while no runtime was there to
+                        // end its lease.
+                        Some(LeaseEndReason::SessionEnded)
+                    } else {
+                        None
+                    };
+                    if let Some(end_reason) = end_reason {
                         state_changed = true;
                         actions.audits.push((
                             held.session_id.clone(),
                             AuditEventKind::LeaseEnded {
                                 channel_id: self.channel_id.clone(),
                                 lease_id: held.lease_id,
-                                end_reason: LeaseEndReason::Expired,
+                                end_reason,
                             },
                         ));
                         st.lease.return_stack.clear();
@@ -2557,11 +2603,7 @@ impl Channel {
                                 &mut actions,
                             );
                         } else {
-                            let old_epoch = st.lease.control_epoch;
-                            let epoch_end_seq = Self::compute_epoch_end_seq(&st);
-                            st.lease.record_epoch_end(old_epoch, epoch_end_seq);
-                            st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
-                            st.lease.current_epoch_start_seq = st.up_next_seq;
+                            Self::end_epoch_to_free_locked(&mut st, &held.session_id);
                         }
                     } else {
                         st.lease.held = Some(HeldLease {
@@ -2593,9 +2635,7 @@ impl Channel {
                 st.lease.state_revision = st.lease.state_revision.saturating_add(1);
             }
             let deferred_commit = if defer_keeper_commit && state_changed {
-                serde_json::to_string(&st.lease.to_snapshot())
-                    .ok()
-                    .map(|s| (s, st.lease.control_epoch))
+                st.lease.keeper_commit().ok()
             } else {
                 None
             };
@@ -2613,6 +2653,7 @@ impl Channel {
 
 pub(crate) struct LeaseTransitionRollback {
     lease: LeaseTable,
+    restored_input: Option<QueuedInput>,
     next_unstack_seq: u64,
     controller_id: Option<u64>,
     #[allow(clippy::type_complexity)]

@@ -660,6 +660,8 @@ mod unix_runner {
         let reply = match tokio::time::timeout(SPAWN_SPEC_TIMEOUT, handshake).await {
             Ok(Ok(msg)) => msg,
             Ok(Err(err)) => {
+                // A keeper that still waits on the link ends when it closes.
+                drop(link);
                 cleanup_failed_keeper_spawn(&mut keeper_child, req.spec.spawn_log_path.as_deref());
                 return Err(Error::JobSpawn {
                     reason: format!("keeper closed initial control link before spawn reply: {err}"),
@@ -1861,6 +1863,7 @@ mod unix_runner {
                                 seq: log_appender.next_seq(),
                                 up_next_seq: 0,
                                 last_written_seq: None,
+                                up_queued: None,
                                 control_epoch: 0,
                                 lease_table_json: None,
                                 egress_credential: egress_credential.map(str::to_owned),
@@ -2389,11 +2392,34 @@ mod win_runner {
         ))
     }
 
+    /// Why the job log takes no more output, set by the first reader that
+    /// could not append (RFC 0009 §7).
+    #[derive(Default)]
+    struct LogErrorSignal {
+        reason: Mutex<Option<KeeperExitReason>>,
+        raised: tokio::sync::Notify,
+    }
+
+    impl LogErrorSignal {
+        fn raise(&self, reason: KeeperExitReason) {
+            self.reason
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert(reason);
+            self.raised.notify_one();
+        }
+
+        fn reason(&self) -> Option<KeeperExitReason> {
+            *self.reason.lock().unwrap_or_else(|p| p.into_inner())
+        }
+    }
+
     fn spawn_log_reader<R>(
         reader: R,
         stream: LogStream,
         log: Option<Arc<Mutex<JobLogAppender>>>,
         dirty: Arc<AtomicBool>,
+        log_error: Arc<LogErrorSignal>,
     ) -> tokio::task::JoinHandle<()>
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -2405,11 +2431,23 @@ mod win_runner {
                 if n == 0 {
                     break;
                 }
-                if let Some(l) = log.as_ref()
-                    && let Ok(mut guard) = l.lock()
-                    && guard.append(stream, &buf[..n], SystemTime::now()).is_ok()
-                {
-                    dirty.store(true, Ordering::Release);
+                let Some(l) = log.as_ref() else { continue };
+                let appended = l.lock().unwrap_or_else(|p| p.into_inner()).append(
+                    stream,
+                    &buf[..n],
+                    SystemTime::now(),
+                );
+                match appended {
+                    Ok(_) => dirty.store(true, Ordering::Release),
+                    Err(err) => {
+                        log_error.raise(match err {
+                            Error::LogBufferOverflow { .. } => KeeperExitReason::LogOverflow,
+                            _ => KeeperExitReason::Interrupted,
+                        });
+                        // The keeper ends the tree. Output after the first
+                        // lost chunk would leave a gap in the log.
+                        break;
+                    }
                 }
             }
         })
@@ -2488,11 +2526,24 @@ mod win_runner {
         }
 
         let log_dirty = Arc::new(AtomicBool::new(false));
+        let log_error = Arc::new(LogErrorSignal::default());
         let stdout_task = child.stdout.take().map(|out| {
-            spawn_log_reader(out, LogStream::Stdout, log.clone(), Arc::clone(&log_dirty))
+            spawn_log_reader(
+                out,
+                LogStream::Stdout,
+                log.clone(),
+                Arc::clone(&log_dirty),
+                Arc::clone(&log_error),
+            )
         });
         let stderr_task = child.stderr.take().map(|err| {
-            spawn_log_reader(err, LogStream::Stderr, log.clone(), Arc::clone(&log_dirty))
+            spawn_log_reader(
+                err,
+                LogStream::Stderr,
+                log.clone(),
+                Arc::clone(&log_dirty),
+                Arc::clone(&log_error),
+            )
         });
 
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
@@ -2561,6 +2612,7 @@ mod win_runner {
                                     seq,
                                     up_next_seq: 0,
                                     last_written_seq: None,
+                                    up_queued: None,
                                     control_epoch: 0,
                                     lease_table_json: None,
                                     egress_credential: None,
@@ -2586,6 +2638,11 @@ mod win_runner {
                             _ => {}
                         },
                     }
+                }
+
+                () = log_error.raised.notified() => {
+                    let _ = job_obj.terminate(1);
+                    break None;
                 }
 
                 res = child.wait() => {
@@ -2622,6 +2679,15 @@ mod win_runner {
         }
         if let Some(h) = stderr_task {
             let _ = h.await;
+        }
+        // A tree that a kill or a deadline ended keeps that reason. One that
+        // exited while its last output did not fit in the log did not succeed.
+        let mut exit_code = exit_code;
+        if exit_reason == KeeperExitReason::Exited
+            && let Some(reason) = log_error.reason()
+        {
+            exit_reason = reason;
+            exit_code = None;
         }
         if let Some(l) = log.as_ref()
             && let Ok(guard) = l.lock()

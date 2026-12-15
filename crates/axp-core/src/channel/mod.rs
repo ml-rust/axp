@@ -39,6 +39,7 @@ use axp_proto::{
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+use crate::keeper::protocol::{InputFence, QueuedInput};
 use crate::state_store::WeakHostStateStore;
 use crate::{AuditEventKind, CapabilitySet, Error, Result, RuntimeCapability, SessionStore};
 
@@ -344,8 +345,7 @@ pub(crate) enum KeeperChannelCmd {
         ack_tx: oneshot::Sender<std::io::Result<()>>,
     },
     LeaseCommit {
-        table_json: String,
-        new_control_epoch: Option<u64>,
+        commit: lease::KeeperLeaseCommit,
         reply: oneshot::Sender<crate::error::Result<(u64, Option<u64>)>>,
     },
     Detach {
@@ -489,6 +489,14 @@ pub(crate) struct ChannelStateInner {
     pub(crate) next_attachment_id: u64,
     pub(crate) next_unstack_seq: u64,
     pub(crate) lease: LeaseTable,
+    /// Input the keeper still held when this runtime reattached it.
+    pub(crate) restored_input: Option<QueuedInput>,
+}
+
+impl ChannelStateInner {
+    fn restored_input_bytes(&self) -> u64 {
+        self.restored_input.map_or(0, |r| r.bytes)
+    }
 }
 
 pub(crate) struct PendingDetach {
@@ -650,6 +658,7 @@ impl Channel {
                 next_attachment_id: 1,
                 next_unstack_seq: 1,
                 lease: LeaseTable::new(lease_managed),
+                restored_input: None,
             }),
             down_wake: Arc::new(Notify::new()),
             source_resume_notify: Arc::new(Notify::new()),
@@ -726,9 +735,11 @@ impl Channel {
                         let can_pop = match &front.kind {
                             QueuedUpKind::Control(_) => pending_acks.is_empty(),
                             QueuedUpKind::Data(_) => {
+                                let held =
+                                    pipelined_bytes.saturating_add(st.restored_input_bytes());
                                 !has_bridge
-                                    || pending_acks.is_empty()
-                                    || pipelined_bytes.saturating_add(front.payload_bytes)
+                                    || (pending_acks.is_empty() && st.restored_input.is_none())
+                                    || held.saturating_add(front.payload_bytes)
                                         <= ch.limits.window_bytes
                             }
                         };
@@ -1166,11 +1177,23 @@ impl Channel {
         st.in_flight_up_seq = st.in_flight_up_seqs.back().copied();
     }
 
+    /// Commit the epoch that ended with its queued input. The table is read
+    /// under the gate, so it never replaces one committed while this waited.
+    async fn commit_drained_epoch(&self) {
+        let _gate = Arc::clone(&self.keeper_lease_gate).lock_owned().await;
+        let commit = self.lock_state().lease.keeper_commit();
+        if let Ok(commit) = commit {
+            let _ = self.commit_lease_to_keeper(commit).await;
+        }
+    }
+
+    /// End a draining epoch when no input waits any more. Returns whether an
+    /// epoch ended.
     fn maybe_finish_drain_locked(
         st: &mut ChannelStateInner,
         actions: &mut LeasePostActions,
-    ) -> Option<(String, u64)> {
-        if st.up_queue.is_empty() && st.in_flight_up_seqs.is_empty() {
+    ) -> bool {
+        if !Self::has_unapplied_input(st) {
             actions.wake_up_drain = true;
             if let Some(drain_epoch) = st.lease.draining_free_epoch.take() {
                 st.lease.draining_free_session = None;
@@ -1184,12 +1207,10 @@ impl Channel {
                 if st.lease.enabled {
                     actions.notify_state_rev = Some(st.lease.state_revision);
                 }
-                if let Ok(json) = serde_json::to_string(&st.lease.to_snapshot()) {
-                    return Some((json, new_epoch));
-                }
+                return true;
             }
         }
-        None
+        false
     }
 
     pub(crate) async fn finish_up_apply_async(
@@ -1201,23 +1222,18 @@ impl Channel {
     ) -> UpApplyOutcome {
         match res {
             Ok(()) => {
-                let (mut actions, commit_info) = {
+                let (mut actions, drained) = {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     st.last_applied_seq = Some(st.last_applied_seq.map_or(seq, |p| p.max(seq)));
                     Self::remove_in_flight_seq_locked(&mut st, seq);
                     let mut actions = LeasePostActions::default();
-                    let commit_info = Self::maybe_finish_drain_locked(&mut st, &mut actions);
-                    (actions, commit_info)
+                    let drained = Self::maybe_finish_drain_locked(&mut st, &mut actions);
+                    (actions, drained)
                 };
-                if let Some((table_json, new_epoch)) = commit_info
-                    && self.keeper_bridge().is_some()
-                {
-                    let _gate = Arc::clone(&self.keeper_lease_gate).lock_owned().await;
-                    let _ = self
-                        .commit_lease_to_keeper(table_json, Some(new_epoch))
-                        .await;
+                if drained && self.keeper_bridge().is_some() {
+                    self.commit_drained_epoch().await;
                     actions.skip_keeper_commit = true;
                 }
                 self.emit_post_actions(actions);
@@ -1267,44 +1283,34 @@ impl Channel {
                     .await
             }
             KeeperUpAck::Duplicate => {
-                let (mut actions, commit_info, ack_seq) = {
+                let (mut actions, drained, ack_seq) = {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     Self::remove_in_flight_seq_locked(&mut st, seq);
                     let mut actions = LeasePostActions::default();
-                    let commit_info = Self::maybe_finish_drain_locked(&mut st, &mut actions);
-                    (actions, commit_info, st.last_applied_seq)
+                    let drained = Self::maybe_finish_drain_locked(&mut st, &mut actions);
+                    (actions, drained, st.last_applied_seq)
                 };
-                if let Some((table_json, new_epoch)) = commit_info
-                    && self.keeper_bridge().is_some()
-                {
-                    let _gate = Arc::clone(&self.keeper_lease_gate).lock_owned().await;
-                    let _ = self
-                        .commit_lease_to_keeper(table_json, Some(new_epoch))
-                        .await;
+                if drained && self.keeper_bridge().is_some() {
+                    self.commit_drained_epoch().await;
                     actions.skip_keeper_commit = true;
                 }
                 self.emit_post_actions(actions);
                 UpApplyOutcome::Duplicate { ack_seq }
             }
             KeeperUpAck::FencedOrDiscarded => {
-                let (mut actions, commit_info) = {
+                let (mut actions, drained) = {
                     let mut st = self.lock_state();
                     st.up_queued_bytes = st.up_queued_bytes.saturating_sub(payload_bytes);
                     st.up_queued_frames = st.up_queued_frames.saturating_sub(1);
                     Self::remove_in_flight_seq_locked(&mut st, seq);
                     let mut actions = LeasePostActions::default();
-                    let commit_info = Self::maybe_finish_drain_locked(&mut st, &mut actions);
-                    (actions, commit_info)
+                    let drained = Self::maybe_finish_drain_locked(&mut st, &mut actions);
+                    (actions, drained)
                 };
-                if let Some((table_json, new_epoch)) = commit_info
-                    && self.keeper_bridge().is_some()
-                {
-                    let _gate = Arc::clone(&self.keeper_lease_gate).lock_owned().await;
-                    let _ = self
-                        .commit_lease_to_keeper(table_json, Some(new_epoch))
-                        .await;
+                if drained && self.keeper_bridge().is_some() {
+                    self.commit_drained_epoch().await;
                     actions.skip_keeper_commit = true;
                 }
                 self.emit_post_actions(actions);
@@ -1520,16 +1526,39 @@ impl Channel {
 
     /// Record that the keeper wrote input up to `seq`. After a restart only
     /// the keeper knows this.
+    /// Record what the keeper wrote, here or for a runtime before this one.
     pub(crate) fn note_up_written(&self, seq: u64) {
-        let mut st = self.lock_state();
-        st.last_applied_seq = Some(st.last_applied_seq.map_or(seq, |p| p.max(seq)));
+        let actions = {
+            let mut st = self.lock_state();
+            st.last_applied_seq = Some(st.last_applied_seq.map_or(seq, |p| p.max(seq)));
+            if st.restored_input.is_none_or(|r| r.last_seq > seq) {
+                return;
+            }
+            st.restored_input = None;
+            let mut actions = LeasePostActions {
+                wake_up_drain: true,
+                ..Default::default()
+            };
+            // `emit_post_actions` commits the ended epoch in the background:
+            // the caller is the task that reads the keeper's reply.
+            let _ = Self::maybe_finish_drain_locked(&mut st, &mut actions);
+            actions
+        };
+        self.up_wake.notify_waiters();
+        self.emit_post_actions(actions);
     }
 
-    pub(crate) fn sync_up_next_seq(&self, up_next_seq: u64) {
+    /// Take over the input position of a reattached keeper.
+    pub(crate) fn restore_input(
+        &self,
+        up_next_seq: u64,
+        last_written_seq: Option<u64>,
+        queued: Option<QueuedInput>,
+    ) {
         let mut st = self.lock_state();
-        if up_next_seq > st.up_next_seq {
-            st.up_next_seq = up_next_seq;
-        }
+        st.up_next_seq = st.up_next_seq.max(up_next_seq);
+        st.last_applied_seq = st.last_applied_seq.max(last_written_seq);
+        st.restored_input = queued;
     }
 
     pub fn push_down_chunk(&self, payload: Bytes) -> u64 {
@@ -1823,6 +1852,7 @@ impl Channel {
                 next_attachment_id: 1,
                 next_unstack_seq: 1,
                 lease: LeaseTable::new(lease_managed),
+                restored_input: None,
             }),
             down_wake: Arc::new(Notify::new()),
             source_resume_notify: Arc::new(Notify::new()),
@@ -1900,7 +1930,7 @@ impl Channel {
             lease_managed,
             record.environment_binding,
         )?;
-        ch.sync_up_next_seq(record.up_seq);
+        ch.restore_input(record.up_seq, None, None);
         ch.set_keeper_ref(record.keeper);
         ch.set_env_tree_id(record.env_tree_id);
         Ok((ch, shutdown_rx))
@@ -1995,6 +2025,21 @@ impl Channel {
         }
     }
 
+    /// Whether input waits that the source did not take yet.
+    pub(crate) fn has_unapplied_input(st: &ChannelStateInner) -> bool {
+        !st.up_queue.is_empty() || !st.in_flight_up_seqs.is_empty() || st.restored_input.is_some()
+    }
+
+    /// Control passed to another session: no input before the current epoch
+    /// applies any more.
+    pub(crate) fn cut_input_locked(st: &mut ChannelStateInner) {
+        st.lease.input = InputFence {
+            epoch: st.lease.control_epoch,
+            first_seq: st.up_next_seq,
+        };
+        st.restored_input = None;
+    }
+
     pub(crate) fn compute_epoch_end_seq(st: &ChannelStateInner) -> u64 {
         st.in_flight_up_seq
             .or(st.last_applied_seq)
@@ -2008,6 +2053,7 @@ impl Channel {
         st.lease.record_epoch_end(old_epoch, epoch_end_seq);
         st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
         st.lease.current_epoch_start_seq = st.up_next_seq;
+        Self::cut_input_locked(st);
         (old_epoch, st.lease.control_epoch, epoch_end_seq)
     }
 
@@ -2021,6 +2067,7 @@ impl Channel {
         st.lease.record_epoch_end(old_epoch, epoch_end_seq);
         st.lease.control_epoch = st.lease.control_epoch.saturating_add(1);
         st.lease.current_epoch_start_seq = st.up_next_seq;
+        Self::cut_input_locked(st);
         (old_epoch, st.lease.control_epoch, epoch_end_seq)
     }
 
@@ -2072,7 +2119,7 @@ impl Channel {
         };
         let has_keeper = self.keeper_bridge().is_some();
         let _lease_gate = if role == ChannelRole::Control && has_keeper {
-            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+            Some(self.lock_keeper_lease().await?)
         } else {
             None
         };
@@ -2270,12 +2317,7 @@ impl Channel {
                 },
             ));
             let commit_info = if has_keeper && actions.notify_state_rev.is_some() {
-                let json = serde_json::to_string(&st.lease.to_snapshot()).map_err(|e| {
-                    Error::ExecutionFailed {
-                        reason: format!("serialize lease table snapshot failed: {e}"),
-                    }
-                })?;
-                Some((json, st.lease.control_epoch, rollback_snap))
+                Some((st.lease.keeper_commit()?, rollback_snap))
             } else {
                 None
             };
@@ -2291,17 +2333,23 @@ impl Channel {
             )
         };
 
-        if let Some((table_json, new_epoch, rollback_snap)) = commit_snapshot {
-            if let Err(err) = self
-                .commit_lease_to_keeper(table_json, Some(new_epoch))
-                .await
-            {
-                let mut st = self.lock_state();
-                st.controller = None;
-                if let Some(snap) = rollback_snap {
-                    self.rollback_lease_locked(&mut st, snap, post_actions);
+        if let Some((commit, rollback_snap)) = commit_snapshot {
+            match self.commit_lease_to_keeper(commit).await {
+                Ok((epoch, Some(end_seq))) => Self::reconcile_keeper_epoch_end_locked(
+                    &mut self.lock_state(),
+                    &mut post_actions,
+                    epoch.saturating_sub(1),
+                    end_seq,
+                ),
+                Ok((_, None)) => {}
+                Err(err) => {
+                    let mut st = self.lock_state();
+                    st.controller = None;
+                    if let Some(snap) = rollback_snap {
+                        self.rollback_lease_locked(&mut st, snap, post_actions);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
             post_actions.skip_keeper_commit = true;
         }

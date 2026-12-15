@@ -26,11 +26,7 @@ use crate::{
     state::AppState,
 };
 
-/// Bind `listener` and serve the AXP router until the process is terminated.
-///
-/// This is the single place that calls `axum::serve`, keeping `axum` an
-/// implementation detail of `axp-transport`.  Callers (e.g. `axp-cli`) bind
-/// the [`tokio::net::TcpListener`] and delegate to this function.
+/// A TCP listener that sets `TCP_NODELAY` on each accepted connection.
 struct NoDelayTcpListener(tokio::net::TcpListener);
 
 impl axum::serve::Listener for NoDelayTcpListener {
@@ -48,6 +44,11 @@ impl axum::serve::Listener for NoDelayTcpListener {
     }
 }
 
+/// Bind `listener` and serve the AXP router until the process is terminated.
+///
+/// This is the single place that calls `axum::serve`, keeping `axum` an
+/// implementation detail of `axp-transport`.  Callers (e.g. `axp-cli`) bind
+/// the [`tokio::net::TcpListener`] and delegate to this function.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
     serve_listener_with_shutdown(
         NoDelayTcpListener(listener),
@@ -592,11 +593,7 @@ pub(crate) fn extract_session_id_header(headers: &HeaderMap) -> Option<&str> {
     Some(raw)
 }
 
-/// Axum handler for `POST /`.
-///
-/// Parses the raw request bytes as a JSON-RPC 2.0 request and delegates to
-/// [`dispatch_with_headers`].  Parse failures return a JSON-RPC PARSE_ERROR with
-/// id `null` (HTTP 200 — protocol errors are in-body per JSON-RPC spec).
+/// Build the JSON-RPC response for a typed handler result, echoing the raw request id.
 fn direct_rpc_response<R: serde::Serialize>(
     id: Option<&serde_json::value::RawValue>,
     res: Result<R, crate::TransportError>,
@@ -622,6 +619,32 @@ fn direct_rpc_response<R: serde::Serialize>(
     }
 }
 
+/// Run `work` to its end, even when the caller goes away.
+///
+/// axum drops a handler when its client disconnects. A start, an open or a
+/// close that stops halfway leaves a process tree that no session owns, or a
+/// session that never finishes its close.
+pub(crate) async fn run_to_end<F>(work: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match tokio::spawn(work).await {
+        Ok(output) => output,
+        Err(err) => match err.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Only a runtime that shuts down cancels the task. It drops this
+            // future too.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
+/// Axum handler for `POST /`.
+///
+/// Parses the raw request bytes as a JSON-RPC 2.0 request and delegates to
+/// [`dispatch_with_headers`].  Parse failures return a JSON-RPC PARSE_ERROR with
+/// id `null` (HTTP 200 — protocol errors are in-body per JSON-RPC spec).
 async fn rpc_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -661,7 +684,9 @@ async fn rpc_handler(
         }
         "job.start" => {
             let res = match handlers::parse_job_start_raw(parsed.params, bearer, session_header) {
-                Ok(req) => handlers::job_start_typed(&state, req).await,
+                Ok(req) => {
+                    run_to_end(async move { handlers::job_start_typed(&state, req).await }).await
+                }
                 Err(err) => Err(err),
             };
             return direct_rpc_response(parsed.id, res);
@@ -700,7 +725,12 @@ async fn rpc_handler(
         method: parsed.method.into_owned(),
         params,
     };
-    let resp = dispatch_with_headers(&state, req, bearer, session_header).await;
+    let bearer = bearer.map(str::to_owned);
+    let session_header = session_header.map(str::to_owned);
+    let resp = run_to_end(async move {
+        dispatch_with_headers(&state, req, bearer.as_deref(), session_header.as_deref()).await
+    })
+    .await;
     crate::codec::json_response(StatusCode::OK, &resp)
 }
 

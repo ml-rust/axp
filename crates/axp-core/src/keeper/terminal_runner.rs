@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use axp_proto::{TerminalCursor, TerminalScreenSnapshot};
 
 use super::job_runner::KeeperSpawnRequest;
+use super::protocol::{InputFence, QueuedInput};
 use crate::error::{Error, Result};
 
 /// Maximum number of `(control_epoch, epoch_end_seq)` fence entries retained.
@@ -62,6 +63,8 @@ pub struct TerminalKeeperCore {
     up_next_seq: u64,
     last_written_seq: Option<u64>,
     control_epoch: u64,
+    /// Oldest epoch whose input still applies.
+    input_epoch: u64,
     lease_table_json: Option<String>,
     epoch_end_seqs: VecDeque<(u64, u64)>,
 }
@@ -95,6 +98,7 @@ impl TerminalKeeperCore {
             up_next_seq: 0,
             last_written_seq: None,
             control_epoch: 0,
+            input_epoch: 0,
             lease_table_json: None,
             epoch_end_seqs: VecDeque::with_capacity(EPOCH_HISTORY_CAP),
         }
@@ -180,6 +184,15 @@ impl TerminalKeeperCore {
     #[must_use]
     pub fn up_queued_bytes(&self) -> usize {
         self.up_queued_bytes
+    }
+
+    /// The unwritten input, if any.
+    #[must_use]
+    pub fn queued_input(&self) -> Option<QueuedInput> {
+        self.up_queue.back().map(|last| QueuedInput {
+            last_seq: last.seq,
+            bytes: self.up_queued_bytes as u64,
+        })
     }
 
     /// Number of pending upstream frames currently queued.
@@ -345,7 +358,7 @@ impl TerminalKeeperCore {
     /// Validate and enqueue an upstream input frame, advancing `up_next_seq`
     /// when `seq == up_next_seq`, ignoring `< up_next_seq`, and enforcing `window_bytes`.
     pub fn enqueue_up(&mut self, seq: u64, control_epoch: u64, data: Vec<u8>) -> UpEnqueueResult {
-        if control_epoch != self.control_epoch {
+        if control_epoch < self.input_epoch || control_epoch > self.control_epoch {
             return UpEnqueueResult::StaleEpoch;
         }
         if seq < self.up_next_seq {
@@ -429,8 +442,14 @@ impl TerminalKeeperCore {
 
     /// Atomically commit `table_json` and optionally fence to `new_control_epoch`.
     ///
-    /// When `new_control_epoch` advances `control_epoch`:
-    /// - discards queued `up` frames with `control_epoch < new_ep && !started`,
+    /// An `input` fence at or below the current one changes the epoch and
+    /// discards nothing: control passed to no other session, so the queued
+    /// input still applies. The returned `epoch_end_seq` is then `None`.
+    /// Without `input`, every new epoch is a hand-over.
+    ///
+    /// A hand-over:
+    /// - discards queued `up` frames with `control_epoch < input.epoch && !started`,
+    /// - advances `up_next_seq` to `input.first_seq`,
     /// - retains any `started` frame so it completes,
     /// - computes `epoch_end_seq` (`last_applied_or_started_seq + 1` or `0`),
     /// - records `(old_epoch, epoch_end_seq)` in the 16-entry ring, and
@@ -439,6 +458,7 @@ impl TerminalKeeperCore {
         &mut self,
         table_json: String,
         new_control_epoch: Option<u64>,
+        input: Option<InputFence>,
     ) -> (u64, Option<u64>) {
         self.lease_table_json = Some(table_json);
         let Some(new_ep) = new_control_epoch else {
@@ -449,10 +469,19 @@ impl TerminalKeeperCore {
         }
 
         let old_ep = self.control_epoch;
+        let fence = input.unwrap_or(InputFence {
+            epoch: new_ep,
+            first_seq: 0,
+        });
+        if fence.epoch <= self.input_epoch {
+            self.record_epoch_end(old_ep, self.up_next_seq);
+            self.control_epoch = new_ep;
+            return (new_ep, None);
+        }
         let mut kept = VecDeque::with_capacity(self.up_queue.len());
         let mut new_queued_bytes = 0usize;
         while let Some(frame) = self.up_queue.pop_front() {
-            if frame.control_epoch < new_ep && !frame.started {
+            if frame.control_epoch < fence.epoch && !frame.started {
                 continue;
             }
             new_queued_bytes =
@@ -479,13 +508,19 @@ impl TerminalKeeperCore {
         };
         let epoch_end_seq = highest.map_or(0, |s| s.saturating_add(1));
 
+        self.record_epoch_end(old_ep, epoch_end_seq);
+        self.control_epoch = new_ep;
+        self.input_epoch = fence.epoch;
+        self.up_next_seq = self.up_next_seq.max(fence.first_seq);
+
+        (self.control_epoch, Some(epoch_end_seq))
+    }
+
+    fn record_epoch_end(&mut self, epoch: u64, end_seq: u64) {
         if self.epoch_end_seqs.len() >= EPOCH_HISTORY_CAP {
             self.epoch_end_seqs.pop_front();
         }
-        self.epoch_end_seqs.push_back((old_ep, epoch_end_seq));
-        self.control_epoch = new_ep;
-
-        (self.control_epoch, Some(epoch_end_seq))
+        self.epoch_end_seqs.push_back((epoch, end_seq));
     }
 }
 
@@ -1780,9 +1815,10 @@ mod unix_terminal_runner {
                         KeeperControl::LeaseCommit {
                             table_json,
                             new_control_epoch,
+                            input,
                         } => {
                             let (control_epoch, epoch_end_seq) =
-                                core.commit_lease(table_json, new_control_epoch);
+                                core.commit_lease(table_json, new_control_epoch, input);
                             let resp = KeeperControl::LeaseCommitted {
                                 control_epoch,
                                 epoch_end_seq,
@@ -1798,6 +1834,7 @@ mod unix_terminal_runner {
                                 seq: core.down_next_seq(),
                                 up_next_seq: core.up_next_seq(),
                                 last_written_seq: core.last_written_seq(),
+                                up_queued: core.queued_input(),
                                 control_epoch: core.control_epoch(),
                                 lease_table_json: core.lease_table_json().map(str::to_owned),
                                 egress_credential: egress_credential.map(str::to_owned),
@@ -2141,8 +2178,13 @@ mod win_terminal_runner {
                     break;
                 }
 
+                let mut link_full = false;
                 if link.is_connected() {
                     loop {
+                        if !link.has_room() {
+                            link_full = true;
+                            break;
+                        }
                         let next_msg = if let Some(msg) = replay_queue.pop_front() {
                             Some(msg)
                         } else if let Some(ack_seq) = pending_written.take() {
@@ -2184,6 +2226,7 @@ mod win_terminal_runner {
                 if tree_ended {
                     let all_flushed = replay_queue.is_empty()
                         && pending_written.is_none()
+                        && !link_full
                         && (!link.is_connected() || live_down_cursor >= core.down_next_seq());
 
                     if !core.has_unconfirmed_down() {
@@ -2400,9 +2443,10 @@ mod win_terminal_runner {
                                     KeeperControl::LeaseCommit {
                                         table_json,
                                         new_control_epoch,
+                                        input,
                                     } => {
                                         let (control_epoch, epoch_end_seq) =
-                                            core.commit_lease(table_json, new_control_epoch);
+                                            core.commit_lease(table_json, new_control_epoch, input);
                                         let _ = link.send(
                                             &KeeperControl::LeaseCommitted {
                                                 control_epoch,
@@ -2417,6 +2461,7 @@ mod win_terminal_runner {
                                                 seq: core.down_next_seq(),
                                                 up_next_seq: core.up_next_seq(),
                                                 last_written_seq: core.last_written_seq(),
+                                                up_queued: core.queued_input(),
                                                 control_epoch: core.control_epoch(),
                                                 lease_table_json: core
                                                     .lease_table_json()
@@ -2483,6 +2528,8 @@ mod win_terminal_runner {
                             Err(_) => pty_eof = true,
                         }
                     }
+
+                    () = link.wrote(), if link_full => {}
 
                     _ = sleep_opt(sleep_dur), if sleep_dur.is_some() => {}
                 }
@@ -2694,7 +2741,7 @@ mod tests {
         assert_eq!(core.mark_bytes_written(7), None);
 
         // Fence to epoch 1: frame 1 stays, frames 2 & 3 discarded, epoch_end_seq == 2.
-        let (ep, end_seq) = core.commit_lease(r#"{"epoch":1}"#.to_owned(), Some(1));
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":1}"#.to_owned(), Some(1), None);
         assert_eq!(ep, 1);
         assert_eq!(end_seq, Some(2));
         assert_eq!(core.control_epoch(), 1);
@@ -2715,7 +2762,7 @@ mod tests {
 
         // Same-epoch lease update leaves epoch_end_seq as None and updates table_json.
         assert_eq!(
-            core.commit_lease(r#"{"epoch":1,"renewed":true}"#.to_owned(), None),
+            core.commit_lease(r#"{"epoch":1,"renewed":true}"#.to_owned(), None, None),
             (1, None)
         );
         assert_eq!(
@@ -2725,7 +2772,8 @@ mod tests {
 
         // Advance 17 more epochs and confirm the ring caps at 16 entries.
         for next_ep in 2u64..=18 {
-            let (cur, end) = core.commit_lease(format!(r#"{{"epoch":{next_ep}}}"#), Some(next_ep));
+            let (cur, end) =
+                core.commit_lease(format!(r#"{{"epoch":{next_ep}}}"#), Some(next_ep), None);
             assert_eq!(cur, next_ep);
             assert_eq!(end, Some(2));
         }
@@ -2789,11 +2837,63 @@ mod tests {
     }
 
     #[test]
+    fn terminal_core_keeps_input_until_a_hand_over_cuts_it() {
+        let mut core = TerminalKeeperCore::new(80, 24, 1024, 1024, false);
+        for seq in 0..3 {
+            assert_eq!(
+                core.enqueue_up(seq, 0, b"ab".to_vec()),
+                UpEnqueueResult::Queued
+            );
+        }
+        assert_eq!(core.mark_bytes_written(2), Some(0));
+        assert_eq!(
+            core.queued_input(),
+            Some(QueuedInput {
+                last_seq: 2,
+                bytes: 4
+            })
+        );
+
+        // Control went to no other session: the queued input stays valid, and
+        // so does a frame of the old epoch that was on its way.
+        let kept = InputFence::default();
+        assert_eq!(
+            core.commit_lease("{}".to_owned(), Some(2), Some(kept)),
+            (2, None)
+        );
+        assert_eq!(core.up_queue_len(), 2);
+        assert_eq!(
+            core.enqueue_up(3, 0, b"cd".to_vec()),
+            UpEnqueueResult::Queued
+        );
+
+        // Another session took control, and the runtime had used numbers up to 8.
+        let cut = InputFence {
+            epoch: 3,
+            first_seq: 9,
+        };
+        assert_eq!(
+            core.commit_lease("{}".to_owned(), Some(3), Some(cut)),
+            (3, Some(1))
+        );
+        assert_eq!(core.queued_input(), None);
+        assert_eq!(
+            core.enqueue_up(4, 2, b"late".to_vec()),
+            UpEnqueueResult::StaleEpoch
+        );
+        assert_eq!(
+            core.enqueue_up(9, 3, b"new".to_vec()),
+            UpEnqueueResult::Queued
+        );
+        assert_eq!(core.mark_bytes_written(3), Some(9));
+    }
+
+    #[test]
     fn terminal_core_commit_lease_handles_empty_old_epoch_and_in_flight_started() {
         let mut core = TerminalKeeperCore::new(80, 24, 1024, 1024, false);
 
         // 1. Fresh core: nothing applied in epoch 0 -> advancing to epoch 1 gives Some(0).
-        let (ep, end_seq) = core.commit_lease(r#"{"epoch":1}"#.to_owned(), Some(1));
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":1}"#.to_owned(), Some(1), None);
         assert_eq!(ep, 1);
         assert_eq!(end_seq, Some(0));
 
@@ -2808,12 +2908,12 @@ mod tests {
         );
         assert_eq!(core.mark_bytes_written(2), Some(0));
         assert_eq!(core.mark_bytes_written(2), Some(1));
-        let (ep, end_seq) = core.commit_lease(r#"{"epoch":2}"#.to_owned(), Some(2));
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":2}"#.to_owned(), Some(2), None);
         assert_eq!(ep, 2);
         assert_eq!(end_seq, Some(2));
 
         // 3. Nothing applied in epoch 2 -> advancing to epoch 3 yields up_next_seq == 2.
-        let (ep, end_seq) = core.commit_lease(r#"{"epoch":3}"#.to_owned(), Some(3));
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":3}"#.to_owned(), Some(3), None);
         assert_eq!(ep, 3);
         assert_eq!(end_seq, Some(2));
         assert_eq!(core.find_epoch_end(2), Some(2));
@@ -2833,7 +2933,7 @@ mod tests {
         );
         assert_eq!(core.mark_bytes_written(2), Some(2));
         assert_eq!(core.mark_bytes_written(1), None);
-        let (ep, end_seq) = core.commit_lease(r#"{"epoch":4}"#.to_owned(), Some(4));
+        let (ep, end_seq) = core.commit_lease(r#"{"epoch":4}"#.to_owned(), Some(4), None);
         assert_eq!(ep, 4);
         assert_eq!(end_seq, Some(4));
         assert_eq!(core.up_queue_len(), 1);
@@ -3181,6 +3281,7 @@ mod tests {
             .send_control(&KeeperControl::LeaseCommit {
                 table_json: lease_json.clone(),
                 new_control_epoch: Some(1),
+                input: None,
             })
             .expect("send LeaseCommit");
         loop {
@@ -3229,6 +3330,7 @@ mod tests {
             .send_control(&KeeperControl::LeaseCommit {
                 table_json: second_json.clone(),
                 new_control_epoch: Some(2),
+                input: None,
             })
             .expect("send second LeaseCommit");
         drop(reattached);

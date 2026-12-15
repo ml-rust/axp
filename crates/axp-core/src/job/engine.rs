@@ -511,6 +511,7 @@ impl JobEngine {
             released_log_seq: None,
             keeper: None,
             env_tree_id: None,
+            net_grants: None,
         };
         store.admit_job(&record)?;
         Ok(Admission {
@@ -1364,7 +1365,6 @@ impl JobEngine {
             sessions: self.sessions.clone(),
             approvals: Arc::clone(&self.approvals),
             cancel_token: cancel_token.clone(),
-            inline_approval_notify: None,
         });
         let ctx = InvocationContext {
             workspace: job.workspace,
@@ -1481,221 +1481,6 @@ impl JobEngine {
                 reason: "in-process concurrency semaphore closed".into(),
                 detail: None,
             },
-        }
-    }
-
-    /// Inline fast path for `TrustedInProcess` capabilities when `wait_ms > 0`
-    /// on a non-durable runtime.
-    ///
-    /// Returns `Ok(None)` when the request is not eligible for the inline fast
-    /// path, so the caller can fall back to `start` + `wait_for_completion`.
-    pub(crate) async fn start_in_process_and_wait_inline(
-        &self,
-        req: &JobStartRequest,
-        wait_ms: u64,
-    ) -> Result<Option<JobStartResponse>> {
-        if self.sessions.is_durable() || req.dry_run || wait_ms == 0 {
-            return Ok(None);
-        }
-        let JobPayload::Capability { name, params } = &req.payload else {
-            return Ok(None);
-        };
-
-        let session = self
-            .sessions
-            .get(&req.session_id)
-            .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
-        let (
-            workspace,
-            session_caps,
-            allow_in_process_providers,
-            current_revision,
-            opaque_workspace,
-        ) = {
-            let s = session.read().unwrap_or_else(|p| p.into_inner());
-            if s.closing || s.is_expired() {
-                return Err(Error::SessionNotFound(req.session_id.clone()));
-            }
-            (
-                s.workspace.clone(),
-                s.capabilities.clone(),
-                s.allow_in_process_providers,
-                s.current_revision.clone(),
-                s.opaque_workspace,
-            )
-        };
-
-        if let Some(expected) = req
-            .expected_revision
-            .as_deref()
-            .filter(|expected| current_revision.as_deref() != Some(*expected))
-        {
-            return Err(Error::RevisionConflict {
-                expected: expected.to_owned(),
-                current: current_revision,
-            });
-        }
-
-        if let Some(ws) = workspace.as_ref() {
-            ws.verify_identity()?;
-        }
-
-        let effective_caps =
-            self.validate_job_capabilities(&req.capabilities, &session_caps, workspace.as_ref())?;
-
-        let (provider, local_name) =
-            resolve_validated_capability(&self.registry, &effective_caps, name, params)?;
-
-        if provider.trust() != ExecutionTrust::TrustedInProcess {
-            return Ok(None);
-        }
-        if !allow_in_process_providers {
-            return Err(Error::CapabilityDenied {
-                required: format!("in_process:{name}"),
-            });
-        }
-
-        let cwd = match &workspace {
-            Some(ws) => Some(crate::job::store::resolve_cwd_with_opacity(
-                req.cwd.as_deref(),
-                ws,
-                opaque_workspace,
-            )?),
-            None => {
-                if req.cwd.is_some() {
-                    return Err(Error::WorkspaceRequired);
-                }
-                None
-            }
-        };
-        let cwd_buf = cwd.clone().unwrap_or_default();
-
-        let admission = self.admit(req, &cwd_buf, None)?;
-        let id = admission.id.clone();
-        let mut job = Job::new(
-            id.clone(),
-            req.session_id.clone(),
-            req.payload.clone(),
-            cwd_buf.clone(),
-            Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap)),
-        );
-        job.status = JobStatus::Running;
-        job.started_at = Some(SystemTime::now());
-        let handle = Arc::new(RwLock::new(job));
-
-        let cancel_token = CancellationToken::new();
-        let (signal, cancel_rx) = oneshot::channel();
-        self.cancels().insert(
-            id.clone(),
-            CancelEntry {
-                signal,
-                #[cfg(feature = "codemode")]
-                code_interrupt: None,
-                #[cfg(feature = "codemode")]
-                host_capability_cancel: None,
-                cancel_token: Some(cancel_token.clone()),
-                environment_binding: None,
-                env_stop_mode: None,
-            },
-        );
-        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.clone(), done_tx);
-
-        self.jobs.insert_handle(Arc::clone(&handle));
-
-        if !self.is_session_open(&req.session_id) {
-            self.cancels().remove(&id);
-            self.active_tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
-            self.jobs.remove(&id);
-            return Err(Error::SessionNotFound(req.session_id.clone()));
-        }
-
-        self.record_session_audit(
-            &req.session_id,
-            AuditEventKind::JobStarted { job_id: id.clone() },
-        );
-
-        let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
-        let emitter = JobEmitter::new(JobEmitterParts {
-            job_id: id.clone(),
-            session_id: req.session_id.clone(),
-            job: Arc::clone(&handle),
-            artifacts: self.artifacts.clone(),
-            sessions: self.sessions.clone(),
-            approvals: Arc::clone(&self.approvals),
-            cancel_token: cancel_token.clone(),
-            inline_approval_notify: None,
-        });
-        let ctx = InvocationContext {
-            workspace,
-            cwd,
-            effective_capabilities: effective_caps,
-            cancel_token,
-            byte_cap: self.log_byte_cap,
-            deadline,
-            emitter: Some(emitter),
-            dry_run: false,
-        };
-
-        let mut fut = Box::pin(execute_in_process_guarded(
-            provider,
-            local_name,
-            params.clone(),
-            ctx,
-            self.in_process_semaphore.clone(),
-            Some(cancel_rx),
-        ));
-
-        let ready_outcome = {
-            let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fut.as_mut().poll(&mut poll_cx)
-            })) {
-                Ok(std::task::Poll::Ready(outcome)) => Some(outcome),
-                Ok(std::task::Poll::Pending) => None,
-                Err(panic_payload) => Some(InProcessGuardOutcome::Panicked(
-                    panic_payload_to_reason(panic_payload),
-                )),
-            }
-        };
-
-        if let Some(outcome) = ready_outcome {
-            let final_status =
-                self.in_process_outcome_to_status(&req.session_id, &handle, outcome, false);
-            self.finish_job(
-                id.clone(),
-                req.session_id.clone(),
-                Arc::clone(&handle),
-                final_status,
-            );
-            drop(admission);
-            let job = handle.read().unwrap_or_else(|p| p.into_inner());
-            Ok(Some(Self::build_job_start_response(&id, &job)))
-        } else {
-            admission.keep();
-            let engine = self.clone();
-            let spawn_id = id.clone();
-            let spawn_session_id = req.session_id.clone();
-            let spawn_handle = Arc::clone(&handle);
-            tokio::spawn(async move {
-                let outcome = fut.await;
-                let final_status = engine.in_process_outcome_to_status(
-                    &spawn_session_id,
-                    &spawn_handle,
-                    outcome,
-                    false,
-                );
-                engine.finish_job(spawn_id, spawn_session_id, spawn_handle, final_status);
-            });
-            self.wait_for_completion(&req.session_id, &id, wait_ms)
-                .await
-                .map(Some)
         }
     }
 
@@ -2323,12 +2108,7 @@ impl JobEngine {
         })
     }
 
-    /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to reach a terminal state
-    /// or pause on [`JobStatus::AwaitingApproval`].
-    ///
-    /// Retains the job handle across the wait so terminal eviction cannot lose the result.
-    /// Returns inline status, latest `Result` fields, and `ArtifactRef` entries when the job
-    /// completes or pauses for approval before the deadline, or a pending response on timeout.
+    /// The inline response for a job that ended or waits for approval.
     fn build_job_start_response(job_id: &JobId, job: &Job) -> JobStartResponse {
         let mut result = None;
         let mut revision = None;
@@ -2372,6 +2152,12 @@ impl JobEngine {
         }
     }
 
+    /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to reach a terminal state
+    /// or pause on [`JobStatus::AwaitingApproval`].
+    ///
+    /// Retains the job handle across the wait so terminal eviction cannot lose the result.
+    /// Returns inline status, latest `Result` fields, and `ArtifactRef` entries when the job
+    /// completes or pauses for approval before the deadline, or a pending response on timeout.
     pub async fn wait_for_completion(
         &self,
         session_id: &SessionId,
@@ -3333,11 +3119,11 @@ async fn execute_in_process_guarded(
         }
     };
 
-    let mut run = CatchUnwind(std::panic::AssertUnwindSafe(provider.invoke_in_process(
-        &local_name,
-        &params,
-        ctx,
-    )));
+    // The call itself runs inside the guarded future: a handler can panic
+    // before it returns its own future.
+    let mut run = CatchUnwind(std::panic::AssertUnwindSafe(Box::pin(async move {
+        provider.invoke_in_process(&local_name, &params, ctx).await
+    })));
 
     let outcome = tokio::select! {
         biased;
@@ -4158,6 +3944,7 @@ impl JobEngine {
         tier: EnforcementTier,
         workspace_root: Option<&std::path::Path>,
     ) -> Result<WindowsTree> {
+        windows_profile::require_windows_tier(tier)?;
         let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(policy);
         let job_obj = std::sync::Arc::new(
             axp_sandbox::windows::WindowsJobObject::create(&limits)
@@ -5239,6 +5026,7 @@ mod tests {
 
     #[cfg(feature = "codemode")]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn code_payload_invokes_registered_capability_with_tool_grant() {
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
             "say_hi".into(),
@@ -5324,6 +5112,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn capability_invocation_runs_and_captures_stdout() {
         // The `tool:say_hi` grant ALONE (no proc.spawn) must authorize the tool.
         let h = capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
@@ -5387,6 +5176,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn cancel_kills_grandchild_holding_stdout() {
         let h = harness();
         let req = command_req(&h.session_id, "sleep 30 & wait");
@@ -5405,6 +5195,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn command_env_is_sanitized() {
         let h = harness();
         let req = command_req(&h.session_id, "env");
@@ -5487,6 +5278,7 @@ mod tests {
 
     #[cfg(feature = "codemode")]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn job_level_attenuation_narrows_code_capability_context() {
         let h = capability_harness(CapabilitySet::new(vec![
             RuntimeCapability::ProcSpawn,
@@ -5609,6 +5401,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn read_file_rejects_outside_workspace_without_fs_read_and_allows_with_grant() {
         let outside = tempfile::tempdir().expect("outside tempdir");
         let secret = outside.path().join("secret.txt");
@@ -5655,6 +5448,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn read_file_injects_double_dash_and_reads_hyphen_prefixed_filename() {
         let h = builtin_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
             "read_file".into(),
@@ -5813,6 +5607,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn attach_with_offset_skips_prior() {
         let h = harness();
         // The engine captures RAW chunks, not lines — so to produce several distinct
@@ -6288,6 +6083,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn command_job_times_out() {
         let mut h = harness();
         h.engine = h.engine.with_job_timeout(Some(Duration::from_millis(80)));
@@ -6338,6 +6134,7 @@ mod tests {
 
     #[cfg(feature = "codemode")]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn code_mode_host_capability_times_out() {
         let mut h = sleepy_capability_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
             "sleepy".into(),
@@ -6728,8 +6525,11 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .expect("handler ran");
-        assert_eq!(got.0, std::fs::canonicalize(h._dir.path()).unwrap());
-        assert_eq!(got.1, std::fs::canonicalize(&sub_dir).unwrap());
+        assert_eq!(
+            got.0,
+            crate::workspace::canonicalize(h._dir.path()).unwrap()
+        );
+        assert_eq!(got.1, crate::workspace::canonicalize(&sub_dir).unwrap());
         assert!(got.2, "attenuated fs.read(/proj/sub) should be present");
         assert!(!got.3, "unrequested proc.spawn should be stripped");
     }
@@ -7075,159 +6875,6 @@ mod tests {
             "expected inproc:hi in stdout, got {:?}",
             String::from_utf8_lossy(&stdout)
         );
-    }
-
-    #[tokio::test]
-    async fn start_in_process_and_wait_inline_completed_sets_timestamps() {
-        let provider = crate::InProcessProvider::builder("inline_fast")
-            .capability(
-                "fast_json",
-                "Return JSON immediately",
-                "fast_json(): object",
-                serde_json::json!({"type": "object"}),
-                |_params, _ctx| {
-                    Box::pin(async move { InProcessOutput::json(&serde_json::json!({"ok": true})) })
-                },
-            )
-            .build()
-            .expect("valid provider");
-
-        let h = in_process_harness(
-            CapabilitySet::new(vec![RuntimeCapability::Tool("fast_json".into())]),
-            true,
-            provider,
-        );
-
-        let resp = h
-            .engine
-            .start_in_process_and_wait_inline(&capability_req(&h.session_id, "fast_json"), 2_000)
-            .await
-            .expect("inline")
-            .expect("some");
-        assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
-
-        let handle = h.engine.jobs().get(&resp.job_id).expect("job");
-        let job = handle.read().unwrap();
-        assert!(job.started_at.is_some());
-        assert!(job.finished_at.is_some());
-        assert_eq!(job.status, JobStatus::Exited { code: 0 });
-    }
-
-    #[tokio::test]
-    async fn start_in_process_and_wait_inline_pending_survives_timeout_and_drop() {
-        let provider = crate::InProcessProvider::builder("inline_slow")
-            .capability(
-                "slow_wait",
-                "Sleep briefly then finish",
-                "slow_wait(): object",
-                serde_json::json!({"type": "object"}),
-                |_params, ctx| {
-                    Box::pin(async move {
-                        tokio::select! {
-                            _ = ctx.cancel_token.cancelled() => Err(Error::JobCancelled),
-                            _ = tokio::time::sleep(Duration::from_millis(80)) => {
-                                InProcessOutput::json(&serde_json::json!({"done": true}))
-                            }
-                        }
-                    })
-                },
-            )
-            .build()
-            .expect("valid provider");
-
-        let h = in_process_harness(
-            CapabilitySet::new(vec![RuntimeCapability::Tool("slow_wait".into())]),
-            true,
-            provider,
-        );
-
-        let resp = h
-            .engine
-            .start_in_process_and_wait_inline(&capability_req(&h.session_id, "slow_wait"), 10)
-            .await
-            .expect("inline")
-            .expect("some");
-        assert!(resp.status.is_none());
-
-        {
-            let handle = h.engine.jobs().get(&resp.job_id).expect("job");
-            let job = handle.read().unwrap();
-            assert_eq!(job.status, JobStatus::Running);
-            assert!(job.started_at.is_some());
-        }
-
-        // Dropping the caller's future mid-wait_ms must not abort the background job.
-        let req2 = capability_req(&h.session_id, "slow_wait");
-        tokio::select! {
-            _ = h.engine.start_in_process_and_wait_inline(&req2, 5_000) => {
-                panic!("slow_wait should not finish within 10ms");
-            }
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let handle = h.engine.jobs().get(&resp.job_id).expect("job");
-        let job = handle.read().unwrap();
-        assert_eq!(job.status, JobStatus::Exited { code: 0 });
-    }
-
-    #[tokio::test]
-    async fn start_in_process_and_wait_inline_pending_can_be_cancelled() {
-        let provider = crate::InProcessProvider::builder("inline_cancel")
-            .capability(
-                "never_finish",
-                "Wait until cancelled",
-                "never_finish(): object",
-                serde_json::json!({"type": "object"}),
-                |_params, ctx| {
-                    Box::pin(async move {
-                        ctx.cancel_token.cancelled().await;
-                        Err(Error::JobCancelled)
-                    })
-                },
-            )
-            .build()
-            .expect("valid provider");
-
-        let h = in_process_harness(
-            CapabilitySet::new(vec![RuntimeCapability::Tool("never_finish".into())]),
-            true,
-            provider,
-        );
-
-        let engine = h.engine.clone();
-        let session_id = h.session_id.clone();
-        let inline_task = tokio::spawn(async move {
-            engine
-                .start_in_process_and_wait_inline(
-                    &capability_req(&session_id, "never_finish"),
-                    5_000,
-                )
-                .await
-        });
-
-        let job_id = loop {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let jobs = h.engine.jobs().list_for_session(&h.session_id);
-            if let Some(job) = jobs.into_iter().next() {
-                break job;
-            }
-        };
-
-        h.engine
-            .cancel(&axp_proto::JobCancelRequest {
-                session_id: h.session_id.clone(),
-                cap_token: String::new(),
-                job_id: job_id.clone(),
-            })
-            .expect("cancel");
-
-        let resp = inline_task
-            .await
-            .expect("join")
-            .expect("inline")
-            .expect("some");
-        assert_eq!(resp.status, Some(JobStatusProto::Killed));
     }
 
     #[tokio::test]
@@ -7644,6 +7291,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn v0_2_read_file_requires_explicit_fs_read_grant() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file_path = dir.path().join("hello.txt");

@@ -1178,6 +1178,7 @@ mod tests {
             released_log_seq: None,
             keeper: None,
             env_tree_id: None,
+            net_grants: None,
         }
     }
 

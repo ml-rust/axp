@@ -12,6 +12,7 @@ use crate::{CapabilitySet, Error, NetConnectTarget, Result, RuntimeCapability, W
 use super::config::{
     EnvironmentPolicy, check_reserved_path_by_identity, validate_environment_share_path,
 };
+use super::guest::guest_join_host;
 use super::provider::ShareSpec;
 
 /// Resolved host-side grant fixed on an environment at creation time.
@@ -272,7 +273,7 @@ fn resolve_abs_share(
         let container_path = if rel.as_os_str().is_empty() {
             PathBuf::from("/workspace")
         } else {
-            PathBuf::from("/workspace").join(rel)
+            guest_join_host(std::path::Path::new("/workspace"), rel)
         };
         let wire_grant = if is_write {
             RuntimeCapability::FsWriteWorkspace(rel.to_path_buf()).to_wire()
@@ -328,7 +329,7 @@ fn resolve_ws_share(
         let container_path = if rel.as_os_str().is_empty() {
             PathBuf::from("/workspace")
         } else {
-            PathBuf::from("/workspace").join(rel)
+            guest_join_host(std::path::Path::new("/workspace"), rel)
         };
         let wire_grant = if is_write {
             RuntimeCapability::FsWriteWorkspace(rel.to_path_buf()).to_wire()
