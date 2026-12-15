@@ -311,6 +311,7 @@ impl ChannelSource for KeeperSource {
 }
 
 /// Commands sent from a [`Channel`] to its keeper pump task.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum KeeperChannelCmd {
     TerminalUp {
         seq: u64,
@@ -1241,6 +1242,7 @@ impl Channel {
         seq
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn push_down_chunk_at_seq(&self, seq: u64, payload: Bytes) -> Option<u64> {
         let assigned = {
             let mut st = self.lock_state();
