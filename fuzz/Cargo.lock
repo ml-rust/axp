@@ -46,7 +46,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "axp-codemode"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "thiserror",
  "wasmtime",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "axp-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "axp-codemode",
  "axp-proto",
@@ -63,8 +63,10 @@ dependencies = [
  "bytes",
  "getrandom 0.2.17",
  "psl",
+ "redb",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "vt100",
@@ -72,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "axp-env-agent"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "axp-sandbox",
  "base64",
@@ -95,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "axp-proto"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -103,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "axp-sandbox"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "axp-proto",
  "crc32fast",
@@ -775,6 +777,15 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "regalloc2"
