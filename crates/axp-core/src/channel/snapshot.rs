@@ -61,6 +61,7 @@ struct ScreenState {
     down_seq: u64,
     revision: u64,
     has_output: bool,
+    cached_snapshot: Option<TerminalScreenSnapshot>,
 }
 
 /// Lazy [`StateProvider`] maintaining a per-channel `vt100` terminal emulator
@@ -112,12 +113,83 @@ impl TerminalScreenStore {
                     down_seq: 0,
                     revision: 1,
                     has_output: false,
+                    cached_snapshot: None,
                 },
             );
         }
         if let Some(state) = self.state.upgrade() {
             state.notify_changed(uri, SNAPSHOT_CONTENT_TYPE, 1);
         }
+    }
+
+    /// Hydrate `channel_id`'s screen state from a keeper-provided
+    /// [`TerminalScreenSnapshot`], seeding the `vt100::Parser` so subsequent
+    /// live `down` chunks continue updating from the restored screen.
+    pub fn hydrate_snapshot(&self, channel_id: &ChannelId, snapshot: TerminalScreenSnapshot) {
+        let mut parser = vt100::Parser::new(snapshot.rows, snapshot.cols, 0);
+        if snapshot.alternate_screen {
+            parser.process(b"\x1b[?1049h");
+        }
+        if let Some(title) = &snapshot.title {
+            parser.process(format!("\x1b]0;{title}\x07").as_bytes());
+        }
+        for (idx, line) in snapshot.lines.iter().enumerate() {
+            if !line.is_empty() {
+                parser.process(format!("\x1b[{};1H{}", idx.saturating_add(1), line).as_bytes());
+            }
+        }
+        if !snapshot.cursor.visible {
+            parser.process(b"\x1b[?25l");
+        }
+        parser.process(
+            format!(
+                "\x1b[{};{}H",
+                snapshot.cursor.row.saturating_add(1),
+                snapshot.cursor.col.saturating_add(1)
+            )
+            .as_bytes(),
+        );
+
+        let down_seq = snapshot.down_seq;
+        let has_output = down_seq > 0 || snapshot.lines.iter().any(|l| !l.is_empty());
+        let uri = screen_uri(channel_id);
+        let rev = {
+            let mut guard = self.lock_screens();
+            if let Some(entry) = guard.get_mut(channel_id) {
+                entry.parser = parser;
+                entry.down_seq = down_seq;
+                entry.has_output = has_output;
+                entry.cached_snapshot = Some(snapshot);
+                entry.revision = entry.revision.saturating_add(1);
+                entry.revision
+            } else {
+                guard.insert(
+                    channel_id.clone(),
+                    ScreenState {
+                        parser,
+                        down_seq,
+                        revision: 1,
+                        has_output,
+                        cached_snapshot: Some(snapshot),
+                    },
+                );
+                1
+            }
+        };
+        if let Some(state) = self.state.upgrade() {
+            state.notify_changed(uri, SNAPSHOT_CONTENT_TYPE, rev);
+        }
+    }
+
+    /// Parse `screen_json` as [`TerminalScreenSnapshot`] and hydrate `channel_id`.
+    ///
+    /// Returns `true` when `screen_json` parsed and was applied.
+    pub fn hydrate_from_json(&self, channel_id: &ChannelId, screen_json: &str) -> bool {
+        let Ok(snapshot) = serde_json::from_str::<TerminalScreenSnapshot>(screen_json) else {
+            return false;
+        };
+        self.hydrate_snapshot(channel_id, snapshot);
+        true
     }
 
     /// Feed a sequenced downstream chunk into `channel_id`'s emulator, updating
@@ -129,6 +201,7 @@ impl TerminalScreenStore {
         let notification = {
             let mut guard = self.lock_screens();
             guard.get_mut(channel_id).map(|entry| {
+                entry.cached_snapshot = None;
                 entry.parser.process(bytes);
                 entry.down_seq = seq;
                 entry.has_output = true;
@@ -152,6 +225,7 @@ impl TerminalScreenStore {
         let notification = {
             let mut guard = self.lock_screens();
             guard.get_mut(channel_id).map(|entry| {
+                entry.cached_snapshot = None;
                 entry.parser.set_size(rows, cols);
                 entry.revision = entry.revision.saturating_add(1);
                 (screen_uri(channel_id), entry.revision)
@@ -221,25 +295,29 @@ impl StateProvider for TerminalScreenStore {
         let (snapshot, revision) = {
             let guard = self.lock_screens();
             let entry = guard.get(&channel_id)?;
-            let screen = entry.parser.screen();
-            let (rows, cols) = screen.size();
-            let (row, col) = screen.cursor_position();
-            let visible = !screen.hide_cursor();
-            let alternate_screen = screen.alternate_screen();
-            let lines: Vec<String> = screen
-                .rows(0, cols)
-                .map(|line| line.trim_end().to_owned())
-                .collect();
-            let title_str = screen.title();
-            let title = (!title_str.is_empty()).then(|| title_str.to_owned());
-            let snapshot = TerminalScreenSnapshot {
-                cols,
-                rows,
-                cursor: TerminalCursor { row, col, visible },
-                alternate_screen,
-                lines,
-                title,
-                down_seq: entry.down_seq,
+            let snapshot = if let Some(cached) = &entry.cached_snapshot {
+                cached.clone()
+            } else {
+                let screen = entry.parser.screen();
+                let (rows, cols) = screen.size();
+                let (row, col) = screen.cursor_position();
+                let visible = !screen.hide_cursor();
+                let alternate_screen = screen.alternate_screen();
+                let lines: Vec<String> = screen
+                    .rows(0, cols)
+                    .map(|line| line.trim_end().to_owned())
+                    .collect();
+                let title_str = screen.title();
+                let title = (!title_str.is_empty()).then(|| title_str.to_owned());
+                TerminalScreenSnapshot {
+                    cols,
+                    rows,
+                    cursor: TerminalCursor { row, col, visible },
+                    alternate_screen,
+                    lines,
+                    title,
+                    down_seq: entry.down_seq,
+                }
             };
             (snapshot, entry.revision)
         };
@@ -813,5 +891,51 @@ mod tests {
         );
 
         runtime.close_session(&sid).expect("close session");
+    }
+
+    #[test]
+    fn hydrate_from_json_populates_read_and_live_chunks_continue_updating() {
+        let state = HostStateStore::new();
+        let screens = Arc::new(TerminalScreenStore::new(state.clone()));
+        state.register_provider("terminal_screens", screens.clone());
+
+        let cid = ChannelId("c_reattach".to_owned());
+        let uri = screen_uri(&cid);
+
+        let snap = TerminalScreenSnapshot {
+            cols: 20,
+            rows: 4,
+            cursor: TerminalCursor {
+                row: 0,
+                col: 5,
+                visible: true,
+            },
+            alternate_screen: false,
+            lines: vec![
+                "hello".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            title: Some("restored-shell".to_owned()),
+            down_seq: 7,
+        };
+        let json = serde_json::to_string(&snap).expect("serialize snapshot");
+        assert!(screens.hydrate_from_json(&cid, &json));
+        assert!(!screens.hydrate_from_json(&cid, "{not-valid-json"));
+
+        let entry = state.read(&uri).expect("hydrated screen entry");
+        let read_snap: TerminalScreenSnapshot =
+            serde_json::from_value(entry.value).expect("parse snapshot");
+        assert_eq!(read_snap, snap);
+
+        // Subsequent live down bytes continue updating from the hydrated screen.
+        screens.on_down_chunk(&cid, 8, b" world");
+        let updated_entry = state.read(&uri).expect("updated screen entry");
+        let updated_snap: TerminalScreenSnapshot =
+            serde_json::from_value(updated_entry.value).expect("parse updated snapshot");
+        assert_eq!(updated_snap.down_seq, 8);
+        assert_eq!(updated_snap.lines[0], "hello world");
+        assert_eq!(updated_snap.title.as_deref(), Some("restored-shell"));
     }
 }

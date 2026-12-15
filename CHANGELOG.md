@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `axp serve --reattach-window-secs <N>` (up to `86400`, requiring `--state-dir`) and `--max-keepers <N>` (default `256`) keep running command jobs and terminal channels alive across a server restart under per-tree keeper processes. `session.open` then reports `lifecycle.reattach_running: true` (except when bound to an environment that does not survive restarts), and `job.status` includes `reattachable`.
+- `axp serve --reattach-window-secs <N>` (up to `86400`, requiring `--state-dir`) and `--max-keepers <N>` (default `256`) keep running host-tier command jobs alive across a server restart on Unix and Windows, and terminal channels alive across a server restart on Unix, under per-tree keeper processes. `session.open` then reports `lifecycle.reattach_running: true` (except when bound to an environment that does not survive restarts), and `job.status` includes `reattachable`.
 - `axp state stop --state-dir <PATH>` stops all kept process trees and finalizes unfinished jobs and channels offline after the server stops.
 - `ServerPolicy::with_reattach_window`, `ServerPolicy::with_max_keepers`, `AxpRuntime::enable_durable_with_reattach`, `axp_core::run_helper_if_requested`, and `axp_core::keeper::restart::stop_state_dir` for embedders.
 - OCI (`axp-env-oci`) environments running control protocol `2` (`axp-env-agent` v2) retain marked trees across control loss and reattach on adoption, while VM environments (`axp-env-vz`, `axp-env-hcs`) do not retain trees across host restarts.

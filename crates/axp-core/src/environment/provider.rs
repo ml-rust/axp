@@ -291,6 +291,21 @@ pub struct EnvironmentExec {
     pub proxy_password: Option<String>,
 }
 
+/// Optional RFC 0009 reattach metadata passed to [`EnvironmentHandle::spawn_with_reattach`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeReattachSpec {
+    /// Whether the provider should retain this process tree across control loss.
+    pub reattach: bool,
+    /// Reattach window in seconds.
+    pub reattach_window_secs: Option<u64>,
+    /// Session absolute expiry timestamp (Unix milliseconds).
+    pub session_expires_at_ms: Option<u64>,
+    /// Session idle deadline timestamp (Unix milliseconds).
+    pub session_idle_deadline_ms: Option<u64>,
+    /// Job timeout in milliseconds.
+    pub job_timeout_ms: Option<u64>,
+}
+
 /// Output stream(s) attached to a running [`EnvironmentProcess`].
 pub enum ProcessOutput {
     /// Separate stdout and stderr streams for non-TTY jobs.
@@ -415,6 +430,30 @@ pub trait EnvironmentHandle: Send + Sync + 'static {
     fn generation(&self) -> Option<u64> {
         None
     }
+
+    /// Return `true` when this environment handle retains marked trees across control loss.
+    fn supports_reattach_trees(&self) -> bool {
+        false
+    }
+
+    /// Start one process tree inside the environment with optional RFC 0009 reattach metadata.
+    fn spawn_with_reattach(
+        &self,
+        spec: EnvironmentExec,
+        _reattach: TreeReattachSpec,
+    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentProcess>>> {
+        self.spawn(spec)
+    }
+
+    /// Take the retained `(stdout, stderr)` descriptors re-handed off during adoption
+    /// for kept tree `tree_id`.
+    #[cfg(unix)]
+    fn take_kept_tree_fds(
+        &self,
+        _tree_id: &str,
+    ) -> Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
+        None
+    }
 }
 
 /// Handle to a single running process tree inside an environment.
@@ -436,4 +475,9 @@ pub trait EnvironmentProcess: Send + 'static {
 
     /// Wait for the tree's first process to exit.
     fn wait(&mut self) -> BoxFuture<'_, Result<ExitStatus>>;
+
+    /// Return the provider-assigned tree identifier when this process tree is reattachable.
+    fn tree_id(&self) -> Option<&str> {
+        None
+    }
 }

@@ -152,6 +152,7 @@ pub struct ChannelRegistry {
     resize_hook: Arc<RwLock<Option<TerminalResizeHook>>>,
     open_hook: Arc<RwLock<Option<ChannelOpenHook>>>,
     close_hook: Arc<RwLock<Option<ChannelCloseHook>>>,
+    screens: Arc<RwLock<Option<Arc<super::TerminalScreenStore>>>>,
     #[cfg_attr(not(unix), allow(dead_code))]
     egress_policy: Arc<RwLock<EgressPolicy>>,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -196,6 +197,7 @@ impl ChannelRegistry {
             resize_hook: Arc::new(RwLock::new(None)),
             open_hook: Arc::new(RwLock::new(None)),
             close_hook: Arc::new(RwLock::new(None)),
+            screens: Arc::new(RwLock::new(None)),
             egress_state: Arc::new(RwLock::new(Arc::new(EgressRuntimeState::new(
                 &default_egress,
             )))),
@@ -385,6 +387,20 @@ impl ChannelRegistry {
     /// Register a global channel-removal hook invoked when a channel is purged.
     pub fn set_close_hook(&self, hook: Option<ChannelCloseHook>) {
         *self.close_hook.write().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// Attach the runtime [`TerminalScreenStore`] for snapshot hydration across restarts.
+    pub fn set_terminal_screens(&self, screens: Arc<super::TerminalScreenStore>) {
+        *self.screens.write().unwrap_or_else(|p| p.into_inner()) = Some(screens);
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn session_has_terminal_snapshot(&self, session_id: &SessionId) -> bool {
+        self.sessions.get(session_id).is_some_and(|handle| {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            guard.has_profile(axp_proto::PROFILE_TERMINAL)
+                && guard.has_profile(axp_proto::PROFILE_STATE)
+        })
     }
 
     /// Weak owner-session lookup helper avoiding `Arc` cycles when captured by
@@ -1506,6 +1522,35 @@ impl ChannelRegistry {
             map.insert(channel.id().clone(), Arc::clone(&channel));
         }
 
+        if record.open.kind == "terminal"
+            && self.session_has_terminal_snapshot(&record.owner_session_id)
+        {
+            if let Some(screens) = self
+                .screens
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                screens.register(
+                    channel.id(),
+                    super::DEFAULT_TERMINAL_COLS,
+                    super::DEFAULT_TERMINAL_ROWS,
+                );
+            } else if let Some(open_hook) = self
+                .open_hook
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                open_hook(
+                    channel.id(),
+                    "terminal",
+                    super::DEFAULT_TERMINAL_COLS,
+                    super::DEFAULT_TERMINAL_ROWS,
+                );
+            }
+        }
+
         #[cfg(not(unix))]
         {
             let _ = (store, kref, reattach_window, cmd_rx, shutdown_rx);
@@ -1558,7 +1603,6 @@ impl ChannelRegistry {
         keeper_slot: ChannelKeeperSlotGuard,
     ) -> Result<ChannelOpenResponse> {
         use crate::keeper::job_runner::KeeperSpawnRequest;
-        use crate::keeper::job_runner::system_time_to_unix_ms;
         use crate::keeper::protocol::KeeperSpawnSpec;
         use crate::keeper::records::{
             KeeperRef, create_keeper_dir, generate_keeper_key, sha256_hex, write_key_file,
@@ -1614,20 +1658,13 @@ impl ChannelRegistry {
         };
 
         let (session_expires_at_ms, session_idle_deadline_ms) =
-            if let Some(handle) = self.sessions.get(session_id) {
-                let s = handle.read().unwrap_or_else(|p| p.into_inner());
-                let exp_ms = s.expires_at.map(system_time_to_unix_ms);
-                let idle_ms = s.idle_timeout.and_then(|_| {
-                    s.remaining_lifetime().map(|rem| {
-                        system_time_to_unix_ms(
-                            std::time::SystemTime::now() + rem + Duration::from_secs(30),
-                        )
-                    })
-                });
-                (exp_ms, idle_ms)
-            } else {
-                (None, None)
-            };
+            session_deadline_snapshot(&self.sessions, session_id);
+        let terminal_snapshot = self
+            .screens
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+            && self.session_has_terminal_snapshot(session_id);
 
         let env_pairs = terminal::build_keeper_env_pairs(ws, &validated, use_egress);
         let spec = KeeperSpawnSpec {
@@ -1648,7 +1685,7 @@ impl ChannelRegistry {
             terminal_max_frame_bytes: Some(
                 usize::try_from(policy.max_frame_bytes).unwrap_or(usize::MAX),
             ),
-            terminal_snapshot: true,
+            terminal_snapshot,
             reattach_window_ms: u64::try_from(reattach_window.as_millis()).unwrap_or(u64::MAX),
             job_timeout_ms: None,
             session_expires_at_ms,
@@ -1841,9 +1878,11 @@ impl ChannelRegistry {
         );
 
         let pump_channel = Arc::clone(&channel);
+        let pump_sessions = self.sessions.clone();
         tokio::spawn(async move {
             run_keeper_terminal_pump(
                 pump_channel,
+                pump_sessions,
                 conn.link,
                 cmd_rx,
                 shutdown_rx,
@@ -2034,7 +2073,18 @@ impl ChannelRegistry {
             )
             .await
             {
-                Ok(Ok(KeeperControl::TerminalScreenResp { .. })) => break,
+                Ok(Ok(KeeperControl::TerminalScreenResp { screen_json })) => {
+                    if self.session_has_terminal_snapshot(channel.owner_session_id())
+                        && let Some(screens) = self
+                            .screens
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                    {
+                        screens.hydrate_from_json(channel.id(), &screen_json);
+                    }
+                    break;
+                }
                 Ok(Ok(KeeperControl::TerminalDown { seq, data_b64 })) => {
                     if let Ok(bytes) = STANDARD.decode(&data_b64) {
                         channel.push_down_chunk_at_seq(seq, bytes::Bytes::from(bytes));
@@ -2140,6 +2190,7 @@ impl ChannelRegistry {
 
         run_keeper_terminal_pump(
             channel,
+            self.sessions.clone(),
             stream,
             cmd_rx,
             shutdown_rx,
@@ -2222,9 +2273,45 @@ fn terminal_signal_name(sig: axp_proto::TerminalSignal) -> &'static str {
 }
 
 #[cfg(unix)]
+fn session_deadline_snapshot(
+    sessions: &SessionStore,
+    session_id: &SessionId,
+) -> (Option<u64>, Option<u64>) {
+    use crate::keeper::job_runner::system_time_to_unix_ms;
+
+    let Some(session_handle) = sessions.get(session_id) else {
+        return (None, None);
+    };
+    let s = session_handle.read().unwrap_or_else(|p| p.into_inner());
+    let exp_ms = s.expires_at.map(system_time_to_unix_ms);
+    let idle_ms = s.idle_timeout.map(|_| {
+        let rec = s.to_record();
+        rec.last_activity_ms
+            .saturating_add(rec.idle_timeout_ms.unwrap_or(0))
+            .saturating_add(30_000)
+    });
+    (exp_ms, idle_ms)
+}
+
+#[cfg(unix)]
+fn should_send_deadlines(
+    last: (Option<u64>, Option<u64>),
+    current: (Option<u64>, Option<u64>),
+    last_sent_at: tokio::time::Instant,
+) -> bool {
+    if current == last {
+        return false;
+    }
+    let only_idle_extended = current.0 == last.0
+        && matches!((last.1, current.1), (Some(prev), Some(next)) if next > prev);
+    !(only_idle_extended && last_sent_at.elapsed() < Duration::from_secs(30))
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn run_keeper_terminal_pump(
     channel: Arc<Channel>,
+    sessions: SessionStore,
     mut stream: tokio::net::UnixStream,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<super::KeeperChannelCmd>,
     mut shutdown_rx: tokio::sync::watch::Receiver<Option<ChannelCloseReason>>,
@@ -2245,6 +2332,13 @@ async fn run_keeper_terminal_pump(
     let mut read_buf = Vec::new();
     let mut pending_up_acks: VecDeque<(u64, tokio::sync::oneshot::Sender<std::io::Result<()>>)> =
         VecDeque::new();
+    let mut last_deadlines = session_deadline_snapshot(&sessions, channel.owner_session_id());
+    let mut last_deadline_sent_at = tokio::time::Instant::now();
+    let mut deadline_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        Duration::from_secs(15),
+    );
+    deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let shutdown_reason = *shutdown_rx.borrow();
@@ -2411,6 +2505,21 @@ async fn run_keeper_terminal_pump(
                         }
                         break;
                     }
+                }
+            }
+            _ = deadline_tick.tick() => {
+                let current = session_deadline_snapshot(&sessions, channel.owner_session_id());
+                if should_send_deadlines(last_deadlines, current, last_deadline_sent_at) {
+                    last_deadlines = current;
+                    last_deadline_sent_at = tokio::time::Instant::now();
+                    let _ = send_control_async(
+                        &mut stream,
+                        &KeeperControl::Deadlines {
+                            session_expires_at_ms: current.0,
+                            session_idle_deadline_ms: current.1,
+                        },
+                    )
+                    .await;
                 }
             }
         }

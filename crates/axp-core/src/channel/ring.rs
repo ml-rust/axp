@@ -146,6 +146,18 @@ impl ChannelRingBuffer {
         seq
     }
 
+    /// Advance `next_seq` forward when `next_seq > self.next_seq`, clearing any
+    /// stale older entries so the next [`Self::push`] assigns `next_seq`.
+    pub fn advance_to(&mut self, next_seq: u64) {
+        if next_seq <= self.next_seq {
+            return;
+        }
+        self.frames.clear();
+        self.byte_total = 0;
+        self.earliest_seq = next_seq;
+        self.next_seq = next_seq;
+    }
+
     /// Release all retained frames and advance `earliest_seq` to `next_seq`.
     ///
     /// Subsequent replay requests against freed history fail with `replay_gap`.
@@ -340,5 +352,17 @@ mod tests {
         assert_eq!(ring.next_seq(), 2);
         assert_eq!(ring.check_replay_start(0), Err((2, 1)));
         assert_eq!(ring.check_replay_start(2), Err((2, 1)));
+    }
+
+    #[test]
+    fn advance_to_sets_next_push_seq_and_earliest_seq() {
+        let mut ring = ChannelRingBuffer::new(64);
+        ring.advance_to(10);
+        assert_eq!(ring.earliest_seq(), 10);
+        assert_eq!(ring.next_seq(), 10);
+        let seq = ring.push(Bytes::from_static(b"hello"));
+        assert_eq!(seq, 10);
+        assert_eq!(ring.earliest_seq(), 10);
+        assert_eq!(ring.next_seq(), 11);
     }
 }
