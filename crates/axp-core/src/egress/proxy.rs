@@ -289,7 +289,7 @@ impl AuditTracker {
 
     fn emit_audit(&self, kind: AuditEventKind) {
         if let Some(handle) = self.sessions.get(&self.session_id) {
-            let mut session = handle.write().unwrap_or_else(|p| p.into_inner());
+            let session = handle.read().unwrap_or_else(|p| p.into_inner());
             session.record_audit(kind);
         }
     }
@@ -2308,7 +2308,8 @@ mod tests {
         // Check audit events: exactly one EgressDenied per (host, port, reason), followed by EgressSummary
         let session = sessions.get(&sid).unwrap();
         let guard = session.read().unwrap();
-        let events: Vec<_> = guard.audit_events().iter().map(|e| &e.kind).collect();
+        let audit = guard.audit_events();
+        let events: Vec<_> = audit.iter().map(|e| &e.kind).collect();
         let denied_count = events
             .iter()
             .filter(|e| {
@@ -2581,7 +2582,8 @@ mod tests {
 
         let session = sessions.get(&sid).unwrap();
         let guard = session.read().unwrap();
-        let summary = guard.audit_events().back().unwrap();
+        let audit = guard.audit_events();
+        let summary = audit.back().unwrap();
         match &summary.kind {
             AuditEventKind::EgressSummary {
                 destinations,
@@ -2742,7 +2744,8 @@ mod tests {
         {
             let h1 = sessions.get(&sid1).unwrap();
             let g1 = h1.read().unwrap();
-            let ev1: Vec<_> = g1.audit_events().iter().map(|e| &e.kind).collect();
+            let a1 = g1.audit_events();
+            let ev1: Vec<_> = a1.iter().map(|e| &e.kind).collect();
             assert!(ev1.iter().any(|e| matches!(
                 e,
                 AuditEventKind::EgressDenied { job_id: Some(j), channel_id: None, host, .. }
@@ -2761,7 +2764,8 @@ mod tests {
         {
             let h2 = sessions.get(&sid2).unwrap();
             let g2 = h2.read().unwrap();
-            let ev2: Vec<_> = g2.audit_events().iter().map(|e| &e.kind).collect();
+            let a2 = g2.audit_events();
+            let ev2: Vec<_> = a2.iter().map(|e| &e.kind).collect();
             assert!(ev2.iter().any(|e| matches!(
                 e,
                 AuditEventKind::EgressDenied { job_id: None, channel_id: Some(c), host, .. }

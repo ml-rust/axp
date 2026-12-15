@@ -281,13 +281,19 @@ impl JobStore {
     /// indices are updated under a single lock so a concurrent reader never sees
     /// them disagree.
     pub fn insert(&self, job: Job) -> Arc<RwLock<Job>> {
-        let id = job.id.clone();
-        let session_id = job.session_id.clone();
         let handle = Arc::new(RwLock::new(job));
+        self.insert_handle(Arc::clone(&handle));
+        handle
+    }
+
+    pub fn insert_handle(&self, handle: Arc<RwLock<Job>>) {
+        let (id, session_id) = {
+            let job = handle.read().unwrap_or_else(|p| p.into_inner());
+            (job.id.clone(), job.session_id.clone())
+        };
         let mut idx = self.write();
         idx.jobs.insert(id.clone(), Arc::clone(&handle));
         idx.by_session.entry(session_id).or_default().push(id);
-        handle
     }
 
     /// Look up a job by its [`JobId`], returning a shared handle or `None`.
