@@ -1722,7 +1722,8 @@ mod win_runner {
     use axp_sandbox::windows::{
         WindowsAppContainerLaunch, WindowsCommandSpec, WindowsJobExit, WindowsJobLimits,
         WindowsJobObject, build_windows_argv_line, build_windows_env_block,
-        build_windows_system_path, spawn_windows_process, windows_system_root,
+        build_windows_system_path, format_cmd_command_line, spawn_windows_process,
+        windows_system_root,
     };
     use tokio::io::AsyncReadExt as _;
 
@@ -1839,6 +1840,11 @@ mod win_runner {
         challenges: &mut ChallengeStore,
         job: Option<&WindowsJobObject>,
     ) -> Result<()> {
+        axp_sandbox::keeper_link_os::accept_keeper_named_pipe(pipe).map_err(|e| {
+            Error::InvalidToken {
+                reason: format!("named pipe accept failed: {e}"),
+            }
+        })?;
         if !axp_sandbox::verify_windows_pipe_peer(pipe, job).unwrap_or(false) {
             return Err(Error::InvalidToken {
                 reason: "named pipe peer verification failed".to_owned(),
@@ -2044,9 +2050,34 @@ mod win_runner {
             }
         };
         let sys_path = build_windows_system_path(&sys_root, None);
-        let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let temp_dir = spec
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("TEMP") || k.eq_ignore_ascii_case("TMP"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
         let env_block = build_windows_env_block(&spec.env, &sys_root, &temp_dir, &sys_path);
-        let command_line = build_windows_argv_line(program, &spec.argv[1..]);
+        let command_line = if spec.argv.len() == 5
+            && spec.argv[0].eq_ignore_ascii_case("cmd.exe")
+            && spec.argv[1..4] == ["/d", "/s", "/c"]
+        {
+            match format_cmd_command_line(Path::new(program), &spec.argv[4]) {
+                Ok(line) => line,
+                Err(err) => {
+                    let _ = send_control(
+                        &mut pipe,
+                        &KeeperControl::SpawnFailed {
+                            error: format!("format cmd.exe command line failed: {err}"),
+                            cause: None,
+                            path: Some(PathBuf::from(program)),
+                        },
+                    );
+                    return 1;
+                }
+            }
+        } else {
+            build_windows_argv_line(program, &spec.argv[1..])
+        };
 
         let cmd_spec = WindowsCommandSpec {
             application_name: PathBuf::from(program),
@@ -2201,7 +2232,7 @@ mod win_runner {
                             let seq = log
                                 .as_ref()
                                 .and_then(|l| l.lock().ok())
-                                .map(|g| g.total_bytes() as u64)
+                                .map(|g| g.next_seq().0)
                                 .unwrap_or(0);
                             if let Some(w) = active_writer.as_ref()
                                 && let Ok(mut guard) = w.lock()

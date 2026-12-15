@@ -454,6 +454,16 @@ pub trait EnvironmentHandle: Send + Sync + 'static {
     ) -> Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
         None
     }
+
+    /// Wait for a retained kept tree `tree_id` to exit after environment adoption.
+    fn wait_kept_tree_exit(&self, _tree_id: String) -> BoxFuture<'_, Result<ExitStatus>> {
+        Box::pin(async { Err(crate::Error::NotImplemented("wait_kept_tree_exit")) })
+    }
+
+    /// Kill a retained kept tree `tree_id` after environment adoption.
+    fn kill_kept_tree(&self, _tree_id: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Handle to a single running process tree inside an environment.

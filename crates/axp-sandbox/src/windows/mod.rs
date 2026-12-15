@@ -63,7 +63,8 @@ pub use process::WindowsAppContainerSpec;
 #[cfg(target_os = "windows")]
 pub use process::{
     WindowsAppContainerLaunch, WindowsChild, WindowsCommandSpec, WindowsPipeReader,
-    WindowsPipeWriter, spawn_windows_process,
+    WindowsPipeWriter, build_windows_argv_line, build_windows_env_block, build_windows_system_path,
+    format_cmd_command_line, spawn_windows_process, windows_system_root,
 };
 #[cfg(target_os = "windows")]
 pub use profile::WindowsAppContainerProfile;

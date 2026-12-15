@@ -200,13 +200,16 @@ impl TerminalScreenStore {
     pub fn on_down_chunk(&self, channel_id: &ChannelId, seq: u64, bytes: &[u8]) {
         let notification = {
             let mut guard = self.lock_screens();
-            guard.get_mut(channel_id).map(|entry| {
+            guard.get_mut(channel_id).and_then(|entry| {
+                if entry.has_output && seq <= entry.down_seq {
+                    return None;
+                }
                 entry.cached_snapshot = None;
                 entry.parser.process(bytes);
                 entry.down_seq = seq;
                 entry.has_output = true;
                 entry.revision = entry.revision.saturating_add(1);
-                (screen_uri(channel_id), entry.revision)
+                Some((screen_uri(channel_id), entry.revision))
             })
         };
         let Some((uri, rev)) = notification else {
@@ -928,6 +931,13 @@ mod tests {
         let read_snap: TerminalScreenSnapshot =
             serde_json::from_value(entry.value).expect("parse snapshot");
         assert_eq!(read_snap, snap);
+
+        // Replayed pre-hydration frames (seq <= hydrated down_seq) are ignored.
+        screens.on_down_chunk(&cid, 7, b"ignored");
+        let after_replay = state.read(&uri).expect("screen entry after replay");
+        let replay_snap: TerminalScreenSnapshot =
+            serde_json::from_value(after_replay.value).expect("parse replay snapshot");
+        assert_eq!(replay_snap, snap);
 
         // Subsequent live down bytes continue updating from the hydrated screen.
         screens.on_down_chunk(&cid, 8, b" world");
