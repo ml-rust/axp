@@ -786,13 +786,179 @@ mod unix_imp {
     fn read_proc_start_time(_pid: u32) -> Option<u64> {
         None
     }
+
+    fn stop_unix_via_kill(
+        pid: u32,
+        c_pid: libc::pid_t,
+        expected_start: u64,
+        expected_boot: &str,
+        grace: std::time::Duration,
+    ) -> bool {
+        if !is_unix_process_alive(pid, expected_start, expected_boot) {
+            return false;
+        }
+        // SAFETY: `c_pid > 0` and identity was just verified.
+        if unsafe { libc::kill(c_pid, libc::SIGTERM) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return false;
+        }
+        // SAFETY: `c_pid > 0`; `SIGCONT` wakes stopped jobs so `SIGTERM` is delivered.
+        unsafe {
+            let _ = libc::kill(c_pid, libc::SIGCONT);
+        }
+
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            if !is_unix_process_alive(pid, expected_start, expected_boot) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        if is_unix_process_alive(pid, expected_start, expected_boot) {
+            // SAFETY: `c_pid > 0` and identity was re-verified immediately before `SIGKILL`.
+            unsafe {
+                let _ = libc::kill(c_pid, libc::SIGKILL);
+            }
+        }
+        true
+    }
+
+    /// Stop a Unix process verified by `(pid, expected_start, expected_boot)`
+    /// (RFC 0009 §12).
+    ///
+    /// On Linux uses `pidfd_open` + `pidfd_send_signal` (falling back to
+    /// `kill` on `ENOSYS`/`EPERM`), re-verifying identity after opening the
+    /// `pidfd` so a reused PID is never signaled. Returns `true` if a live
+    /// matching process was signaled.
+    pub fn stop_unix_process_by_identity(
+        pid: u32,
+        expected_start: u64,
+        expected_boot: &str,
+        grace: std::time::Duration,
+    ) -> bool {
+        if !is_unix_process_alive(pid, expected_start, expected_boot) {
+            return false;
+        }
+        let Ok(c_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if c_pid <= 0 {
+            return false;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `SYS_pidfd_open` takes `(pid_t, flags)`.
+            let raw_pidfd =
+                unsafe { libc::syscall(libc::SYS_pidfd_open, c_pid, 0 as libc::c_uint) };
+            if raw_pidfd >= 0 {
+                // SAFETY: `raw_pidfd` is a newly opened pidfd owned here.
+                let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as RawFd) };
+                if !is_unix_process_alive(pid, expected_start, expected_boot) {
+                    return false;
+                }
+                // SAFETY: `pidfd` is valid and `siginfo` is null.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd.as_raw_fd(),
+                        libc::SIGTERM,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0 as libc::c_uint,
+                    )
+                };
+                if rc != 0 {
+                    let err = io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::ESRCH) {
+                        return false;
+                    }
+                    if err == Some(libc::ENOSYS) {
+                        drop(pidfd);
+                        return stop_unix_via_kill(
+                            pid,
+                            c_pid,
+                            expected_start,
+                            expected_boot,
+                            grace,
+                        );
+                    }
+                }
+                // SAFETY: `pidfd` is valid and `siginfo` is null.
+                unsafe {
+                    let _ = libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd.as_raw_fd(),
+                        libc::SIGCONT,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0 as libc::c_uint,
+                    );
+                }
+
+                let deadline = std::time::Instant::now() + grace;
+                while std::time::Instant::now() < deadline {
+                    if !is_unix_process_alive(pid, expected_start, expected_boot) {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+
+                if is_unix_process_alive(pid, expected_start, expected_boot) {
+                    // SAFETY: `pidfd` still refers to the verified process.
+                    unsafe {
+                        let _ = libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            pidfd.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0 as libc::c_uint,
+                        );
+                    }
+                }
+                return true;
+            }
+
+            let err = io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::ENOSYS) || err == Some(libc::EPERM) {
+                return stop_unix_via_kill(pid, c_pid, expected_start, expected_boot, grace);
+            }
+            false
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            stop_unix_via_kill(pid, c_pid, expected_start, expected_boot, grace)
+        }
+    }
+
+    /// Return the set of executable paths currently referenced by `pids`
+    /// (Linux `/proc/<pid>/exe`; empty on other Unix targets).
+    #[must_use]
+    pub fn live_exe_paths_for_pids(pids: &[u32]) -> std::collections::HashSet<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut paths = std::collections::HashSet::new();
+            for &pid in pids {
+                if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                    paths.insert(path);
+                }
+            }
+            paths
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pids;
+            std::collections::HashSet::new()
+        }
+    }
 }
 
 #[cfg(unix)]
 pub use unix_imp::{
     bind_keeper_unix_listener, close_extra_fds_except, connect_keeper_unix_stream,
-    current_unix_process_identity, is_unix_process_alive, recv_fds_unix, send_fds_unix,
-    verify_unix_peer_same_uid,
+    current_unix_process_identity, is_unix_process_alive, live_exe_paths_for_pids, recv_fds_unix,
+    send_fds_unix, stop_unix_process_by_identity, verify_unix_peer_same_uid,
 };
 
 #[cfg(windows)]
@@ -805,7 +971,8 @@ mod win_imp {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+        LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
@@ -825,7 +992,8 @@ mod win_imp {
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
     };
 
     use crate::windows::{WindowsJobObject, is_peer_in_job};
@@ -1082,11 +1250,55 @@ mod win_imp {
         }
         Ok(true)
     }
+
+    /// Stop a Windows process verified by `(pid, expected_start_time)`
+    /// (RFC 0009 §12).
+    ///
+    /// Returns `true` if a live matching process was terminated.
+    pub fn stop_windows_process_by_identity(pid: u32, expected_start_time: u64) -> bool {
+        if !crate::windows::journal::is_owner_process_alive(pid, expected_start_time) {
+            return false;
+        }
+        // SAFETY: opens `pid` solely for identity check and termination.
+        let proc_raw = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if proc_raw.is_null() || proc_raw == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let _proc_guard = RawHandleGuard(proc_raw);
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `proc_raw` has `PROCESS_QUERY_LIMITED_INFORMATION`.
+        if unsafe { GetProcessTimes(proc_raw, &mut creation, &mut exit, &mut kernel, &mut user) }
+            == 0
+        {
+            return false;
+        }
+        let actual_start =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        if actual_start != expected_start_time
+            || exit.dwHighDateTime != 0
+            || exit.dwLowDateTime != 0
+        {
+            return false;
+        }
+        // SAFETY: `proc_raw` has `PROCESS_TERMINATE` and identity matched.
+        unsafe { TerminateProcess(proc_raw, 1) != 0 }
+    }
 }
 
 #[cfg(windows)]
 pub use win_imp::{
-    connect_keeper_named_pipe, create_keeper_named_pipe_server, verify_named_pipe_peer,
+    connect_keeper_named_pipe, create_keeper_named_pipe_server, stop_windows_process_by_identity,
+    verify_named_pipe_peer,
 };
 
 #[cfg(test)]

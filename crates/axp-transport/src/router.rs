@@ -95,6 +95,9 @@ where
     let signal = async move {
         shutdown.await;
         state.close_all_mcp_sessions().await;
+        if !state.policy.reattach_window.is_zero() {
+            let _ = state.runtime.engine().detach_all().await;
+        }
         state.runtime.shutdown();
         state.cleanup_all_ephemeral_workspaces();
     };
