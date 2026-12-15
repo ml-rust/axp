@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cli"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-client",
  "axp-core",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "axp-client"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-proto",
  "axp-transport",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "axp-codemode"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "thiserror",
  "wasmtime",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "axp-core"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-codemode",
  "axp-proto",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "axp-env-agent"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-sandbox",
  "base64 0.22.1",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "axp-env-hcs"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-core",
  "axp-env-agent",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "axp-env-oci"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-core",
  "axp-env-agent",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "axp-env-vm"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-core",
  "axp-env-agent",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "axp-env-vz"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-core",
  "axp-env-agent",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "axp-proto"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "rkyv",
  "serde",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "axp-sandbox"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-proto",
  "crc32fast",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "axp-studio"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-core",
  "axp-proto",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "axp-transport"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "async-stream",
  "axp-client",

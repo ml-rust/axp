@@ -37,7 +37,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "axp-codemode"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "thiserror",
  "wasmtime",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "axp-core"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-codemode",
  "axp-proto",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "axp-env-agent"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-sandbox",
  "base64",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "axp-proto"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "axp-sandbox"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "axp-proto",
  "crc32fast",
