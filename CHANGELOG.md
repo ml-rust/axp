@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-15
+
 ### Added
 
 - `axp serve --reattach-window-secs <N>` (up to `86400`, requiring `--state-dir`) and `--max-keepers <N>` (default `256`) keep running command jobs and terminal channels alive across a server restart on Linux, macOS and Windows. Each one runs under its own keeper process. `session.open` then reports `lifecycle.reattach_running: true`, except when the session is bound to an environment that does not survive restarts, and `job.status` includes `reattachable`.
@@ -20,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `JobRecord` and `ChannelRecord` gained optional keeper metadata (`KeeperRef`), and `EnvironmentBindingSnapshot` capabilities govern whether bound sessions report `lifecycle.reattach_running: true`.
 - `AxpRuntime::attach_channel`, `attach_channel_with_epoch`, `lease_acquire` and `lease_renew` are `async`. Add `.await` at each call.
 - `EnvironmentHandle` gained `spawn_kept`, `signal_kept_tree`, `update_kept_tree_deadlines`, `wait_kept_tree_exit`, `kill_kept_tree` and `supports_reattach_trees`, each with a default for providers that keep no trees. `environment::ExitStatus` gained `reason`: add it to struct literals.
+- Improved protocol and runtime hot-path latency: enabled `TCP_NODELAY` on TCP SSE listeners and HTTP clients, added zero-allocation `Host` header validation, introduced a `RawValue` JSON-RPC fast path with `sonic-rs`-compatible borrowed request IDs, added an inline `wait_ms` fast path for in-process capabilities, and reduced session and audit lock contention.
 
 ### Fixed
 
@@ -201,7 +204,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/ml-rust/axp/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/axp/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/axp/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/axp/compare/v0.6.0...v0.7.0
