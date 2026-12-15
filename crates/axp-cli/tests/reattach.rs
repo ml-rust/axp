@@ -106,6 +106,47 @@ impl Host {
         }
     }
 
+    /// What a reader of a CI log needs to see why `owner` does not end.
+    fn describe(&self, server: &Server, owner: &str) -> String {
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).args(args).output();
+            out.map_or_else(
+                |e| format!("{program}: {e}"),
+                |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+            )
+        };
+        let keeper = self.keeper_pid(owner).to_string();
+        let server_pid = server.child.id().to_string();
+        let tree: String = run("ps", &["-axo", "pid,ppid,pgid,stat,etime,command"])
+            .lines()
+            .filter(|l| l.split_whitespace().take(3).any(|f| f == keeper))
+            .map(|l| format!("{}\n", l.chars().take(160).collect::<String>()))
+            .collect();
+        let dir = self.path("state").join("keepers").join(owner);
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        let mut text = format!(
+            "{owner}: keeper {keeper}, files {files:?}\n{tree}keeper.log:\n{}\nserver.log:\n{}\n",
+            read(dir.join("keeper.log")),
+            read(self.path("server.log")),
+        );
+        if cfg!(target_os = "macos") {
+            for pid in [&keeper, &server_pid] {
+                let open = run("lsof", &["-p", pid]).lines().count();
+                text += &format!("\n{pid}: {open} open files\n");
+                text.extend(
+                    run("sample", &[pid, "1", "-mayDie"])
+                        .lines()
+                        .take(140)
+                        .map(|l| format!("{}\n", l.chars().take(200).collect::<String>())),
+                );
+            }
+        }
+        text
+    }
+
     fn state_stop(&self) -> std::process::Output {
         std::process::Command::new(&self.exe)
             .args(["state", "stop", "--state-dir"])
@@ -1316,7 +1357,19 @@ async fn server_answers_before_it_reconnects_256_keepers() {
         loop {
             match server.job(&session, job).await.status {
                 JobStatusProto::Running => {
-                    assert!(Instant::now() < deadline, "{} still runs", job.as_str());
+                    if Instant::now() >= deadline {
+                        let mut stuck = Vec::new();
+                        for job in &jobs {
+                            if server.job(&session, job).await.status == JobStatusProto::Running {
+                                stuck.push(job.as_str());
+                            }
+                        }
+                        panic!(
+                            "{} jobs still run: {stuck:?}\n{}",
+                            stuck.len(),
+                            host.describe(&server, stuck.first().unwrap_or(&job.as_str()))
+                        );
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 status => {
