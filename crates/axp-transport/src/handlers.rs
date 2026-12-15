@@ -114,13 +114,26 @@ fn authenticated_session_capabilities(
     id: &SessionId,
     presented: &str,
 ) -> Result<CapabilitySet, TransportError> {
-    require_authorized_session(state, id, presented)?;
-    let session = state.sessions.get(id).ok_or(TransportError::Unauthorized)?;
-    let guard = session.read().unwrap_or_else(|p| p.into_inner());
-    if guard.is_closing() || guard.is_expired() {
-        return Err(TransportError::Unauthorized);
+    state
+        .sessions
+        .authorize_and_read(id, presented, |guard| guard.capabilities.clone())
+        .ok_or(TransportError::Unauthorized)
+}
+
+fn require_authorized_session_with_profile(
+    state: &AppState,
+    id: &SessionId,
+    presented: &str,
+    profile: &str,
+) -> Result<(), TransportError> {
+    let has_profile = state
+        .sessions
+        .authorize_and_read(id, presented, |guard| guard.has_profile(profile))
+        .ok_or(TransportError::Unauthorized)?;
+    if !has_profile {
+        return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
     }
-    Ok(guard.capabilities.clone())
+    Ok(())
 }
 
 fn map_session_missing_to_unauthorized(err: axp_core::Error) -> TransportError {
@@ -1647,8 +1660,7 @@ pub(crate) async fn state_read_typed(
     state: &AppState,
     req: StateReadRequest,
 ) -> Result<axp_proto::StateReadResponse, TransportError> {
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
+    require_authorized_session_with_profile(state, &req.session_id, &req.cap_token, PROFILE_STATE)?;
     state
         .runtime
         .read_state(&req.session_id, &req.uri)
@@ -1732,29 +1744,25 @@ pub(crate) async fn job_start_typed(
     state: &AppState,
     req: JobStartRequest,
 ) -> Result<axp_proto::JobStartResponse, TransportError> {
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
     let member = match &req.payload {
         JobPayload::Command { .. } => "command",
         JobPayload::Code { .. } => "code",
         JobPayload::Capability { .. } => "capability",
     };
-    {
-        let session = state
-            .sessions
-            .get(&req.session_id)
-            .ok_or(TransportError::Unauthorized)?;
-        let guard = session.read().unwrap_or_else(|p| p.into_inner());
-        if guard.is_closing() || guard.is_expired() {
-            return Err(TransportError::Unauthorized);
-        }
-        if !guard.has_profile(PROFILE_EXECUTION) {
-            return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
-        }
-        if !guard.supports_execution_member(member) {
-            return Err(
-                axp_core::Error::NotImplemented("execution payload kind not enabled").into(),
-            );
-        }
+    let (has_profile, supports_member) = state
+        .sessions
+        .authorize_and_read(&req.session_id, &req.cap_token, |guard| {
+            (
+                guard.has_profile(PROFILE_EXECUTION),
+                guard.supports_execution_member(member),
+            )
+        })
+        .ok_or(TransportError::Unauthorized)?;
+    if !has_profile {
+        return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
+    }
+    if !supports_member {
+        return Err(axp_core::Error::NotImplemented("execution payload kind not enabled").into());
     }
     state
         .runtime

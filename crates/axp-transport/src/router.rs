@@ -605,7 +605,7 @@ fn direct_rpc_response<R: serde::Serialize>(
         Ok(result) => {
             let envelope = JsonRpcSuccessResponse {
                 jsonrpc: "2.0",
-                id,
+                id: crate::jsonrpc::BorrowedRpcId::from_raw(id),
                 result: &result,
             };
             crate::codec::json_response(StatusCode::OK, &envelope)

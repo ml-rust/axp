@@ -1013,34 +1013,40 @@ impl SessionStore {
     /// ([`CapToken::verify`]).  Returns `false` for an unknown, closing, or
     /// expired session id.
     pub fn authorize(&self, id: &SessionId, presented: &str) -> bool {
-        match self.get(id) {
-            Some(handle) => {
-                let write_due = {
-                    let session = handle.read().unwrap_or_else(|p| p.into_inner());
-                    if session.closing
-                        || session.is_expired()
-                        || !session.token_digest.verify(presented)
-                    {
-                        return false;
-                    }
-                    session.touch();
-                    session.durable && session.activity_write_due()
-                };
-                // A busy writer skips this activity write. A later call
-                // writes it, and a lost one only makes the stored activity
-                // older.
-                if write_due && let Ok(_record) = self.record_lock.try_lock() {
-                    {
-                        let session = handle.read().unwrap_or_else(|p| p.into_inner());
-                        let last = session.last_activity_ns.load(Ordering::Relaxed);
-                        session.persisted_activity_ns.store(last, Ordering::Relaxed);
-                    }
-                    self.write_record_locked(&handle, true);
-                }
-                true
+        self.authorize_and_read(id, presented, |_| ()).is_some()
+    }
+
+    /// Authenticate `id`/`presented` and run `f(&Session)` under the same read
+    /// lock, avoiding a second `SessionStore::get` + `RwLock::read` round-trip.
+    pub fn authorize_and_read<T>(
+        &self,
+        id: &SessionId,
+        presented: &str,
+        f: impl FnOnce(&Session) -> T,
+    ) -> Option<T> {
+        let handle = self.get(id)?;
+        let (out, write_due) = {
+            let session = handle.read().unwrap_or_else(|p| p.into_inner());
+            if session.closing || session.is_expired() || !session.token_digest.verify(presented) {
+                return None;
             }
-            None => false,
+            session.touch();
+            let write_due = session.durable && session.activity_write_due();
+            let out = f(&session);
+            (out, write_due)
+        };
+        // A busy writer skips this activity write. A later call
+        // writes it, and a lost one only makes the stored activity
+        // older.
+        if write_due && let Ok(_record) = self.record_lock.try_lock() {
+            {
+                let session = handle.read().unwrap_or_else(|p| p.into_inner());
+                let last = session.last_activity_ns.load(Ordering::Relaxed);
+                session.persisted_activity_ns.store(last, Ordering::Relaxed);
+            }
+            self.write_record_locked(&handle, true);
         }
+        Some(out)
     }
 
     /// Return the identifiers of all direct child sessions delegated from `parent_id`.

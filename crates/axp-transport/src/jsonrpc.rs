@@ -223,11 +223,71 @@ pub(crate) fn is_valid_raw_id(id: &serde_json::value::RawValue) -> bool {
             .is_some_and(|b| *b == b'-' || b.is_ascii_digit())
 }
 
+/// Serializer-agnostic borrowed JSON-RPC 2.0 request ID.
+///
+/// Avoids `serde_json::value::RawValue`'s private serializer token so both
+/// `serde_json` and `--features sonic` (`sonic-rs`) emit identical JSON with
+/// zero allocation for null, numeric, and unescaped string IDs.
+pub(crate) enum BorrowedRpcId<'a> {
+    Null,
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(std::borrow::Cow<'a, str>),
+}
+
+impl<'a> BorrowedRpcId<'a> {
+    pub(crate) fn from_raw(raw: Option<&'a serde_json::value::RawValue>) -> Self {
+        let Some(raw) = raw else {
+            return Self::Null;
+        };
+        let s = raw.get();
+        if s == "null" {
+            return Self::Null;
+        }
+        if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+            let inner = &s[1..s.len() - 1];
+            if !inner.contains('\\') {
+                return Self::Str(std::borrow::Cow::Borrowed(inner));
+            }
+            if let Ok(unescaped) = serde_json::from_str::<String>(s) {
+                return Self::Str(std::borrow::Cow::Owned(unescaped));
+            }
+            return Self::Null;
+        }
+        if let Ok(u) = s.parse::<u64>() {
+            return Self::Uint(u);
+        }
+        if let Ok(i) = s.parse::<i64>() {
+            return Self::Int(i);
+        }
+        if let Ok(f) = s.parse::<f64>() {
+            return Self::Float(f);
+        }
+        Self::Null
+    }
+}
+
+impl Serialize for BorrowedRpcId<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Int(i) => serializer.serialize_i64(*i),
+            Self::Uint(u) => serializer.serialize_u64(*u),
+            Self::Float(f) => serializer.serialize_f64(*f),
+            Self::Str(s) => serializer.serialize_str(s),
+        }
+    }
+}
+
 /// Zero-`Value` outbound JSON-RPC 2.0 success response borrowing the result.
 #[derive(Serialize)]
 pub(crate) struct JsonRpcSuccessResponse<'a, R: Serialize> {
     pub jsonrpc: &'static str,
-    pub id: Option<&'a serde_json::value::RawValue>,
+    pub id: BorrowedRpcId<'a>,
     pub result: &'a R,
 }
 
@@ -544,5 +604,27 @@ mod tests {
         };
         let s = serde_json::to_string(&err).unwrap();
         assert!(!s.contains("data"), "data:None should be omitted: {s}");
+    }
+
+    #[test]
+    fn borrowed_rpc_id_serializes_natively_under_active_codec() {
+        for (raw_str, expected_id) in [
+            ("1", json!(1)),
+            ("-7", json!(-7)),
+            ("\"req-1\"", json!("req-1")),
+            ("\"a\\\"b\"", json!("a\"b")),
+            ("null", json!(null)),
+        ] {
+            let raw = serde_json::value::RawValue::from_string(raw_str.to_owned()).unwrap();
+            let env = JsonRpcSuccessResponse {
+                jsonrpc: "2.0",
+                id: BorrowedRpcId::from_raw(Some(&raw)),
+                result: &true,
+            };
+            let bytes = crate::codec::to_vec(&env).expect("serialize envelope");
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
+            assert_eq!(parsed["id"], expected_id, "for raw id {raw_str}");
+            assert_eq!(parsed["result"], json!(true));
+        }
     }
 }
