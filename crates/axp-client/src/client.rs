@@ -315,7 +315,7 @@ impl Client {
     ) -> Result<SessionOpenResponse> {
         rpc::call_with_bearer(
             &self.http,
-            self.base_url.as_str(),
+            &self.base_url,
             "session.open",
             request,
             Some(bootstrap_token),
@@ -1002,7 +1002,7 @@ impl Client {
         T: serde::Serialize + ?Sized,
         R: serde::de::DeserializeOwned,
     {
-        rpc::call(&self.http, self.base_url.as_str(), method, params).await
+        rpc::call(&self.http, &self.base_url, method, params).await
     }
 
     async fn send_attach_request(

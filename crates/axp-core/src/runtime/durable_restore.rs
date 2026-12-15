@@ -874,7 +874,7 @@ impl AxpRuntime {
                 }
                 if let Some(session) = self.sessions.get(&record.session_id) {
                     session
-                        .write()
+                        .read()
                         .unwrap_or_else(|p| p.into_inner())
                         .record_audit(AuditEventKind::JobFinished {
                             job_id: record.id.clone(),

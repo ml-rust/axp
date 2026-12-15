@@ -595,16 +595,13 @@ impl Session {
     /// egress audit cap (RFC 0005 §9) and dropping the oldest entry when the
     /// overall log has reached `max_audit_events`.
     pub fn record_audit(&self, kind: AuditEventKind) {
-        let max_audit_events = {
-            let meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
-            if meta.max_audit_events == 0 {
-                return;
-            }
-            meta.max_audit_events
-        };
+        let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
+        let max_audit_events = meta.max_audit_events;
+        if max_audit_events == 0 {
+            return;
+        }
         let kind = match kind {
             AuditEventKind::EgressDenied { .. } | AuditEventKind::EgressSummary { .. } => {
-                let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
                 if meta.egress_audit_truncated {
                     return;
                 }
@@ -617,7 +614,6 @@ impl Session {
                 }
             }
             AuditEventKind::EgressAuditTruncated => {
-                let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
                 if meta.egress_audit_truncated {
                     return;
                 }

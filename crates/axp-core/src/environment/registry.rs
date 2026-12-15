@@ -2472,7 +2472,7 @@ pub(super) fn fire_stop_hooks(
 pub(super) fn record_audit(sessions: &SessionStore, session_id: &SessionId, kind: AuditEventKind) {
     if let Some(handle) = sessions.get(session_id) {
         handle
-            .write()
+            .read()
             .unwrap_or_else(|p| p.into_inner())
             .record_audit(kind);
     }

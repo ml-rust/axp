@@ -214,11 +214,20 @@ impl JsonRpcResponse {
     }
 }
 
+pub(crate) fn is_valid_raw_id(id: &serde_json::value::RawValue) -> bool {
+    let s = id.get();
+    s == "null"
+        || s.starts_with('"')
+        || s.as_bytes()
+            .first()
+            .is_some_and(|b| *b == b'-' || b.is_ascii_digit())
+}
+
 /// Zero-`Value` outbound JSON-RPC 2.0 success response borrowing the result.
 #[derive(Serialize)]
 pub(crate) struct JsonRpcSuccessResponse<'a, R: Serialize> {
     pub jsonrpc: &'static str,
-    pub id: &'a serde_json::Value,
+    pub id: Option<&'a serde_json::value::RawValue>,
     pub result: &'a R,
 }
 
@@ -226,8 +235,8 @@ pub(crate) struct JsonRpcSuccessResponse<'a, R: Serialize> {
 struct RawJsonRpcEnvelope<'a> {
     #[serde(borrow, default)]
     jsonrpc: Option<&'a serde_json::value::RawValue>,
-    #[serde(default)]
-    id: Option<serde_json::Value>,
+    #[serde(borrow, default)]
+    id: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow, default)]
     method: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow, default)]
@@ -235,7 +244,7 @@ struct RawJsonRpcEnvelope<'a> {
 }
 
 pub(crate) struct ParsedRawRequest<'a> {
-    pub id: Option<serde_json::Value>,
+    pub id: Option<&'a serde_json::value::RawValue>,
     pub method: std::borrow::Cow<'a, str>,
     pub params: Option<&'a serde_json::value::RawValue>,
 }
@@ -268,7 +277,7 @@ pub(crate) fn parse_raw_envelope(
             {
                 return Err((
                     serde_json::Value::Null,
-                    invalid_request("request must be a JSON object"),
+                    invalid_request(format!("invalid JSON-RPC request: {e}")),
                 ));
             }
             return Err((
@@ -284,7 +293,7 @@ pub(crate) fn parse_raw_envelope(
 
     let id = match env.id {
         None => None,
-        Some(id) if is_valid_id(&id) => Some(id),
+        Some(id) if is_valid_raw_id(id) => Some(id),
         Some(_) => {
             return Err((
                 serde_json::Value::Null,
@@ -306,9 +315,14 @@ pub(crate) fn parse_raw_envelope(
         }
         None => false,
     };
+    let raw_id_to_value = |raw: Option<&serde_json::value::RawValue>| {
+        raw.and_then(|r| serde_json::from_str::<serde_json::Value>(r.get()).ok())
+            .unwrap_or(serde_json::Value::Null)
+    };
+
     if !is_v2 {
         return Err((
-            id.unwrap_or(serde_json::Value::Null),
+            raw_id_to_value(id),
             invalid_request("jsonrpc must be \"2.0\""),
         ));
     }
@@ -325,7 +339,7 @@ pub(crate) fn parse_raw_envelope(
                         Ok(m) => std::borrow::Cow::Owned(m),
                         Err(_) => {
                             return Err((
-                                id.unwrap_or(serde_json::Value::Null),
+                                raw_id_to_value(id),
                                 invalid_request("method must be a string"),
                             ));
                         }
@@ -333,14 +347,14 @@ pub(crate) fn parse_raw_envelope(
                 }
             } else {
                 return Err((
-                    id.unwrap_or(serde_json::Value::Null),
+                    raw_id_to_value(id),
                     invalid_request("method must be a string"),
                 ));
             }
         }
         None => {
             return Err((
-                id.unwrap_or(serde_json::Value::Null),
+                raw_id_to_value(id),
                 invalid_request("method must be a string"),
             ));
         }
@@ -354,7 +368,7 @@ pub(crate) fn parse_raw_envelope(
                 Some(b'{') | Some(b'[') | Some(b'n') => Some(raw),
                 _ => {
                     return Err((
-                        id.unwrap_or(serde_json::Value::Null),
+                        raw_id_to_value(id),
                         invalid_request("params must be an object, array, or null"),
                     ));
                 }

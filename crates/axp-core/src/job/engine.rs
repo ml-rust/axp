@@ -1572,15 +1572,55 @@ impl JobEngine {
 
         let admission = self.admit(req, &cwd_buf, None)?;
         let id = admission.id.clone();
-        let handle = Arc::new(RwLock::new(Job::new(
+        let mut job = Job::new(
             id.clone(),
             req.session_id.clone(),
             req.payload.clone(),
             cwd_buf.clone(),
             Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap)),
-        )));
+        );
+        job.status = JobStatus::Running;
+        job.started_at = Some(SystemTime::now());
+        let handle = Arc::new(RwLock::new(job));
+
         let cancel_token = CancellationToken::new();
-        let approval_notify = Arc::new(tokio::sync::Notify::new());
+        let (signal, cancel_rx) = oneshot::channel();
+        self.cancels().insert(
+            id.clone(),
+            CancelEntry {
+                signal,
+                #[cfg(feature = "codemode")]
+                code_interrupt: None,
+                #[cfg(feature = "codemode")]
+                host_capability_cancel: None,
+                cancel_token: Some(cancel_token.clone()),
+                environment_binding: None,
+                env_stop_mode: None,
+            },
+        );
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), done_tx);
+
+        self.jobs.insert_handle(Arc::clone(&handle));
+
+        if !self.is_session_open(&req.session_id) {
+            self.cancels().remove(&id);
+            self.active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            self.jobs.remove(&id);
+            return Err(Error::SessionNotFound(req.session_id.clone()));
+        }
+
+        self.record_session_audit(
+            &req.session_id,
+            AuditEventKind::JobStarted { job_id: id.clone() },
+        );
+
         let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
         let emitter = JobEmitter::new(JobEmitterParts {
             job_id: id.clone(),
@@ -1590,13 +1630,13 @@ impl JobEngine {
             sessions: self.sessions.clone(),
             approvals: Arc::clone(&self.approvals),
             cancel_token: cancel_token.clone(),
-            inline_approval_notify: Some(Arc::clone(&approval_notify)),
+            inline_approval_notify: None,
         });
         let ctx = InvocationContext {
             workspace,
             cwd,
             effective_capabilities: effective_caps,
-            cancel_token: cancel_token.clone(),
+            cancel_token,
             byte_cap: self.log_byte_cap,
             deadline,
             emitter: Some(emitter),
@@ -1609,101 +1649,53 @@ impl JobEngine {
             params.clone(),
             ctx,
             self.in_process_semaphore.clone(),
-            None,
+            Some(cancel_rx),
         ));
 
-        let sleep = tokio::time::sleep(Duration::from_millis(wait_ms.min(30_000)));
-        tokio::pin!(sleep);
-
-        enum InlineWaitOutcome {
-            Completed(InProcessGuardOutcome),
-            TimedOut,
-            AwaitingApproval,
-        }
-
-        let wait_outcome = tokio::select! {
-            outcome = &mut fut => InlineWaitOutcome::Completed(outcome),
-            _ = &mut sleep => InlineWaitOutcome::TimedOut,
-            _ = approval_notify.notified() => InlineWaitOutcome::AwaitingApproval,
+        let ready_outcome = {
+            let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fut.as_mut().poll(&mut poll_cx)
+            })) {
+                Ok(std::task::Poll::Ready(outcome)) => Some(outcome),
+                Ok(std::task::Poll::Pending) => None,
+                Err(panic_payload) => Some(InProcessGuardOutcome::Panicked(
+                    panic_payload_to_reason(panic_payload),
+                )),
+            }
         };
 
-        match wait_outcome {
-            InlineWaitOutcome::Completed(outcome) => {
-                let final_status =
-                    self.in_process_outcome_to_status(&req.session_id, &handle, outcome, false);
-                self.jobs.insert_handle(Arc::clone(&handle));
-                self.record_session_audit(
-                    &req.session_id,
-                    AuditEventKind::JobStarted { job_id: id.clone() },
+        if let Some(outcome) = ready_outcome {
+            let final_status =
+                self.in_process_outcome_to_status(&req.session_id, &handle, outcome, false);
+            self.finish_job(
+                id.clone(),
+                req.session_id.clone(),
+                Arc::clone(&handle),
+                final_status,
+            );
+            drop(admission);
+            let job = handle.read().unwrap_or_else(|p| p.into_inner());
+            Ok(Some(Self::build_job_start_response(&id, &job)))
+        } else {
+            admission.keep();
+            let engine = self.clone();
+            let spawn_id = id.clone();
+            let spawn_session_id = req.session_id.clone();
+            let spawn_handle = Arc::clone(&handle);
+            tokio::spawn(async move {
+                let outcome = fut.await;
+                let final_status = engine.in_process_outcome_to_status(
+                    &spawn_session_id,
+                    &spawn_handle,
+                    outcome,
+                    false,
                 );
-                self.finish_job(
-                    id.clone(),
-                    req.session_id.clone(),
-                    Arc::clone(&handle),
-                    final_status,
-                );
-                drop(admission);
-                let job = handle.read().unwrap_or_else(|p| p.into_inner());
-                Ok(Some(Self::build_job_start_response(&id, &job)))
-            }
-            InlineWaitOutcome::TimedOut | InlineWaitOutcome::AwaitingApproval => {
-                let is_awaiting = matches!(wait_outcome, InlineWaitOutcome::AwaitingApproval);
-                self.jobs.insert_handle(Arc::clone(&handle));
-                let (signal, _cancel_rx) = oneshot::channel();
-                {
-                    let mut cancels = self.cancels.lock().unwrap_or_else(|p| p.into_inner());
-                    cancels.insert(
-                        id.clone(),
-                        CancelEntry {
-                            signal,
-                            #[cfg(feature = "codemode")]
-                            code_interrupt: None,
-                            #[cfg(feature = "codemode")]
-                            host_capability_cancel: None,
-                            cancel_token: Some(cancel_token),
-                            environment_binding: None,
-                            env_stop_mode: None,
-                        },
-                    );
-                }
-                let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
-                {
-                    let mut active = self.active_tasks.lock().unwrap_or_else(|p| p.into_inner());
-                    active.insert(id.clone(), done_tx);
-                }
-                admission.keep();
-                self.record_session_audit(
-                    &req.session_id,
-                    AuditEventKind::JobStarted { job_id: id.clone() },
-                );
-                let engine = self.clone();
-                let spawn_id = id.clone();
-                let spawn_session_id = req.session_id.clone();
-                let spawn_handle = Arc::clone(&handle);
-                tokio::spawn(async move {
-                    let outcome = fut.await;
-                    let final_status = engine.in_process_outcome_to_status(
-                        &spawn_session_id,
-                        &spawn_handle,
-                        outcome,
-                        false,
-                    );
-                    engine.finish_job(spawn_id, spawn_session_id, spawn_handle, final_status);
-                });
-                if is_awaiting {
-                    let job = handle.read().unwrap_or_else(|p| p.into_inner());
-                    Ok(Some(Self::build_job_start_response(&id, &job)))
-                } else {
-                    Ok(Some(JobStartResponse {
-                        job_id: id,
-                        status: None,
-                        result: None,
-                        revision: None,
-                        undo_token: None,
-                        artifacts: Vec::new(),
-                    }))
-                }
-            }
+                engine.finish_job(spawn_id, spawn_session_id, spawn_handle, final_status);
+            });
+            self.wait_for_completion(&req.session_id, &id, wait_ms)
+                .await
+                .map(Some)
         }
     }
 
@@ -7083,6 +7075,159 @@ mod tests {
             "expected inproc:hi in stdout, got {:?}",
             String::from_utf8_lossy(&stdout)
         );
+    }
+
+    #[tokio::test]
+    async fn start_in_process_and_wait_inline_completed_sets_timestamps() {
+        let provider = crate::InProcessProvider::builder("inline_fast")
+            .capability(
+                "fast_json",
+                "Return JSON immediately",
+                "fast_json(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| {
+                    Box::pin(async move { InProcessOutput::json(&serde_json::json!({"ok": true})) })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("fast_json".into())]),
+            true,
+            provider,
+        );
+
+        let resp = h
+            .engine
+            .start_in_process_and_wait_inline(&capability_req(&h.session_id, "fast_json"), 2_000)
+            .await
+            .expect("inline")
+            .expect("some");
+        assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+        let handle = h.engine.jobs().get(&resp.job_id).expect("job");
+        let job = handle.read().unwrap();
+        assert!(job.started_at.is_some());
+        assert!(job.finished_at.is_some());
+        assert_eq!(job.status, JobStatus::Exited { code: 0 });
+    }
+
+    #[tokio::test]
+    async fn start_in_process_and_wait_inline_pending_survives_timeout_and_drop() {
+        let provider = crate::InProcessProvider::builder("inline_slow")
+            .capability(
+                "slow_wait",
+                "Sleep briefly then finish",
+                "slow_wait(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        tokio::select! {
+                            _ = ctx.cancel_token.cancelled() => Err(Error::JobCancelled),
+                            _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                                InProcessOutput::json(&serde_json::json!({"done": true}))
+                            }
+                        }
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("slow_wait".into())]),
+            true,
+            provider,
+        );
+
+        let resp = h
+            .engine
+            .start_in_process_and_wait_inline(&capability_req(&h.session_id, "slow_wait"), 10)
+            .await
+            .expect("inline")
+            .expect("some");
+        assert!(resp.status.is_none());
+
+        {
+            let handle = h.engine.jobs().get(&resp.job_id).expect("job");
+            let job = handle.read().unwrap();
+            assert_eq!(job.status, JobStatus::Running);
+            assert!(job.started_at.is_some());
+        }
+
+        // Dropping the caller's future mid-wait_ms must not abort the background job.
+        let req2 = capability_req(&h.session_id, "slow_wait");
+        tokio::select! {
+            _ = h.engine.start_in_process_and_wait_inline(&req2, 5_000) => {
+                panic!("slow_wait should not finish within 10ms");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let handle = h.engine.jobs().get(&resp.job_id).expect("job");
+        let job = handle.read().unwrap();
+        assert_eq!(job.status, JobStatus::Exited { code: 0 });
+    }
+
+    #[tokio::test]
+    async fn start_in_process_and_wait_inline_pending_can_be_cancelled() {
+        let provider = crate::InProcessProvider::builder("inline_cancel")
+            .capability(
+                "never_finish",
+                "Wait until cancelled",
+                "never_finish(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        ctx.cancel_token.cancelled().await;
+                        Err(Error::JobCancelled)
+                    })
+                },
+            )
+            .build()
+            .expect("valid provider");
+
+        let h = in_process_harness(
+            CapabilitySet::new(vec![RuntimeCapability::Tool("never_finish".into())]),
+            true,
+            provider,
+        );
+
+        let engine = h.engine.clone();
+        let session_id = h.session_id.clone();
+        let inline_task = tokio::spawn(async move {
+            engine
+                .start_in_process_and_wait_inline(
+                    &capability_req(&session_id, "never_finish"),
+                    5_000,
+                )
+                .await
+        });
+
+        let job_id = loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let jobs = h.engine.jobs().list_for_session(&h.session_id);
+            if let Some(job) = jobs.into_iter().next() {
+                break job;
+            }
+        };
+
+        h.engine
+            .cancel(&axp_proto::JobCancelRequest {
+                session_id: h.session_id.clone(),
+                cap_token: String::new(),
+                job_id: job_id.clone(),
+            })
+            .expect("cancel");
+
+        let resp = inline_task
+            .await
+            .expect("join")
+            .expect("inline")
+            .expect("some");
+        assert_eq!(resp.status, Some(JobStatusProto::Killed));
     }
 
     #[tokio::test]

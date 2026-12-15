@@ -598,22 +598,27 @@ pub(crate) fn extract_session_id_header(headers: &HeaderMap) -> Option<&str> {
 /// [`dispatch_with_headers`].  Parse failures return a JSON-RPC PARSE_ERROR with
 /// id `null` (HTTP 200 — protocol errors are in-body per JSON-RPC spec).
 fn direct_rpc_response<R: serde::Serialize>(
-    id: serde_json::Value,
+    id: Option<&serde_json::value::RawValue>,
     res: Result<R, crate::TransportError>,
 ) -> Response {
     match res {
         Ok(result) => {
             let envelope = JsonRpcSuccessResponse {
                 jsonrpc: "2.0",
-                id: &id,
+                id,
                 result: &result,
             };
             crate::codec::json_response(StatusCode::OK, &envelope)
         }
-        Err(te) => crate::codec::json_response(
-            StatusCode::OK,
-            &JsonRpcResponse::error(id, te.to_jsonrpc_error()),
-        ),
+        Err(te) => {
+            let id = id
+                .and_then(|r| serde_json::from_str(r.get()).ok())
+                .unwrap_or(serde_json::Value::Null);
+            crate::codec::json_response(
+                StatusCode::OK,
+                &JsonRpcResponse::error(id, te.to_jsonrpc_error()),
+            )
+        }
     }
 }
 
@@ -631,7 +636,6 @@ async fn rpc_handler(
 
     let bearer = extract_bearer_token(&headers);
     let session_header = extract_session_id_header(&headers);
-    let id = parsed.id.unwrap_or(serde_json::Value::Null);
 
     match parsed.method.as_ref() {
         "axp.index" => {
@@ -639,31 +643,36 @@ async fn rpc_handler(
                 Ok(req) => handlers::index_typed(&state, req).await,
                 Err(err) => Err(err),
             };
-            return direct_rpc_response(id, res);
+            return direct_rpc_response(parsed.id, res);
         }
         "axp.describe" => {
             let res = match handlers::parse_describe_raw(parsed.params, bearer, session_header) {
                 Ok(req) => handlers::describe_typed(&state, req).await,
                 Err(err) => Err(err),
             };
-            return direct_rpc_response(id, res);
+            return direct_rpc_response(parsed.id, res);
         }
         "state.read" => {
             let res = match handlers::parse_state_read_raw(parsed.params, bearer, session_header) {
                 Ok(req) => handlers::state_read_typed(&state, req).await,
                 Err(err) => Err(err),
             };
-            return direct_rpc_response(id, res);
+            return direct_rpc_response(parsed.id, res);
         }
         "job.start" => {
             let res = match handlers::parse_job_start_raw(parsed.params, bearer, session_header) {
                 Ok(req) => handlers::job_start_typed(&state, req).await,
                 Err(err) => Err(err),
             };
-            return direct_rpc_response(id, res);
+            return direct_rpc_response(parsed.id, res);
         }
         _ => {}
     }
+
+    let id = parsed
+        .id
+        .and_then(|r| serde_json::from_str(r.get()).ok())
+        .unwrap_or(serde_json::Value::Null);
 
     let params = match parsed.params {
         None => serde_json::Value::Null,

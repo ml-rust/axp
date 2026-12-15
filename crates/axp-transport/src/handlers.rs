@@ -1391,22 +1391,54 @@ pub(crate) async fn session_audit(
     to_value(&resp)
 }
 
+#[derive(Default)]
+enum OptionalAuthField<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for OptionalAuthField<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(Self::Value(v)),
+            None => Ok(Self::Null),
+        }
+    }
+}
+
 fn resolve_session_id(
-    from_params: Option<SessionId>,
+    from_params: OptionalAuthField<SessionId>,
     session_header: Option<&str>,
 ) -> Result<SessionId, TransportError> {
-    from_params
-        .or_else(|| session_header.map(|s| SessionId(s.to_owned())))
-        .ok_or_else(|| TransportError::InvalidParams("missing field `session_id`".into()))
+    match from_params {
+        OptionalAuthField::Value(id) => Ok(id),
+        OptionalAuthField::Null => Err(TransportError::InvalidParams(
+            "field `session_id` must not be null".into(),
+        )),
+        OptionalAuthField::Missing => session_header
+            .map(|s| SessionId(s.to_owned()))
+            .ok_or_else(|| TransportError::InvalidParams("missing field `session_id`".into())),
+    }
 }
 
 fn resolve_cap_token(
-    from_params: Option<String>,
+    from_params: OptionalAuthField<String>,
     bearer: Option<&str>,
 ) -> Result<String, TransportError> {
-    from_params
-        .or_else(|| bearer.map(str::to_owned))
-        .ok_or_else(|| TransportError::InvalidParams("missing field `cap_token`".into()))
+    match from_params {
+        OptionalAuthField::Value(tok) => Ok(tok),
+        OptionalAuthField::Null => Err(TransportError::InvalidParams(
+            "field `cap_token` must not be null".into(),
+        )),
+        OptionalAuthField::Missing => bearer
+            .map(str::to_owned)
+            .ok_or_else(|| TransportError::InvalidParams("missing field `cap_token`".into())),
+    }
 }
 
 fn effective_raw_params_bytes(
@@ -1440,9 +1472,9 @@ pub(crate) fn parse_index_raw(
     #[derive(serde::Deserialize)]
     struct IndexParamsOptionalAuth {
         #[serde(default)]
-        session_id: Option<SessionId>,
+        session_id: OptionalAuthField<SessionId>,
         #[serde(default)]
-        cap_token: Option<String>,
+        cap_token: OptionalAuthField<String>,
         #[serde(default)]
         namespace: Option<String>,
         #[serde(default)]
@@ -1477,9 +1509,9 @@ pub(crate) fn parse_state_read_raw(
     #[derive(serde::Deserialize)]
     struct StateReadParamsOptionalAuth {
         #[serde(default)]
-        session_id: Option<SessionId>,
+        session_id: OptionalAuthField<SessionId>,
         #[serde(default)]
-        cap_token: Option<String>,
+        cap_token: OptionalAuthField<String>,
         uri: String,
     }
     let p: StateReadParamsOptionalAuth =
@@ -1504,9 +1536,9 @@ pub(crate) fn parse_describe_raw(
     #[derive(serde::Deserialize)]
     struct DescribeParamsOptionalAuth {
         #[serde(default)]
-        session_id: Option<SessionId>,
+        session_id: OptionalAuthField<SessionId>,
         #[serde(default)]
-        cap_token: Option<String>,
+        cap_token: OptionalAuthField<String>,
         name: String,
     }
     let p: DescribeParamsOptionalAuth =
@@ -1531,9 +1563,9 @@ pub(crate) fn parse_job_start_raw(
     #[derive(serde::Deserialize)]
     struct JobStartParamsOptionalAuth {
         #[serde(default)]
-        session_id: Option<SessionId>,
+        session_id: OptionalAuthField<SessionId>,
         #[serde(default)]
-        cap_token: Option<String>,
+        cap_token: OptionalAuthField<String>,
         #[serde(flatten)]
         payload: JobPayload,
         #[serde(default)]
@@ -1701,43 +1733,34 @@ pub(crate) async fn job_start_typed(
     req: JobStartRequest,
 ) -> Result<axp_proto::JobStartResponse, TransportError> {
     require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let member = match &req.payload {
         JobPayload::Command { .. } => "command",
         JobPayload::Code { .. } => "code",
         JobPayload::Capability { .. } => "capability",
     };
-    let supports_member = state
-        .sessions
-        .get(&req.session_id)
-        .ok_or(TransportError::Unauthorized)?
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .supports_execution_member(member);
-    if !supports_member {
-        return Err(axp_core::Error::NotImplemented("execution payload kind not enabled").into());
+    {
+        let session = state
+            .sessions
+            .get(&req.session_id)
+            .ok_or(TransportError::Unauthorized)?;
+        let guard = session.read().unwrap_or_else(|p| p.into_inner());
+        if guard.is_closing() || guard.is_expired() {
+            return Err(TransportError::Unauthorized);
+        }
+        if !guard.has_profile(PROFILE_EXECUTION) {
+            return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
+        }
+        if !guard.supports_execution_member(member) {
+            return Err(
+                axp_core::Error::NotImplemented("execution payload kind not enabled").into(),
+            );
+        }
     }
-    let job_id = state
+    state
         .runtime
-        .start_job_idempotent(&req, req.idempotency_key.as_deref())
+        .start_job_response(&req)
         .await
-        .map_err(map_session_missing_to_unauthorized)?;
-    if let Some(wait_ms) = req.wait_ms {
-        state
-            .runtime
-            .wait_job_response(&req.session_id, &job_id, wait_ms)
-            .await
-            .map_err(map_session_missing_to_unauthorized)
-    } else {
-        Ok(axp_proto::JobStartResponse {
-            job_id,
-            status: None,
-            result: None,
-            revision: None,
-            undo_token: None,
-            artifacts: Vec::new(),
-        })
-    }
+        .map_err(map_session_missing_to_unauthorized)
 }
 
 pub(crate) async fn job_start(
@@ -4599,5 +4622,20 @@ mod tests {
             v01_child["error"]["data"]["details"]["cause"], "reserved_path",
             "v0.1 child grant must fail with reserved_path: {v01_child}"
         );
+    }
+
+    #[test]
+    fn explicit_null_auth_fields_do_not_fall_back_to_headers() {
+        let raw_null_session =
+            serde_json::value::RawValue::from_string(r#"{"session_id":null}"#.to_owned()).unwrap();
+        let err = super::parse_index_raw(Some(&raw_null_session), Some("tok"), Some("sess"))
+            .expect_err("explicit null session_id must return InvalidParams");
+        assert_eq!(err.to_jsonrpc_error().code, crate::jsonrpc::INVALID_PARAMS);
+
+        let raw_null_cap =
+            serde_json::value::RawValue::from_string(r#"{"cap_token":null}"#.to_owned()).unwrap();
+        let err = super::parse_index_raw(Some(&raw_null_cap), Some("tok"), Some("sess"))
+            .expect_err("explicit null cap_token must return InvalidParams");
+        assert_eq!(err.to_jsonrpc_error().code, crate::jsonrpc::INVALID_PARAMS);
     }
 }

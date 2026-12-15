@@ -35,7 +35,7 @@ struct HttpErrorBody {
 
 pub(crate) async fn call<T, R>(
     http: &reqwest::Client,
-    base_url: &str,
+    base_url: &reqwest::Url,
     method: &'static str,
     params: &T,
 ) -> Result<R>
@@ -48,7 +48,7 @@ where
 
 pub(crate) async fn call_with_bearer<P, R>(
     http: &reqwest::Client,
-    base_url: &str,
+    base_url: &reqwest::Url,
     method: &'static str,
     params: &P,
     bearer: Option<&str>,
@@ -63,7 +63,10 @@ where
         method,
         params,
     };
-    let mut request = http.post(base_url).timeout(DEFAULT_RPC_TIMEOUT).json(&body);
+    let mut request = http
+        .post(base_url.clone())
+        .timeout(DEFAULT_RPC_TIMEOUT)
+        .json(&body);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
     }

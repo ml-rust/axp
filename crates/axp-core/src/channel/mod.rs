@@ -401,7 +401,7 @@ pub(crate) fn record_session_audit(
 ) {
     if let Some(handle) = sessions.get(session_id) {
         handle
-            .write()
+            .read()
             .unwrap_or_else(|p| p.into_inner())
             .record_audit(kind);
     }
