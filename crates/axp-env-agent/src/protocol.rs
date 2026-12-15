@@ -343,6 +343,10 @@ pub struct KeptTreeInfo {
     pub signal: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_stdout_fd: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_stderr_fd: bool,
 }
 
 /// Response payload for [`AgentRequestOp::Trees`].
@@ -1672,6 +1676,8 @@ mod tests {
                         exit_code: None,
                         signal: None,
                         exit_reason: None,
+                        has_stdout_fd: true,
+                        has_stderr_fd: true,
                     },
                     KeptTreeInfo {
                         tree_id: "tree_timed_out".to_string(),
@@ -1679,6 +1685,8 @@ mod tests {
                         exit_code: None,
                         signal: Some(9),
                         exit_reason: Some("timed_out".to_string()),
+                        has_stdout_fd: false,
+                        has_stderr_fd: false,
                     },
                 ],
             })),
@@ -1689,5 +1697,12 @@ mod tests {
         let msg_decoded: AgentMessage =
             serde_json::from_str(&msg_json).expect("deserialize Trees response");
         assert_eq!(msg_decoded, trees_msg);
+
+        // Older KeptTreeInfo payloads omit has_stdout_fd / has_stderr_fd and default to false.
+        let legacy_info: KeptTreeInfo =
+            serde_json::from_str(r#"{"tree_id":"tree_legacy","running":true}"#)
+                .expect("deserialize legacy KeptTreeInfo");
+        assert!(!legacy_info.has_stdout_fd);
+        assert!(!legacy_info.has_stderr_fd);
     }
 }

@@ -1,5 +1,6 @@
 //! Provider contract for execution environments (RFC 0006 §8.1).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::pin::Pin;
 
@@ -347,6 +348,18 @@ pub trait EnvironmentProvider: Send + Sync + 'static {
         &'a self,
         record: &'a EnvironmentRecord,
     ) -> BoxFuture<'a, Result<Box<dyn EnvironmentHandle>>>;
+
+    /// Take exclusive control of an existing environment while keeping reattachable
+    /// trees whose IDs appear in `restored_tree_ids`.
+    ///
+    /// Default implementation delegates to [`Self::adopt`].
+    fn adopt_with_restored_trees<'a>(
+        &'a self,
+        record: &'a EnvironmentRecord,
+        _restored_tree_ids: &'a HashSet<String>,
+    ) -> BoxFuture<'a, Result<Box<dyn EnvironmentHandle>>> {
+        self.adopt(record)
+    }
 
     /// Remove an environment discovered on restart without running full adoption/validation.
     ///

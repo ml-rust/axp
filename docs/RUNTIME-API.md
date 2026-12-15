@@ -62,11 +62,11 @@ An unknown session, expired or closing session, and wrong token return the same 
 After a restart:
 
 - `job.status` of a job that had finished returns its status, and `job/attach` replays its logs.
-- A job that had not finished returns `interrupted`. The server never runs it again.
+- With `--reattach-window-secs 0` (default), a job that had not finished returns `interrupted` and never runs again; with `--reattach-window-secs > 0`, keeper-backed command jobs keep running across restarts within the window.
 - `job.start` with a known `idempotency_key` and the same request returns the recorded job. A different request returns `conflict` (`-32005`) with reason `idempotency_conflict`.
-- `channel.status` of a channel that was open returns `closed` with `close_reason: "interrupted"`. A retried `channel.open` with its `idempotency_key` returns that channel and starts nothing.
+- With `--reattach-window-secs 0` (default), `channel.status` of a channel that was open returns `closed` with `close_reason: "interrupted"`, and a retried `channel.open` with its `idempotency_key` returns that channel and starts nothing; with `--reattach-window-secs > 0`, keeper-backed terminal channels keep running across restarts within the window.
 - `state/subscribe` event numbers continue above every number issued before the restart.
-- `lifecycle.reattach_running` is `false` when `--reattach-window-secs` is `0` (default) or when the session binds an environment that does not survive restarts (`survives_restart: false`).
+- `lifecycle.reattach_running` is `false` when `--reattach-window-secs` is `0` (default) or when the session binds an environment that does not survive restarts (`survives_restart: false`). Code-mode jobs, in-process jobs, VM environment trees, and trees started past `--max-keepers` report `reattachable: false`.
 - With `--reattach-window-secs <N>` (`N > 0`, max `86400`, requires `--state-dir`) and `--max-keepers <N>` (default `256`), `lifecycle.reattach_running` is `true`:
   - Reattachable command jobs and terminal channels run under per-tree keeper processes that survive server restarts within the window.
   - `JobStatusResponse.reattachable` reports `true` for keeper-backed jobs, `false` when `max_keepers` is exhausted or `0`, and is omitted when `--reattach-window-secs` is `0`.

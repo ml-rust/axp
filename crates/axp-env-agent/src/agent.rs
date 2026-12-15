@@ -203,6 +203,9 @@ struct ActiveTree {
     init_pid: libc::pid_t,
     init_ctl_fd: OwnedFd,
     pty_master: Option<OwnedFd>,
+    kept_stdout_fd: Option<OwnedFd>,
+    kept_stderr_fd: Option<OwnedFd>,
+    suppress_kept_exit: bool,
     deadlines: TreeDeadlines,
 }
 
@@ -229,7 +232,7 @@ impl AgentTreeState {
         let now = Instant::now();
         let mut to_remove = Vec::new();
         for (tree_id, tree) in &mut self.active_trees {
-            if tree.deadlines.reattach {
+            if tree.deadlines.reattach && !tree.suppress_kept_exit {
                 tree.deadlines.control_lost_at = Some(now);
             } else {
                 to_remove.push(tree_id.clone());
@@ -295,7 +298,7 @@ impl AgentTreeState {
                 // SAFETY: `tree.init_pid` is a validated positive child init PID.
                 unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
             }
-            if tree.deadlines.reattach {
+            if tree.deadlines.reattach && !tree.suppress_kept_exit {
                 self.kept_exits.insert(
                     tree_id.clone(),
                     KeptTreeExit {
@@ -328,7 +331,7 @@ impl AgentTreeState {
             },
             Err(_) => (None, Some("SIGKILL".to_string())),
         };
-        if tree.deadlines.reattach {
+        if tree.deadlines.reattach && !tree.suppress_kept_exit {
             let sig_num = signal.as_deref().and_then(parse_signal_number);
             self.kept_exits.insert(
                 tree_id.to_string(),
@@ -350,30 +353,60 @@ impl AgentTreeState {
         Ok(())
     }
 
-    fn list_kept_trees(&self) -> Vec<KeptTreeInfo> {
-        let mut trees = Vec::new();
+    fn list_kept_trees_with_fds(&self) -> (Vec<KeptTreeInfo>, Vec<RawFd>) {
+        let mut entries: Vec<(KeptTreeInfo, Option<RawFd>, Option<RawFd>)> = Vec::new();
         for (tree_id, tree) in &self.active_trees {
-            if tree.deadlines.reattach {
-                trees.push(KeptTreeInfo {
-                    tree_id: tree_id.clone(),
-                    running: true,
-                    exit_code: None,
-                    signal: None,
-                    exit_reason: None,
-                });
+            if tree.deadlines.reattach && !tree.suppress_kept_exit {
+                let stdout_fd = tree.kept_stdout_fd.as_ref().map(AsRawFd::as_raw_fd);
+                let stderr_fd = tree.kept_stderr_fd.as_ref().map(AsRawFd::as_raw_fd);
+                entries.push((
+                    KeptTreeInfo {
+                        tree_id: tree_id.clone(),
+                        running: true,
+                        exit_code: None,
+                        signal: None,
+                        exit_reason: None,
+                        has_stdout_fd: stdout_fd.is_some(),
+                        has_stderr_fd: stderr_fd.is_some(),
+                    },
+                    stdout_fd,
+                    stderr_fd,
+                ));
             }
         }
         for (tree_id, exit) in &self.kept_exits {
-            trees.push(KeptTreeInfo {
-                tree_id: tree_id.clone(),
-                running: false,
-                exit_code: exit.exit_code,
-                signal: exit.signal,
-                exit_reason: exit.exit_reason.clone(),
-            });
+            entries.push((
+                KeptTreeInfo {
+                    tree_id: tree_id.clone(),
+                    running: false,
+                    exit_code: exit.exit_code,
+                    signal: exit.signal,
+                    exit_reason: exit.exit_reason.clone(),
+                    has_stdout_fd: false,
+                    has_stderr_fd: false,
+                },
+                None,
+                None,
+            ));
         }
-        trees.sort_by(|a, b| a.tree_id.cmp(&b.tree_id));
-        trees
+        entries.sort_by(|a, b| a.0.tree_id.cmp(&b.0.tree_id));
+        let mut trees = Vec::with_capacity(entries.len());
+        let mut fds = Vec::new();
+        for (info, stdout_fd, stderr_fd) in entries {
+            if let Some(fd) = stdout_fd {
+                fds.push(fd);
+            }
+            if let Some(fd) = stderr_fd {
+                fds.push(fd);
+            }
+            trees.push(info);
+        }
+        (trees, fds)
+    }
+
+    #[cfg(test)]
+    fn list_kept_trees(&self) -> Vec<KeptTreeInfo> {
+        self.list_kept_trees_with_fds().0
     }
 
     fn poll_while_disconnected(
@@ -1226,11 +1259,26 @@ fn handle_request(
                                 init_pid,
                                 init_ctl_fd,
                                 pty_master,
+                                kept_stdout_fd: None,
+                                kept_stderr_fd: None,
+                                suppress_kept_exit: false,
                                 deadlines,
                             },
                         );
                         send_control_message(ctrl_fd, &msg, &[])
                     } else {
+                        let (kept_stdout_fd, kept_stderr_fd) = if deadlines.reattach && !tty {
+                            (
+                                runtime_fds
+                                    .first()
+                                    .and_then(|fd| dup_cloexec(fd.as_raw_fd()).ok()),
+                                runtime_fds
+                                    .get(1)
+                                    .and_then(|fd| dup_cloexec(fd.as_raw_fd()).ok()),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         let fd_count = runtime_fds.len();
                         let raw_fds: Vec<RawFd> =
                             runtime_fds.iter().map(AsRawFd::as_raw_fd).collect();
@@ -1252,6 +1300,9 @@ fn handle_request(
                                 init_pid,
                                 init_ctl_fd,
                                 pty_master,
+                                kept_stdout_fd,
+                                kept_stderr_fd,
+                                suppress_kept_exit: false,
                                 deadlines,
                             },
                         );
@@ -1287,7 +1338,7 @@ fn handle_request(
             send_control_message(ctrl_fd, &msg, &[])
         }
         AgentRequestOp::Trees => {
-            let trees = tree_state.list_kept_trees();
+            let (trees, fds) = tree_state.list_kept_trees_with_fds();
             let msg = AgentMessage::Response {
                 id,
                 ok: true,
@@ -1295,7 +1346,7 @@ fn handle_request(
                 error_reason: None,
                 error_message: None,
             };
-            send_control_message(ctrl_fd, &msg, &[])
+            send_control_message(ctrl_fd, &msg, &fds)
         }
         AgentRequestOp::AckExit { tree_id } => {
             tree_state.kept_exits.remove(&tree_id);
@@ -1371,11 +1422,13 @@ fn handle_request(
             send_control_message(ctrl_fd, &msg, &[])
         }
         AgentRequestOp::KillTree { tree_id } => {
-            if let Some(tree) = tree_state.active_trees.get(&tree_id)
-                && tree.init_pid > 1
-            {
-                // SAFETY: `tree.init_pid` is a valid child init PID.
-                unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
+            tree_state.kept_exits.remove(&tree_id);
+            if let Some(tree) = tree_state.active_trees.get_mut(&tree_id) {
+                tree.suppress_kept_exit = true;
+                if tree.init_pid > 1 {
+                    // SAFETY: `tree.init_pid` is a valid child init PID.
+                    unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
+                }
             }
             let msg = AgentMessage::Response {
                 id,
@@ -1387,7 +1440,9 @@ fn handle_request(
             send_control_message(ctrl_fd, &msg, &[])
         }
         AgentRequestOp::KillAllTrees => {
-            for tree in tree_state.active_trees.values() {
+            tree_state.kept_exits.clear();
+            for tree in tree_state.active_trees.values_mut() {
+                tree.suppress_kept_exit = true;
                 if tree.init_pid > 1 {
                     // SAFETY: `tree.init_pid` is a valid child init PID.
                     unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
@@ -4051,6 +4106,9 @@ mod tests {
                 init_pid: 0,
                 init_ctl_fd: unmarked_agent_fd,
                 pty_master: None,
+                kept_stdout_fd: None,
+                kept_stderr_fd: None,
+                suppress_kept_exit: false,
                 deadlines: TreeDeadlines {
                     reattach: false,
                     window_secs: None,
@@ -4068,6 +4126,9 @@ mod tests {
                 init_pid: 0,
                 init_ctl_fd: marked_agent_fd,
                 pty_master: None,
+                kept_stdout_fd: None,
+                kept_stderr_fd: None,
+                suppress_kept_exit: false,
                 deadlines: TreeDeadlines {
                     reattach: true,
                     window_secs: Some(60),
@@ -4127,6 +4188,8 @@ mod tests {
                 exit_code: Some(42),
                 signal: None,
                 exit_reason: None,
+                has_stdout_fd: false,
+                has_stderr_fd: false,
             }]
         );
 
@@ -4165,6 +4228,8 @@ mod tests {
                             exit_code: Some(42),
                             signal: None,
                             exit_reason: None,
+                            has_stdout_fd: false,
+                            has_stderr_fd: false,
                         }],
                     })),
                     error_reason: None,
@@ -4210,6 +4275,9 @@ mod tests {
                 init_pid: 0,
                 init_ctl_fd: marked_agent_fd,
                 pty_master: None,
+                kept_stdout_fd: None,
+                kept_stderr_fd: None,
+                suppress_kept_exit: false,
                 deadlines: TreeDeadlines {
                     reattach: true,
                     window_secs: Some(0),
@@ -4233,7 +4301,314 @@ mod tests {
                 exit_code: None,
                 signal: Some(libc::SIGKILL),
                 exit_reason: Some("interrupted".to_string()),
+                has_stdout_fd: false,
+                has_stderr_fd: false,
             }]
         );
+    }
+
+    #[test]
+    fn kill_tree_on_reattach_tree_does_not_leave_kept_exit_after_process_exits() {
+        let (agent_init_fd, peer_init_fd) = make_socketpair();
+        let (sigchld_r, _sigchld_w) = create_pipe().expect("pipe");
+        // SAFETY: `sigchld_r` is a valid pipe fd owned by this test.
+        unsafe {
+            let flags = libc::fcntl(sigchld_r.as_raw_fd(), libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(
+                    sigchld_r.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK
+                ),
+                0
+            );
+        }
+        let (spawner_fd, _spawner_peer) = make_socketpair();
+        let cfg = dummy_config();
+
+        let mut state = AgentTreeState::new();
+        state.active_trees.insert(
+            "killed_tree".to_string(),
+            ActiveTree {
+                init_pid: 0,
+                init_ctl_fd: agent_init_fd,
+                pty_master: None,
+                kept_stdout_fd: None,
+                kept_stderr_fd: None,
+                suppress_kept_exit: false,
+                deadlines: TreeDeadlines {
+                    reattach: true,
+                    window_secs: Some(60),
+                    spawned_at: Instant::now(),
+                    job_timeout: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    control_lost_at: None,
+                },
+            },
+        );
+
+        let (ctrl_agent, ctrl_rt) = make_socketpair();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                run_control_loop(
+                    ctrl_agent.as_raw_fd(),
+                    &cfg,
+                    None,
+                    spawner_fd.as_raw_fd(),
+                    0,
+                    sigchld_r.as_raw_fd(),
+                    &mut state,
+                );
+            });
+
+            let kill_req = encode_payload(&AgentRequest {
+                id: 1,
+                op: AgentRequestOp::KillTree {
+                    tree_id: "killed_tree".to_string(),
+                },
+            })
+            .expect("encode KillTree");
+            send_frame_with_fds(ctrl_rt.as_raw_fd(), &kill_req, &[]).expect("send KillTree");
+            let (ack_bytes, _) = recv_frame_with_fds(ctrl_rt.as_raw_fd(), 0).expect("recv Ack");
+            assert_eq!(
+                decode_frame::<AgentMessage>(&ack_bytes).expect("decode Ack"),
+                AgentMessage::Response {
+                    id: 1,
+                    ok: true,
+                    payload: Some(AgentResponsePayload::Ack),
+                    error_reason: None,
+                    error_message: None,
+                }
+            );
+
+            // Simulate async SIGKILL completion after KillTree already returned Ack.
+            let exit_payload = encode_payload(&InitEventMsg::Exited {
+                code: None,
+                signal: Some("SIGKILL".to_string()),
+            })
+            .expect("encode exit");
+            send_frame_with_fds(peer_init_fd.as_raw_fd(), &exit_payload, &[]).expect("send exit");
+            drop(peer_init_fd);
+
+            let (exited_bytes, _) =
+                recv_frame_with_fds(ctrl_rt.as_raw_fd(), 0).expect("recv TreeExited");
+            assert_eq!(
+                decode_frame::<AgentMessage>(&exited_bytes).expect("decode TreeExited"),
+                AgentMessage::TreeExited {
+                    tree_id: "killed_tree".to_string(),
+                    code: None,
+                    signal: Some("SIGKILL".to_string()),
+                }
+            );
+
+            let trees_req = encode_payload(&AgentRequest {
+                id: 2,
+                op: AgentRequestOp::Trees,
+            })
+            .expect("encode Trees");
+            send_frame_with_fds(ctrl_rt.as_raw_fd(), &trees_req, &[]).expect("send Trees");
+            let (trees_bytes, fds) =
+                recv_frame_with_fds(ctrl_rt.as_raw_fd(), 4).expect("recv Trees");
+            assert!(fds.is_empty());
+            assert_eq!(
+                decode_frame::<AgentMessage>(&trees_bytes).expect("decode Trees"),
+                AgentMessage::Response {
+                    id: 2,
+                    ok: true,
+                    payload: Some(AgentResponsePayload::Trees(TreesResponse {
+                        trees: Vec::new(),
+                    })),
+                    error_reason: None,
+                    error_message: None,
+                }
+            );
+
+            drop(ctrl_rt);
+            h.join().expect("control loop exits on EOF");
+        });
+
+        assert!(state.active_trees.is_empty());
+        assert!(state.kept_exits.is_empty());
+        assert!(state.list_kept_trees().is_empty());
+    }
+
+    #[test]
+    fn trees_returns_live_stream_fds_matching_stdout_and_stderr_flags() {
+        let (both_init_agent, _both_init_peer) = make_socketpair();
+        let (out_only_init_agent, _out_only_init_peer) = make_socketpair();
+        let (sigchld_r, _sigchld_w) = create_pipe().expect("pipe");
+        // SAFETY: `sigchld_r` is a valid pipe fd owned by this test.
+        unsafe {
+            let flags = libc::fcntl(sigchld_r.as_raw_fd(), libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(
+                    sigchld_r.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK
+                ),
+                0
+            );
+        }
+        let (spawner_fd, _spawner_peer) = make_socketpair();
+        let cfg = dummy_config();
+
+        let (both_out_r, both_out_w) = create_pipe().expect("both out pipe");
+        let (both_err_r, both_err_w) = create_pipe().expect("both err pipe");
+        let (single_out_r, single_out_w) = create_pipe().expect("single out pipe");
+
+        let mut state = AgentTreeState::new();
+        state.active_trees.insert(
+            "t_both".to_string(),
+            ActiveTree {
+                init_pid: 0,
+                init_ctl_fd: both_init_agent,
+                pty_master: None,
+                kept_stdout_fd: Some(both_out_r),
+                kept_stderr_fd: Some(both_err_r),
+                suppress_kept_exit: false,
+                deadlines: TreeDeadlines {
+                    reattach: true,
+                    window_secs: Some(60),
+                    spawned_at: Instant::now(),
+                    job_timeout: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    control_lost_at: None,
+                },
+            },
+        );
+        state.active_trees.insert(
+            "t_stdout".to_string(),
+            ActiveTree {
+                init_pid: 0,
+                init_ctl_fd: out_only_init_agent,
+                pty_master: None,
+                kept_stdout_fd: Some(single_out_r),
+                kept_stderr_fd: None,
+                suppress_kept_exit: false,
+                deadlines: TreeDeadlines {
+                    reattach: true,
+                    window_secs: Some(60),
+                    spawned_at: Instant::now(),
+                    job_timeout: None,
+                    session_expires_at_ms: None,
+                    session_idle_deadline_ms: None,
+                    control_lost_at: None,
+                },
+            },
+        );
+        state.kept_exits.insert(
+            "t_exited".to_string(),
+            KeptTreeExit {
+                exit_code: Some(0),
+                signal: None,
+                exit_reason: None,
+            },
+        );
+
+        let (ctrl_agent, ctrl_rt) = make_socketpair();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                run_control_loop(
+                    ctrl_agent.as_raw_fd(),
+                    &cfg,
+                    None,
+                    spawner_fd.as_raw_fd(),
+                    0,
+                    sigchld_r.as_raw_fd(),
+                    &mut state,
+                );
+            });
+
+            let trees_req = encode_payload(&AgentRequest {
+                id: 1,
+                op: AgentRequestOp::Trees,
+            })
+            .expect("encode Trees");
+            send_frame_with_fds(ctrl_rt.as_raw_fd(), &trees_req, &[]).expect("send Trees");
+            let (resp_bytes, fds) =
+                recv_frame_with_fds(ctrl_rt.as_raw_fd(), 8).expect("recv Trees with fds");
+            let msg: AgentMessage = decode_frame(&resp_bytes).expect("decode Trees");
+
+            assert_eq!(
+                msg,
+                AgentMessage::Response {
+                    id: 1,
+                    ok: true,
+                    payload: Some(AgentResponsePayload::Trees(TreesResponse {
+                        trees: vec![
+                            KeptTreeInfo {
+                                tree_id: "t_both".to_string(),
+                                running: true,
+                                exit_code: None,
+                                signal: None,
+                                exit_reason: None,
+                                has_stdout_fd: true,
+                                has_stderr_fd: true,
+                            },
+                            KeptTreeInfo {
+                                tree_id: "t_exited".to_string(),
+                                running: false,
+                                exit_code: Some(0),
+                                signal: None,
+                                exit_reason: None,
+                                has_stdout_fd: false,
+                                has_stderr_fd: false,
+                            },
+                            KeptTreeInfo {
+                                tree_id: "t_stdout".to_string(),
+                                running: true,
+                                exit_code: None,
+                                signal: None,
+                                exit_reason: None,
+                                has_stdout_fd: true,
+                                has_stderr_fd: false,
+                            },
+                        ],
+                    })),
+                    error_reason: None,
+                    error_message: None,
+                }
+            );
+
+            assert_eq!(fds.len(), 3);
+            // SAFETY: writing to and reading from valid pipe fds owned by this test.
+            unsafe {
+                assert_eq!(
+                    libc::write(both_out_w.as_raw_fd(), b"O1".as_ptr().cast(), 2),
+                    2
+                );
+                assert_eq!(
+                    libc::write(both_err_w.as_raw_fd(), b"E1".as_ptr().cast(), 2),
+                    2
+                );
+                assert_eq!(
+                    libc::write(single_out_w.as_raw_fd(), b"O2".as_ptr().cast(), 2),
+                    2
+                );
+                let mut buf = [0u8; 2];
+                assert_eq!(
+                    libc::read(fds[0].as_raw_fd(), buf.as_mut_ptr().cast(), 2),
+                    2
+                );
+                assert_eq!(&buf, b"O1");
+                assert_eq!(
+                    libc::read(fds[1].as_raw_fd(), buf.as_mut_ptr().cast(), 2),
+                    2
+                );
+                assert_eq!(&buf, b"E1");
+                assert_eq!(
+                    libc::read(fds[2].as_raw_fd(), buf.as_mut_ptr().cast(), 2),
+                    2
+                );
+                assert_eq!(&buf, b"O2");
+            }
+
+            drop(ctrl_rt);
+            h.join().expect("control loop exits on EOF");
+        });
     }
 }

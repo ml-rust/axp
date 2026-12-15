@@ -887,6 +887,16 @@ impl Channel {
         }
         if let Some(rev) = actions.notify_state_rev {
             self.notify_lease_state_changed(rev);
+            if !actions.skip_keeper_commit
+                && let Some(bridge) = self.keeper_bridge()
+                && let Ok(table_json) = self.export_lease_table_json()
+            {
+                let control_epoch = self.current_control_epoch();
+                let _ = bridge.send(super::KeeperChannelCmd::LeaseCommit {
+                    table_json,
+                    new_control_epoch: Some(control_epoch),
+                });
+            }
         }
         if let Some(rev) = actions.notify_state_removed_rev {
             self.notify_lease_state_removed(rev);
@@ -2059,6 +2069,7 @@ impl Channel {
             }
             if st.lease.enabled {
                 actions.notify_state_rev = Some(st.lease.state_revision);
+                actions.skip_keeper_commit = !state_changed;
             }
             actions
         };

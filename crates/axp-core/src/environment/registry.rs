@@ -2522,6 +2522,8 @@ pub(super) mod tests {
         probe_available: bool,
         created_specs: Arc<Mutex<Vec<EnvironmentSpec>>>,
         pub(in crate::environment) existing_records: Arc<Mutex<Vec<EnvironmentRecord>>>,
+        #[allow(clippy::type_complexity)]
+        pub(in crate::environment) adopted_trees: Arc<Mutex<Vec<(String, HashSet<String>)>>>,
         adopt_error: Arc<Mutex<Option<String>>>,
         remove_calls: Arc<AtomicU64>,
         fail_remove_once: Arc<std::sync::atomic::AtomicBool>,
@@ -2535,6 +2537,7 @@ pub(super) mod tests {
                 probe_available: true,
                 created_specs: Arc::new(Mutex::new(Vec::new())),
                 existing_records: Arc::new(Mutex::new(Vec::new())),
+                adopted_trees: Arc::new(Mutex::new(Vec::new())),
                 adopt_error: Arc::new(Mutex::new(None)),
                 remove_calls: Arc::new(AtomicU64::new(0)),
                 fail_remove_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2619,6 +2622,18 @@ pub(super) mod tests {
         ) -> BoxFuture<'a, Result<Vec<EnvironmentRecord>>> {
             let recs = self.existing_records.lock().unwrap().clone();
             Box::pin(async move { Ok(recs) })
+        }
+
+        fn adopt_with_restored_trees<'a>(
+            &'a self,
+            record: &'a EnvironmentRecord,
+            restored_tree_ids: &'a HashSet<String>,
+        ) -> BoxFuture<'a, Result<Box<dyn EnvironmentHandle>>> {
+            self.adopted_trees
+                .lock()
+                .unwrap()
+                .push((record.environment_id.clone(), restored_tree_ids.clone()));
+            self.adopt(record)
         }
 
         fn adopt<'a>(

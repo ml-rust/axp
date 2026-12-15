@@ -102,7 +102,10 @@ enum ReplyOutcome {
         init_pid: i32,
         fds: Vec<OwnedFd>,
     },
-    Trees(Vec<KeptTreeInfo>),
+    Trees {
+        trees: Vec<KeptTreeInfo>,
+        fds: Vec<OwnedFd>,
+    },
     Ack,
 }
 
@@ -128,6 +131,7 @@ struct ControlInner {
     generation: u64,
     shares: Vec<ShareSpec>,
     watch_config: WatchConfig,
+    runtime_handle: Option<tokio::runtime::Handle>,
     unauth_count: AtomicUsize,
     next_req_id: AtomicU64,
     next_conn_id: AtomicU64,
@@ -139,6 +143,8 @@ struct ControlInner {
     authed_tx: watch::Sender<bool>,
     pending: Mutex<HashMap<u64, PendingRequest>>,
     tree_exits: Mutex<HashMap<String, watch::Sender<Option<TreeExitOutcome>>>>,
+    #[allow(clippy::type_complexity)]
+    retained_tree_fds: Mutex<HashMap<String, (Option<OwnedFd>, Option<OwnedFd>)>>,
     last_heartbeat: Mutex<Option<Instant>>,
     loss_tx: watch::Sender<Option<EnvironmentLoss>>,
 }
@@ -222,6 +228,7 @@ impl ControlHandle {
             generation,
             shares,
             watch_config,
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
             unauth_count: AtomicUsize::new(0),
             next_req_id: AtomicU64::new(1),
             next_conn_id: AtomicU64::new(1),
@@ -233,6 +240,7 @@ impl ControlHandle {
             authed_tx,
             pending: Mutex::new(HashMap::new()),
             tree_exits: Mutex::new(HashMap::new()),
+            retained_tree_fds: Mutex::new(HashMap::new()),
             last_heartbeat: Mutex::new(None),
             loss_tx,
         });
@@ -525,8 +533,11 @@ impl ControlHandle {
         Ok(())
     }
 
-    /// Query kept reattachable trees and unacknowledged exits from the agent (`Trees`).
-    pub async fn list_kept_trees(&self) -> Result<Vec<KeptTreeInfo>> {
+    /// Query kept reattachable trees, unacknowledged exits, and any live stream
+    /// descriptors returned via `SCM_RIGHTS` (`Trees`).
+    pub async fn list_kept_trees_with_fds(
+        &self,
+    ) -> Result<Vec<(KeptTreeInfo, Option<OwnedFd>, Option<OwnedFd>)>> {
         if !self.supports_reattach_trees() {
             return Ok(Vec::new());
         }
@@ -538,11 +549,48 @@ impl ControlHandle {
             )
             .await?;
         match reply {
-            ReplyOutcome::Trees(trees) => Ok(trees),
+            ReplyOutcome::Trees { trees, fds } => {
+                let mut fd_iter = fds.into_iter();
+                let mut out = Vec::with_capacity(trees.len());
+                for tree in trees {
+                    let stdout_fd = if tree.has_stdout_fd {
+                        fd_iter.next()
+                    } else {
+                        None
+                    };
+                    let stderr_fd = if tree.has_stderr_fd {
+                        fd_iter.next()
+                    } else {
+                        None
+                    };
+                    out.push((tree, stdout_fd, stderr_fd));
+                }
+                Ok(out)
+            }
             _ => Err(Error::EnvironmentAgentProtocol {
                 reason: "unexpected reply kind for Trees".to_owned(),
             }),
         }
+    }
+
+    /// Query kept reattachable trees and unacknowledged exits from the agent (`Trees`).
+    pub async fn list_kept_trees(&self) -> Result<Vec<KeptTreeInfo>> {
+        Ok(self
+            .list_kept_trees_with_fds()
+            .await?
+            .into_iter()
+            .map(|(info, _, _)| info)
+            .collect())
+    }
+
+    /// Take the retained `(stdout, stderr)` stream descriptors received for `tree_id`
+    /// during [`Self::reconcile_kept_trees`].
+    pub fn take_kept_tree_fds(&self, tree_id: &str) -> Option<(Option<OwnedFd>, Option<OwnedFd>)> {
+        self.inner
+            .retained_tree_fds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(tree_id)
     }
 
     /// Acknowledge a retained exit record for `tree_id` (`AckExit`).
@@ -562,8 +610,9 @@ impl ControlHandle {
     /// Reconcile kept trees during adoption against `restored_tree_ids`.
     ///
     /// On protocol `1` agents, falls back to `kill_all_trees()`. On protocol `2+` agents,
-    /// queries `list_kept_trees()`, kills and acknowledges any tree not in `restored_tree_ids`,
-    /// and returns the retained kept trees.
+    /// queries `list_kept_trees_with_fds()`, retains any tree in `restored_tree_ids` (storing its
+    /// re-handed-off stream FDs), kills unknown running trees, acknowledges unknown trees, and
+    /// returns the retained kept trees.
     pub async fn reconcile_kept_trees(
         &self,
         restored_tree_ids: &HashSet<String>,
@@ -572,8 +621,26 @@ impl ControlHandle {
             self.kill_all_trees().await?;
             return Ok(Vec::new());
         }
-        let trees = self.list_kept_trees().await?;
-        let (retained, unowned) = partition_kept_trees(trees, restored_tree_ids);
+        let entries = self.list_kept_trees_with_fds().await?;
+        let mut retained = Vec::new();
+        let mut unowned = Vec::new();
+        let mut retained_fds = HashMap::new();
+        for (tree, stdout_fd, stderr_fd) in entries {
+            if restored_tree_ids.contains(&tree.tree_id) {
+                if stdout_fd.is_some() || stderr_fd.is_some() {
+                    retained_fds.insert(tree.tree_id.clone(), (stdout_fd, stderr_fd));
+                }
+                retained.push(tree);
+            } else {
+                drop((stdout_fd, stderr_fd));
+                unowned.push(tree);
+            }
+        }
+        *self
+            .inner
+            .retained_tree_fds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = retained_fds;
         for tree in unowned {
             if tree.running {
                 self.kill_tree(tree.tree_id.clone()).await?;
@@ -663,6 +730,11 @@ impl ControlHandle {
         {
             let _ = conn.writer.shutdown(Shutdown::Both);
         }
+        self.inner
+            .retained_tree_fds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         fail_all_pending(&self.inner, "environment stopped");
         notify_all_trees_lost(&self.inner, "environment stopped");
         let _ = std::fs::remove_file(&self.sock_path);
@@ -979,14 +1051,15 @@ fn handle_connection(mut stream: StdUnixStream, inner: Arc<ControlInner>) {
     }
 }
 
-fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
+fn read_loop(stream: &StdUnixStream, inner: &Arc<ControlInner>) {
     let sock_fd = stream.as_raw_fd();
     loop {
         if inner.stopping.load(Ordering::Acquire) {
             break;
         }
-        // Allow up to 4 fds so we can detect excess descriptors (>3) as AgentProtocol violation.
-        let (payload, fds) = match recv_frame_with_fds(sock_fd, 4) {
+        // Allow up to SCM_MAX_FDS (253) so `Trees` can hand off live stdout/stderr FDs across
+        // all retained trees while `validate_response` still enforces exact per-op counts.
+        let (payload, fds) = match recv_frame_with_fds(sock_fd, 253) {
             Ok(pair) => pair,
             Err(err) => {
                 if inner.stopping.load(Ordering::Acquire) {
@@ -1069,6 +1142,11 @@ fn read_loop(stream: &StdUnixStream, inner: &ControlInner) {
                     .remove(&tree_id);
                 if let Some(tx) = sender {
                     let _ = tx.send(Some(TreeExitOutcome::Exited(ExitStatus { code, signal })));
+                }
+                if inner.agent_protocol_version.load(Ordering::Acquire) >= 2
+                    && !inner.stopping.load(Ordering::Acquire)
+                {
+                    send_ack_exit_async(inner, tree_id);
                 }
             }
             AgentMessage::Response {
@@ -1163,11 +1241,22 @@ fn validate_response(
             Ok(ReplyOutcome::Mounts(shares))
         }
         (ExpectedReplyKind::Trees, Some(AgentResponsePayload::Trees(resp))) => {
-            if !fds.is_empty() {
+            let expected_fds: usize = resp
+                .trees
+                .iter()
+                .map(|t| usize::from(t.has_stdout_fd) + usize::from(t.has_stderr_fd))
+                .sum();
+            if fds.len() != expected_fds {
+                let got = fds.len();
                 drop(fds);
-                return Err("unexpected SCM_RIGHTS descriptors on Trees response".to_owned());
+                return Err(format!(
+                    "Trees SCM_RIGHTS fd count mismatch: expected {expected_fds}, got {got}"
+                ));
             }
-            Ok(ReplyOutcome::Trees(resp.trees))
+            Ok(ReplyOutcome::Trees {
+                trees: resp.trees,
+                fds,
+            })
         }
         (ExpectedReplyKind::Ack, Some(AgentResponsePayload::Ack)) => {
             if !fds.is_empty() {
@@ -1518,6 +1607,59 @@ pub fn partition_kept_trees(
         }
     }
     (retained, unowned)
+}
+
+fn send_ack_exit_async(inner: &Arc<ControlInner>, tree_id: String) {
+    let Some(conn) = inner
+        .active_conn
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let id = inner.next_req_id.fetch_add(1, Ordering::Relaxed);
+    let req = AgentRequest {
+        id,
+        op: AgentRequestOp::AckExit { tree_id },
+    };
+    let Ok(payload) = encode_payload(&req) else {
+        return;
+    };
+    let (tx, _rx) = oneshot::channel();
+    {
+        let mut pending = inner.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.insert(
+            id,
+            PendingRequest {
+                expected: ExpectedReplyKind::Ack,
+                tx,
+            },
+        );
+    }
+    let inner_weak = Arc::downgrade(inner);
+    let send_fn = move || {
+        let res = {
+            let _guard = conn.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+            send_frame_with_fds(conn.writer.as_raw_fd(), &payload, &[])
+        };
+        if res.is_err()
+            && let Some(inner_ref) = inner_weak.upgrade()
+        {
+            inner_ref
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+        }
+    };
+    if let Some(handle) = &inner.runtime_handle {
+        handle.spawn_blocking(send_fn);
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("axp-oci-ack-exit".to_owned())
+            .spawn(send_fn);
+    }
 }
 
 fn persist_agent_key(path: &Path, key: &[u8; 32]) -> io::Result<()> {
@@ -1928,6 +2070,8 @@ mod tests {
                             exit_code: None,
                             signal: None,
                             exit_reason: None,
+                            has_stdout_fd: false,
+                            has_stderr_fd: false,
                         },
                         KeptTreeInfo {
                             tree_id: "t-kept-exited".to_owned(),
@@ -1935,6 +2079,8 @@ mod tests {
                             exit_code: Some(0),
                             signal: None,
                             exit_reason: None,
+                            has_stdout_fd: false,
+                            has_stderr_fd: false,
                         },
                         KeptTreeInfo {
                             tree_id: "t-orphan-running".to_owned(),
@@ -1942,6 +2088,8 @@ mod tests {
                             exit_code: None,
                             signal: None,
                             exit_reason: None,
+                            has_stdout_fd: false,
+                            has_stderr_fd: false,
                         },
                         KeptTreeInfo {
                             tree_id: "t-orphan-exited".to_owned(),
@@ -1949,6 +2097,8 @@ mod tests {
                             exit_code: Some(1),
                             signal: None,
                             exit_reason: None,
+                            has_stdout_fd: false,
+                            has_stderr_fd: false,
                         },
                     ],
                 })),
@@ -2075,5 +2225,176 @@ mod tests {
         .expect("write Ack");
 
         dl_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trees_accepts_matching_stream_fds_and_tree_exited_sends_ack_exit() {
+        use axp_env_agent::protocol::TreesResponse;
+        use std::os::fd::FromRawFd;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("control.sock");
+        let key = [0x44u8; 32];
+
+        let ctrl = ControlHandle::bind(
+            sock_path.clone(),
+            "env_fds".to_owned(),
+            1,
+            Vec::new(),
+            KeyProvisionMode::ReconnectOnly { key },
+            WatchConfig {
+                auth_timeout: Duration::from_secs(2),
+                heartbeat_interval: Duration::from_secs(60),
+                max_missed_heartbeats: 3,
+                mount_check_interval: Duration::from_secs(60),
+            },
+        )
+        .expect("bind control.sock");
+
+        let mut agent = connect_and_auth_mock_agent(&sock_path, "env_fds", 1, &key, 2);
+        ctrl.wait_authenticated(Duration::from_secs(2))
+            .await
+            .expect("authenticated");
+
+        let mut pipe_out = [-1i32; 2];
+        let mut pipe_err = [-1i32; 2];
+        // SAFETY: stack 2-element arrays for `pipe2`.
+        unsafe {
+            assert_eq!(libc::pipe2(pipe_out.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            assert_eq!(libc::pipe2(pipe_err.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        }
+        // SAFETY: `pipe2` returned valid descriptors.
+        let out_r = unsafe { OwnedFd::from_raw_fd(pipe_out[0]) };
+        let out_w = unsafe { OwnedFd::from_raw_fd(pipe_out[1]) };
+        let err_r = unsafe { OwnedFd::from_raw_fd(pipe_err[0]) };
+        let err_w = unsafe { OwnedFd::from_raw_fd(pipe_err[1]) };
+
+        let restored: HashSet<String> = ["t-kept".to_owned()].into_iter().collect();
+        let ctrl_clone = Arc::clone(&ctrl);
+        let reconcile_task = tokio::spawn(async move {
+            ctrl_clone
+                .reconcile_kept_trees(&restored)
+                .await
+                .expect("reconcile v2 with fds")
+        });
+
+        let trees_req: AgentRequest = read_frame(&mut agent).expect("read Trees");
+        assert!(matches!(trees_req.op, AgentRequestOp::Trees));
+        let trees_payload = encode_payload(&AgentMessage::Response {
+            id: trees_req.id,
+            ok: true,
+            payload: Some(AgentResponsePayload::Trees(TreesResponse {
+                trees: vec![KeptTreeInfo {
+                    tree_id: "t-kept".to_owned(),
+                    running: true,
+                    exit_code: None,
+                    signal: None,
+                    exit_reason: None,
+                    has_stdout_fd: true,
+                    has_stderr_fd: true,
+                }],
+            })),
+            error_reason: None,
+            error_message: None,
+        })
+        .expect("encode TreesResponse");
+        send_frame_with_fds(
+            agent.as_raw_fd(),
+            &trees_payload,
+            &[out_r.as_raw_fd(), err_r.as_raw_fd()],
+        )
+        .expect("send TreesResponse with fds");
+        drop(out_r);
+        drop(err_r);
+
+        let retained = reconcile_task.await.unwrap();
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0].has_stdout_fd && retained[0].has_stderr_fd);
+
+        let (got_out, got_err) = ctrl.take_kept_tree_fds("t-kept").expect("retained fds");
+        let got_out = got_out.expect("stdout fd");
+        let got_err = got_err.expect("stderr fd");
+        // SAFETY: writing to and reading from valid pipe fds owned by this test.
+        unsafe {
+            assert_eq!(libc::write(out_w.as_raw_fd(), b"OK".as_ptr().cast(), 2), 2);
+            assert_eq!(libc::write(err_w.as_raw_fd(), b"ER".as_ptr().cast(), 2), 2);
+            let mut buf = [0u8; 2];
+            assert_eq!(
+                libc::read(got_out.as_raw_fd(), buf.as_mut_ptr().cast(), 2),
+                2
+            );
+            assert_eq!(&buf, b"OK");
+            assert_eq!(
+                libc::read(got_err.as_raw_fd(), buf.as_mut_ptr().cast(), 2),
+                2
+            );
+            assert_eq!(&buf, b"ER");
+        }
+
+        // Emitting TreeExited on a v2 agent must automatically trigger an async AckExit.
+        write_frame(
+            &mut agent,
+            &AgentMessage::TreeExited {
+                tree_id: "t-kept".to_owned(),
+                code: Some(0),
+                signal: None,
+            },
+        )
+        .expect("write TreeExited");
+        let ack_req: AgentRequest = read_frame(&mut agent).expect("read auto AckExit");
+        assert_eq!(
+            ack_req.op,
+            AgentRequestOp::AckExit {
+                tree_id: "t-kept".to_owned(),
+            }
+        );
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: ack_req.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Ack),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write Ack");
+
+        // Mismatched FD count on Trees must trigger AgentProtocol loss.
+        let mut loss_rx = ctrl.subscribe_loss();
+        let ctrl_bad = Arc::clone(&ctrl);
+        let bad_task = tokio::spawn(async move { ctrl_bad.list_kept_trees().await });
+        let bad_req: AgentRequest = read_frame(&mut agent).expect("read second Trees");
+        write_frame(
+            &mut agent,
+            &AgentMessage::Response {
+                id: bad_req.id,
+                ok: true,
+                payload: Some(AgentResponsePayload::Trees(TreesResponse {
+                    trees: vec![KeptTreeInfo {
+                        tree_id: "t-missing-fd".to_owned(),
+                        running: true,
+                        exit_code: None,
+                        signal: None,
+                        exit_reason: None,
+                        has_stdout_fd: true,
+                        has_stderr_fd: false,
+                    }],
+                })),
+                error_reason: None,
+                error_message: None,
+            },
+        )
+        .expect("write mismatched TreesResponse");
+
+        assert!(bad_task.await.unwrap().is_err());
+        tokio::time::timeout(Duration::from_secs(2), loss_rx.wait_for(|v| v.is_some()))
+            .await
+            .expect("loss timeout")
+            .expect("loss watch");
+        assert_eq!(
+            loss_rx.borrow().as_ref().expect("loss").cause,
+            EnvironmentFailureCause::AgentProtocol
+        );
     }
 }

@@ -188,6 +188,9 @@ fn ensure_keeper_binary_unix(state_dir: &Path) -> Result<PathBuf> {
             reason: format!("failed to set mode 0700 on `{}`: {e}", dest.display()),
         }
     })?;
+    if let Ok(dir) = std::fs::File::open(dest.parent().unwrap_or(state_dir)) {
+        let _ = dir.sync_all();
+    }
     Ok(dest)
 }
 

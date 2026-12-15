@@ -83,6 +83,52 @@ pub fn stop_keeper_by_identity(
     signaled
 }
 
+/// Gracefully stop a keeper by retrying `KeeperControl::Kill` over its
+/// authenticated link with exponential backoff (`250ms` -> `2s`) up to
+/// `retry_window`, falling back to [`stop_keeper_by_identity`] with
+/// `kill_grace` if the keeper is still alive (RFC 0009 §12).
+pub async fn stop_keeper_graceful_with_retry(
+    keeper_dir: &Path,
+    key: Option<&[u8; 32]>,
+    spawn_log_owner_path: Option<&Path>,
+    retry_window: Duration,
+    kill_grace: Duration,
+) -> bool {
+    if let Some(k) = key
+        && !retry_window.is_zero()
+    {
+        let deadline = std::time::Instant::now() + retry_window;
+        let mut backoff = Duration::from_millis(250);
+        let max_backoff = Duration::from_secs(2);
+        loop {
+            let dir = keeper_dir.to_path_buf();
+            let key_copy = *k;
+            let sent = tokio::task::spawn_blocking(move || {
+                let mut link = super::link::connect_and_authenticate(&dir, &key_copy)?;
+                link.send_control(&super::protocol::KeeperControl::Kill {
+                    reason: super::records::KeeperExitReason::Interrupted,
+                })
+            })
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .is_some();
+
+            if sent {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(backoff.min(deadline.saturating_duration_since(now))).await;
+            backoff = (backoff * 2).min(max_backoff);
+        }
+    }
+
+    stop_keeper_by_identity(keeper_dir, spawn_log_owner_path, kill_grace)
+}
+
 /// Remove stale `<state_dir>/bin/axp-*` binaries that are neither `current_exe`
 /// nor referenced by any live keeper PID (RFC 0009 §12).
 ///
@@ -191,7 +237,7 @@ fn try_stop_keeper_ref(state_dir: &Path, kref: &KeeperRef) -> bool {
     }
 
     let spawn_path = state_dir.join("spawn").join(&kref.owner);
-    stop_keeper_by_identity(&kref.dir, Some(&spawn_path), Duration::from_secs(2))
+    stop_keeper_by_identity(&kref.dir, Some(&spawn_path), Duration::from_secs(5))
 }
 
 /// Stop every kept process tree under `state_dir` while no server holds the
@@ -375,7 +421,8 @@ mod tests {
             .expect("spawn sleep");
         let pid = child.id();
 
-        let (cur_pid, _cur_start, boot_id) =
+        #[cfg_attr(target_os = "linux", allow(unused_variables))]
+        let (cur_pid, cur_start, boot_id) =
             axp_sandbox::current_unix_process_identity().expect("self identity");
         assert_ne!(cur_pid, pid);
 
