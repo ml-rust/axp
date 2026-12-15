@@ -473,7 +473,7 @@ impl StateProvider for LeaseStateProvider {
             .into_iter()
             .filter_map(|ch| {
                 let (is_open, lease_managed, revision) = ch.lease_summary_meta();
-                if !is_open || !lease_managed {
+                if !is_open || !lease_managed || ch.awaits_lease_table() {
                     return None;
                 }
                 let uri = lease_uri(ch.id());
@@ -967,18 +967,47 @@ impl Channel {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ExecutionFailed`] when the gate stays taken for
+    /// Returns [`Error::KeeperNotReady`] when the gate stays taken for
     /// `KEEPER_LEASE_COMMIT_TIMEOUT`.
     pub(crate) async fn lock_keeper_lease(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let gate = Arc::clone(&self.keeper_lease_gate).lock_owned();
         tokio::time::timeout(KEEPER_LEASE_COMMIT_TIMEOUT, gate)
             .await
-            .map_err(|_| Error::ExecutionFailed {
-                reason: format!(
-                    "the keeper of channel `{}` has not answered yet; retry",
-                    self.channel_id
-                ),
-            })
+            .map_err(|_| self.keeper_not_ready())
+    }
+
+    pub(crate) fn keeper_not_ready(&self) -> Error {
+        Error::KeeperNotReady {
+            channel_id: self.channel_id.clone(),
+        }
+    }
+
+    /// Wait until the lease state of a restored channel is known. Returns at
+    /// once for every other channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::KeeperNotReady`] when the keeper stays silent.
+    pub(crate) async fn wait_lease_table(&self) -> Result<()> {
+        if self.awaits_lease_table() {
+            self.lock_keeper_lease().await?;
+            // The gate is also free when the reconnect ended without a table.
+            if self.awaits_lease_table() {
+                return Err(self.keeper_not_ready());
+            }
+        }
+        Ok(())
+    }
+
+    /// Record that the keeper returned the lease table, and tell the state
+    /// subscribers.
+    pub(crate) fn lease_table_returned(&self) {
+        self.lease_table_pending
+            .store(false, std::sync::atomic::Ordering::Release);
+        let (open, managed, revision) = self.lease_summary_meta();
+        if open && managed {
+            self.notify_lease_state_changed(revision);
+        }
     }
 
     pub(crate) async fn commit_lease_to_keeper(

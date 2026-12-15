@@ -403,6 +403,14 @@ pub enum Error {
         channel_id: axp_proto::ChannelId,
     },
 
+    /// The keeper of a channel that survived a restart has not answered yet.
+    /// The same request can succeed later.
+    #[error("the keeper of channel `{channel_id}` has not answered yet; retry")]
+    KeeperNotReady {
+        /// The channel whose keeper is silent.
+        channel_id: axp_proto::ChannelId,
+    },
+
     /// The referenced lease is no longer held by the caller.
     #[error("lease `{lease_id}` is not held")]
     LeaseNotHeld {

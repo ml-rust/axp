@@ -555,6 +555,9 @@ pub struct Channel {
     /// The kept environment tree behind a keeper terminal (RFC 0009 §11).
     env_tree_id: RwLock<Option<String>>,
     pub(crate) keeper_lease_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Set on a restored channel until its keeper returned the lease table.
+    /// The lease state of this channel is unknown until then.
+    pub(crate) lease_table_pending: AtomicBool,
     detached_for_restart: AtomicBool,
     /// This channel, for tasks it starts that outlive a `&self` call.
     self_weak: Weak<Self>,
@@ -681,6 +684,7 @@ impl Channel {
             keeper_ref: RwLock::new(None),
             env_tree_id: RwLock::new(None),
             keeper_lease_gate: Arc::new(tokio::sync::Mutex::new(())),
+            lease_table_pending: AtomicBool::new(false),
             detached_for_restart: AtomicBool::new(false),
             self_weak: self_weak.clone(),
         });
@@ -1148,6 +1152,11 @@ impl Channel {
         self.lock_state().lease.enabled
     }
 
+    /// Whether the lease state is unknown because the keeper has not answered.
+    pub(crate) fn awaits_lease_table(&self) -> bool {
+        self.lease_table_pending.load(Ordering::Acquire) && self.is_open()
+    }
+
     pub(crate) fn lease_summary_meta(&self) -> (bool, bool, u64) {
         let st = self.lock_state();
         (
@@ -1436,6 +1445,7 @@ impl Channel {
     /// Build a [`ChannelStatusResponse`] snapshot of this channel projected for `viewer`.
     #[must_use]
     pub fn status_snapshot(&self, viewer: &SessionId) -> ChannelStatusResponse {
+        let lease_known = !self.awaits_lease_table();
         let st = self.lock_state();
         let mut attachments =
             Vec::with_capacity(st.observers.len() + usize::from(st.controller.is_some()));
@@ -1452,7 +1462,7 @@ impl Channel {
             });
         }
         attachments.sort_by_key(|a| a.attached_at_millis);
-        let lease = st.lease.enabled.then(|| st.lease.project_view(viewer));
+        let lease = (lease_known && st.lease.enabled).then(|| st.lease.project_view(viewer));
         ChannelStatusResponse {
             channel_id: self.channel_id.clone(),
             kind: self.kind.clone(),
@@ -1875,6 +1885,7 @@ impl Channel {
             keeper_ref: RwLock::new(record.keeper),
             env_tree_id: RwLock::new(record.env_tree_id),
             keeper_lease_gate: Arc::new(tokio::sync::Mutex::new(())),
+            lease_table_pending: AtomicBool::new(false),
             detached_for_restart: AtomicBool::new(false),
             self_weak: self_weak.clone(),
         })
@@ -2121,6 +2132,7 @@ impl Channel {
         let _lease_gate = if role == ChannelRole::Control && has_keeper {
             Some(self.lock_keeper_lease().await?)
         } else {
+            self.wait_lease_table().await?;
             None
         };
         let (

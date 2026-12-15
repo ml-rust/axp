@@ -336,6 +336,14 @@ impl ChannelRegistry {
         ch.read_lease_state_entry(viewer)
     }
 
+    /// Fail while the lease state of `channel_id` is unknown.
+    pub(crate) fn check_lease_known(&self, channel_id: &ChannelId) -> Result<()> {
+        match self.get(channel_id) {
+            Some(ch) if ch.awaits_lease_table() => Err(ch.keeper_not_ready()),
+            _ => Ok(()),
+        }
+    }
+
     /// Return a clone of the current [`ChannelLimitsPolicy`].
     #[must_use]
     pub fn policy(&self) -> ChannelLimitsPolicy {
@@ -1077,8 +1085,73 @@ impl ChannelRegistry {
         Ok(channel)
     }
 
+    /// Wait until the lease state of `channel_id` is known. A channel that a
+    /// restart restored knows it once its keeper answered. Returns at once for
+    /// every other channel and for an unknown one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::KeeperNotReady`] when the keeper stays silent.
+    pub(crate) async fn wait_lease_table(&self, channel_id: &ChannelId) -> Result<()> {
+        match self.get(channel_id) {
+            Some(ch) => ch.wait_lease_table().await,
+            None => Ok(()),
+        }
+    }
+
+    /// The channel of `lease_id`. The leases of a restored channel are known
+    /// once its keeper answered, so an unknown id waits for those channels.
+    async fn channel_of_lease(
+        &self,
+        caller: &SessionId,
+        lease_id: &LeaseId,
+    ) -> Result<Arc<Channel>> {
+        let find = || {
+            let channel_id = self
+                .lease_index
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(lease_id)
+                .cloned()?;
+            self.get(&channel_id)
+        };
+        if let Some(ch) = find() {
+            return Ok(ch);
+        }
+        let waiting: Vec<Arc<Channel>> = {
+            let map = self.channels.read().unwrap_or_else(|p| p.into_inner());
+            map.values()
+                .filter(|ch| {
+                    ch.awaits_lease_table()
+                        && is_session_reachable(&self.sessions, caller, ch.owner_session_id())
+                })
+                .cloned()
+                .collect()
+        };
+        let mut waits = tokio::task::JoinSet::new();
+        for ch in waiting {
+            waits.spawn(async move { ch.wait_lease_table().await });
+        }
+        let mut silent = None;
+        while let Some(answered) = waits.join_next().await {
+            if let Some(ch) = find() {
+                return Ok(ch);
+            }
+            if let Ok(Err(err)) = answered {
+                silent = Some(err);
+            }
+        }
+        // The table can arrive between the first look and the wait.
+        find().ok_or_else(|| {
+            silent.unwrap_or_else(|| Error::LeaseNotFound {
+                lease_id: lease_id.clone(),
+            })
+        })
+    }
+
     /// Return current status of `channel_id` if reachable and covered by
-    /// `ChannelObserve` or `ChannelControl`.
+    /// `ChannelObserve` or `ChannelControl`. The status of a restored channel
+    /// has no `lease` until its keeper answered.
     pub fn channel_status(
         &self,
         caller: &SessionId,
@@ -1282,30 +1355,7 @@ impl ChannelRegistry {
                 reason: "ttl_ms must be greater than 0".to_owned(),
             });
         }
-        let channel_id = {
-            self.lease_index
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(lease_id)
-                .cloned()
-        };
-        let Some(channel_id) = channel_id else {
-            return Err(Error::LeaseNotFound {
-                lease_id: lease_id.clone(),
-            });
-        };
-        let ch = {
-            self.channels
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&channel_id)
-                .cloned()
-        };
-        let Some(ch) = ch else {
-            return Err(Error::LeaseNotFound {
-                lease_id: lease_id.clone(),
-            });
-        };
+        let ch = self.channel_of_lease(caller, lease_id).await?;
         ch.lease_renew(caller, lease_id, ttl_ms).await
     }
 
@@ -1316,30 +1366,7 @@ impl ChannelRegistry {
         lease_id: &LeaseId,
         restore: bool,
     ) -> Result<LeaseReleaseResponse> {
-        let channel_id = {
-            self.lease_index
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(lease_id)
-                .cloned()
-        };
-        let Some(channel_id) = channel_id else {
-            return Err(Error::LeaseNotFound {
-                lease_id: lease_id.clone(),
-            });
-        };
-        let target = {
-            self.channels
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&channel_id)
-                .cloned()
-        };
-        let Some(ch) = target else {
-            return Err(Error::LeaseNotFound {
-                lease_id: lease_id.clone(),
-            });
-        };
+        let ch = self.channel_of_lease(caller, lease_id).await?;
         ch.lease_release(caller, lease_id, restore).await
     }
 
@@ -1544,6 +1571,7 @@ impl ChannelRegistry {
         // No session takes control or a lease before the keeper returned the
         // lease table. Nothing else holds the gate of a new channel.
         let lease_gate = Arc::clone(&channel.keeper_lease_gate).try_lock_owned().ok();
+        channel.lease_table_pending.store(true, Ordering::Release);
 
         {
             let mut map = self.channels.write().unwrap_or_else(|p| p.into_inner());

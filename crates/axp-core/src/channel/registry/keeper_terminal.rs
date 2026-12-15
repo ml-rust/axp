@@ -1315,6 +1315,15 @@ impl ChannelRegistry {
                 .await
                 .ok()
                 .flatten();
+                if rec.is_none() {
+                    // The keeper ended before its tree did.
+                    stop_keeper_by_identity_async(
+                        &kref.dir,
+                        Some(&spawn_log_path),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                }
                 Some(
                     rec.map_or((KeeperExitReason::Interrupted, None, None), |rec| {
                         (rec.reason, rec.exit_code, rec.signal)
@@ -1416,6 +1425,7 @@ impl ChannelRegistry {
             #[cfg(windows)]
             windows_profile,
         };
+        pump.channel.lease_table_returned();
         drop(lease_gate);
         run_keeper_terminal_pump(pump, stream, read_buf).await;
     }
