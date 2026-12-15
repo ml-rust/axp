@@ -1904,10 +1904,10 @@ mod win_runner {
         std::thread::spawn(move || {
             let mut current_pipe = Some(initial_pipe);
             loop {
-                let pipe = match current_pipe.take() {
-                    Some(p) => p,
+                let (pipe, already_authed) = match current_pipe.take() {
+                    Some(p) => (p, true),
                     None => match axp_sandbox::create_keeper_named_pipe(&pipe_name, false) {
-                        Ok(p) => p,
+                        Ok(p) => (p, false),
                         Err(_) => {
                             std::thread::sleep(Duration::from_millis(50));
                             continue;
@@ -1918,14 +1918,21 @@ mod win_runner {
                     Ok(p) => p,
                     Err(_) => continue,
                 };
-                if authenticate_pipe_client(&mut reader_pipe, &key, &mut challenges, Some(&job_obj))
+                if !already_authed {
+                    if authenticate_pipe_client(
+                        &mut reader_pipe,
+                        &key,
+                        &mut challenges,
+                        Some(&job_obj),
+                    )
                     .is_err()
-                {
-                    continue;
-                }
-                let writer = Arc::new(Mutex::new(pipe));
-                if tx.send(PipeEvent::Connected(writer)).is_err() {
-                    break;
+                    {
+                        continue;
+                    }
+                    let writer = Arc::new(Mutex::new(pipe));
+                    if tx.send(PipeEvent::Connected(writer)).is_err() {
+                        break;
+                    }
                 }
                 while let Ok((FrameKind::Control, bytes)) = read_frame(&mut reader_pipe) {
                     if let Ok(ctrl) = serde_json::from_slice::<KeeperControl>(&bytes)
@@ -2049,7 +2056,12 @@ mod win_runner {
                 return 1;
             }
         };
-        let sys_path = build_windows_system_path(&sys_root, None);
+        let sys_path = spec
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| build_windows_system_path(&sys_root, None));
         let temp_dir = spec
             .env
             .iter()
@@ -2057,27 +2069,29 @@ mod win_runner {
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
         let env_block = build_windows_env_block(&spec.env, &sys_root, &temp_dir, &sys_path);
-        let command_line = if spec.argv.len() == 5
-            && spec.argv[0].eq_ignore_ascii_case("cmd.exe")
-            && spec.argv[1..4] == ["/d", "/s", "/c"]
-        {
-            match format_cmd_command_line(Path::new(program), &spec.argv[4]) {
-                Ok(line) => line,
-                Err(err) => {
-                    let _ = send_control(
-                        &mut pipe,
-                        &KeeperControl::SpawnFailed {
-                            error: format!("format cmd.exe command line failed: {err}"),
-                            cause: None,
-                            path: Some(PathBuf::from(program)),
-                        },
-                    );
-                    return 1;
+        let is_cmd_exe = Path::new(&spec.argv[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"));
+        let command_line =
+            if spec.argv.len() == 5 && is_cmd_exe && spec.argv[1..4] == ["/d", "/s", "/c"] {
+                match format_cmd_command_line(Path::new(program), &spec.argv[4]) {
+                    Ok(line) => line,
+                    Err(err) => {
+                        let _ = send_control(
+                            &mut pipe,
+                            &KeeperControl::SpawnFailed {
+                                error: format!("format cmd.exe command line failed: {err}"),
+                                cause: None,
+                                path: Some(PathBuf::from(program)),
+                            },
+                        );
+                        return 1;
+                    }
                 }
-            }
-        } else {
-            build_windows_argv_line(program, &spec.argv[1..])
-        };
+            } else {
+                build_windows_argv_line(program, &spec.argv[1..])
+            };
 
         let cmd_spec = WindowsCommandSpec {
             application_name: PathBuf::from(program),
