@@ -106,6 +106,7 @@ where
         .await;
     if let Some(handle) = reaper_handle {
         handle.abort();
+        let _ = handle.await;
     }
     result
 }

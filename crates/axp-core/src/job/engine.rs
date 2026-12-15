@@ -2217,6 +2217,7 @@ impl JobEngine {
         if let Some(proxy) = egress_proxy {
             proxy.shutdown().await;
         }
+        drop(store);
         let status = final_status.unwrap_or(JobStatus::Interrupted);
         self.finish_job(task.job_id, task.session_id, task.handle, status);
         drop(slot_guard);

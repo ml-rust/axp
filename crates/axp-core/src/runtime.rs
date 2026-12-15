@@ -161,6 +161,9 @@ pub struct AxpRuntime {
     /// environment registry is reachable from the engine and the channel
     /// registry, so a strong reference would keep the runtime alive forever.
     hook_targets: Arc<HookTargets>,
+    /// Abort handles for background session-expiry timers so [`Self::shutdown`]
+    /// releases runtime clones (and any durable store lock) immediately.
+    expiry_tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 /// The parts of a runtime that environment hooks stop or close.
@@ -298,6 +301,7 @@ impl AxpRuntime {
             idempotency: Arc::new(Mutex::new(HashMap::new())),
             channel_idempotency: Arc::new(Mutex::new(HashMap::new())),
             hook_targets,
+            expiry_tasks: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1002,13 +1006,16 @@ impl AxpRuntime {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let runtime_clone = self.clone();
                 let child_id_clone = child_id.clone();
-                handle.spawn(async move {
+                let join = handle.spawn(async move {
                     let delay = exp
                         .duration_since(std::time::SystemTime::now())
                         .unwrap_or_default();
                     tokio::time::sleep(delay).await;
                     let _ = runtime_clone.close_session_async(&child_id_clone).await;
                 });
+                let mut tasks = self.expiry_tasks.lock().unwrap_or_else(|p| p.into_inner());
+                tasks.retain(|h| !h.is_finished());
+                tasks.push(join.abort_handle());
             }
         }
 
@@ -2210,6 +2217,14 @@ impl AxpRuntime {
 
     /// Cancel all active jobs and close all channels across all sessions.
     pub fn shutdown(&self) -> usize {
+        for handle in self
+            .expiry_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+        {
+            handle.abort();
+        }
         self.state.close_subscribers();
         self.channels.close_all(ChannelCloseReason::Interrupted);
         self.engine.shutdown_all()
