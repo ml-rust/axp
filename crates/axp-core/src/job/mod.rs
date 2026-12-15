@@ -3,6 +3,8 @@
 mod engine;
 mod env_jobs;
 mod keeper_jobs;
+#[cfg(unix)]
+mod keeper_link;
 pub(crate) mod log;
 mod status;
 mod store;
@@ -10,7 +12,8 @@ mod store;
 mod windows_profile;
 #[cfg(windows)]
 pub(crate) use windows_profile::{
-    DevNoneTmp, FsKey, SessionSandboxes, SharedProfile, create_profile, held_sandbox,
+    DevNoneTmp, FsKey, SessionSandboxes, SharedProfile, create_profile, hand_profile_to_keeper,
+    held_sandbox, remove_keeper_profile,
 };
 
 #[cfg(any(unix, windows))]

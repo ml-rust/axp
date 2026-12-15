@@ -381,9 +381,23 @@ pub(crate) fn install_namespace_hook(
             }
 
             // 2. Deny setgroups and install 1:1 gid/uid mappings.
+            // A keeper is not dumpable, its child inherits that, and root then
+            // owns `/proc/self`. The child is dumpable for the three writes
+            // only: until `exec` it still holds the keeper's memory.
+            // SAFETY: `prctl` with plain integers is async-signal-safe.
+            let hidden = unsafe { libc::prctl(libc::PR_GET_DUMPABLE) } == 0;
+            let set_dumpable = |on: libc::c_ulong| -> std::io::Result<()> {
+                // SAFETY: As above.
+                if hidden && unsafe { libc::prctl(libc::PR_SET_DUMPABLE, on, 0, 0, 0) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            set_dumpable(1)?;
             write_proc_file(c"/proc/self/setgroups".as_ptr(), b"deny")?;
             write_proc_file(c"/proc/self/gid_map".as_ptr(), gid_map.as_slice())?;
             write_proc_file(c"/proc/self/uid_map".as_ptr(), uid_map.as_slice())?;
+            set_dumpable(0)?;
 
             // 3. Bring up loopback in the new netns.
             bring_lo_up()?;

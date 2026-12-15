@@ -73,6 +73,26 @@ pub(crate) struct ValidatedTerminalParams {
     pub(crate) term: String,
 }
 
+/// `argv` with its program looked up on the tree's `PATH`, and never in `cwd`
+/// or the runtime's directory (RFC 0007 §3).
+#[cfg(windows)]
+pub(crate) fn resolve_windows_argv(argv: &[String], cwd: &std::path::Path) -> Result<Vec<String>> {
+    let grant = |e| crate::job::map_windows_sandbox_error("channel.open(terminal)", e);
+    let system_root = axp_sandbox::windows::process::windows_system_root().map_err(grant)?;
+    let path = axp_sandbox::windows::process::build_windows_system_path(
+        &system_root,
+        std::env::var("PATH").ok().as_deref(),
+    );
+    let mut argv = argv.to_vec();
+    if let Some(program) = argv.first_mut() {
+        *program = axp_sandbox::windows::process::resolve_windows_program(program, cwd, &path)
+            .map_err(grant)?
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(argv)
+}
+
 /// Resolve a terminal `cwd` parameter (`$workspace`, `$workspace/<relpath>`, or
 /// relative path) against `workspace`, preserving opacity rules.
 pub(crate) fn resolve_terminal_cwd(
@@ -556,12 +576,8 @@ pub(crate) async fn spawn_terminal_pty(
         implicit_workspace_read,
     )
     .with_tty(true);
-    let application_name = PathBuf::from(&validated.argv[0]);
-    let argv_opt = if validated.argv.len() > 1 {
-        Some(&validated.argv[1..])
-    } else {
-        None
-    };
+    let argv = resolve_windows_argv(&validated.argv, &resolved_cwd)?;
+    let application_name = PathBuf::from(&argv[0]);
     let limits = axp_sandbox::windows::WindowsJobLimits::from_policy(&policy);
     let job_obj = Arc::new(
         axp_sandbox::windows::WindowsJobObject::create(&limits)
@@ -615,7 +631,7 @@ pub(crate) async fn spawn_terminal_pty(
         let command_line =
             axp_sandbox::windows::conpty::WindowsPtySpawnSpec::format_shell_command_line(
                 &application_name,
-                argv_opt,
+                Some(&argv),
             )
             .map_err(|e| crate::job::map_windows_sandbox_error(GRANT, e))?;
         let system_root = axp_sandbox::windows::process::windows_system_root()
@@ -924,7 +940,7 @@ pub(crate) enum EnvTerminalCtrl {
     Signal(TerminalSignal),
 }
 
-fn terminal_signal_to_process_signal(sig: TerminalSignal) -> ProcessSignal {
+pub(crate) fn terminal_signal_to_process_signal(sig: TerminalSignal) -> ProcessSignal {
     match sig {
         TerminalSignal::Hup => ProcessSignal::Hangup,
         TerminalSignal::Int => ProcessSignal::Interrupt,

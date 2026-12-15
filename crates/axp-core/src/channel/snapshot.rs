@@ -575,6 +575,7 @@ mod tests {
         // Resize via controller attachment and verify snapshot dimensions + subscribe event.
         let ctl = runtime
             .attach_channel(&sid, &opened.channel_id, ChannelRole::Control, None)
+            .await
             .expect("attach control");
         ctl.apply_up_control(
             0,

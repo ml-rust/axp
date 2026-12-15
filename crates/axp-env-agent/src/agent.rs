@@ -199,6 +199,22 @@ struct KeptTreeExit {
     exit_reason: Option<String>,
 }
 
+/// Most kept tree exits the agent holds for the runtime (RFC 0009 §11).
+const MAX_KEPT_EXITS: usize = 1024;
+
+/// Shortest time a kept exit waits for the runtime. A tree that ran out of its
+/// window leaves its exit here after the window, so the window alone is no bound.
+const MIN_KEPT_EXIT_RETENTION: Duration = Duration::from_secs(300);
+
+/// A kept tree exit and when the agent drops it unacknowledged.
+#[derive(Debug, Clone)]
+struct KeptExitEntry {
+    exit: KeptTreeExit,
+    expires_at: Instant,
+    /// Insertion order, to break ties between equal expiry times.
+    seq: u64,
+}
+
 struct ActiveTree {
     init_pid: libc::pid_t,
     init_ctl_fd: OwnedFd,
@@ -211,7 +227,8 @@ struct ActiveTree {
 
 pub(crate) struct AgentTreeState {
     active_trees: HashMap<String, ActiveTree>,
-    kept_exits: HashMap<String, KeptTreeExit>,
+    kept_exits: HashMap<String, KeptExitEntry>,
+    next_exit_seq: u64,
 }
 
 impl AgentTreeState {
@@ -219,7 +236,44 @@ impl AgentTreeState {
         Self {
             active_trees: HashMap::new(),
             kept_exits: HashMap::new(),
+            next_exit_seq: 0,
         }
+    }
+
+    /// Keep `exit` for the runtime until it acknowledges it or its retention
+    /// passes. Past [`MAX_KEPT_EXITS`] entries the entry that
+    /// expires first is dropped (RFC 0009 §11).
+    fn keep_exit(&mut self, tree_id: String, exit: KeptTreeExit, window_secs: Option<u64>) {
+        let now = Instant::now();
+        self.prune_kept_exits(now);
+        if !self.kept_exits.contains_key(&tree_id) && self.kept_exits.len() >= MAX_KEPT_EXITS {
+            let oldest = self
+                .kept_exits
+                .iter()
+                .min_by_key(|(_, e)| (e.expires_at, e.seq))
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                self.kept_exits.remove(&id);
+            }
+        }
+        let retention = window_secs
+            .map_or(MIN_KEPT_EXIT_RETENTION, Duration::from_secs)
+            .max(MIN_KEPT_EXIT_RETENTION);
+        let seq = self.next_exit_seq;
+        self.next_exit_seq = self.next_exit_seq.wrapping_add(1);
+        self.kept_exits.insert(
+            tree_id,
+            KeptExitEntry {
+                exit,
+                expires_at: now + retention,
+                seq,
+            },
+        );
+    }
+
+    /// Drop kept exits whose retention has passed.
+    fn prune_kept_exits(&mut self, now: Instant) {
+        self.kept_exits.retain(|_, e| e.expires_at > now);
     }
 
     fn on_reconnected(&mut self) {
@@ -299,13 +353,14 @@ impl AgentTreeState {
                 unsafe { libc::kill(tree.init_pid, libc::SIGKILL) };
             }
             if tree.deadlines.reattach && !tree.suppress_kept_exit {
-                self.kept_exits.insert(
+                self.keep_exit(
                     tree_id.clone(),
                     KeptTreeExit {
                         exit_code: None,
                         signal: Some(libc::SIGKILL),
                         exit_reason: Some(reason.to_string()),
                     },
+                    tree.deadlines.window_secs,
                 );
             }
             if let Some(fd) = ctrl_fd {
@@ -313,6 +368,7 @@ impl AgentTreeState {
                     tree_id,
                     code: None,
                     signal: Some("SIGKILL".to_string()),
+                    exit_reason: Some(reason.to_string()),
                 };
                 send_control_message(fd, &msg, &[])?;
             }
@@ -333,13 +389,14 @@ impl AgentTreeState {
         };
         if tree.deadlines.reattach && !tree.suppress_kept_exit {
             let sig_num = signal.as_deref().and_then(parse_signal_number);
-            self.kept_exits.insert(
+            self.keep_exit(
                 tree_id.to_string(),
                 KeptTreeExit {
                     exit_code: code,
                     signal: sig_num,
                     exit_reason: None,
                 },
+                tree.deadlines.window_secs,
             );
         }
         if let Some(fd) = ctrl_fd {
@@ -347,6 +404,7 @@ impl AgentTreeState {
                 tree_id: tree_id.to_string(),
                 code,
                 signal,
+                exit_reason: None,
             };
             send_control_message(fd, &msg, &[])?;
         }
@@ -374,7 +432,9 @@ impl AgentTreeState {
                 ));
             }
         }
-        for (tree_id, exit) in &self.kept_exits {
+        let now = Instant::now();
+        for (tree_id, entry) in self.kept_exits.iter().filter(|(_, e)| e.expires_at > now) {
+            let exit = &entry.exit;
             entries.push((
                 KeptTreeInfo {
                     tree_id: tree_id.clone(),
@@ -4400,6 +4460,7 @@ mod tests {
                     tree_id: "killed_tree".to_string(),
                     code: None,
                     signal: Some("SIGKILL".to_string()),
+                    exit_reason: None,
                 }
             );
 
@@ -4432,6 +4493,37 @@ mod tests {
         assert!(state.active_trees.is_empty());
         assert!(state.kept_exits.is_empty());
         assert!(state.list_kept_trees().is_empty());
+    }
+
+    #[test]
+    fn kept_exits_are_capped_and_expire() {
+        let exit = KeptTreeExit {
+            exit_code: Some(0),
+            signal: None,
+            exit_reason: None,
+        };
+        let mut state = AgentTreeState::new();
+        for i in 0..MAX_KEPT_EXITS + 10 {
+            state.keep_exit(format!("t_{i:05}"), exit.clone(), Some(60));
+        }
+        assert_eq!(state.kept_exits.len(), MAX_KEPT_EXITS);
+        // The ten entries that expire first are the ones dropped.
+        assert!(!state.kept_exits.contains_key("t_00000"));
+        assert!(!state.kept_exits.contains_key("t_00009"));
+        assert!(state.kept_exits.contains_key("t_00010"));
+
+        let mut aged = AgentTreeState::new();
+        aged.keep_exit("t_gone".to_owned(), exit.clone(), Some(0));
+        aged.keep_exit("t_kept".to_owned(), exit, Some(3600));
+        assert!(aged.kept_exits.contains_key("t_gone"));
+        aged.prune_kept_exits(Instant::now() + MIN_KEPT_EXIT_RETENTION);
+        assert!(!aged.kept_exits.contains_key("t_gone"));
+        let listed: Vec<String> = aged
+            .list_kept_trees()
+            .into_iter()
+            .map(|t| t.tree_id)
+            .collect();
+        assert_eq!(listed, vec!["t_kept".to_owned()]);
     }
 
     #[test]
@@ -4500,13 +4592,14 @@ mod tests {
                 },
             },
         );
-        state.kept_exits.insert(
+        state.keep_exit(
             "t_exited".to_string(),
             KeptTreeExit {
                 exit_code: Some(0),
                 signal: None,
                 exit_reason: None,
             },
+            Some(60),
         );
 
         let (ctrl_agent, ctrl_rt) = make_socketpair();

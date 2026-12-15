@@ -811,9 +811,9 @@ mod unix_imp {
             return false;
         }
         // SAFETY: `c_pid > 0` and identity was just verified.
-        if unsafe { libc::kill(c_pid, libc::SIGTERM) } != 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
+        if unsafe { libc::kill(c_pid, libc::SIGTERM) } != 0 {
+            // `ESRCH`: the process is gone. `EPERM`: it is not ours to stop.
+            // Either way nothing was signaled.
             return false;
         }
         // SAFETY: `c_pid > 0`; `SIGCONT` wakes stopped jobs so `SIGTERM` is delivered.
@@ -848,10 +848,12 @@ mod unix_imp {
     /// Stop a Unix process verified by `(pid, expected_start, expected_boot)`
     /// (RFC 0009 §12).
     ///
-    /// On Linux uses `pidfd_open` + `pidfd_send_signal` (falling back to
-    /// `kill` on `ENOSYS`/`EPERM`), re-verifying identity after opening the
-    /// `pidfd` so a reused PID is never signaled. Returns `true` if a live
-    /// matching process was signaled.
+    /// On Linux uses `pidfd_open` + `pidfd_send_signal`, re-verifying identity
+    /// after opening the `pidfd` so a reused PID is never signaled. Falls back
+    /// to `kill` when `pidfd_open` fails with `ENOSYS` or `EPERM`, or
+    /// `pidfd_send_signal` fails with `ENOSYS`. Returns `true` only if a live
+    /// matching process was signaled. A signal refused with `EPERM` returns
+    /// `false`.
     pub fn stop_unix_process_by_identity(
         pid: u32,
         expected_start: u64,
@@ -891,9 +893,6 @@ mod unix_imp {
                 };
                 if rc != 0 {
                     let err = io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::ESRCH) {
-                        return false;
-                    }
                     if err == Some(libc::ENOSYS) {
                         drop(pidfd);
                         return stop_unix_via_kill(
@@ -904,6 +903,9 @@ mod unix_imp {
                             grace,
                         );
                     }
+                    // `ESRCH`: the process is gone. `EPERM` and any other
+                    // error: nothing was signaled.
+                    return false;
                 }
                 // SAFETY: `pidfd` is valid and `siginfo` is null.
                 unsafe {
@@ -999,7 +1001,7 @@ mod win_imp {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY,
         ERROR_SEM_TIMEOUT, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
         INVALID_HANDLE_VALUE, LocalFree,
     };
@@ -1017,8 +1019,9 @@ mod win_imp {
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
+        CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PeekNamedPipe, WaitNamedPipeW,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -1029,22 +1032,6 @@ mod win_imp {
 
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
-
-    /// Wait for a client to connect to a newly created Windows named pipe
-    /// server handle (`ConnectNamedPipe`), treating `ERROR_PIPE_CONNECTED` as
-    /// success.
-    pub fn accept_keeper_named_pipe(pipe: &std::fs::File) -> io::Result<()> {
-        // SAFETY: `pipe` is a valid open named pipe server handle.
-        let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle() as HANDLE, ptr::null_mut()) };
-        if ok != 0 {
-            return Ok(());
-        }
-        // SAFETY: `GetLastError` reads the calling thread's last-error code.
-        if unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
-            return Ok(());
-        }
-        Err(io::Error::last_os_error())
-    }
 
     struct LocalMemGuard(*mut c_void);
 
@@ -1210,7 +1197,7 @@ mod win_imp {
                 name_w.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first_flag,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                64,
+                PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
                 64 * 1024,
                 0,
@@ -1222,6 +1209,61 @@ mod win_imp {
         }
         // SAFETY: `raw` is a freshly created valid pipe handle owned here.
         Ok(unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) })
+    }
+
+    /// Create one overlapped keeper pipe instance registered with the current
+    /// tokio runtime. The instance has the same security as
+    /// [`create_keeper_named_pipe_server`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any Win32 error creating the pipe, or an error registering it
+    /// with the runtime. Call it inside a tokio runtime.
+    pub fn create_keeper_pipe_server_async(
+        pipe_name: &str,
+        first_instance: bool,
+    ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        use std::os::windows::io::IntoRawHandle as _;
+        let handle = create_keeper_named_pipe_server(pipe_name, first_instance)?;
+        // SAFETY: `handle` is an owned overlapped named-pipe server handle
+        // that nothing else uses. Ownership moves to the returned server.
+        unsafe {
+            tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(
+                handle.into_raw_handle(),
+            )
+        }
+    }
+
+    /// Open the client end of keeper pipe `pipe_name` as an overlapped
+    /// tokio client, retrying while every instance is busy, until `deadline`
+    /// (RFC 0009 §6). The keeper may only identify the caller, not
+    /// impersonate it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TimedOut` when `deadline` passes, or the Win32 open error.
+    pub async fn connect_keeper_pipe_client_async(
+        pipe_name: &str,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        const BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new()
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(pipe_name)
+            {
+                Ok(client) => return Ok(client),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {}
+                Err(err) => return Err(err),
+            }
+            if tokio::time::Instant::now() + BUSY_RETRY >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for keeper named pipe",
+                ));
+            }
+            tokio::time::sleep(BUSY_RETRY).await;
+        }
     }
 
     /// Connect to a keeper named pipe at `pipe_name` (RFC 0009 §6).
@@ -1294,8 +1336,21 @@ mod win_imp {
         }
     }
 
+    /// Report whether any instance of the pipe `pipe_name` exists, busy or not.
+    #[must_use]
+    pub fn keeper_named_pipe_exists(pipe_name: &str) -> bool {
+        let name_w = to_wide_nul(pipe_name);
+        // SAFETY: `name_w` is NUL-terminated UTF-16.
+        if unsafe { WaitNamedPipeW(name_w.as_ptr(), 1) } != 0 {
+            return true;
+        }
+        // SAFETY: `GetLastError` reads the calling thread's last-error code.
+        unsafe { GetLastError() != ERROR_FILE_NOT_FOUND }
+    }
+
     /// Poll `pipe` with `PeekNamedPipe` up to `timeout` until at least 1 byte
     /// is available to read without blocking `ReadFile` indefinitely.
+    /// Returns the number of bytes available.
     ///
     /// # Errors
     ///
@@ -1304,7 +1359,7 @@ mod win_imp {
     pub fn wait_named_pipe_readable(
         pipe: &std::fs::File,
         timeout: std::time::Duration,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let mut avail: u32 = 0;
@@ -1323,7 +1378,7 @@ mod win_imp {
                 return Err(io::Error::last_os_error());
             }
             if avail > 0 {
-                return Ok(());
+                return Ok(avail as usize);
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -1336,71 +1391,40 @@ mod win_imp {
         }
     }
 
-    /// Verify a connected named pipe peer runs as the current user and is not
-    /// inside `job` (RFC 0009 §6).
-    ///
-    /// Returns `Ok(false)` if the peer belongs to a different user, belongs to
-    /// `job`, or if `is_peer_in_job` fails (fail-closed per RFC 0009 §6).
+    /// Read at most `buf.len()` bytes from `pipe`, waiting no later than
+    /// `deadline` for data. The read never blocks past `deadline`, because it
+    /// asks only for bytes that `PeekNamedPipe` reports as available.
     ///
     /// # Errors
     ///
-    /// Returns an OS error if `GetNamedPipeClientProcessId` or querying the
-    /// peer token fails.
-    /// Create a synchronous keeper named pipe instance as [`std::fs::File`] with
-    /// an owner-only DACL, `PIPE_REJECT_REMOTE_CLIENTS`, and optional
-    /// `FILE_FLAG_FIRST_PIPE_INSTANCE` (RFC 0009 §6).
-    ///
-    /// # Errors
-    ///
-    /// Returns any Win32 error building the owner-only DACL or creating the pipe.
-    pub fn create_keeper_named_pipe(
-        pipe_name: &str,
-        first_instance: bool,
-    ) -> io::Result<std::fs::File> {
-        let mut sec = OwnerOnlySecurity::new()?;
-        let sa = sec.security_attributes();
-        let name_w = to_wide_nul(pipe_name);
-        let first_flag = if first_instance {
-            FILE_FLAG_FIRST_PIPE_INSTANCE
-        } else {
-            0
-        };
-        // SAFETY: `name_w` is NUL-terminated and `sa` owns valid SD/ACL for the call.
-        let raw = unsafe {
-            CreateNamedPipeW(
-                name_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX | first_flag,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                64,
-                64 * 1024,
-                64 * 1024,
-                0,
-                &sa,
-            )
-        };
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` is a freshly created valid pipe handle owned here.
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
-        Ok(std::fs::File::from(owned))
-    }
-
-    /// Verify a connected named pipe [`std::fs::File`] peer runs as the current
-    /// user and is not inside `child_job` (RFC 0009 §6).
-    ///
-    /// # Errors
-    ///
-    /// Returns an OS error if `GetNamedPipeClientProcessId` or querying the
-    /// peer token fails.
-    pub fn verify_windows_pipe_peer(
+    /// Returns `TimedOut` if no data arrives before `deadline`, or any Win32
+    /// pipe error (such as `ERROR_BROKEN_PIPE`).
+    pub fn read_named_pipe_until(
         pipe: &std::fs::File,
-        child_job: Option<&WindowsJobObject>,
-    ) -> io::Result<bool> {
-        use std::os::windows::io::AsRawHandle;
-        verify_named_pipe_peer(pipe.as_raw_handle(), child_job)
+        buf: &mut [u8],
+        deadline: std::time::Instant,
+    ) -> io::Result<usize> {
+        use std::io::Read as _;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let avail = wait_named_pipe_readable(pipe, remaining)?;
+        let n = buf.len().min(avail);
+        let mut reader = pipe;
+        reader.read(&mut buf[..n])
     }
 
+    /// Check that the client of a connected keeper pipe runs as the current
+    /// user and, when `job` is given, is not inside `job` (RFC 0009 §6).
+    ///
+    /// Returns `Ok(false)` for another user, a peer inside `job`, or an
+    /// `is_peer_in_job` error. The check fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an OS error if `GetNamedPipeClientProcessId` or reading the
+    /// peer token fails.
     pub fn verify_named_pipe_peer(
         pipe_handle: RawHandle,
         job: Option<&WindowsJobObject>,
@@ -1483,9 +1507,10 @@ mod win_imp {
 
 #[cfg(windows)]
 pub use win_imp::{
-    accept_keeper_named_pipe, connect_keeper_named_pipe, connect_keeper_named_pipe_with_timeout,
-    create_keeper_named_pipe, create_keeper_named_pipe_server, stop_windows_process_by_identity,
-    verify_named_pipe_peer, verify_windows_pipe_peer, wait_named_pipe_readable,
+    connect_keeper_named_pipe, connect_keeper_named_pipe_with_timeout,
+    connect_keeper_pipe_client_async, create_keeper_named_pipe_server,
+    create_keeper_pipe_server_async, keeper_named_pipe_exists, read_named_pipe_until,
+    stop_windows_process_by_identity, verify_named_pipe_peer,
 };
 
 #[cfg(test)]

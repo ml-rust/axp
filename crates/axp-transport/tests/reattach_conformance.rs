@@ -405,10 +405,21 @@ fn build_reattach_state_with_report(
     window: Duration,
     max_keepers: usize,
 ) -> (AppState, axp_core::RestoredState) {
+    build_reattach_state_from(AxpRuntime::new(), state_dir, wrapper, window, max_keepers)
+}
+
+#[cfg(unix)]
+fn build_reattach_state_from(
+    runtime: AxpRuntime,
+    state_dir: &Path,
+    wrapper: &Path,
+    window: Duration,
+    max_keepers: usize,
+) -> (AppState, axp_core::RestoredState) {
     let store = DurableStore::open(state_dir, "reattach-host").expect("open DurableStore");
     let artifacts = ArtifactStore::on_disk(state_dir.join("artifacts"), DEFAULT_ARTIFACT_MAX_BYTES)
         .expect("ArtifactStore::on_disk");
-    let runtime = AxpRuntime::new().with_artifacts(artifacts);
+    let runtime = runtime.with_artifacts(artifacts);
     let restored = runtime
         .enable_durable_with_reattach(store, window, max_keepers, Some(wrapper.to_path_buf()))
         .expect("enable_durable_with_reattach");
@@ -1300,15 +1311,296 @@ async fn rfc0009_06_hung_keeper_login_does_not_hang_startup_or_stop() {
         startup_elapsed < Duration::from_secs(1),
         "enable_durable_with_reattach took {startup_elapsed:?}, expected < 1s"
     );
+    // Leave the job to its keeper, as a clean server stop does.
+    assert_eq!(state2.runtime.engine().detach_all().await, 1);
     state2.runtime.shutdown();
     drop(state2);
 
     // 2. stop_state_dir must finish within the bounded timeout rather than hanging forever.
     let t_stop = Instant::now();
-    let _report = wait_for_stop_state_dir(&state_dir).await;
+    let report = wait_for_stop_state_dir(&state_dir).await;
     let stop_elapsed = t_stop.elapsed();
+    assert_eq!(report.stopped_keepers, 1, "{report:?}");
+    assert_eq!(report.finalized_jobs, 1, "{report:?}");
+    assert!(
+        !is_keeper_identity_alive(&id),
+        "the stopped keeper outlived stop_state_dir"
+    );
     assert!(
         stop_elapsed < Duration::from_secs(10),
         "stop_state_dir took {stop_elapsed:?}, expected < 10s"
     );
+}
+
+#[cfg(unix)]
+async fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0009_07_job_timeout_passes_while_no_server_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wrapper = write_test_keeper_wrapper(dir.path());
+    let state_dir = dir.path().join("state");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&state_dir).expect("create state_dir");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    let start = || async {
+        let runtime = AxpRuntime::new().with_job_timeout(Some(Duration::from_secs(2)));
+        let window = Duration::from_secs(60);
+        let (state, _) = build_reattach_state_from(runtime, &state_dir, &wrapper, window, 16);
+        TestServer::start(state).await
+    };
+
+    let server = start().await;
+    let (sid, token, _) = open_dev_session(&server, &ws).await;
+    let job = server
+        .rpc(
+            "job.start",
+            json!({
+                "session_id": sid, "cap_token": token,
+                "kind": "command", "command": "sleep 300",
+            }),
+        )
+        .await;
+    let jid = job["result"]["job_id"].as_str().expect("job_id").to_owned();
+    server.shutdown_and_wait().await;
+    let exit = state_dir.join("keepers").join(&jid).join("exit");
+    wait_for("the keeper enforces the timeout", || exit.exists()).await;
+
+    let server = start().await;
+    let status = poll_job_until_terminal(&server, &sid, &token, &jid).await;
+    assert_eq!(status["status"]["status"], "failed", "{status}");
+    assert_eq!(status["status"]["detail"]["kind"], "timeout", "{status}");
+    server.shutdown_and_wait().await;
+}
+
+/// A `kernel-lsm` session, or `None` where the host cannot run one with egress
+/// and Python.
+#[cfg(target_os = "linux")]
+async fn open_sandboxed_session(
+    server: &TestServer,
+    ws: &Path,
+    extra: &[&str],
+) -> (String, String) {
+    let mut capabilities = vec!["fs.read($workspace)", "fs.write($workspace)", "proc.spawn"];
+    capabilities.extend(extra);
+    let open = server
+        .rpc(
+            "session.open",
+            json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "resources": [{ "kind": "workspace", "id": ws.to_string_lossy() }],
+                "sandbox_tier": "kernel-lsm",
+                "capabilities": capabilities,
+            }),
+        )
+        .await;
+    assert!(open.get("error").is_none(), "session.open: {open}");
+    (
+        open["result"]["session_id"]
+            .as_str()
+            .expect("sid")
+            .to_owned(),
+        open["result"]["cap_token"]
+            .as_str()
+            .expect("token")
+            .to_owned(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn sandbox_available(test: &str) -> bool {
+    use axp_core::EgressAvailability;
+
+    let egress = AxpRuntime::new()
+        .egress_availability(EnforcementTier::KernelLsm)
+        .await;
+    let ok = egress == EgressAvailability::Available && Path::new("/usr/bin/python3").exists();
+    if !ok {
+        eprintln!("SKIP {test}: needs Landlock, network namespaces and python3");
+    }
+    ok
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0009_08_egress_waits_for_the_next_server() {
+    if !sandbox_available("rfc0009_08").await {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wrapper = write_test_keeper_wrapper(dir.path());
+    let state_dir = dir.path().join("state");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&state_dir).expect("create state_dir");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    let window = Duration::from_secs(60);
+
+    // Asks the proxy for a host no grant covers, at each `askN` file. `403`
+    // means that a proxy answered and knew the credential.
+    let script = r#"
+import base64, os, socket, time, urllib.parse
+u = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
+auth = base64.b64encode(f'{u.username}:{u.password}'.encode()).decode()
+for n in range(3):
+    while not os.path.exists(f'ask{n}'):
+        time.sleep(0.02)
+    try:
+        s = socket.create_connection((u.hostname, u.port), timeout=1)
+        s.sendall(f'CONNECT denied.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n'.encode())
+        reply = s.recv(64).decode().split(' ')[1]
+        s.close()
+    except OSError as e:
+        reply = type(e).__name__
+    open(f'tmp{n}', 'w').write(reply)
+    os.rename(f'tmp{n}', f'reply{n}')
+"#;
+    std::fs::write(ws.join("ask.py"), script).expect("write script");
+    let ask = |n: usize| {
+        let (ask, reply) = (ws.join(format!("ask{n}")), ws.join(format!("reply{n}")));
+        async move {
+            std::fs::write(ask, b"").expect("ask");
+            wait_for("the tree's request", || reply.exists()).await;
+            std::fs::read_to_string(reply).expect("reply")
+        }
+    };
+
+    let state = build_reattach_state(&state_dir, &wrapper, window, 16);
+    let server = TestServer::start(state).await;
+    let (sid, token) =
+        open_sandboxed_session(&server, &ws, &["net.connect(allowed.example:443)"]).await;
+    let job = server
+        .rpc(
+            "job.start",
+            json!({
+                "session_id": sid, "cap_token": token,
+                "kind": "command", "command": "/usr/bin/python3 ask.py",
+            }),
+        )
+        .await;
+    assert!(job.get("error").is_none(), "job.start: {job}");
+    let jid = job["result"]["job_id"].as_str().expect("job_id").to_owned();
+    assert_eq!(ask(0).await, "403");
+    server.shutdown_and_wait().await;
+
+    let down = ask(1).await;
+    assert_ne!(down, "403", "a proxy answered while no server ran");
+
+    let state = build_reattach_state(&state_dir, &wrapper, window, 16);
+    let server = TestServer::start(state).await;
+    // The proxy comes back once the keeper handed its listeners over. Until
+    // then a connection waits in their backlog.
+    assert_eq!(ask(2).await, "403");
+    let status = poll_job_until_terminal(&server, &sid, &token, &jid).await;
+    assert_eq!(status["status"], json!({ "status": "exited", "code": 0 }));
+    server.shutdown_and_wait().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn rfc0009_09_sandboxed_tree_gets_nothing_from_its_keeper() {
+    if !sandbox_available("rfc0009_09").await {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wrapper = write_test_keeper_wrapper(dir.path());
+    let state_dir = dir.path().join("state");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&state_dir).expect("create state_dir");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    let window = Duration::from_secs(60);
+
+    let script = r#"
+import os, socket, struct, sys, time
+sock = sys.argv[1]
+def attempt(data):
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        s.connect(sock)
+        if data:
+            s.sendall(data)
+        got = s.recv(64)
+        return 'closed' if got == b'' else 'ANSWERED'
+    except ConnectionError:
+        return 'closed'
+    except OSError as e:
+        return type(e).__name__
+body = b'{"nonce":"00","mac":"00"}'
+for path in ('key', 'challenge'):
+    try:
+        open(os.path.join(os.path.dirname(sock), path)).read()
+        print('READ', path)
+    except OSError:
+        print('hidden', path)
+print('forged', attempt(struct.pack('>IB', len(body), 1) + body))
+print('silent', attempt(b''))
+held = []
+for _ in range(80):
+    try:
+        s = socket.socket(socket.AF_UNIX); s.connect(sock); held.append(s)
+    except OSError:
+        pass
+open('flooded', 'w').close()
+while not os.path.exists('go'):
+    time.sleep(0.02)
+print('finished')
+"#;
+    std::fs::write(ws.join("attack.py"), script).expect("write script");
+
+    let state = build_reattach_state(&state_dir, &wrapper, window, 16);
+    let server = TestServer::start(state).await;
+    let (sid, token) = open_sandboxed_session(&server, &ws, &[]).await;
+    let sock = state_dir.join("keepers").join("j_1").join("sock");
+    let job = server
+        .rpc(
+            "job.start",
+            json!({
+                "session_id": sid, "cap_token": token, "kind": "command",
+                "command": format!(
+                    "sleep 0.5; /usr/bin/python3 -u attack.py '{}'", sock.display()
+                ),
+            }),
+        )
+        .await;
+    let jid = job["result"]["job_id"].as_str().expect("job_id").to_owned();
+    assert_eq!(jid, "j_1");
+    wait_for("the tree floods its keeper", || ws.join("flooded").exists()).await;
+    server.shutdown_and_wait().await;
+
+    // The keeper still takes a server that has the key.
+    let state = build_reattach_state(&state_dir, &wrapper, window, 16);
+    let server = TestServer::start(state).await;
+    std::fs::write(ws.join("go"), b"").expect("go");
+    let status = poll_job_until_terminal(&server, &sid, &token, &jid).await;
+    assert_eq!(status["status"], json!({ "status": "exited", "code": 0 }));
+    let events = axp_core::keeper::tail_reader::JobLogTailReader::open(
+        state_dir.join("jobs").join("j_1.log"),
+        1 << 20,
+    )
+    .expect("open log")
+    .poll()
+    .expect("read log");
+    let bytes: Vec<u8> = events.iter().flat_map(|e| e.data.to_vec()).collect();
+    let output = String::from_utf8_lossy(&bytes);
+    assert!(
+        output.contains("hidden key") && output.contains("hidden challenge"),
+        "{output}"
+    );
+    assert!(
+        output.contains("forged ") && output.contains("silent "),
+        "{output}"
+    );
+    assert!(
+        !output.contains("ANSWERED") && !output.contains("READ"),
+        "{output}"
+    );
+    assert!(output.contains("finished"), "{output}");
+    server.shutdown_and_wait().await;
 }

@@ -2,6 +2,8 @@
 //! share pinning, state provider, and lifecycle registry.
 
 pub mod config;
+#[cfg(unix)]
+pub(crate) mod kept_tree;
 mod lifecycle;
 pub mod provider;
 mod reconcile;
@@ -21,6 +23,8 @@ pub use config::{
     EnvironmentTemplateConfig, HostEnvironmentConfig, VM_MEMORY_OVERHEAD_BYTES,
     check_reserved_path_by_identity, validate_create_grants, validate_environment_share_path,
 };
+#[cfg(unix)]
+pub use provider::KeptTree;
 pub use provider::{
     BoxFuture, EnvironmentExec, EnvironmentHandle, EnvironmentLoss, EnvironmentProcess,
     EnvironmentProvider, EnvironmentRecord, EnvironmentSpec, EnvironmentTemplate, ExitStatus,

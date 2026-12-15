@@ -395,6 +395,7 @@ impl EnvironmentProcess for MockProcess {
                         return Ok(ExitStatus {
                             code: None,
                             signal: Some("SIGKILL".to_owned()),
+                            reason: None,
                         });
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -403,6 +404,7 @@ impl EnvironmentProcess for MockProcess {
             Ok(ExitStatus {
                 code: Some(0),
                 signal: None,
+                reason: None,
             })
         })
     }

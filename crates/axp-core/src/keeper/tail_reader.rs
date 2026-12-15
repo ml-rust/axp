@@ -1,7 +1,7 @@
 //! Non-truncating job log tail reader for keeper-supervised jobs (RFC 0009 §7).
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -17,6 +17,9 @@ use crate::job::log::{
     checked_event_charge, corrupt_err, crc32c_update, decode_stream, decode_timestamp, io_err,
     parse_frame_header,
 };
+
+/// Read buffer size for one [`JobLogTailReader::poll`] pass.
+const TAIL_READ_BUF_BYTES: usize = 64 * 1024;
 
 /// Non-truncating tail reader over a keeper-owned `<job>.log` file (RFC 0009 §7).
 ///
@@ -126,6 +129,10 @@ impl JobLogTailReader {
         self.file
             .seek(SeekFrom::Start(self.offset))
             .map_err(|source| io_err(&self.path, source))?;
+        // One buffered pass over the new bytes. The next poll seeks back to
+        // `self.offset`, so bytes read ahead past an incomplete frame are
+        // read again then.
+        let mut reader = BufReader::with_capacity(TAIL_READ_BUF_BYTES, &mut self.file);
 
         loop {
             let frame_start = self.offset;
@@ -135,7 +142,7 @@ impl JobLogTailReader {
             }
 
             let mut header = [0u8; FILE_LOG_FRAME_HEADER_LEN];
-            match self.file.read_exact(&mut header) {
+            match reader.read_exact(&mut header) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(source) => return Err(io_err(&self.path, source)),
@@ -189,7 +196,7 @@ impl JobLogTailReader {
             let new_total = checked_event_charge(self.total_bytes, data_len, self.byte_cap)?;
 
             let mut stream_byte = 0u8;
-            match self.file.read_exact(std::slice::from_mut(&mut stream_byte)) {
+            match reader.read_exact(std::slice::from_mut(&mut stream_byte)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(source) => return Err(io_err(&self.path, source)),
@@ -197,7 +204,7 @@ impl JobLogTailReader {
 
             let mut data_buf = vec![0u8; data_len];
             if !data_buf.is_empty() {
-                match self.file.read_exact(&mut data_buf) {
+                match reader.read_exact(&mut data_buf) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(source) => return Err(io_err(&self.path, source)),
@@ -205,7 +212,7 @@ impl JobLogTailReader {
             }
 
             let mut crc_bytes = [0u8; FILE_LOG_FRAME_CRC_LEN];
-            match self.file.read_exact(&mut crc_bytes) {
+            match reader.read_exact(&mut crc_bytes) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(source) => return Err(io_err(&self.path, source)),

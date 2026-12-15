@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub(crate) mod deadlines;
+pub(crate) mod frame_io;
 pub mod job_runner;
 pub mod link;
 pub mod protocol;
@@ -11,6 +13,8 @@ pub mod records;
 pub mod restart;
 pub mod tail_reader;
 pub mod terminal_runner;
+#[cfg(windows)]
+pub(crate) mod win_pipe;
 
 pub use crate::job::log::JobLogAppender;
 

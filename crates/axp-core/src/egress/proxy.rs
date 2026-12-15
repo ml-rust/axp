@@ -722,6 +722,60 @@ impl EgressProxyHandle {
             });
         };
 
+        let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+        let mut password = generate_proxy_password()?;
+        while guard.contains_key(&password) {
+            password = generate_proxy_password()?;
+        }
+        let tree_guard = self.insert_tree(
+            map,
+            &mut guard,
+            owner,
+            session_id,
+            sessions,
+            password.clone(),
+        );
+        Ok((password, tree_guard))
+    }
+
+    /// Register a restored tree under the credential it already holds
+    /// (RFC 0009 §10).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParams`] if this is not a shared environment
+    /// proxy, or if another tree holds the credential.
+    #[cfg(unix)]
+    pub(crate) fn register_tree_with_password(
+        &self,
+        owner: EgressOwner,
+        session_id: SessionId,
+        sessions: SessionStore,
+        password: String,
+    ) -> Result<EnvironmentTreeGuard> {
+        let ProxyAuthMode::Shared(map) = &self.auth_mode else {
+            return Err(Error::InvalidParams {
+                reason: "register_tree requires a shared environment proxy".to_owned(),
+            });
+        };
+        let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+        if guard.contains_key(&password) {
+            return Err(Error::InvalidParams {
+                reason: "the proxy credential is already registered".to_owned(),
+            });
+        }
+        Ok(self.insert_tree(map, &mut guard, owner, session_id, sessions, password))
+    }
+
+    fn insert_tree(
+        &self,
+        map: &Arc<RwLock<HashMap<String, RegisteredTree>>>,
+        trees: &mut HashMap<String, RegisteredTree>,
+        owner: EgressOwner,
+        session_id: SessionId,
+        sessions: SessionStore,
+        password: String,
+    ) -> EnvironmentTreeGuard {
         let tree = RegisteredTree {
             session_id: session_id.clone(),
             tunnels: Arc::new(Mutex::new(Vec::new())),
@@ -731,22 +785,13 @@ impl EgressProxyHandle {
             finished: Arc::new(AtomicBool::new(false)),
             summary_emitted: Arc::new(AtomicBool::new(false)),
         };
-
-        let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
-        let mut password = generate_proxy_password()?;
-        while guard.contains_key(&password) {
-            password = generate_proxy_password()?;
-        }
-        guard.insert(password.clone(), tree.clone());
-        drop(guard);
-
-        let tree_guard = EnvironmentTreeGuard {
-            password: password.clone(),
+        trees.insert(password.clone(), tree.clone());
+        EnvironmentTreeGuard {
+            password,
             tree,
             map: Arc::clone(map),
             completed: false,
-        };
-        Ok((password, tree_guard))
+        }
     }
 
     /// Return the proxy password (`axp:<password>`). Empty for shared proxies.

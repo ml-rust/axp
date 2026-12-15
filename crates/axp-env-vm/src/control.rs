@@ -1459,6 +1459,7 @@ async fn control_read_loop<R: AsyncRead + Unpin>(
                 tree_id,
                 code,
                 signal,
+                exit_reason,
             } => {
                 let tx = inner
                     .tree_exits
@@ -1466,7 +1467,11 @@ async fn control_read_loop<R: AsyncRead + Unpin>(
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&tree_id);
                 if let Some(tx) = tx {
-                    let _ = tx.send(Some(TreeExitOutcome::Exited(ExitStatus { code, signal })));
+                    let _ = tx.send(Some(TreeExitOutcome::Exited(ExitStatus {
+                        code,
+                        signal,
+                        reason: exit_reason,
+                    })));
                 }
             }
             AgentMessage::Response {

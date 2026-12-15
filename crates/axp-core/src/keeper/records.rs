@@ -342,6 +342,34 @@ pub fn create_keeper_dir(state_dir: &Path, owner: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Create the keeper directory of `owner` with a fresh key in it, off the async
+/// runtime. A failed key write removes the directory.
+///
+/// # Errors
+///
+/// Returns an error if the key cannot be generated, or the directory or the
+/// key file cannot be written.
+pub(crate) async fn prepare_keeper_dir(
+    state_dir: &Path,
+    owner: &str,
+) -> Result<(PathBuf, [u8; 32])> {
+    let state_dir = state_dir.to_path_buf();
+    let owner = owner.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let key = generate_keeper_key()?;
+        let dir = create_keeper_dir(&state_dir, &owner)?;
+        if let Err(err) = write_key_file(&dir, &key) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+        Ok((dir, key))
+    })
+    .await
+    .map_err(|e| Error::ExecutionFailed {
+        reason: format!("keeper directory setup task failed: {e}"),
+    })?
+}
+
 /// Write the 32-byte keeper authentication key to `<keeper_dir>/key` with mode `0600`.
 ///
 /// # Errors

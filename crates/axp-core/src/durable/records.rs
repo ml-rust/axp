@@ -89,6 +89,11 @@ pub struct KeeperRef {
     /// Windows named pipe path (`\\.\pipe\axp-keeper-<random>`), when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe_name: Option<String>,
+    /// Name of the tree's own Windows AppContainer profile, when the tree
+    /// does not use its session's profile. The runtime removes it after the
+    /// keeper ends (RFC 0009 §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_profile: Option<String>,
 }
 
 /// A job as a durable host admits it, written before the job starts.
@@ -163,6 +168,10 @@ pub struct ChannelRecord {
     /// Reattachable keeper reference when supervised by a keeper (RFC 0009 §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeper: Option<KeeperRef>,
+    /// Provider-assigned kept tree identifier of a reattachable terminal in an
+    /// environment (RFC 0009 §11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_tree_id: Option<String>,
 }
 
 impl ChannelRecord {
@@ -205,6 +214,7 @@ mod tests {
             dir: PathBuf::from("/var/lib/axp/keepers/j_1"),
             key_sha256: "a".repeat(64),
             pipe_name: None,
+            windows_profile: None,
         });
         let json_with_keeper = serde_json::to_string(&with_keeper).expect("serialize keeper job");
         let decoded_with_keeper: JobRecord =

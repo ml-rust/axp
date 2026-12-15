@@ -1887,6 +1887,7 @@ impl AxpRuntime {
             down_seq: 0,
             up_seq: 0,
             keeper: channel.keeper_ref(),
+            env_tree_id: channel.env_tree_id(),
         };
         if let Err(err) = store.put_channel(&record) {
             channel
@@ -1939,6 +1940,7 @@ impl AxpRuntime {
             down_seq: 0,
             up_seq: 0,
             keeper: None,
+            env_tree_id: None,
         };
         store.put_channel(&record)?;
         Ok(Some((store, channel_id)))
@@ -2112,7 +2114,7 @@ impl AxpRuntime {
     }
 
     /// Attach to a reachable channel as `Control` or `Observe`, optionally replaying from `from_seq`.
-    pub fn attach_channel(
+    pub async fn attach_channel(
         &self,
         session_id: &SessionId,
         channel_id: &ChannelId,
@@ -2120,11 +2122,12 @@ impl AxpRuntime {
         from_seq: Option<u64>,
     ) -> Result<ChannelAttachment> {
         self.attach_channel_with_epoch(session_id, channel_id, role, from_seq, None)
+            .await
     }
 
     /// Attach to a reachable channel with an optional prior `control_epoch` for
     /// lease-managed reattach settlement (RFC 0004 §4).
-    pub fn attach_channel_with_epoch(
+    pub async fn attach_channel_with_epoch(
         &self,
         session_id: &SessionId,
         channel_id: &ChannelId,
@@ -2145,15 +2148,17 @@ impl AxpRuntime {
                 guard.has_profile(axp_proto::PROFILE_LEASE),
             )
         };
-        self.channels.attach_channel(
-            session_id,
-            &caps,
-            channel_id,
-            role,
-            from_seq,
-            lease_aware,
-            control_epoch,
-        )
+        self.channels
+            .attach_channel(
+                session_id,
+                &caps,
+                channel_id,
+                role,
+                from_seq,
+                lease_aware,
+                control_epoch,
+            )
+            .await
     }
 
     fn active_lease_session_caps(&self, session_id: &SessionId) -> Result<CapabilitySet> {
@@ -2168,7 +2173,7 @@ impl AxpRuntime {
     }
 
     /// Acquire, request, or take over a control lease on `channel_id` (RFC 0004 §3).
-    pub fn lease_acquire(
+    pub async fn lease_acquire(
         &self,
         session_id: &SessionId,
         channel_id: &ChannelId,
@@ -2180,17 +2185,20 @@ impl AxpRuntime {
         let caps = self.active_lease_session_caps(session_id)?;
         self.channels
             .lease_acquire(session_id, &caps, channel_id, mode, ttl_ms, actor, note)
+            .await
     }
 
     /// Renew a held control lease owned by `session_id` (RFC 0004 §3).
-    pub fn lease_renew(
+    pub async fn lease_renew(
         &self,
         session_id: &SessionId,
         lease_id: &LeaseId,
         ttl_ms: Option<u64>,
     ) -> Result<LeaseRenewResponse> {
         self.active_lease_session_caps(session_id)?;
-        self.channels.lease_renew(session_id, lease_id, ttl_ms)
+        self.channels
+            .lease_renew(session_id, lease_id, ttl_ms)
+            .await
     }
 
     /// Release a held lease or cancel a pending lease request owned by `session_id` (RFC 0004 §3, §4).

@@ -508,6 +508,17 @@ pub fn classify_profile_for_sweep(
     SweepAction::RemoveOrphan
 }
 
+/// What [`AclJournal::remove_dead_owner_job_profile`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobProfileRemoval {
+    /// The ACL entries, the profile and its record are gone.
+    Removed,
+    /// The owner process still runs. Nothing changed.
+    OwnerRunning,
+    /// No job-scoped record of the profile exists. Nothing changed.
+    NotJobProfile,
+}
+
 /// Parse `<owner_pid>-<owner_start_time>-<session_id>` from a `state\tmp\`
 /// directory name (RFC 0007 §§3, 5).
 pub fn parse_tmp_dir_owner(name: &str) -> Option<(u32, u64)> {
@@ -595,7 +606,7 @@ mod win {
     use windows_sys::core::PWSTR;
 
     use super::{
-        JOURNAL_LOCK_TIMEOUT, JOURNAL_TAIL_WINDOW, JournalEntry, JournalReplay,
+        JOURNAL_LOCK_TIMEOUT, JOURNAL_TAIL_WINDOW, JobProfileRemoval, JournalEntry, JournalReplay,
         ObjectJournalRecord, ProfileJournalRecord, SweepAction, TailCheck, check_journal_tail,
         classify_profile_for_sweep, encode_journal_line, parse_scratch_dir_owner,
         parse_tmp_dir_owner, replay_journal_bytes, volume_lock_filename,
@@ -1686,6 +1697,71 @@ mod win {
                 self.compact()?;
             }
             Ok(())
+        }
+
+        /// Name a keeper process as the owner of `profile_name`
+        /// (RFC 0009 §14). The startup sweep keeps the profile while that
+        /// process lives. Returns `false` when the journal holds no record of
+        /// the profile.
+        ///
+        /// # Errors
+        ///
+        /// Returns a journal read or write error.
+        pub fn reassign_profile_owner(
+            &self,
+            profile_name: &WindowsProfileId,
+            owner_pid: u32,
+            owner_start_time: u64,
+        ) -> Result<bool, WindowsSandboxError> {
+            let replay = self.read_replay()?;
+            let Some(record) = replay.profiles.get(profile_name) else {
+                return Ok(false);
+            };
+            let updated = record
+                .clone()
+                .record_with_owner(owner_pid, owner_start_time);
+            self.append_entries(&[JournalEntry::Profile(updated)])?;
+            Ok(true)
+        }
+
+        /// Remove a job-scoped profile whose owner process has ended: its
+        /// ACL entries, the profile, then its record (RFC 0007 §5 steps 2,
+        /// 3 and 5). Changes nothing when the owner still runs, the record
+        /// is a session profile, or no record exists.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when ACL removal, profile deletion or the
+        /// journal write fails. The record stays for the next sweep.
+        pub fn remove_dead_owner_job_profile(
+            &self,
+            profile_name: &WindowsProfileId,
+        ) -> Result<JobProfileRemoval, WindowsSandboxError> {
+            let replay = self.read_replay()?;
+            let Some(record) = replay.profiles.get(profile_name) else {
+                return Ok(JobProfileRemoval::NotJobProfile);
+            };
+            if record.job_id.is_none() {
+                return Ok(JobProfileRemoval::NotJobProfile);
+            }
+            if is_owner_process_alive(record.owner_pid, record.owner_start_time) {
+                return Ok(JobProfileRemoval::OwnerRunning);
+            }
+            let sid = OwnedSid::derive_from_profile_name(profile_name.as_str())?;
+            let roots: Vec<FileIdentity> = replay
+                .grants
+                .get(profile_name)
+                .map(|gs| {
+                    gs.iter()
+                        .map(|g| FileIdentity::new(&g.root_volume_guid, g.root_file_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let objects = self.read_profile_objects(profile_name)?;
+            remove_profile_acls(&self.journal_dir, &sid, &roots, &objects, true)?;
+            delete_profile_by_name(profile_name.as_str(), None)?;
+            self.retire_profile(profile_name)?;
+            Ok(JobProfileRemoval::Removed)
         }
 
         /// Atomically compact `journal.jsonl` via `MoveFileExW` with

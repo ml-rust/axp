@@ -1,7 +1,7 @@
 //! Terminal keeper state machine, single-threaded PTY event loop, and
 //! server-side terminal keeper spawn helper (RFC 0009 §§4, 5, 8, 9, 10, 13).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use axp_proto::{TerminalCursor, TerminalScreenSnapshot};
 
@@ -64,7 +64,6 @@ pub struct TerminalKeeperCore {
     control_epoch: u64,
     lease_table_json: Option<String>,
     epoch_end_seqs: VecDeque<(u64, u64)>,
-    epoch_highest_applied: HashMap<u64, u64>,
 }
 
 impl TerminalKeeperCore {
@@ -98,7 +97,6 @@ impl TerminalKeeperCore {
             control_epoch: 0,
             lease_table_json: None,
             epoch_end_seqs: VecDeque::with_capacity(EPOCH_HISTORY_CAP),
-            epoch_highest_applied: HashMap::new(),
         }
     }
 
@@ -176,12 +174,6 @@ impl TerminalKeeperCore {
             .rev()
             .find(|(e, _)| *e == epoch)
             .map(|(_, end_seq)| *end_seq)
-    }
-
-    /// Highest upstream sequence number completely written for `epoch`, if any.
-    #[must_use]
-    pub fn epoch_highest_applied(&self, epoch: u64) -> Option<u64> {
-        self.epoch_highest_applied.get(&epoch).copied()
     }
 
     /// Total unwritten upstream bytes currently queued.
@@ -381,6 +373,13 @@ impl TerminalKeeperCore {
         UpEnqueueResult::Queued
     }
 
+    /// Take the place of a resize or a signal in the upstream sequence, which
+    /// it shares with the input around it. Returns `false` for a duplicate, a
+    /// stale epoch or a gap: the request must not be applied.
+    pub fn accept_control(&mut self, seq: u64, control_epoch: u64) -> bool {
+        self.enqueue_up(seq, control_epoch, Vec::new()) == UpEnqueueResult::Queued
+    }
+
     /// Borrow the unwritten suffix of the head upstream frame, if any.
     #[must_use]
     pub fn front_up_slice(&self) -> Option<&[u8]> {
@@ -393,8 +392,8 @@ impl TerminalKeeperCore {
     /// Record `n` bytes written from the head upstream frame to the PTY master.
     ///
     /// Marks `started = true` on the first byte written, advances `offset`,
-    /// pops completed frames, updates `last_written_seq` and
-    /// `epoch_highest_applied`, and returns the highest newly completed `seq`.
+    /// pops completed frames, updates `last_written_seq`, and returns the
+    /// highest newly completed `seq`.
     pub fn mark_bytes_written(&mut self, n: usize) -> Option<u64> {
         if n == 0 {
             return None;
@@ -425,18 +424,6 @@ impl TerminalKeeperCore {
                 break;
             };
             self.last_written_seq = Some(popped.seq);
-            self.record_epoch_applied(popped.control_epoch, popped.seq);
-        }
-    }
-
-    fn record_epoch_applied(&mut self, epoch: u64, seq: u64) {
-        self.epoch_highest_applied
-            .entry(epoch)
-            .and_modify(|cur| *cur = (*cur).max(seq))
-            .or_insert(seq);
-        if self.epoch_highest_applied.len() > EPOCH_HISTORY_CAP * 2 {
-            let min_keep = self.control_epoch.saturating_sub(EPOCH_HISTORY_CAP as u64);
-            self.epoch_highest_applied.retain(|&ep, _| ep >= min_keep);
         }
     }
 
@@ -475,6 +462,9 @@ impl TerminalKeeperCore {
         self.up_queue = kept;
         self.up_queued_bytes = new_queued_bytes;
 
+        // `enqueue_up` admits only frames of the current epoch, so every
+        // written frame belongs to an epoch at or below `old_ep`, and
+        // `last_written_seq` is the highest seq applied in them.
         let started_max = self
             .up_queue
             .iter()
@@ -515,7 +505,7 @@ pub struct KeeperTerminalConn {
     pub link: tokio::net::UnixStream,
     /// Authenticated named-pipe control link connected to the keeper.
     #[cfg(windows)]
-    pub link: super::link::AuthenticatedLink,
+    pub link: tokio::net::windows::named_pipe::NamedPipeClient,
     /// Named pipe path for Windows keeper reconnects.
     #[cfg(windows)]
     pub pipe_name: Option<String>,
@@ -537,24 +527,101 @@ pub async fn spawn_keeper_terminal(req: KeeperSpawnRequest) -> Result<KeeperTerm
             reason: "terminal keeper requires tty=true in KeeperSpawnSpec".to_owned(),
         });
     }
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     {
-        let conn = super::job_runner::spawn_keeper_process(req).await?;
+        let conn = super::job_runner::spawn_keeper_job(req).await?;
         Ok(KeeperTerminalConn {
             pid: conn.pid,
             pgid: conn.pgid,
             egress_port: conn.egress_port,
             egress_listeners: conn.egress_listeners,
             link: conn.link,
-            #[cfg(windows)]
-            pipe_name: conn.pipe_name,
             keeper_child: conn.keeper_child,
         })
+    }
+    #[cfg(windows)]
+    {
+        spawn_keeper_terminal_windows(req).await
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = req;
         Err(Error::NotImplemented("keeper terminal runner"))
+    }
+}
+
+/// Launch a Windows terminal keeper and run the spawn exchange on an async
+/// pipe client, so the server pump never blocks on the pipe (RFC 0009 §§5, 8).
+#[cfg(windows)]
+async fn spawn_keeper_terminal_windows(req: KeeperSpawnRequest) -> Result<KeeperTerminalConn> {
+    use super::frame_io::{recv_control_async, send_control_async};
+    use super::job_runner::{SPAWN_SPEC_TIMEOUT, launch_keeper, wait_keeper_ready};
+    use super::link::connect_and_authenticate_async;
+    use super::protocol::KeeperControl;
+
+    const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let launch_req = req.clone();
+    let (keeper_child, pipe_name, key) =
+        tokio::task::spawn_blocking(move || launch_keeper(&launch_req))
+            .await
+            .map_err(|e| Error::ExecutionFailed {
+                reason: format!("keeper launch task failed: {e}"),
+            })??;
+    let ready_pipe = pipe_name.clone();
+    let (mut keeper_child, ready) = tokio::task::spawn_blocking(move || {
+        let mut child = keeper_child;
+        let res = wait_keeper_ready(&ready_pipe, &mut child);
+        (child, res)
+    })
+    .await
+    .map_err(|e| Error::ExecutionFailed {
+        reason: format!("keeper readiness task failed: {e}"),
+    })?;
+
+    let exchange = async {
+        ready?;
+        let (mut link, _proto) =
+            connect_and_authenticate_async(&req.keeper_dir, &key, LOGIN_TIMEOUT).await?;
+        send_control_async(
+            &mut link,
+            &KeeperControl::Spawn {
+                spec: Box::new(req.spec.clone()),
+            },
+        )
+        .await?;
+        let reply = tokio::time::timeout(SPAWN_SPEC_TIMEOUT, recv_control_async(&mut link))
+            .await
+            .map_err(|_| Error::JobSpawn {
+                reason: "keeper did not answer the spawn spec within 10 s".to_owned(),
+            })??;
+        match reply {
+            KeeperControl::Spawned {
+                pid,
+                pgid,
+                egress_port,
+            } => Ok((link, pid, pgid, egress_port)),
+            KeeperControl::SpawnFailed { error, .. } => Err(Error::JobSpawn { reason: error }),
+            other => Err(Error::ExecutionFailed {
+                reason: format!("unexpected keeper control after Spawn: {other:?}"),
+            }),
+        }
+    };
+    match exchange.await {
+        Ok((link, pid, pgid, egress_port)) => Ok(KeeperTerminalConn {
+            pid,
+            pgid,
+            egress_port,
+            egress_listeners: Vec::new(),
+            link,
+            pipe_name: Some(pipe_name),
+            keeper_child,
+        }),
+        Err(err) => {
+            let _ = keeper_child.kill();
+            let _ = tokio::task::spawn_blocking(move || keeper_child.wait()).await;
+            Err(err)
+        }
     }
 }
 
@@ -574,8 +641,9 @@ mod unix_terminal_runner {
 
     use super::*;
     use crate::keeper::job_runner::{
-        KeeperLog, StopDeadlines, clone_controller_async, flush_controller_bounded,
-        sandbox_err_to_spawn_failed, send_control_async, send_fds_retry, sleep_opt,
+        KeeperLog, StopDeadlines, TreeExit, TreeState, clone_controller_async,
+        flush_controller_bounded, handoff_status_fds, recv_tree_streams,
+        sandbox_err_to_spawn_failed, send_control_async, send_fds_async, sleep_opt,
         system_time_to_unix_ms, wait_controller_readable, wait_controller_writable,
     };
     use crate::keeper::link::{ChallengeStore, ControllerLink, PendingPool};
@@ -616,7 +684,7 @@ mod unix_terminal_runner {
         }
     }
 
-    fn signal_name_to_number(name: &str) -> Option<i32> {
+    pub(crate) fn signal_name_to_number(name: &str) -> Option<i32> {
         match name {
             "SIGHUP" => Some(POSIX_SIGHUP),
             "SIGINT" => Some(POSIX_SIGINT),
@@ -656,11 +724,192 @@ mod unix_terminal_runner {
         }
     }
 
+    fn spawn_failed(error: String, cause: Option<&str>, path: Option<String>) -> KeeperControl {
+        KeeperControl::SpawnFailed {
+            error,
+            cause: cause.map(str::to_owned),
+            path,
+        }
+    }
+
+    /// The terminal tree behind the PTY master.
+    enum PtyTree {
+        Child(Box<PtyHandle>),
+        Env,
+    }
+
+    impl PtyTree {
+        /// Wait for the first process to exit. An environment tree's exit
+        /// arrives on the link, so this never ends for one.
+        async fn wait(&mut self) -> TreeExit {
+            let Self::Child(pty) = self else {
+                return std::future::pending().await;
+            };
+            match pty.wait().await {
+                Ok(PtyExitStatus::Code(code)) => TreeExit {
+                    reason: KeeperExitReason::Exited,
+                    exit_code: Some(code),
+                    signal: None,
+                },
+                Ok(PtyExitStatus::Signal(name)) => TreeExit {
+                    reason: KeeperExitReason::Exited,
+                    exit_code: None,
+                    signal: signal_name_to_number(&name),
+                },
+                Err(_) => TreeExit::INTERRUPTED,
+            }
+        }
+
+        /// Kill the host tree and reap its first process. The runtime kills an
+        /// environment tree through its agent.
+        async fn teardown(&mut self, pgid: Option<u32>, keeper_pid: u32) {
+            if let Self::Child(pty) = self {
+                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
+                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty.wait()).await;
+            }
+        }
+    }
+
+    /// A started terminal tree and what `Spawned` reports about it.
+    struct StartedPty {
+        tree: PtyTree,
+        pty_io: std::sync::Arc<PtyIo>,
+        pid: u32,
+        pgid: Option<u32>,
+        egress_port: Option<u16>,
+        egress_listeners: Vec<std::net::TcpListener>,
+    }
+
+    /// Take over the PTY master of an environment tree.
+    async fn adopt_env_terminal(link: &UnixStream) -> std::io::Result<StartedPty> {
+        let master = recv_tree_streams(link, 1)
+            .await?
+            .pop()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(StartedPty {
+            tree: PtyTree::Env,
+            pty_io: std::sync::Arc::new(PtyIo::from_master(master)?),
+            pid: 0,
+            pgid: None,
+            egress_port: None,
+            egress_listeners: Vec::new(),
+        })
+    }
+
+    /// Spawn the host PTY tree of `spec` under its sandbox policy. The error is
+    /// the `SpawnFailed` reply.
+    async fn spawn_pty_tree(
+        spec: &KeeperSpawnSpec,
+        keeper_pid: u32,
+        klog: &mut KeeperLog,
+    ) -> std::result::Result<StartedPty, KeeperControl> {
+        let Some(program) = spec.argv.first() else {
+            return Err(spawn_failed(
+                "keeper SpawnSpec argv cannot be empty".to_owned(),
+                None,
+                None,
+            ));
+        };
+        let spawn_log = match &spec.spawn_log_path {
+            Some(path) => Some(axp_sandbox::SpawnLog::open(path).map_err(|e| {
+                klog.log(&format!("failed opening child spawn log: {e}"));
+                spawn_failed(
+                    format!("failed opening spawn log: {e}"),
+                    None,
+                    Some(path.display().to_string()),
+                )
+            })?),
+            None => None,
+        };
+
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(&spec.argv[1..]);
+        cmd.env_clear();
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        if !spec.cwd.as_os_str().is_empty() {
+            cmd.current_dir(&spec.cwd);
+        }
+        cmd.kill_on_drop(false);
+        axp_sandbox::install_pdeathsig_hook(cmd.as_std_mut(), keeper_pid);
+
+        let policy = spec.policy.clone().with_tty(true);
+        let use_egress = spec.egress_proxy && policy.tier != EnforcementTier::DevNone;
+        let egress_cause = use_egress.then_some("egress_setup_failed");
+        let (pty_handle, handoff) = PtyHandle::spawn_recorded(
+            cmd,
+            &policy,
+            spec.cols,
+            spec.rows,
+            spawn_log.as_ref(),
+            |cmd, handoff| {
+                if use_egress
+                    && let (Some(port), Some(pw)) =
+                        (handoff.proxy_port(), spec.egress_credential.as_deref())
+                {
+                    for (k, v) in crate::egress::proxy_env_vars(port, pw) {
+                        cmd.env(k, v);
+                    }
+                }
+            },
+        )
+        .map_err(sandbox_err_to_spawn_failed)?;
+
+        let pid = pty_handle.pgid();
+        let pgid = Some(pid);
+        let pty_io = pty_handle.io();
+        let mut tree = PtyTree::Child(Box::new(pty_handle));
+
+        let egress_port = use_egress.then(|| handoff.proxy_port()).flatten();
+        if use_egress && egress_port.is_none() {
+            tree.teardown(pgid, keeper_pid).await;
+            return Err(spawn_failed(
+                "missing egress proxy port from sandbox handoff".to_owned(),
+                egress_cause,
+                None,
+            ));
+        }
+        let egress_listeners = match handoff.finish() {
+            Ok(listeners) => listeners,
+            Err(err) => {
+                tree.teardown(pgid, keeper_pid).await;
+                return Err(if use_egress {
+                    spawn_failed(err.to_string(), egress_cause, None)
+                } else {
+                    sandbox_err_to_spawn_failed(err)
+                });
+            }
+        };
+        if use_egress && egress_listeners.is_empty() {
+            tree.teardown(pgid, keeper_pid).await;
+            return Err(spawn_failed(
+                "no egress listeners returned by sandbox handoff".to_owned(),
+                egress_cause,
+                None,
+            ));
+        }
+        for listener in &egress_listeners {
+            let _ = listener.set_nonblocking(true);
+        }
+
+        Ok(StartedPty {
+            tree,
+            pty_io,
+            pid,
+            pgid,
+            egress_port,
+            egress_listeners,
+        })
+    }
+
     enum DrainOutcome {
         Continue,
         Stop(KeeperExitReason),
         Detached,
         Disconnected,
+        /// A `StatusResp` is queued and the egress listener fds go after it.
+        HandoffFds,
     }
 
     /// Run the single-threaded terminal PTY and lease keeper event loop
@@ -674,153 +923,40 @@ mod unix_terminal_runner {
         mut klog: KeeperLog,
         mut sigterm: Signal,
     ) -> i32 {
-        if spec.argv.is_empty() {
-            let _ = send_control_async(
-                &mut first_link,
-                &KeeperControl::SpawnFailed {
-                    error: "keeper SpawnSpec argv cannot be empty".to_owned(),
-                    cause: None,
-                    path: None,
-                },
-            )
-            .await;
-            return 1;
-        }
-        if spec.cols == 0 || spec.rows == 0 {
-            let _ = send_control_async(
-                &mut first_link,
-                &KeeperControl::SpawnFailed {
-                    error: "terminal cols and rows must be greater than 0".to_owned(),
-                    cause: None,
-                    path: None,
-                },
-            )
-            .await;
-            return 1;
-        }
-
-        let spawn_log = if let Some(sl_path) = &spec.spawn_log_path {
-            match axp_sandbox::SpawnLog::open(sl_path) {
-                Ok(log) => Some(log),
-                Err(e) => {
-                    klog.log(&format!("failed opening child spawn log: {e}"));
-                    let _ = send_control_async(
-                        &mut first_link,
-                        &KeeperControl::SpawnFailed {
-                            error: format!("failed opening spawn log: {e}"),
-                            cause: None,
-                            path: Some(sl_path.display().to_string()),
-                        },
-                    )
-                    .await;
-                    return 1;
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut cmd = tokio::process::Command::new(&spec.argv[0]);
-        cmd.args(&spec.argv[1..]);
-        cmd.env_clear();
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        if !spec.cwd.as_os_str().is_empty() {
-            cmd.current_dir(&spec.cwd);
-        }
-        cmd.kill_on_drop(false);
-
+        // Start the supervised PTY tree, or take over an environment tree that
+        // its agent started.
         let keeper_pid = std::process::id();
-        axp_sandbox::install_pdeathsig_hook(cmd.as_std_mut(), keeper_pid);
-
-        let policy = spec.policy.clone().with_tty(true);
-        let use_egress = spec.egress_proxy && policy.tier != EnforcementTier::DevNone;
-        let egress_cred = spec.egress_credential.clone();
-
-        let (mut pty_handle, handoff) = match PtyHandle::spawn_recorded(
-            cmd,
-            &policy,
-            spec.cols,
-            spec.rows,
-            spawn_log.as_ref(),
-            |cmd, handoff| {
-                if use_egress
-                    && let (Some(port), Some(pw)) = (handoff.proxy_port(), egress_cred.as_deref())
-                {
-                    for (k, v) in crate::egress::proxy_env_vars(port, pw) {
-                        cmd.env(k, v);
-                    }
-                }
-            },
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let msg = sandbox_err_to_spawn_failed(err);
-                let _ = send_control_async(&mut first_link, &msg).await;
-                return 1;
-            }
-        };
-
-        let child_pid = pty_handle.pgid();
-        let pgid = Some(child_pid);
-        let egress_port = if use_egress {
-            handoff.proxy_port()
+        let started = if spec.cols == 0 || spec.rows == 0 {
+            Err(spawn_failed(
+                "terminal cols and rows must be greater than 0".to_owned(),
+                None,
+                None,
+            ))
+        } else if spec.env_tree {
+            adopt_env_terminal(&first_link).await.map_err(|e| {
+                spawn_failed(
+                    format!("failed taking over the terminal stream: {e}"),
+                    None,
+                    None,
+                )
+            })
         } else {
-            None
+            spawn_pty_tree(&spec, keeper_pid, &mut klog).await
         };
-
-        if use_egress && egress_port.is_none() {
-            axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-            let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
-            let _ = send_control_async(
-                &mut first_link,
-                &KeeperControl::SpawnFailed {
-                    error: "missing egress proxy port from sandbox handoff".to_owned(),
-                    cause: Some("egress_setup_failed".to_owned()),
-                    path: None,
-                },
-            )
-            .await;
-            return 1;
-        }
-
-        let egress_listeners = match handoff.finish() {
-            Ok(listeners) => listeners,
-            Err(err) => {
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
-                let msg = if use_egress {
-                    KeeperControl::SpawnFailed {
-                        error: err.to_string(),
-                        cause: Some("egress_setup_failed".to_owned()),
-                        path: None,
-                    }
-                } else {
-                    sandbox_err_to_spawn_failed(err)
-                };
-                let _ = send_control_async(&mut first_link, &msg).await;
+        let StartedPty {
+            mut tree,
+            pty_io,
+            pid: child_pid,
+            pgid,
+            egress_port,
+            egress_listeners,
+        } = match started {
+            Ok(started) => started,
+            Err(failed) => {
+                let _ = send_control_async(&mut first_link, &failed).await;
                 return 1;
             }
         };
-
-        if use_egress && egress_listeners.is_empty() {
-            axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-            let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
-            let _ = send_control_async(
-                &mut first_link,
-                &KeeperControl::SpawnFailed {
-                    error: "no egress listeners returned by sandbox handoff".to_owned(),
-                    cause: Some("egress_setup_failed".to_owned()),
-                    path: None,
-                },
-            )
-            .await;
-            return 1;
-        }
-        for listener in &egress_listeners {
-            let _ = listener.set_nonblocking(true);
-        }
 
         // Open the listen socket and challenge file ONLY AFTER the PTY spawned
         // and BEFORE sending `Spawned` so callers can connect as soon as the
@@ -829,8 +965,7 @@ mod unix_terminal_runner {
             Ok(l) => l,
             Err(e) => {
                 klog.log(&format!("failed binding keeper listen socket: {e}"));
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+                tree.teardown(pgid, keeper_pid).await;
                 return 1;
             }
         };
@@ -838,8 +973,7 @@ mod unix_terminal_runner {
             Ok(c) => c,
             Err(e) => {
                 klog.log(&format!("failed initializing challenge store: {e}"));
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+                tree.teardown(pgid, keeper_pid).await;
                 return 1;
             }
         };
@@ -855,8 +989,7 @@ mod unix_terminal_runner {
         .await
         {
             klog.log(&format!("failed sending Spawned reply: {e}"));
-            axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-            let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+            tree.teardown(pgid, keeper_pid).await;
             return 1;
         }
 
@@ -864,18 +997,16 @@ mod unix_terminal_runner {
             Ok(s) => s,
             Err(e) => {
                 klog.log(&format!("failed converting first link to std: {e}"));
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+                tree.teardown(pgid, keeper_pid).await;
                 return 1;
             }
         };
 
         if egress_port.is_some() {
             let raw_fds: Vec<RawFd> = egress_listeners.iter().map(AsRawFd::as_raw_fd).collect();
-            if let Err(e) = send_fds_retry(&first_link_std, &raw_fds) {
+            if let Err(e) = send_fds_async(&first_link_std, &raw_fds).await {
                 klog.log(&format!("failed sending egress fds via SCM_RIGHTS: {e}"));
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+                tree.teardown(pgid, keeper_pid).await;
                 return 1;
             }
         }
@@ -894,8 +1025,7 @@ mod unix_terminal_runner {
             Ok(a) => a,
             Err(e) => {
                 klog.log(&format!("failed wrapping keeper listener in AsyncFd: {e}"));
-                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+                tree.teardown(pgid, keeper_pid).await;
                 return 1;
             }
         };
@@ -920,7 +1050,6 @@ mod unix_terminal_runner {
             window_bytes,
             spec.terminal_snapshot,
         );
-        let pty_io = pty_handle.io();
 
         let mut controller_async = clone_controller_async(&mut pool);
         let mut deadlines = StopDeadlines::new(
@@ -936,7 +1065,10 @@ mod unix_terminal_runner {
 
         let mut pty_eof = false;
         let mut pty_write_failed = false;
-        let mut pty_status: Option<std::io::Result<PtyExitStatus>> = None;
+        let mut state = TreeState {
+            env_tree: spec.env_tree,
+            exit: None,
+        };
         let mut stop_reason: Option<KeeperExitReason> = None;
         let mut post_exit_grace_deadline: Option<Instant> = None;
 
@@ -948,7 +1080,10 @@ mod unix_terminal_runner {
         let mut up_buf = [0u8; PTY_IO_BUF_BYTES];
 
         loop {
-            let tree_ended = pty_eof && pty_status.is_some();
+            let tree_ended = pty_eof && state.exit.is_some();
+            if state.env_tree && pty_eof && !tree_ended {
+                deadlines.on_streams_ended(Instant::now());
+            }
             if let Some(reason) =
                 deadlines.check_expired(Instant::now(), system_time_to_unix_ms(SystemTime::now()))
             {
@@ -1027,7 +1162,7 @@ mod unix_terminal_runner {
                 }
             }
 
-            let up_len = if !pty_write_failed && pty_status.is_none() {
+            let up_len = if !pty_write_failed && state.exit.is_none() {
                 if let Some(slice) = core.front_up_slice() {
                     let n = slice.len().min(up_buf.len());
                     up_buf[..n].copy_from_slice(&slice[..n]);
@@ -1067,10 +1202,12 @@ mod unix_terminal_runner {
                     match res {
                         Ok(mut guard) => {
                             guard.clear_ready();
-                            let outcome = drain_controller_frames(
+                            let outcome = drain_with_handoff(
                                 &mut pool,
+                                &controller_async,
                                 &mut deadlines,
                                 !tree_ended,
+                                &mut state,
                                 &mut core,
                                 &pty_io,
                                 max_frame_bytes,
@@ -1080,9 +1217,10 @@ mod unix_terminal_runner {
                                 &mut replay_queue,
                                 &mut pending_written,
                                 &mut klog,
-                            );
+                            )
+                            .await;
                             match outcome {
-                                DrainOutcome::Continue => {}
+                                DrainOutcome::Continue | DrainOutcome::HandoffFds => {}
                                 DrainOutcome::Stop(reason) => {
                                     if !tree_ended {
                                         stop_reason = Some(reason);
@@ -1121,6 +1259,7 @@ mod unix_terminal_runner {
                             &mut deadlines,
                             &owner,
                             !tree_ended,
+                            &mut state,
                             &mut core,
                             &pty_io,
                             max_frame_bytes,
@@ -1131,7 +1270,9 @@ mod unix_terminal_runner {
                             &mut pending_written,
                             &mut post_exit_grace_deadline,
                             &mut klog,
-                        ) {
+                        )
+                        .await
+                        {
                             if !tree_ended {
                                 stop_reason = Some(reason);
                             }
@@ -1166,8 +1307,8 @@ mod unix_terminal_runner {
                     }
                 }
 
-                res = pty_handle.wait(), if pty_status.is_none() => {
-                    pty_status = Some(res);
+                exit = tree.wait(), if state.exit.is_none() => {
+                    state.exit = Some(exit);
                 }
 
                 res = pty_io.write(&up_buf[..up_len]), if up_len > 0 => {
@@ -1236,6 +1377,7 @@ mod unix_terminal_runner {
                             &mut deadlines,
                             &owner,
                             !tree_ended,
+                            &mut state,
                             &mut core,
                             &pty_io,
                             max_frame_bytes,
@@ -1247,6 +1389,7 @@ mod unix_terminal_runner {
                             &mut post_exit_grace_deadline,
                             &mut klog,
                         )
+                        .await
                     {
                         if !tree_ended {
                             stop_reason = Some(reason);
@@ -1259,7 +1402,9 @@ mod unix_terminal_runner {
 
         // Teardown on Kill, deadline expiry while running, or SIGTERM while running.
         if stop_reason.is_some() {
-            axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
+            if !spec.env_tree {
+                axp_sandbox::teardown_keeper_descendants(pgid, keeper_pid);
+            }
             if !pty_eof {
                 let drain_fut = async {
                     while !pty_eof {
@@ -1273,46 +1418,26 @@ mod unix_terminal_runner {
                 };
                 let _ = tokio::time::timeout(TEARDOWN_DRAIN_GRACE, drain_fut).await;
             }
-            if pty_status.is_none() {
-                let _ = tokio::time::timeout(TEARDOWN_WAIT_TIMEOUT, pty_handle.wait()).await;
+            if state.exit.is_none() {
+                tree.teardown(pgid, keeper_pid).await;
             }
         }
 
-        let mut exit_record = match stop_reason {
-            Some(reason) => KeeperExitRecord {
-                owner: owner.clone(),
+        let exit = match stop_reason {
+            Some(reason) => TreeExit {
+                reason,
                 exit_code: None,
                 signal: None,
-                reason,
-                retained_frames: core.unconfirmed_retained_frames(),
-                hmac_hex: String::new(),
             },
-            None => match pty_status {
-                Some(Ok(PtyExitStatus::Code(code))) => KeeperExitRecord {
-                    owner: owner.clone(),
-                    exit_code: Some(code),
-                    signal: None,
-                    reason: KeeperExitReason::Exited,
-                    retained_frames: core.unconfirmed_retained_frames(),
-                    hmac_hex: String::new(),
-                },
-                Some(Ok(PtyExitStatus::Signal(sig_name))) => KeeperExitRecord {
-                    owner: owner.clone(),
-                    exit_code: None,
-                    signal: signal_name_to_number(&sig_name),
-                    reason: KeeperExitReason::Exited,
-                    retained_frames: core.unconfirmed_retained_frames(),
-                    hmac_hex: String::new(),
-                },
-                Some(Err(_)) | None => KeeperExitRecord {
-                    owner: owner.clone(),
-                    exit_code: None,
-                    signal: None,
-                    reason: KeeperExitReason::Interrupted,
-                    retained_frames: core.unconfirmed_retained_frames(),
-                    hmac_hex: String::new(),
-                },
-            },
+            None => state.exit.unwrap_or(TreeExit::INTERRUPTED),
+        };
+        let mut exit_record = KeeperExitRecord {
+            owner: owner.clone(),
+            exit_code: exit.exit_code,
+            signal: exit.signal,
+            reason: exit.reason,
+            retained_frames: core.unconfirmed_retained_frames(),
+            hmac_hex: String::new(),
         };
 
         if let Err(e) = write_exit_atomic(&keeper_dir, &key, &mut exit_record) {
@@ -1336,7 +1461,7 @@ mod unix_terminal_runner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn drive_pool_step(
+    async fn drive_pool_step(
         pool: &mut PendingPool,
         key: &[u8; 32],
         challenges: &mut ChallengeStore,
@@ -1344,6 +1469,7 @@ mod unix_terminal_runner {
         deadlines: &mut StopDeadlines,
         owner: &str,
         running: bool,
+        state: &mut TreeState,
         core: &mut TerminalKeeperCore,
         pty_io: &PtyIo,
         max_frame_bytes: usize,
@@ -1386,10 +1512,12 @@ mod unix_terminal_runner {
             }
         }
 
-        match drain_controller_frames(
+        match drain_with_handoff(
             pool,
+            controller_async,
             deadlines,
             running,
+            state,
             core,
             pty_io,
             max_frame_bytes,
@@ -1399,8 +1527,10 @@ mod unix_terminal_runner {
             replay_queue,
             pending_written,
             klog,
-        ) {
-            DrainOutcome::Continue => None,
+        )
+        .await
+        {
+            DrainOutcome::Continue | DrainOutcome::HandoffFds => None,
             DrainOutcome::Stop(reason) => Some(reason),
             DrainOutcome::Detached | DrainOutcome::Disconnected => {
                 pool.close_controller();
@@ -1414,11 +1544,57 @@ mod unix_terminal_runner {
         }
     }
 
+    /// Drain controller frames, sending egress listener fds whenever a
+    /// `StatusResp` asks for them, until no frame is left.
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_with_handoff(
+        pool: &mut PendingPool,
+        controller_async: &Option<AsyncFd<OwnedFd>>,
+        deadlines: &mut StopDeadlines,
+        running: bool,
+        state: &mut TreeState,
+        core: &mut TerminalKeeperCore,
+        pty_io: &PtyIo,
+        max_frame_bytes: usize,
+        egress_credential: Option<&str>,
+        egress_listeners: &[std::net::TcpListener],
+        live_down_cursor: &mut u64,
+        replay_queue: &mut VecDeque<KeeperControl>,
+        pending_written: &mut Option<u64>,
+        klog: &mut KeeperLog,
+    ) -> DrainOutcome {
+        loop {
+            let outcome = drain_controller_frames(
+                pool,
+                deadlines,
+                running,
+                state,
+                core,
+                pty_io,
+                max_frame_bytes,
+                egress_credential,
+                egress_listeners,
+                live_down_cursor,
+                replay_queue,
+                pending_written,
+                klog,
+            );
+            if !matches!(outcome, DrainOutcome::HandoffFds) {
+                return outcome;
+            }
+            let fds: Vec<RawFd> = egress_listeners.iter().map(AsRawFd::as_raw_fd).collect();
+            if !handoff_status_fds(pool, controller_async, &fds).await {
+                return DrainOutcome::Disconnected;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn drain_controller_frames(
         pool: &mut PendingPool,
         deadlines: &mut StopDeadlines,
         running: bool,
+        state: &mut TreeState,
         core: &mut TerminalKeeperCore,
         pty_io: &PtyIo,
         max_frame_bytes: usize,
@@ -1444,11 +1620,23 @@ mod unix_terminal_runner {
                             session_expires_at_ms,
                             session_idle_deadline_ms,
                         } => {
-                            deadlines.update_session_deadlines(
-                                session_expires_at_ms,
-                                session_idle_deadline_ms,
-                            );
+                            // The agent stops an environment tree at these.
+                            if !state.env_tree {
+                                deadlines.update_session_deadlines(
+                                    session_expires_at_ms,
+                                    session_idle_deadline_ms,
+                                );
+                            }
                         }
+                        KeeperControl::TreeExited {
+                            reason,
+                            exit_code,
+                            signal,
+                        } => state.on_tree_exited(TreeExit {
+                            reason,
+                            exit_code,
+                            signal,
+                        }),
                         KeeperControl::Kill { reason } => {
                             return DrainOutcome::Stop(reason);
                         }
@@ -1553,14 +1741,27 @@ mod unix_terminal_runner {
                         KeeperControl::TerminalDownAck { seq } => {
                             core.confirm_down(seq);
                         }
-                        KeeperControl::TerminalResize { cols, rows } => {
-                            if cols > 0 && rows > 0 {
+                        KeeperControl::TerminalResize {
+                            seq,
+                            control_epoch,
+                            cols,
+                            rows,
+                        } => {
+                            if core.accept_control(seq, control_epoch) && cols > 0 && rows > 0 {
                                 let _ = pty_io.resize(cols, rows);
                                 core.resize(cols, rows);
                             }
                         }
-                        KeeperControl::TerminalSignal { signal } => {
-                            if let Some(sig) = parse_terminal_signal(&signal) {
+                        KeeperControl::TerminalSignal {
+                            seq,
+                            control_epoch,
+                            signal,
+                        } => {
+                            // The agent signals an environment tree.
+                            if core.accept_control(seq, control_epoch)
+                                && !state.env_tree
+                                && let Some(sig) = parse_terminal_signal(&signal)
+                            {
                                 let _ = pty_io.signal(sig);
                             }
                         }
@@ -1596,6 +1797,7 @@ mod unix_terminal_runner {
                                 running,
                                 seq: core.down_next_seq(),
                                 up_next_seq: core.up_next_seq(),
+                                last_written_seq: core.last_written_seq(),
                                 control_epoch: core.control_epoch(),
                                 lease_table_json: core.lease_table_json().map(str::to_owned),
                                 egress_credential: egress_credential.map(str::to_owned),
@@ -1604,22 +1806,7 @@ mod unix_terminal_runner {
                                 return DrainOutcome::Disconnected;
                             }
                             if !egress_listeners.is_empty() && egress_credential.is_some() {
-                                let mut attempts = 0usize;
-                                loop {
-                                    match ctrl.try_flush_write() {
-                                        Ok(true) => break,
-                                        Ok(false) if attempts < 100 => {
-                                            attempts += 1;
-                                            std::thread::sleep(Duration::from_millis(1));
-                                        }
-                                        _ => return DrainOutcome::Disconnected,
-                                    }
-                                }
-                                let fds: Vec<RawFd> =
-                                    egress_listeners.iter().map(AsRawFd::as_raw_fd).collect();
-                                if send_fds_retry(ctrl.stream(), &fds).is_err() {
-                                    return DrainOutcome::Disconnected;
-                                }
+                                return DrainOutcome::HandoffFds;
                             } else if ctrl.try_flush_write().is_err() {
                                 return DrainOutcome::Disconnected;
                             }
@@ -1634,7 +1821,7 @@ mod unix_terminal_runner {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_terminal_runner::run_terminal_keeper_loop;
+pub(crate) use unix_terminal_runner::{run_terminal_keeper_loop, signal_name_to_number};
 
 #[cfg(windows)]
 mod win_terminal_runner {
@@ -1653,30 +1840,27 @@ mod win_terminal_runner {
         DEFAULT_CONPTY_SHUTDOWN_GRACE, WindowsAppContainerLaunch, WindowsJobExit, WindowsJobLimits,
         WindowsJobObject, WindowsPtyHandle, WindowsPtyIo, WindowsPtySpawnSpec,
     };
+    use tokio::net::windows::named_pipe::NamedPipeServer;
     use tokio::sync::mpsc;
     use tokio::time::Instant;
 
     use super::*;
-    use crate::keeper::job_runner::{StopDeadlines, send_control, system_time_to_unix_ms};
+    use crate::keeper::frame_io::send_control_async;
+    use crate::keeper::job_runner::{StopDeadlines, sleep_opt, system_time_to_unix_ms};
     use crate::keeper::link::ChallengeStore;
     use crate::keeper::protocol::{
-        AuthFrame1, AuthFrame2, FrameKind, KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl,
-        KeeperKind, KeeperSpawnSpec, MAX_FRAME_BYTES, compute_auth2_proof, decode_control_frame,
-        read_frame, verify_auth1_proof, write_frame,
+        KEEPER_PROTO_MAX, KEEPER_PROTO_MIN, KeeperControl, KeeperKind, KeeperSpawnSpec,
+        MAX_FRAME_BYTES,
     };
     use crate::keeper::records::{KeeperExitReason, KeeperExitRecord, write_exit_atomic};
+    use crate::keeper::win_pipe::{self, ActiveLink, LinkChange};
 
     const PTY_IO_BUF_BYTES: usize = 8192;
     const MAX_PTY_READ_CHUNKS_PER_TURN: usize = 4;
     const MAX_PTY_READ_BYTES_PER_TURN: usize = 64 * 1024;
     const TEARDOWN_DRAIN_GRACE: Duration = Duration::from_millis(250);
     const POST_EXIT_CONNECTED_GRACE: Duration = Duration::from_millis(250);
-
-    enum PipeEvent {
-        Connected(Arc<Mutex<std::fs::File>>),
-        Control(KeeperControl),
-        Disconnected,
-    }
+    const EXIT_NOTIFY_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 
     fn parse_windows_terminal_signal(name: &str) -> Option<TerminalSignal> {
         match name.trim().to_ascii_uppercase().as_str() {
@@ -1707,161 +1891,39 @@ mod win_terminal_runner {
         ensure_private_helper_exe(state_root).map_err(|e| e.to_string())
     }
 
-    fn authenticate_pipe_client(
-        pipe: &mut std::fs::File,
-        key: &[u8; 32],
-        challenges: &mut ChallengeStore,
-        job: Option<&WindowsJobObject>,
-    ) -> Result<()> {
-        axp_sandbox::accept_keeper_named_pipe(pipe).map_err(|e| Error::InvalidToken {
-            reason: format!("named pipe accept failed: {e}"),
-        })?;
-        if !axp_sandbox::verify_windows_pipe_peer(pipe, job).unwrap_or(false) {
-            return Err(Error::InvalidToken {
-                reason: "named pipe peer verification failed".to_owned(),
-            });
-        }
-        let (kind, payload) = read_frame(pipe)?;
-        if kind != FrameKind::Auth {
-            return Err(Error::InvalidToken {
-                reason: format!("expected AuthFrame1, got {kind:?}"),
-            });
-        }
-        let frame1: AuthFrame1 =
-            serde_json::from_slice(&payload).map_err(|e| Error::InvalidToken {
-                reason: format!("invalid AuthFrame1 payload: {e}"),
-            })?;
-        if !verify_auth1_proof(key, challenges.current(), &frame1) {
-            return Err(Error::InvalidToken {
-                reason: "keeper Frame 1 HMAC verification failed".to_owned(),
-            });
-        }
-        challenges.rotate()?;
-        let mut keeper_nonce = [0u8; 32];
-        getrandom::getrandom(&mut keeper_nonce).map_err(|_| Error::Entropy)?;
-        let frame2 = AuthFrame2 {
-            keeper_nonce,
-            proof: compute_auth2_proof(key, &frame1.server_nonce, &keeper_nonce),
-            proto_min: KEEPER_PROTO_MIN,
-            proto_max: KEEPER_PROTO_MAX,
-        };
-        let frame2_json = serde_json::to_vec(&frame2).map_err(|e| Error::ExecutionFailed {
-            reason: format!("serialize AuthFrame2 failed: {e}"),
-        })?;
-        write_frame(pipe, FrameKind::Auth, &frame2_json)
-    }
-
-    fn spawn_pipe_accept_thread(
-        pipe_name: String,
-        key: [u8; 32],
-        mut challenges: ChallengeStore,
-        job_obj: Arc<WindowsJobObject>,
-        initial_pipe: std::fs::File,
-        tx: mpsc::UnboundedSender<PipeEvent>,
-    ) {
-        std::thread::spawn(move || {
-            let mut current_pipe = Some(initial_pipe);
-            loop {
-                let (pipe, already_authed) = match current_pipe.take() {
-                    Some(p) => (p, true),
-                    None => match axp_sandbox::create_keeper_named_pipe(&pipe_name, false) {
-                        Ok(p) => (p, false),
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(50));
-                            continue;
-                        }
-                    },
-                };
-                let mut reader_pipe = match pipe.try_clone() {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                if !already_authed {
-                    if authenticate_pipe_client(
-                        &mut reader_pipe,
-                        &key,
-                        &mut challenges,
-                        Some(&job_obj),
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    let writer = Arc::new(Mutex::new(pipe));
-                    if tx.send(PipeEvent::Connected(writer)).is_err() {
-                        break;
-                    }
-                }
-                while let Ok((kind, bytes)) = read_frame(&mut reader_pipe) {
-                    if let Ok(ctrl) = decode_control_frame(kind, &bytes)
-                        && tx.send(PipeEvent::Control(ctrl)).is_err()
-                    {
-                        return;
-                    }
-                }
-                if tx.send(PipeEvent::Disconnected).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
-    fn send_writer_control(
-        active_writer: &mut Option<Arc<Mutex<std::fs::File>>>,
-        msg: &KeeperControl,
-    ) -> bool {
-        let Some(writer_arc) = active_writer.as_ref() else {
-            return false;
-        };
-        let Ok(mut guard) = writer_arc.lock() else {
-            return false;
-        };
-        if send_control(&mut guard, msg).is_err() {
-            drop(guard);
-            *active_writer = None;
-            return false;
-        }
-        true
-    }
-
-    async fn sleep_opt(opt: Option<Duration>) {
-        match opt {
-            Some(d) => tokio::time::sleep(d).await,
-            None => std::future::pending().await,
-        }
-    }
-
     /// Run the single-threaded Windows ConPTY and lease keeper event loop after
     /// `KeeperControl::Spawn { spec }` has been received (RFC 0009 §§8–10, §13).
-    pub(crate) fn run_terminal_keeper_loop(
+    pub(crate) async fn run_terminal_keeper_loop(
         keeper_dir: PathBuf,
         owner: String,
         key: [u8; 32],
         pipe_name: String,
-        challenges: ChallengeStore,
-        mut first_pipe: std::fs::File,
+        challenges: Arc<Mutex<ChallengeStore>>,
+        mut first_pipe: NamedPipeServer,
         spec: KeeperSpawnSpec,
     ) -> i32 {
         if spec.argv.is_empty() {
-            let _ = send_control(
+            let _ = send_control_async(
                 &mut first_pipe,
                 &KeeperControl::SpawnFailed {
                     error: "keeper SpawnSpec argv cannot be empty".to_owned(),
                     cause: None,
                     path: None,
                 },
-            );
+            )
+            .await;
             return 1;
         }
         if spec.cols == 0 || spec.rows == 0 {
-            let _ = send_control(
+            let _ = send_control_async(
                 &mut first_pipe,
                 &KeeperControl::SpawnFailed {
                     error: "terminal cols and rows must be greater than 0".to_owned(),
                     cause: None,
                     path: None,
                 },
-            );
+            )
+            .await;
             return 1;
         }
 
@@ -1869,14 +1931,15 @@ mod win_terminal_runner {
         let job_obj = match WindowsJobObject::create(&limits) {
             Ok(j) => Arc::new(j),
             Err(err) => {
-                let _ = send_control(
+                let _ = send_control_async(
                     &mut first_pipe,
                     &KeeperControl::SpawnFailed {
                         error: format!("create windows job object failed: {err}"),
                         cause: None,
                         path: None,
                     },
-                );
+                )
+                .await;
                 return 1;
             }
         };
@@ -1885,14 +1948,15 @@ mod win_terminal_runner {
             match WindowsAppContainerLaunch::from_spec(ac) {
                 Ok((launch, profile)) => (Some(launch), Some(profile)),
                 Err(err) => {
-                    let _ = send_control(
+                    let _ = send_control_async(
                         &mut first_pipe,
                         &KeeperControl::SpawnFailed {
                             error: format!("windows AppContainer setup failed: {err}"),
                             cause: None,
                             path: None,
                         },
-                    );
+                    )
+                    .await;
                     return 1;
                 }
             }
@@ -1903,14 +1967,15 @@ mod win_terminal_runner {
         let sys_root = match windows_system_root() {
             Ok(r) => r,
             Err(err) => {
-                let _ = send_control(
+                let _ = send_control_async(
                     &mut first_pipe,
                     &KeeperControl::SpawnFailed {
                         error: format!("resolve Windows system root failed: {err}"),
                         cause: None,
                         path: None,
                     },
-                );
+                )
+                .await;
                 return 1;
             }
         };
@@ -1935,28 +2000,30 @@ mod win_terminal_runner {
         ) {
             Ok(line) => line,
             Err(err) => {
-                let _ = send_control(
+                let _ = send_control_async(
                     &mut first_pipe,
                     &KeeperControl::SpawnFailed {
                         error: format!("format terminal command line failed: {err}"),
                         cause: None,
                         path: Some(spec.argv[0].clone()),
                     },
-                );
+                )
+                .await;
                 return 1;
             }
         };
         let private_helper_exe = match resolve_private_helper_exe(&keeper_dir) {
             Ok(p) => p,
             Err(err) => {
-                let _ = send_control(
+                let _ = send_control_async(
                     &mut first_pipe,
                     &KeeperControl::SpawnFailed {
                         error: format!("resolve ConPTY signal helper failed: {err}"),
                         cause: None,
                         path: None,
                     },
-                );
+                )
+                .await;
                 return 1;
             }
         };
@@ -1974,32 +2041,26 @@ mod win_terminal_runner {
             private_helper_exe,
         };
 
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return 1;
-        };
-
-        rt.block_on(async move {
+        {
             let pty_handle =
                 match WindowsPtyHandle::spawn(pty_spec, Arc::clone(&job_obj), app_container) {
                     Ok(h) => h,
                     Err(err) => {
-                        let _ = send_control(
+                        let _ = send_control_async(
                             &mut first_pipe,
                             &KeeperControl::SpawnFailed {
                                 error: format!("spawn Windows ConPTY failed: {err}"),
                                 cause: None,
                                 path: None,
                             },
-                        );
+                        )
+                        .await;
                         return 1;
                     }
                 };
 
             let child_pid = pty_handle.pid();
-            if send_control(
+            if send_control_async(
                 &mut first_pipe,
                 &KeeperControl::Spawned {
                     pid: child_pid,
@@ -2007,6 +2068,7 @@ mod win_terminal_runner {
                     egress_port: None,
                 },
             )
+            .await
             .is_err()
             {
                 let _ = pty_handle.shutdown(DEFAULT_CONPTY_SHUTDOWN_GRACE).await;
@@ -2036,21 +2098,16 @@ mod win_terminal_runner {
             let pty_io: Arc<WindowsPtyIo> = pty_handle.io();
 
             let (pipe_tx, mut pipe_rx) = mpsc::unbounded_channel();
-            let mut active_writer: Option<Arc<Mutex<std::fs::File>>> =
-                Some(Arc::new(Mutex::new(first_pipe)));
-            if let Some(writer_ref) = active_writer.as_ref()
-                && let Ok(guard) = writer_ref.lock()
-                && let Ok(initial_reader) = guard.try_clone()
-            {
-                spawn_pipe_accept_thread(
-                    pipe_name,
-                    key,
-                    challenges,
-                    Arc::clone(&job_obj),
-                    initial_reader,
-                    pipe_tx,
-                );
-            }
+            let mut link =
+                ActiveLink::new(Some(win_pipe::start_link(0, first_pipe, pipe_tx.clone())));
+            win_pipe::spawn_accept_loop(
+                pipe_name,
+                key,
+                challenges,
+                Arc::clone(&job_obj),
+                pipe_tx,
+                1,
+            );
 
             let mut deadlines = StopDeadlines::new(
                 Duration::from_millis(spec.reattach_window_ms),
@@ -2059,9 +2116,6 @@ mod win_terminal_runner {
                 spec.session_idle_deadline_ms,
                 Instant::now(),
             );
-            if active_writer.is_none() {
-                deadlines.on_disconnect(Instant::now());
-            }
 
             let mut pty_eof = false;
             let mut pty_write_failed = false;
@@ -2087,7 +2141,7 @@ mod win_terminal_runner {
                     break;
                 }
 
-                if active_writer.is_some() {
+                if link.is_connected() {
                     loop {
                         let next_msg = if let Some(msg) = replay_queue.pop_front() {
                             Some(msg)
@@ -2117,7 +2171,7 @@ mod win_terminal_runner {
                         let Some(msg) = next_msg else {
                             break;
                         };
-                        if !send_writer_control(&mut active_writer, &msg) {
+                        if !link.send(&msg) {
                             replay_queue.clear();
                             pending_written = None;
                             post_exit_grace_deadline = None;
@@ -2130,13 +2184,13 @@ mod win_terminal_runner {
                 if tree_ended {
                     let all_flushed = replay_queue.is_empty()
                         && pending_written.is_none()
-                        && (active_writer.is_none() || live_down_cursor >= core.down_next_seq());
+                        && (!link.is_connected() || live_down_cursor >= core.down_next_seq());
 
                     if !core.has_unconfirmed_down() {
                         if all_flushed {
                             break;
                         }
-                    } else if active_writer.is_some() && all_flushed {
+                    } else if link.is_connected() && all_flushed {
                         let now = Instant::now();
                         let grace_dl = *post_exit_grace_deadline.get_or_insert_with(|| {
                             let grace = POST_EXIT_CONNECTED_GRACE
@@ -2171,9 +2225,13 @@ mod win_terminal_runner {
                     biased;
 
                     ev = pipe_rx.recv() => {
-                        match ev {
-                            Some(PipeEvent::Connected(writer)) => {
-                                active_writer = Some(writer);
+                        let change = match ev {
+                            Some(ev) => link.apply(ev),
+                            None => LinkChange::Stale,
+                        };
+                        match change {
+                            LinkChange::Stale => {}
+                            LinkChange::Connected => {
                                 deadlines.on_authenticated();
                                 post_exit_grace_deadline = None;
                                 replay_queue.clear();
@@ -2185,18 +2243,17 @@ mod win_terminal_runner {
                                     owner: owner.clone(),
                                     kind: KeeperKind::Terminal,
                                 };
-                                if !send_writer_control(&mut active_writer, &hello) {
+                                if !link.send(&hello) {
                                     deadlines.on_disconnect(Instant::now());
                                 }
                             }
-                            Some(PipeEvent::Disconnected) => {
-                                active_writer = None;
+                            LinkChange::Disconnected => {
                                 replay_queue.clear();
                                 pending_written = None;
                                 post_exit_grace_deadline = None;
                                 deadlines.on_disconnect(Instant::now());
                             }
-                            Some(PipeEvent::Control(msg)) => {
+                            LinkChange::Control(msg) => {
                                 match msg {
                                     KeeperControl::Deadlines {
                                         session_expires_at_ms,
@@ -2214,7 +2271,7 @@ mod win_terminal_runner {
                                         break;
                                     }
                                     KeeperControl::Detach => {
-                                        active_writer = None;
+                                        link.close();
                                         replay_queue.clear();
                                         pending_written = None;
                                         post_exit_grace_deadline = None;
@@ -2226,8 +2283,7 @@ mod win_terminal_runner {
                                         data,
                                     } => {
                                         if data.len() > max_frame_bytes {
-                                            let _ = send_writer_control(
-                                                &mut active_writer,
+                                            let _ = link.send(
                                                 &KeeperControl::TerminalUpRejected {
                                                     seq,
                                                     up_next_seq: core.up_next_seq(),
@@ -2246,8 +2302,7 @@ mod win_terminal_runner {
                                                 }
                                             }
                                             UpEnqueueResult::Duplicate => {
-                                                let _ = send_writer_control(
-                                                    &mut active_writer,
+                                                let _ = link.send(
                                                     &KeeperControl::TerminalUpRejected {
                                                         seq,
                                                         up_next_seq: core.up_next_seq(),
@@ -2256,8 +2311,7 @@ mod win_terminal_runner {
                                                 );
                                             }
                                             UpEnqueueResult::StaleEpoch => {
-                                                let _ = send_writer_control(
-                                                    &mut active_writer,
+                                                let _ = link.send(
                                                     &KeeperControl::TerminalUpRejected {
                                                         seq,
                                                         up_next_seq: core.up_next_seq(),
@@ -2266,8 +2320,7 @@ mod win_terminal_runner {
                                                 );
                                             }
                                             UpEnqueueResult::OutOfOrder { expected } => {
-                                                let _ = send_writer_control(
-                                                    &mut active_writer,
+                                                let _ = link.send(
                                                     &KeeperControl::TerminalUpRejected {
                                                         seq,
                                                         up_next_seq: expected,
@@ -2278,8 +2331,7 @@ mod win_terminal_runner {
                                                 );
                                             }
                                             UpEnqueueResult::WindowFull => {
-                                                let _ = send_writer_control(
-                                                    &mut active_writer,
+                                                let _ = link.send(
                                                     &KeeperControl::TerminalUpRejected {
                                                         seq,
                                                         up_next_seq: core.up_next_seq(),
@@ -2309,14 +2361,29 @@ mod win_terminal_runner {
                                     KeeperControl::TerminalDownAck { seq } => {
                                         core.confirm_down(seq);
                                     }
-                                    KeeperControl::TerminalResize { cols, rows } => {
-                                        if cols > 0 && rows > 0 {
+                                    KeeperControl::TerminalResize {
+                                        seq,
+                                        control_epoch,
+                                        cols,
+                                        rows,
+                                    } => {
+                                        if core.accept_control(seq, control_epoch)
+                                            && cols > 0
+                                            && rows > 0
+                                        {
                                             let _ = pty_io.resize(cols, rows);
                                             core.resize(cols, rows);
                                         }
                                     }
-                                    KeeperControl::TerminalSignal { signal } => {
-                                        if let Some(sig) = parse_windows_terminal_signal(&signal) {
+                                    KeeperControl::TerminalSignal {
+                                        seq,
+                                        control_epoch,
+                                        signal,
+                                    } => {
+                                        if core.accept_control(seq, control_epoch)
+                                            && let Some(sig) =
+                                                parse_windows_terminal_signal(&signal)
+                                        {
                                             let _ = pty_io.signal(sig).await;
                                         }
                                     }
@@ -2326,8 +2393,7 @@ mod win_terminal_runner {
                                             .ok()
                                             .flatten()
                                             .unwrap_or_else(|| "null".to_owned());
-                                        let _ = send_writer_control(
-                                            &mut active_writer,
+                                        let _ = link.send(
                                             &KeeperControl::TerminalScreenResp { screen_json },
                                         );
                                     }
@@ -2337,8 +2403,7 @@ mod win_terminal_runner {
                                     } => {
                                         let (control_epoch, epoch_end_seq) =
                                             core.commit_lease(table_json, new_control_epoch);
-                                        let _ = send_writer_control(
-                                            &mut active_writer,
+                                        let _ = link.send(
                                             &KeeperControl::LeaseCommitted {
                                                 control_epoch,
                                                 epoch_end_seq,
@@ -2346,12 +2411,12 @@ mod win_terminal_runner {
                                         );
                                     }
                                     KeeperControl::StatusReq => {
-                                        let _ = send_writer_control(
-                                            &mut active_writer,
+                                        let _ = link.send(
                                             &KeeperControl::StatusResp {
                                                 running: !tree_ended,
                                                 seq: core.down_next_seq(),
                                                 up_next_seq: core.up_next_seq(),
+                                                last_written_seq: core.last_written_seq(),
                                                 control_epoch: core.control_epoch(),
                                                 lease_table_json: core
                                                     .lease_table_json()
@@ -2362,10 +2427,6 @@ mod win_terminal_runner {
                                     }
                                     _ => {}
                                 }
-                            }
-                            None => {
-                                active_writer = None;
-                                deadlines.on_disconnect(Instant::now());
                             }
                         }
                     }
@@ -2492,10 +2553,11 @@ mod win_terminal_runner {
                 exit_code: exit_record.exit_code,
                 signal: exit_record.signal,
             };
-            let _ = send_writer_control(&mut active_writer, &exited_msg);
+            let _ = link.send(&exited_msg);
+            link.finish(EXIT_NOTIFY_FLUSH_BUDGET).await;
 
             0
-        })
+        }
     }
 }
 
@@ -2594,16 +2656,14 @@ mod tests {
         assert_eq!(core.front_up_slice(), Some(b"llo".as_slice()));
         assert_eq!(core.up_queued_bytes(), 7);
 
-        // Remaining 3 bytes finish seq 0 and advance written ack + epoch highest applied.
+        // Remaining 3 bytes finish seq 0 and advance the written ack.
         assert_eq!(core.mark_bytes_written(3), Some(0));
         assert_eq!(core.last_written_seq(), Some(0));
-        assert_eq!(core.epoch_highest_applied(0), Some(0));
         assert_eq!(core.front_up_slice(), Some(b"wxyz".as_slice()));
 
         // Finish seq 1.
         assert_eq!(core.mark_bytes_written(4), Some(1));
         assert_eq!(core.last_written_seq(), Some(1));
-        assert_eq!(core.epoch_highest_applied(0), Some(1));
         assert_eq!(core.front_up_slice(), None);
         assert_eq!(core.up_queued_bytes(), 0);
     }
@@ -2849,6 +2909,7 @@ mod tests {
             egress_proxy: false,
             egress_credential: None,
             windows_app_container: None,
+            env_tree: false,
         };
 
         let mut conn = spawn_keeper_terminal(KeeperSpawnRequest {
@@ -3091,6 +3152,8 @@ mod tests {
         // Resize PTY + vt100 screen model via TerminalResize.
         reattached
             .send_control(&KeeperControl::TerminalResize {
+                seq: 1,
+                control_epoch: 0,
                 cols: 100,
                 rows: 30,
             })
@@ -3127,7 +3190,8 @@ mod tests {
                     epoch_end_seq,
                 } => {
                     assert_eq!(control_epoch, 1);
-                    assert_eq!(epoch_end_seq, Some(1));
+                    // The input took seq 0 and the resize seq 1.
+                    assert_eq!(epoch_end_seq, Some(2));
                     break;
                 }
                 KeeperControl::TerminalDown { .. } => {}
@@ -3154,6 +3218,43 @@ mod tests {
                 }
                 KeeperControl::TerminalDown { .. } => {}
                 other => panic!("expected StatusResp, got {other:?}"),
+            }
+        }
+
+        // A server that dies before it reads `LeaseCommitted` leaves a table
+        // and an epoch that agree.
+        let second_json =
+            r#"{"enabled":true,"control_epoch":2,"held":{"lease_id":"l_2"}}"#.to_owned();
+        reattached
+            .send_control(&KeeperControl::LeaseCommit {
+                table_json: second_json.clone(),
+                new_control_epoch: Some(2),
+            })
+            .expect("send second LeaseCommit");
+        drop(reattached);
+        let kd = keeper_dir.clone();
+        let mut reattached =
+            tokio::task::spawn_blocking(move || connect_and_authenticate(&kd, &key))
+                .await
+                .expect("join")
+                .expect("reattach after the lost reply");
+        reattached
+            .send_control(&KeeperControl::StatusReq)
+            .expect("send StatusReq after the lost reply");
+        loop {
+            if let KeeperControl::StatusResp {
+                control_epoch,
+                lease_table_json,
+                ..
+            } = reattached.recv_control().expect("recv StatusResp")
+            {
+                let expected = match control_epoch {
+                    1 => &lease_json,
+                    2 => &second_json,
+                    other => panic!("unexpected epoch {other}"),
+                };
+                assert_eq!(lease_table_json.as_ref(), Some(expected));
+                break;
             }
         }
 
@@ -3243,6 +3344,7 @@ mod tests {
             egress_proxy: false,
             egress_credential: None,
             windows_app_container: None,
+            env_tree: false,
         };
 
         let mut conn1 = spawn_keeper_terminal(KeeperSpawnRequest {
@@ -3371,6 +3473,7 @@ mod tests {
             egress_proxy: false,
             egress_credential: None,
             windows_app_container: None,
+            env_tree: false,
         };
         let mut conn2 = spawn_keeper_terminal(KeeperSpawnRequest {
             keeper_exe: wrapper,

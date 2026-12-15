@@ -772,6 +772,26 @@ mod win_link {
         negotiate_protocol_version, read_frame, verify_auth2_proof, write_frame,
     };
 
+    /// Reader over a synchronous keeper pipe that never blocks past `deadline`.
+    pub(crate) struct DeadlinePipeReader<'a> {
+        pub(crate) pipe: &'a std::fs::File,
+        pub(crate) deadline: Instant,
+    }
+
+    impl std::io::Read for DeadlinePipeReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            axp_sandbox::read_named_pipe_until(self.pipe, buf, self.deadline)
+        }
+    }
+
+    /// Read one frame from `pipe`, failing once `deadline` passes.
+    pub(crate) fn read_frame_until(
+        pipe: &std::fs::File,
+        deadline: Instant,
+    ) -> Result<(FrameKind, Vec<u8>)> {
+        read_frame(&mut DeadlinePipeReader { pipe, deadline })
+    }
+
     /// Authenticated client link to a keeper over a Windows named pipe (RFC 0009 §6).
     #[derive(Debug)]
     pub struct AuthenticatedLink {
@@ -816,14 +836,10 @@ mod win_link {
         ///
         /// Returns [`Error::ExecutionFailed`] on timeout, EOF, framing error, or decode failure.
         pub fn recv_control(&mut self) -> Result<KeeperControl> {
-            if let Some(timeout) = self.read_timeout {
-                axp_sandbox::wait_named_pipe_readable(&self.pipe, timeout).map_err(|e| {
-                    Error::ExecutionFailed {
-                        reason: format!("timed out or failed waiting for keeper pipe: {e}"),
-                    }
-                })?;
-            }
-            let (kind, payload) = read_frame(&mut self.pipe)?;
+            let (kind, payload) = match self.read_timeout {
+                Some(timeout) => read_frame_until(&self.pipe, Instant::now() + timeout)?,
+                None => read_frame(&mut self.pipe)?,
+            };
             decode_control_frame(kind, &payload)
         }
     }
@@ -890,19 +906,10 @@ mod win_link {
         })?;
         write_frame(&mut pipe, FrameKind::Auth, &frame1_json)?;
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::ExecutionFailed {
-                reason: "keeper login timed out".to_owned(),
-            });
-        }
-        axp_sandbox::wait_named_pipe_readable(&pipe, remaining).map_err(|e| {
-            Error::ExecutionFailed {
+        let (kind, payload) =
+            read_frame_until(&pipe, deadline).map_err(|e| Error::ExecutionFailed {
                 reason: format!("keeper login timed out waiting for AuthFrame2: {e}"),
-            }
-        })?;
-
-        let (kind, payload) = read_frame(&mut pipe)?;
+            })?;
         if kind != FrameKind::Auth {
             return Err(Error::InvalidToken {
                 reason: format!("expected AuthFrame2, got {kind:?}"),
@@ -932,11 +939,89 @@ mod win_link {
             write_timeout: None,
         })
     }
+
+    /// Connect to `<keeper_dir>/pipe` as an overlapped tokio client and run
+    /// mutual HMAC authentication within `timeout` (RFC 0009 §6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] if reading `pipe` or `challenge` or
+    /// connecting fails, [`Error::InvalidToken`] on a frame 2 proof error,
+    /// or [`Error::ExecutionFailed`] on timeout or protocol mismatch.
+    pub async fn connect_and_authenticate_async(
+        keeper_dir: &Path,
+        key: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<(tokio::net::windows::named_pipe::NamedPipeClient, u16)> {
+        use crate::keeper::frame_io::{recv_frame_exact, send_frame_async};
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timed_out = || Error::ExecutionFailed {
+            reason: "keeper login timed out".to_owned(),
+        };
+        let pipe_path = keeper_dir.join("pipe");
+        let pipe_name = std::fs::read_to_string(&pipe_path)
+            .map_err(|e| Error::DurableState {
+                path: pipe_path.clone(),
+                reason: format!("read keeper pipe path failed: {e}"),
+            })?
+            .trim()
+            .to_owned();
+        let challenge = ChallengeStore::read_challenge(keeper_dir)?;
+        let mut client = axp_sandbox::connect_keeper_pipe_client_async(&pipe_name, deadline)
+            .await
+            .map_err(|e| Error::DurableState {
+                path: pipe_path,
+                reason: format!("connect keeper named pipe `{pipe_name}` failed: {e}"),
+            })?;
+
+        let mut server_nonce = [0u8; 32];
+        getrandom::getrandom(&mut server_nonce).map_err(|_| Error::Entropy)?;
+        let frame1 = AuthFrame1 {
+            server_nonce,
+            proof: compute_auth1_proof(key, &challenge, &server_nonce),
+        };
+        let frame1_json = serde_json::to_vec(&frame1).map_err(|e| Error::ExecutionFailed {
+            reason: format!("serialize AuthFrame1 failed: {e}"),
+        })?;
+        tokio::time::timeout_at(
+            deadline,
+            send_frame_async(&mut client, FrameKind::Auth, &frame1_json),
+        )
+        .await
+        .map_err(|_| timed_out())??;
+        let (kind, payload) = tokio::time::timeout_at(deadline, recv_frame_exact(&mut client))
+            .await
+            .map_err(|_| timed_out())??;
+        if kind != FrameKind::Auth {
+            return Err(Error::InvalidToken {
+                reason: format!("expected AuthFrame2, got {kind:?}"),
+            });
+        }
+        let frame2: AuthFrame2 =
+            serde_json::from_slice(&payload).map_err(|e| Error::InvalidToken {
+                reason: format!("invalid AuthFrame2 payload: {e}"),
+            })?;
+        if !verify_auth2_proof(key, &server_nonce, &frame2) {
+            return Err(Error::InvalidToken {
+                reason: "keeper Frame 2 HMAC check failed".to_owned(),
+            });
+        }
+        let proto_version = negotiate_protocol_version(frame2.proto_min, frame2.proto_max)
+            .ok_or_else(|| Error::ExecutionFailed {
+                reason: format!(
+                    "incompatible keeper protocol range [{}, {}]; server supports [{KEEPER_PROTO_MIN}, {KEEPER_PROTO_MAX}]",
+                    frame2.proto_min, frame2.proto_max
+                ),
+            })?;
+        Ok((client, proto_version))
+    }
 }
 
 #[cfg(windows)]
 pub use win_link::{
-    AuthenticatedLink, connect_and_authenticate, connect_and_authenticate_with_timeout,
+    AuthenticatedLink, connect_and_authenticate, connect_and_authenticate_async,
+    connect_and_authenticate_with_timeout,
 };
 
 #[cfg(all(not(unix), not(windows)))]

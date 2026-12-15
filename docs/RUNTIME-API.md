@@ -68,11 +68,12 @@ After a restart:
 - `state/subscribe` event numbers continue above every number issued before the restart.
 - `lifecycle.reattach_running` is `false` when `--reattach-window-secs` is `0` (default) or when the session binds an environment that does not survive restarts (`survives_restart: false`). Code-mode jobs, in-process jobs, VM environment trees, and trees started past `--max-keepers` report `reattachable: false`.
 - With `--reattach-window-secs <N>` (`N > 0`, max `86400`, requires `--state-dir`) and `--max-keepers <N>` (default `256`), `lifecycle.reattach_running` is `true`:
-  - Reattachable command jobs and terminal channels run under per-tree keeper processes that survive server restarts within the window.
+  - Command jobs and terminal channels run under per-tree keeper processes that survive server restarts within the window, on Linux, macOS and Windows. This includes trees in `oci` environments.
+  - After a restart, attach to the terminal channel again with `from_seq` to read the output you missed. `hello.up_next_seq` is the `seq` of your next input frame. On a lease-managed channel, pass your last `control_epoch`: `hello.prior_epoch_end_seq` is one past the last input frame that reached the terminal.
   - `JobStatusResponse.reattachable` reports `true` for keeper-backed jobs, `false` when `max_keepers` is exhausted or `0`, and is omitted when `--reattach-window-secs` is `0`.
   - Grants overlapping `--state-dir` fail `session.open` and `job.start` with `grant_unenforced` (`reserved_path`) on every tier, including `dev-none`.
-  - Run `axp state stop --state-dir <PATH>` after stopping the server to terminate all kept process trees and finalize their durable records.
-  - Embedders enabling `--reattach-window-secs > 0` must call `axp_core::run_helper_if_requested()` at process entry before initializing logging or async runtimes.
+  - Run `axp state stop --state-dir <PATH>` after stopping the server to terminate all kept process trees and finalize their durable records. A tree in an `oci` environment ends when the reattach window passes.
+  - An embedder that sets a reattach window must call `axp_core::run_helper_if_requested()` at process entry, before it starts logging or an async runtime. One that calls `AxpRuntime::enable_durable_with_reattach` itself must also pass the result to `AppState::with_restored_state` before it serves. Without it, the startup sweep ends the trees it restored.
   - Under `systemd`, `KillMode=control-group` (default) or `KillMode=mixed` kills keeper processes on restart; set `KillMode=process` so keepers survive `systemctl restart`, and run `axp state stop --state-dir <PATH>` after `systemctl stop`.
 
 ## Methods

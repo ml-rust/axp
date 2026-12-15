@@ -226,6 +226,24 @@ pub fn process_group_identity(pgid: u32) -> Option<ProcessGroupIdentity> {
     }
 }
 
+/// Whether the recorded leader of `identity` still runs. `false` for a group
+/// whose leader ended and left descendants behind.
+#[must_use]
+pub fn process_group_leader_runs(identity: &ProcessGroupIdentity) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        sys::boot_id().as_deref() == Some(identity.boot.as_str())
+            && sys::proc_info(identity.pgid).is_some_and(|leader| {
+                leader.pgrp == identity.pgid && leader.start == identity.leader_start
+            })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = identity;
+        false
+    }
+}
+
 /// Kill the process group `identity` names, if it still runs.
 ///
 /// The group is killed only in the boot it ran in, and only when:

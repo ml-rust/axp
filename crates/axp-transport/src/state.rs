@@ -1213,6 +1213,17 @@ impl AppState {
         Ok(self)
     }
 
+    /// Hand over what `AxpRuntime::enable_durable` or
+    /// `AxpRuntime::enable_durable_with_reattach` returned. An embedder that
+    /// calls one of them itself must do this before it serves: the startup
+    /// sweep removes everything it does not find here. `--state-dir` does it
+    /// on its own.
+    #[must_use]
+    pub fn with_restored_state(self, restored: axp_core::RestoredState) -> Self {
+        let _ = self.restored.set(restored);
+        self
+    }
+
     /// What this durable host restored at startup, or `None` when the host
     /// keeps its state in memory.
     pub fn restored_state(&self) -> Option<&axp_core::RestoredState> {

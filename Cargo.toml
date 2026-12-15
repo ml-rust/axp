@@ -60,3 +60,8 @@ all = { level = "warn", priority = -1 }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+# `axp serve` hashes its own binary at startup to stage the keeper. Without
+# optimization that takes most of a minute for a debug binary.
+[profile.dev.package.sha2]
+opt-level = 3

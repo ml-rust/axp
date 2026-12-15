@@ -31,9 +31,15 @@ use super::{
 /// Bounded wait for a terminal keeper to acknowledge `LeaseCommit` (RFC 0009 §9).
 const KEEPER_LEASE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Least and most wait between two sends of a lease table the keeper did not
+/// commit (RFC 0009 §9).
+const KEEPER_COMMIT_RETRY_MIN: Duration = Duration::from_millis(250);
+const KEEPER_COMMIT_RETRY_MAX: Duration = Duration::from_secs(2);
+
 type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-static BLOCKING_HELPER_TX: LazyLock<tokio::sync::mpsc::UnboundedSender<BoxedTask>> =
+/// A runtime for lease commits started from a thread with no Tokio runtime.
+static LEASE_HELPER_TX: LazyLock<tokio::sync::mpsc::UnboundedSender<BoxedTask>> =
     LazyLock::new(|| {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BoxedTask>();
         let _ = std::thread::Builder::new()
@@ -53,28 +59,29 @@ static BLOCKING_HELPER_TX: LazyLock<tokio::sync::mpsc::UnboundedSender<BoxedTask
         tx
     });
 
-pub(crate) fn run_blocking_future<F, T>(fut: F) -> std::result::Result<T, ()>
+/// Run `fut` on the caller's runtime, or on the lease helper runtime when the
+/// caller has none.
+fn spawn_lease_task<F>(fut: F)
 where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
-    if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        let _ = LEASE_HELPER_TX.send(Box::pin(fut));
     }
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    let boxed: BoxedTask = Box::pin(async move {
-        let val = fut.await;
-        let _ = done_tx.send(val);
-    });
-    if BLOCKING_HELPER_TX.send(boxed).is_err() {
-        return Err(());
-    }
-    done_rx
-        .recv_timeout(KEEPER_LEASE_COMMIT_TIMEOUT + Duration::from_secs(1))
-        .map_err(|_| ())
 }
+
+/// Post actions a keeper channel holds back until the keeper commits the
+/// lease table they come from (RFC 0009 §9).
+pub(crate) struct KeeperHeldActions {
+    commands: Vec<(
+        tokio::sync::mpsc::UnboundedSender<AttachmentCommand>,
+        AttachmentCommand,
+    )>,
+    notify_state_rev: Option<u64>,
+}
+
 use crate::StateProvider;
 use crate::error::{Error, Result};
 use crate::session::AuditEventKind;
@@ -911,14 +918,6 @@ impl Channel {
         actions
     }
 
-    pub(crate) fn lock_keeper_lease_gate_blocking(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        let gate = Arc::clone(&self.keeper_lease_gate);
-        match run_blocking_future(async move { gate.lock_owned().await }) {
-            Ok(guard) => guard,
-            Err(()) => self.keeper_lease_gate.clone().blocking_lock_owned(),
-        }
-    }
-
     pub(crate) async fn commit_lease_to_keeper(
         &self,
         table_json: String,
@@ -944,43 +943,6 @@ impl Channel {
             }),
             Err(_) => Err(Error::ExecutionFailed {
                 reason: "timed out waiting for terminal keeper LeaseCommitted".to_owned(),
-            }),
-        }
-    }
-
-    pub(crate) fn commit_lease_to_keeper_blocking(
-        &self,
-        table_json: String,
-        new_control_epoch: Option<u64>,
-    ) -> Result<(u64, Option<u64>)> {
-        let Some(bridge) = self.keeper_bridge() else {
-            return Ok((new_control_epoch.unwrap_or(0), None));
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if !bridge.send(super::KeeperChannelCmd::LeaseCommit {
-            table_json,
-            new_control_epoch,
-            reply: reply_tx,
-        }) {
-            return Err(Error::ExecutionFailed {
-                reason: "terminal keeper channel closed before LeaseCommit".to_owned(),
-            });
-        }
-        let fut = async move {
-            match tokio::time::timeout(KEEPER_LEASE_COMMIT_TIMEOUT, reply_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(Error::ExecutionFailed {
-                    reason: "terminal keeper dropped LeaseCommit reply".to_owned(),
-                }),
-                Err(_) => Err(Error::ExecutionFailed {
-                    reason: "timed out waiting for terminal keeper LeaseCommitted".to_owned(),
-                }),
-            }
-        };
-        match run_blocking_future(fut) {
-            Ok(res) => res,
-            Err(()) => Err(Error::ExecutionFailed {
-                reason: "failed awaiting terminal keeper LeaseCommitted".to_owned(),
             }),
         }
     }
@@ -1065,6 +1027,19 @@ impl Channel {
         }
     }
 
+    /// Take the keeper's end of `ended_epoch` over the one computed here: only
+    /// the keeper knows which frames it had started to write.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn set_keeper_epoch_end(&self, ended_epoch: u64, end_seq: u64) {
+        let mut st = self.lock_state();
+        Self::reconcile_keeper_epoch_end_locked(
+            &mut st,
+            &mut LeasePostActions::default(),
+            ended_epoch,
+            end_seq,
+        );
+    }
+
     fn reconcile_keeper_epoch_end_locked(
         st: &mut ChannelStateInner,
         actions: &mut LeasePostActions,
@@ -1120,21 +1095,33 @@ impl Channel {
         }
     }
 
+    /// Apply `actions` after a lease change. On a keeper channel whose
+    /// change the keeper has not committed yet, role changes, grants and the
+    /// state notification wait for an async commit (RFC 0009 §9).
     pub(crate) fn emit_post_actions(&self, mut actions: LeasePostActions) {
-        let commit_ok = if let Some(_rev) = actions.notify_state_rev
+        let held = if actions.notify_state_rev.is_some()
             && !actions.skip_keeper_commit
             && self.keeper_bridge().is_some()
         {
-            match self.export_lease_table_json() {
-                Ok(table_json) => {
-                    let control_epoch = self.current_control_epoch();
-                    self.commit_lease_to_keeper_blocking(table_json, Some(control_epoch))
-                        .is_ok()
+            let mut commands = Vec::new();
+            let mut rest = Vec::with_capacity(actions.commands.len());
+            for (tx, cmd) in actions.commands.drain(..) {
+                if matches!(
+                    cmd,
+                    AttachmentCommand::RoleChanged { .. } | AttachmentCommand::LeaseGranted(_)
+                ) {
+                    commands.push((tx, cmd));
+                } else {
+                    rest.push((tx, cmd));
                 }
-                Err(_) => false,
             }
+            actions.commands = rest;
+            Some(KeeperHeldActions {
+                commands,
+                notify_state_rev: actions.notify_state_rev.take(),
+            })
         } else {
-            true
+            None
         };
 
         for item in actions.discarded_up_items.drain(..) {
@@ -1150,14 +1137,6 @@ impl Channel {
             self.record_detached_audit(&sid, detach.role);
         }
         for (cmd_tx, cmd) in actions.commands {
-            if !commit_ok
-                && matches!(
-                    cmd,
-                    AttachmentCommand::RoleChanged { .. } | AttachmentCommand::LeaseGranted(_)
-                )
-            {
-                continue;
-            }
             let _ = cmd_tx.send(cmd);
         }
         for win in actions.wake_windows {
@@ -1172,9 +1151,7 @@ impl Channel {
         if actions.wake_up_drain {
             self.up_drain_notify.notify_waiters();
         }
-        if let Some(rev) = actions.notify_state_rev
-            && commit_ok
-        {
+        if let Some(rev) = actions.notify_state_rev {
             self.notify_lease_state_changed(rev);
         }
         if let Some(rev) = actions.notify_state_removed_rev {
@@ -1193,6 +1170,62 @@ impl Channel {
             for id in actions.added_leases {
                 guard.insert(id, self.channel_id.clone());
             }
+        }
+        if let Some(held) = held
+            && let Some(channel) = self.self_arc()
+        {
+            // Taking the gate here, when it is free, keeps this commit ahead
+            // of any lease request that starts after this change.
+            let gate = Arc::clone(&self.keeper_lease_gate).try_lock_owned().ok();
+            spawn_lease_task(channel.commit_held_lease_actions(gate, held));
+        }
+    }
+
+    /// Commit the current lease table to the keeper, then send the actions
+    /// held for that commit. A commit the keeper does not acknowledge is
+    /// sent again with backoff until it lands, the channel closes, or the
+    /// keeper link ends (RFC 0009 §9).
+    async fn commit_held_lease_actions(
+        self: Arc<Self>,
+        gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+        held: KeeperHeldActions,
+    ) {
+        let _gate = match gate {
+            Some(g) => g,
+            None => Arc::clone(&self.keeper_lease_gate).lock_owned().await,
+        };
+        let mut backoff = KEEPER_COMMIT_RETRY_MIN;
+        loop {
+            let table = {
+                let st = self.lock_state();
+                if st.state != ChannelState::Open {
+                    return;
+                }
+                serde_json::to_string(&st.lease.to_snapshot())
+                    .map(|json| (json, st.lease.control_epoch))
+            };
+            let Ok((table_json, control_epoch)) = table else {
+                return;
+            };
+            if self
+                .commit_lease_to_keeper(table_json, Some(control_epoch))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            let link_alive = self.keeper_bridge().is_some_and(|b| !b.is_closed());
+            if !link_alive || self.is_detached_for_restart() {
+                return;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(KEEPER_COMMIT_RETRY_MAX);
+        }
+        for (cmd_tx, cmd) in held.commands {
+            let _ = cmd_tx.send(cmd);
+        }
+        if let Some(rev) = held.notify_state_rev {
+            self.notify_lease_state_changed(rev);
         }
     }
 
@@ -1444,7 +1477,7 @@ impl Channel {
         self.emit_post_actions(actions);
     }
 
-    pub(crate) fn lease_acquire(
+    pub(crate) async fn lease_acquire(
         &self,
         caller: &SessionId,
         mode: LeaseMode,
@@ -1452,10 +1485,14 @@ impl Channel {
         actor: Option<LeaseActor>,
         note: Option<String>,
     ) -> Result<(LeaseAcquireResponse, bool)> {
-        let now = now_millis();
         let claimed_lease = self.claim_lease_id()?;
         let has_keeper = self.keeper_bridge().is_some();
-        let _lease_gate = has_keeper.then(|| self.lock_keeper_lease_gate_blocking());
+        let _lease_gate = if has_keeper {
+            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+        } else {
+            None
+        };
+        let now = now_millis();
         let (resp, consumed_takeover, mut actions, commit_info) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
@@ -1818,7 +1855,10 @@ impl Channel {
         };
 
         if let Some((table_json, new_epoch, ended_epoch, rollback_snap)) = commit_info {
-            match self.commit_lease_to_keeper_blocking(table_json, Some(new_epoch)) {
+            match self
+                .commit_lease_to_keeper(table_json, Some(new_epoch))
+                .await
+            {
                 Ok((_, Some(k_end))) => {
                     if let Some(old_ep) = ended_epoch {
                         let mut st = self.lock_state();
@@ -1856,15 +1896,19 @@ impl Channel {
             .is_some_and(|h| &h.session_id == session_id)
     }
 
-    pub(crate) fn lease_renew(
+    pub(crate) async fn lease_renew(
         &self,
         caller: &SessionId,
         lease_id: &LeaseId,
         ttl_ms: Option<u64>,
     ) -> Result<LeaseRenewResponse> {
-        let now = now_millis();
         let has_keeper = self.keeper_bridge().is_some();
-        let _lease_gate = has_keeper.then(|| self.lock_keeper_lease_gate_blocking());
+        let _lease_gate = if has_keeper {
+            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
+        } else {
+            None
+        };
+        let now = now_millis();
         let (resp, mut actions, commit_info) = {
             let mut st = self.lock_state();
             if !st.lease.enabled {
@@ -1945,7 +1989,9 @@ impl Channel {
             )
         };
         if let Some((table_json, control_epoch, rollback_snap)) = commit_info {
-            if let Err(err) = self.commit_lease_to_keeper_blocking(table_json, Some(control_epoch))
+            if let Err(err) = self
+                .commit_lease_to_keeper(table_json, Some(control_epoch))
+                .await
             {
                 if let Some(snap) = rollback_snap {
                     let mut st = self.lock_state();
@@ -2682,9 +2728,11 @@ mod tests {
                 Some(LeaseActor::Human),
                 Some("operator".to_owned()),
             )
+            .await
             .expect("acquire explicit lease");
         let (req, _) = ch1
             .lease_acquire(&owner, LeaseMode::Request, Some(60_000), None, None)
+            .await
             .expect("queue pending request");
         assert_eq!(req.state, LeaseState::Pending);
 
@@ -2716,6 +2764,7 @@ mod tests {
 
         // Renewing restored lease works and next claimed lease id does not collide.
         ch2.lease_renew(&human, &acq.lease_id, Some(60_000))
+            .await
             .expect("renew restored lease");
         assert!(next_id2.load(std::sync::atomic::Ordering::SeqCst) > 2);
 
@@ -2774,6 +2823,7 @@ mod tests {
         // Implicit lease established by control attachment.
         let att = ch1
             .attach(owner.clone(), ChannelRole::Control, None, true, None)
+            .await
             .expect("implicit attach");
         let implicit_json = ch1.export_lease_table_json().expect("export implicit");
 
@@ -2796,6 +2846,7 @@ mod tests {
                 Some(LeaseActor::Human),
                 None,
             )
+            .await
             .expect("takeover");
         let stack_json = ch1.export_lease_table_json().expect("export with stack");
 
@@ -2827,6 +2878,7 @@ mod tests {
 
         let (held, _) = ch1
             .lease_acquire(&owner, LeaseMode::IfFree, Some(45_000), None, None)
+            .await
             .expect("owner held");
         let (pending, _) = ch1
             .lease_acquire(
@@ -2836,6 +2888,7 @@ mod tests {
                 Some(LeaseActor::Agent),
                 None,
             )
+            .await
             .expect("waiter request");
 
         let json = ch1.export_lease_table_json().expect("export");

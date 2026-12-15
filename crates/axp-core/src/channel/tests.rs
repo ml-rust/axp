@@ -208,9 +208,11 @@ async fn up_apply_dedup_malformed_too_large_and_partial_failure() {
 
     let ctl = ch
         .attach(owner.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("attach control");
     let obs = ch
         .attach(owner.clone(), ChannelRole::Observe, None, true, None)
+        .await
         .expect("attach observe");
 
     // Observer cannot send up frames.
@@ -358,6 +360,7 @@ async fn duplicate_up_frame_never_acks_beyond_last_applied_seq() {
 
     let ctl = ch
         .attach(owner.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("attach control");
 
     // Enqueue seq 0 (6 bytes); writer blocks on `gate` before applying it.
@@ -447,6 +450,7 @@ async fn max_up_frames_enforced_with_small_frames() {
 
     let ctl = ch
         .attach(owner.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("attach control");
 
     let rx0 = match ctl
@@ -523,9 +527,11 @@ async fn slow_observer_detaches_without_affecting_healthy_controller() {
 
     let mut ctl = ch
         .attach(owner.clone(), ChannelRole::Control, Some(0), true, None)
+        .await
         .expect("attach control");
     let mut obs = ch
         .attach(owner.clone(), ChannelRole::Observe, Some(0), true, None)
+        .await
         .expect("attach observe");
 
     // Push 2 frames of 8 bytes -> fills observer window (16 bytes), observer never acks.
@@ -568,6 +574,7 @@ async fn slow_observer_detaches_without_affecting_healthy_controller() {
     let mut ctl2 = {
         drop(ctl);
         ch.attach(owner.clone(), ChannelRole::Control, None, true, None)
+            .await
             .expect("reattach controller")
     };
     ch.push_down_chunk(Bytes::from_static(b"ffffffff")); // seq 5
@@ -597,6 +604,7 @@ async fn ack_beyond_last_sent_is_rejected() {
     let (ch, _src) = make_mock_channel(sessions, owner.clone(), ChannelLimitsPolicy::default());
     let mut ctl = ch
         .attach(owner, ChannelRole::Control, Some(0), true, None)
+        .await
         .expect("attach control");
 
     // Nothing sent yet -> ack(0) is malformed.
@@ -637,11 +645,13 @@ async fn stalled_controller_detaches_and_frees_control_slot() {
     let (ch, _src) = make_mock_channel(sessions, owner.clone(), policy);
     let mut ctl = ch
         .attach(owner.clone(), ChannelRole::Control, Some(0), true, None)
+        .await
         .expect("attach control");
 
     // Second controller immediately fails with ChannelControllerBusy.
     assert!(matches!(
-        ch.attach(owner.clone(), ChannelRole::Control, None, true, None),
+        ch.attach(owner.clone(), ChannelRole::Control, None, true, None)
+            .await,
         Err(Error::ChannelControllerBusy { .. })
     ));
 
@@ -663,6 +673,7 @@ async fn stalled_controller_detaches_and_frees_control_slot() {
     // Control slot is now free for a new controller!
     let _ctl2 = ch
         .attach(owner, ChannelRole::Control, None, true, None)
+        .await
         .expect("control slot should be free after stall detach");
 }
 
@@ -750,19 +761,26 @@ async fn terminal_open_status_list_close_and_idempotency() {
     // Attach controller + 2 observers; 2nd controller fails busy, 3rd observer fails ResourceLimit.
     let ctl = runtime
         .attach_channel(&sid, &open1.channel_id, ChannelRole::Control, Some(0))
+        .await
         .expect("attach control");
     assert!(matches!(
-        runtime.attach_channel(&sid, &open1.channel_id, ChannelRole::Control, None),
+        runtime
+            .attach_channel(&sid, &open1.channel_id, ChannelRole::Control, None)
+            .await,
         Err(Error::ChannelControllerBusy { .. })
     ));
     let obs1 = runtime
         .attach_channel(&sid, &open1.channel_id, ChannelRole::Observe, None)
+        .await
         .expect("attach obs1");
     let obs2 = runtime
         .attach_channel(&sid, &open1.channel_id, ChannelRole::Observe, None)
+        .await
         .expect("attach obs2");
     assert!(matches!(
-        runtime.attach_channel(&sid, &open1.channel_id, ChannelRole::Observe, None),
+        runtime
+            .attach_channel(&sid, &open1.channel_id, ChannelRole::Observe, None)
+            .await,
         Err(Error::ResourceLimit { .. })
     ));
     drop(ctl);
@@ -804,11 +822,14 @@ async fn terminal_open_status_list_close_and_idempotency() {
 
     // Control attach to closed channel fails with ChannelClosed; observe attach replays & ends.
     assert!(matches!(
-        runtime.attach_channel(&sid, &open1.channel_id, ChannelRole::Control, None),
+        runtime
+            .attach_channel(&sid, &open1.channel_id, ChannelRole::Control, None)
+            .await,
         Err(Error::ChannelClosed { .. })
     ));
     let mut closed_obs = runtime
         .attach_channel(&sid, &open1.channel_id, ChannelRole::Observe, None)
+        .await
         .expect("observe closed channel");
     // Drain until End.
     let mut saw_end = false;
@@ -881,6 +902,7 @@ async fn session_close_closes_owned_channels_and_revokes_delegated_observer() {
 
     let mut child_obs = runtime
         .attach_channel(&child_sid, &ch.channel_id, ChannelRole::Observe, None)
+        .await
         .expect("child observe attach");
 
     // Closing the child session revokes its attachment immediately while parent channel stays open.
@@ -900,6 +922,7 @@ async fn session_close_closes_owned_channels_and_revokes_delegated_observer() {
     // Attach on parent, then close parent session -> owned channel closes with SessionEnded.
     let mut parent_obs = runtime
         .attach_channel(&parent_sid, &ch.channel_id, ChannelRole::Observe, None)
+        .await
         .expect("parent observe attach");
     runtime.close_session(&parent_sid).expect("close parent");
 
@@ -957,6 +980,7 @@ async fn pty_stalled_controller_detaches_and_source_resumes() {
 
     let mut ctl = runtime
         .attach_channel(&sid, &open.channel_id, ChannelRole::Control, Some(0))
+        .await
         .expect("attach control");
 
     // Read frames without acking until the 16-byte window is filled, then expect stall detach.
@@ -989,6 +1013,7 @@ async fn pty_stalled_controller_detaches_and_source_resumes() {
     // Source resumed and runs to natural completion (`SourceEnded`, exit_code 0).
     let mut obs = runtime
         .attach_channel(&sid, &open.channel_id, ChannelRole::Observe, Some(0))
+        .await
         .expect("attach observer after resume");
     let mut collected = Vec::new();
     let mut saw_source_ended = false;
@@ -1096,7 +1121,9 @@ async fn session_open_channel_and_buffer_limits_are_enforced() {
         .expect("open c3 after evicting c1 closed retention");
 
     // Late observe attach to evicted closed channel c1 must fail with ReplayGap.
-    let late_obs = runtime.attach_channel(&sid, &c1.channel_id, ChannelRole::Observe, Some(0));
+    let late_obs = runtime
+        .attach_channel(&sid, &c1.channel_id, ChannelRole::Observe, Some(0))
+        .await;
     assert!(
         matches!(late_obs, Err(Error::ReplayGap { .. })),
         "expected ReplayGap for evicted closed channel, got {late_obs:?}"
@@ -1246,6 +1273,7 @@ async fn lease_acquire_takeover_restore_and_stack_bounds() {
             Some(axp_proto::LeaseActor::Agent),
             Some("migrating".to_owned()),
         )
+        .await
         .expect("agent acquire");
     assert_eq!(acq_agent.state, axp_proto::LeaseState::Held);
     assert_eq!(acq_agent.control_epoch, 1);
@@ -1254,6 +1282,7 @@ async fn lease_acquire_takeover_restore_and_stack_bounds() {
     // Agent attaches as lease-aware controller and writes hello.
     let mut agent_att = ch
         .attach(agent.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("agent attach control");
     let hello = agent_att.build_and_mark_hello(None);
     assert!(!hello.needs_role_ack);
@@ -1262,6 +1291,7 @@ async fn lease_acquire_takeover_restore_and_stack_bounds() {
     // Another session calling IfFree fails with ChannelControllerBusy + projected lease.
     let busy = ch
         .lease_acquire(&human, LeaseMode::IfFree, None, None, None)
+        .await
         .unwrap_err();
     match busy {
         Error::ChannelControllerBusy {
@@ -1283,6 +1313,7 @@ async fn lease_acquire_takeover_restore_and_stack_bounds() {
             Some(axp_proto::LeaseActor::Human),
             None,
         )
+        .await
         .expect("human takeover");
     assert!(consumed);
     assert_eq!(acq_human.control_epoch, 2);
@@ -1323,11 +1354,13 @@ async fn lease_acquire_takeover_restore_and_stack_bounds() {
     // Human queues a pending request from owner, then op2 takes over (depth=3, stack=[agent, human]).
     let (req_owner, _) = ch
         .lease_acquire(&owner, LeaseMode::Request, None, None, None)
+        .await
         .expect("owner request");
     assert_eq!(req_owner.state, axp_proto::LeaseState::Pending);
 
     let (acq_op2, _) = ch
         .lease_acquire(&op2, LeaseMode::Takeover, None, None, None)
+        .await
         .expect("op2 takeover");
     assert_eq!(acq_op2.control_epoch, 3);
     assert_eq!(acq_op2.depth, Some(3));
@@ -1337,6 +1370,7 @@ async fn lease_acquire_takeover_restore_and_stack_bounds() {
     // - pushes op2; stack holds [human, op2] (max 2 entries).
     let (acq_agent2, _) = ch
         .lease_acquire(&agent, LeaseMode::Takeover, None, None, None)
+        .await
         .expect("agent takeover");
     assert_eq!(acq_agent2.control_epoch, 4);
     assert_eq!(acq_agent2.depth, Some(3));
@@ -1429,9 +1463,11 @@ async fn handover_discards_up_queue_while_release_to_free_drains_it() {
 
     let (l1, _) = ch
         .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
+        .await
         .expect("s1 acquire");
     let mut att1 = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("s1 attach");
     let _ = att1.build_and_mark_hello(None);
 
@@ -1465,6 +1501,7 @@ async fn handover_discards_up_queue_while_release_to_free_drains_it() {
     // - up_next_seq stays 3
     let (l2, _) = ch
         .lease_acquire(&s2, LeaseMode::Takeover, None, None, None)
+        .await
         .expect("s2 takeover");
     assert_eq!(l2.control_epoch, 2);
     assert_eq!(rx1.await.expect("rx1"), UpApplyOutcome::Discarded);
@@ -1493,6 +1530,7 @@ async fn handover_discards_up_queue_while_release_to_free_drains_it() {
     // Now s2 attaches, sends seq 3 (queued behind gate), and calls release(restore=false) to free.
     let mut att2 = ch
         .attach(s2.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("s2 attach");
     let _ = att2.build_and_mark_hello(None);
     let rx3 = match att2
@@ -1536,6 +1574,7 @@ async fn handover_discards_up_queue_while_release_to_free_drains_it() {
     // Reattaching with old control_epoch=1 reports prior_epoch_end_seq=1.
     let att_re = ch
         .attach(s1, ChannelRole::Observe, None, true, Some(1))
+        .await
         .expect("reattach with prior epoch 1");
     let hello_re = att_re.build_and_mark_hello(Some(1));
     match hello_re.frame {
@@ -1581,16 +1620,19 @@ async fn pre_hello_takeover_and_restore_fold_into_hello_and_max_observers_evicts
     // Native observer occupies the single max_observers slot.
     let _native = ch
         .attach(obs_native, ChannelRole::Observe, None, true, None)
+        .await
         .expect("native observer");
 
     // s1 attaches as Control (implicit lease) BEFORE writing hello.
     let att1 = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("s1 attach");
 
     // Takeover by s2 happens before att1 writes hello -> att1 is demoted & stacked (does NOT count against max_observers).
     let (l2, _) = ch
         .lease_acquire(&s2, LeaseMode::Takeover, None, None, None)
+        .await
         .expect("s2 takeover");
     let hello_demoted = att1.build_and_mark_hello(None);
     assert!(hello_demoted.needs_role_ack);
@@ -1608,9 +1650,11 @@ async fn pre_hello_takeover_and_restore_fold_into_hello_and_max_observers_evicts
     // takeover + restore both fold cleanly into hello (no role_ack needed, current epoch shown).
     let att2 = ch
         .attach(s2.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("s2 attach");
     let (l3, _) = ch
         .lease_acquire(&s3, LeaseMode::Takeover, None, None, None)
+        .await
         .expect("s3 takeover");
     let _ = ch
         .lease_release(&s3, &l3.lease_id, true)
@@ -1673,6 +1717,7 @@ async fn lease_expiry_only_while_unattached_and_implicit_to_explicit_upgrade() {
     // Implicit attach -> implicit lease.
     let att = ch
         .attach(owner.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("implicit attach");
     let implicit_id = ch
         .lock_state()
@@ -1686,16 +1731,19 @@ async fn lease_expiry_only_while_unattached_and_implicit_to_explicit_upgrade() {
     // Upgrade implicit -> explicit preserves lease_id.
     let (upgraded, _) = ch
         .lease_acquire(&owner, LeaseMode::IfFree, Some(50), None, None)
+        .await
         .expect("upgrade implicit to explicit");
     assert_eq!(upgraded.lease_id, implicit_id);
 
     // Requester queues a pending request.
     let mut req_obs = ch
         .attach(requester.clone(), ChannelRole::Observe, None, true, None)
+        .await
         .expect("req obs");
     let _ = req_obs.build_and_mark_hello(None);
     let _ = ch
         .lease_acquire(&requester, LeaseMode::Request, Some(50), None, None)
+        .await
         .expect("queue request");
 
     // While attached, owner's lease NEVER expires even past TTL.
@@ -1789,6 +1837,7 @@ async fn runtime_lease_state_projection_and_non_lease_aware_takeover() {
             false,
             None,
         )
+        .await
         .expect("legacy attach");
 
     // State list includes state://channel/<id>/lease.
@@ -1818,6 +1867,7 @@ async fn runtime_lease_state_projection_and_non_lease_aware_takeover() {
             Some(axp_proto::LeaseActor::Human),
             None,
         )
+        .await
         .expect("parent takeover");
     assert_eq!(acq.control_epoch, 2);
     assert!(matches!(
@@ -1842,6 +1892,7 @@ async fn runtime_lease_state_projection_and_non_lease_aware_takeover() {
             None,
             None,
         )
+        .await
         .expect("child re-acquire");
     let rate_err = runtime
         .lease_acquire(
@@ -1852,6 +1903,7 @@ async fn runtime_lease_state_projection_and_non_lease_aware_takeover() {
             None,
             None,
         )
+        .await
         .unwrap_err();
     assert!(matches!(
         rate_err,
@@ -1960,25 +2012,29 @@ async fn lease_renew_request_limit_subscribe_and_session_end_handoff() {
 
     // Validation checks: ttl_ms == 0 and note > 256 bytes.
     assert!(matches!(
-        runtime.lease_acquire(
-            &holder.session_id,
-            &opened.channel_id,
-            LeaseMode::IfFree,
-            Some(0),
-            None,
-            None
-        ),
+        runtime
+            .lease_acquire(
+                &holder.session_id,
+                &opened.channel_id,
+                LeaseMode::IfFree,
+                Some(0),
+                None,
+                None
+            )
+            .await,
         Err(Error::InvalidParams { .. })
     ));
     assert!(matches!(
-        runtime.lease_acquire(
-            &holder.session_id,
-            &opened.channel_id,
-            LeaseMode::IfFree,
-            None,
-            None,
-            Some("x".repeat(257))
-        ),
+        runtime
+            .lease_acquire(
+                &holder.session_id,
+                &opened.channel_id,
+                LeaseMode::IfFree,
+                None,
+                None,
+                Some("x".repeat(257))
+            )
+            .await,
         Err(Error::InvalidParams { .. })
     ));
 
@@ -1997,15 +2053,19 @@ async fn lease_renew_request_limit_subscribe_and_session_end_handoff() {
             None,
             None,
         )
+        .await
         .expect("holder acquire");
 
     // Renew succeeds for holder, fails with LeaseNotFound for foreign session.
     let renewed = runtime
         .lease_renew(&holder.session_id, &held.lease_id, Some(400))
+        .await
         .expect("renew");
     assert_eq!(renewed.lease_id, held.lease_id);
     assert!(matches!(
-        runtime.lease_renew(&req1.session_id, &held.lease_id, None),
+        runtime
+            .lease_renew(&req1.session_id, &held.lease_id, None)
+            .await,
         Err(Error::LeaseNotFound { .. })
     ));
 
@@ -2019,22 +2079,27 @@ async fn lease_renew_request_limit_subscribe_and_session_end_handoff() {
             None,
             None,
         )
+        .await
         .expect("req1 request");
     assert!(matches!(
-        runtime.lease_renew(&req1.session_id, &pending1.lease_id, None),
+        runtime
+            .lease_renew(&req1.session_id, &pending1.lease_id, None)
+            .await,
         Err(Error::LeaseNotHeld { .. })
     ));
 
     // req2 fails with ResourceLimit(max_lease_requests), while takeover by parent still works.
     assert!(matches!(
-        runtime.lease_acquire(
-            &req2.session_id,
-            &opened.channel_id,
-            LeaseMode::Request,
-            None,
-            None,
-            None,
-        ),
+        runtime
+            .lease_acquire(
+                &req2.session_id,
+                &opened.channel_id,
+                LeaseMode::Request,
+                None,
+                None,
+                None,
+            )
+            .await,
         Err(Error::ResourceLimit { ref limit, .. }) if limit == "max_lease_requests"
     ));
 
@@ -2062,6 +2127,7 @@ async fn lease_renew_request_limit_subscribe_and_session_end_handoff() {
             None,
             None,
         )
+        .await
         .expect("req2 request");
     let taken = runtime
         .lease_acquire(
@@ -2072,6 +2138,7 @@ async fn lease_renew_request_limit_subscribe_and_session_end_handoff() {
             None,
             None,
         )
+        .await
         .expect("takeover with full request queue");
     assert_eq!(taken.state, axp_proto::LeaseState::Held);
 
@@ -2124,11 +2191,13 @@ async fn lease_release_with_queued_input_and_same_session_acquire_advances_epoch
     // so `lease_release` enters `DrainToFree`.
     let (acq1, _) = ch
         .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
+        .await
         .expect("acquire 1");
     assert_eq!(acq1.control_epoch, 1);
 
     let att = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("attach");
     let rx0 = match att
         .try_enqueue_up_data(0, Bytes::from_static(b"queued-input"))
@@ -2148,6 +2217,7 @@ async fn lease_release_with_queued_input_and_same_session_acquire_advances_epoch
     // Immediately re-acquire with the same session while draining: queued input is preserved.
     let (acq2, _) = ch
         .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
+        .await
         .expect("acquire 2");
     assert_eq!(acq2.control_epoch, 3);
 
@@ -2199,11 +2269,13 @@ async fn non_blocking_lease_release_delivers_role_changed_on_drain_finish() {
 
     let (acq, _) = ch
         .lease_acquire(&s1, LeaseMode::IfFree, None, None, None)
+        .await
         .expect("acquire");
     assert_eq!(acq.control_epoch, 1);
 
     let mut att = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("attach");
     let _ = att.build_and_mark_hello(None);
 
@@ -2306,6 +2378,7 @@ async fn same_session_reattach_during_drain_preserves_queue_and_reports_up_next_
 
     let att1 = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("implicit attach");
     let hello1 = att1.build_and_mark_hello(None);
     assert!(matches!(
@@ -2345,6 +2418,7 @@ async fn same_session_reattach_during_drain_preserves_queue_and_reports_up_next_
     // Same-session reattach with prior `control_epoch = 1` before drain finishes.
     let att2 = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, Some(1))
+        .await
         .expect("same-session reattach");
     let hello2 = att2.build_and_mark_hello(Some(1));
     match hello2.frame {
@@ -2406,6 +2480,7 @@ async fn lease_renew_rejects_implicit_lease() {
 
     let _att = ch
         .attach(s1.clone(), ChannelRole::Control, None, true, None)
+        .await
         .expect("implicit attach");
     let lease_id = ch
         .lock_state()
@@ -2418,6 +2493,7 @@ async fn lease_renew_rejects_implicit_lease() {
 
     let err = ch
         .lease_renew(&s1, &lease_id, None)
+        .await
         .expect_err("renew on implicit lease must fail");
     assert!(matches!(err, Error::InvalidParams { .. }));
 

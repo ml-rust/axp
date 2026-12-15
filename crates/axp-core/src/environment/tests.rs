@@ -88,12 +88,14 @@ impl EnvironmentProcess for MockEnvProcess {
                 Ok(ExitStatus {
                     code: None,
                     signal: Some("SIGKILL".to_owned()),
+                    reason: None,
                 })
             } else {
                 let code = *exit_code.lock().unwrap();
                 Ok(ExitStatus {
                     code: Some(code.unwrap_or(0)),
                     signal: None,
+                    reason: None,
                 })
             }
         })
@@ -714,6 +716,7 @@ async fn point4_5_6_channel_attach_lease_and_handoff() {
             None,
             None,
         )
+        .await
         .unwrap();
 
     // Open a delegated DevNone child session under holder WITHOUT fs.read(dir) or environment.* grants
@@ -741,12 +744,14 @@ async fn point4_5_6_channel_attach_lease_and_handoff() {
     // Point 4: attach(role=observe) is ALLOWED even without covering env grants
     let obs_att = rt
         .attach_channel(&other_sid, &ch.channel_id, ChannelRole::Observe, None)
+        .await
         .unwrap();
     drop(obs_att);
 
     // Point 4: attach(role=control) is REJECTED with EnvironmentGrantMismatch { uncovered: None }
     let err = rt
         .attach_channel(&other_sid, &ch.channel_id, ChannelRole::Control, None)
+        .await
         .unwrap_err();
     assert!(matches!(
         err,
@@ -763,6 +768,7 @@ async fn point4_5_6_channel_attach_lease_and_handoff() {
             None,
             None,
         )
+        .await
         .unwrap_err();
     assert!(matches!(
         err,

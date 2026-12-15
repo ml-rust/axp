@@ -331,11 +331,15 @@ pub(crate) enum KeeperChannelCmd {
         ack_tx: oneshot::Sender<KeeperUpAck>,
     },
     Resize {
+        seq: u64,
+        control_epoch: u64,
         cols: u16,
         rows: u16,
         ack_tx: oneshot::Sender<std::io::Result<()>>,
     },
     Signal {
+        seq: u64,
+        control_epoch: u64,
         signal: TerminalSignal,
         ack_tx: oneshot::Sender<std::io::Result<()>>,
     },
@@ -362,6 +366,11 @@ impl KeeperChannelBridge {
 
     pub(crate) fn send(&self, cmd: KeeperChannelCmd) -> bool {
         self.tx.send(cmd).is_ok()
+    }
+
+    /// Whether the keeper pump has ended.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 }
 
@@ -535,8 +544,12 @@ pub struct Channel {
     environments: RwLock<Option<crate::environment::EnvironmentRegistry>>,
     keeper_bridge: RwLock<Option<KeeperChannelBridge>>,
     keeper_ref: RwLock<Option<crate::keeper::records::KeeperRef>>,
+    /// The kept environment tree behind a keeper terminal (RFC 0009 §11).
+    env_tree_id: RwLock<Option<String>>,
     pub(crate) keeper_lease_gate: Arc<tokio::sync::Mutex<()>>,
     detached_for_restart: AtomicBool,
+    /// This channel, for tasks it starts that outlive a `&self` call.
+    self_weak: Weak<Self>,
 }
 
 impl std::fmt::Debug for Channel {
@@ -612,7 +625,7 @@ impl Channel {
             owner_has_lease_profile || limits.lease_managed_kinds.iter().any(|k| k == &kind);
         let (shutdown_tx, shutdown_rx) = watch::channel(None);
         let ring_cap = usize::try_from(limits.replay_bytes).unwrap_or(usize::MAX);
-        let channel = Arc::new(Self {
+        let channel = Arc::new_cyclic(|self_weak| Self {
             channel_id,
             kind,
             owner_session_id,
@@ -657,8 +670,10 @@ impl Channel {
             environments: RwLock::new(None),
             keeper_bridge: RwLock::new(None),
             keeper_ref: RwLock::new(None),
+            env_tree_id: RwLock::new(None),
             keeper_lease_gate: Arc::new(tokio::sync::Mutex::new(())),
             detached_for_restart: AtomicBool::new(false),
+            self_weak: self_weak.clone(),
         });
 
         // Spawn the channel-owned FIFO upstream writer task. It uses a `Weak`
@@ -799,10 +814,22 @@ impl Channel {
                                 let res = if let Some(bridge) = bridge {
                                     let (ack_tx, ack_rx) = oneshot::channel();
                                     let sent = match ctrl {
-                                        TerminalControl::Resize { cols, rows } => bridge
-                                            .send(KeeperChannelCmd::Resize { cols, rows, ack_tx }),
+                                        TerminalControl::Resize { cols, rows } => {
+                                            bridge.send(KeeperChannelCmd::Resize {
+                                                seq: item.seq,
+                                                control_epoch,
+                                                cols,
+                                                rows,
+                                                ack_tx,
+                                            })
+                                        }
                                         TerminalControl::Signal(signal) => {
-                                            bridge.send(KeeperChannelCmd::Signal { signal, ack_tx })
+                                            bridge.send(KeeperChannelCmd::Signal {
+                                                seq: item.seq,
+                                                control_epoch,
+                                                signal,
+                                                ack_tx,
+                                            })
                                         }
                                     };
                                     if sent {
@@ -1447,8 +1474,24 @@ impl Channel {
             .unwrap_or_else(|p| p.into_inner()) = bridge;
     }
 
+    /// This channel as an `Arc`, unless it is being dropped.
+    pub(crate) fn self_arc(&self) -> Option<Arc<Self>> {
+        self.self_weak.upgrade()
+    }
+
     pub(crate) fn keeper_bridge(&self) -> Option<KeeperChannelBridge> {
         self.keeper_bridge
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_env_tree_id(&self, tree_id: Option<String>) {
+        *self.env_tree_id.write().unwrap_or_else(|p| p.into_inner()) = tree_id;
+    }
+
+    pub(crate) fn env_tree_id(&self) -> Option<String> {
+        self.env_tree_id
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -1475,8 +1518,11 @@ impl Channel {
         self.detached_for_restart.load(Ordering::Acquire)
     }
 
-    pub(crate) fn current_control_epoch(&self) -> u64 {
-        self.lock_state().lease.control_epoch
+    /// Record that the keeper wrote input up to `seq`. After a restart only
+    /// the keeper knows this.
+    pub(crate) fn note_up_written(&self, seq: u64) {
+        let mut st = self.lock_state();
+        st.last_applied_seq = Some(st.last_applied_seq.map_or(seq, |p| p.max(seq)));
     }
 
     pub(crate) fn sync_up_next_seq(&self, up_next_seq: u64) {
@@ -1752,7 +1798,7 @@ impl Channel {
         } else {
             None
         };
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
             channel_id: record.open.channel_id,
             kind: record.open.kind,
             owner_session_id: record.owner_session_id,
@@ -1797,8 +1843,10 @@ impl Channel {
             environments: RwLock::new(None),
             keeper_bridge: RwLock::new(None),
             keeper_ref: RwLock::new(record.keeper),
+            env_tree_id: RwLock::new(record.env_tree_id),
             keeper_lease_gate: Arc::new(tokio::sync::Mutex::new(())),
             detached_for_restart: AtomicBool::new(false),
+            self_weak: self_weak.clone(),
         })
     }
 
@@ -1854,6 +1902,7 @@ impl Channel {
         )?;
         ch.sync_up_next_seq(record.up_seq);
         ch.set_keeper_ref(record.keeper);
+        ch.set_env_tree_id(record.env_tree_id);
         Ok((ch, shutdown_rx))
     }
 
@@ -2007,7 +2056,7 @@ impl Channel {
     }
 
     /// Create a new [`ChannelAttachment`] after access checks have passed.
-    pub(crate) fn attach(
+    pub(crate) async fn attach(
         self: &Arc<Self>,
         attaching_session_id: SessionId,
         role: ChannelRole,
@@ -2023,7 +2072,7 @@ impl Channel {
         };
         let has_keeper = self.keeper_bridge().is_some();
         let _lease_gate = if role == ChannelRole::Control && has_keeper {
-            Some(self.lock_keeper_lease_gate_blocking())
+            Some(Arc::clone(&self.keeper_lease_gate).lock_owned().await)
         } else {
             None
         };
@@ -2243,7 +2292,10 @@ impl Channel {
         };
 
         if let Some((table_json, new_epoch, rollback_snap)) = commit_snapshot {
-            if let Err(err) = self.commit_lease_to_keeper_blocking(table_json, Some(new_epoch)) {
+            if let Err(err) = self
+                .commit_lease_to_keeper(table_json, Some(new_epoch))
+                .await
+            {
                 let mut st = self.lock_state();
                 st.controller = None;
                 if let Some(snap) = rollback_snap {
