@@ -61,8 +61,6 @@ mod tests {
     #[tokio::test]
     async fn a_descriptor_the_reactor_refuses_is_an_error() {
         let dir = std::fs::File::open("/").expect("open a directory");
-        // Linux epoll refuses directories. kqueue accepts them.
-        let registered = OwnedAsyncFd::new(OwnedFd::from(dir));
-        assert_eq!(registered.is_err(), cfg!(target_os = "linux"));
+        assert!(OwnedAsyncFd::new(OwnedFd::from(dir)).is_err());
     }
 }
