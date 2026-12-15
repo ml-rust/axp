@@ -579,7 +579,7 @@ impl JobEngine {
     /// before returning, preserving the no-lock-across-await discipline.
     pub(super) fn record_session_audit(&self, session_id: &SessionId, kind: AuditEventKind) {
         if let Some(s) = self.sessions.get(session_id) {
-            s.write()
+            s.read()
                 .unwrap_or_else(|p| p.into_inner())
                 .record_audit(kind);
         }
@@ -1364,6 +1364,7 @@ impl JobEngine {
             sessions: self.sessions.clone(),
             approvals: Arc::clone(&self.approvals),
             cancel_token: cancel_token.clone(),
+            inline_approval_notify: None,
         });
         let ctx = InvocationContext {
             workspace: job.workspace,
@@ -1417,9 +1418,21 @@ impl JobEngine {
         )
         .await;
 
-        let final_status = match outcome {
+        let final_status =
+            self.in_process_outcome_to_status(&session_id, &handle, outcome, dry_run);
+        self.finish_job(job_id, session_id, handle, final_status);
+    }
+
+    fn in_process_outcome_to_status(
+        &self,
+        session_id: &SessionId,
+        handle: &Arc<RwLock<Job>>,
+        outcome: InProcessGuardOutcome,
+        dry_run: bool,
+    ) -> JobStatus {
+        match outcome {
             InProcessGuardOutcome::Completed(Ok(output)) => {
-                match self.push_in_process_output(&session_id, &handle, output, dry_run) {
+                match self.push_in_process_output(session_id, handle, output, dry_run) {
                     Ok(()) => JobStatus::Exited { code: 0 },
                     Err(err) => JobStatus::Failed {
                         reason: err.to_string(),
@@ -1430,14 +1443,14 @@ impl JobEngine {
             InProcessGuardOutcome::Completed(Err(Error::JobCancelled)) => JobStatus::Killed,
             InProcessGuardOutcome::Completed(Err(err)) => {
                 let reason = err.to_string();
-                let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
+                let _ = self.push_text_result(handle, LogStream::Stderr, &reason);
                 JobStatus::Failed {
                     reason,
                     detail: None,
                 }
             }
             InProcessGuardOutcome::Panicked(reason) => {
-                let _ = self.push_text_result(&handle, LogStream::Stderr, &reason);
+                let _ = self.push_text_result(handle, LogStream::Stderr, &reason);
                 JobStatus::Failed {
                     reason,
                     detail: None,
@@ -1445,13 +1458,13 @@ impl JobEngine {
             }
             InProcessGuardOutcome::Cancelled(maybe_res) => {
                 if let Some(Ok(output)) = maybe_res {
-                    let _ = self.push_in_process_output(&session_id, &handle, output, dry_run);
+                    let _ = self.push_in_process_output(session_id, handle, output, dry_run);
                 }
                 JobStatus::Killed
             }
             InProcessGuardOutcome::TimedOut(maybe_res) => {
                 if let Some(Ok(output)) = maybe_res {
-                    let _ = self.push_in_process_output(&session_id, &handle, output, dry_run);
+                    let _ = self.push_in_process_output(session_id, handle, output, dry_run);
                 }
                 JobStatus::Failed {
                     reason: "job timed out".into(),
@@ -1468,9 +1481,230 @@ impl JobEngine {
                 reason: "in-process concurrency semaphore closed".into(),
                 detail: None,
             },
+        }
+    }
+
+    /// Inline fast path for `TrustedInProcess` capabilities when `wait_ms > 0`
+    /// on a non-durable runtime.
+    ///
+    /// Returns `Ok(None)` when the request is not eligible for the inline fast
+    /// path, so the caller can fall back to `start` + `wait_for_completion`.
+    pub(crate) async fn start_in_process_and_wait_inline(
+        &self,
+        req: &JobStartRequest,
+        wait_ms: u64,
+    ) -> Result<Option<JobStartResponse>> {
+        if self.sessions.is_durable() || req.dry_run || wait_ms == 0 {
+            return Ok(None);
+        }
+        let JobPayload::Capability { name, params } = &req.payload else {
+            return Ok(None);
         };
 
-        self.finish_job(job_id, session_id, handle, final_status);
+        let session = self
+            .sessions
+            .get(&req.session_id)
+            .ok_or_else(|| Error::SessionNotFound(req.session_id.clone()))?;
+        let (
+            workspace,
+            session_caps,
+            allow_in_process_providers,
+            current_revision,
+            opaque_workspace,
+        ) = {
+            let s = session.read().unwrap_or_else(|p| p.into_inner());
+            if s.closing || s.is_expired() {
+                return Err(Error::SessionNotFound(req.session_id.clone()));
+            }
+            (
+                s.workspace.clone(),
+                s.capabilities.clone(),
+                s.allow_in_process_providers,
+                s.current_revision.clone(),
+                s.opaque_workspace,
+            )
+        };
+
+        if let Some(expected) = req
+            .expected_revision
+            .as_deref()
+            .filter(|expected| current_revision.as_deref() != Some(*expected))
+        {
+            return Err(Error::RevisionConflict {
+                expected: expected.to_owned(),
+                current: current_revision,
+            });
+        }
+
+        if let Some(ws) = workspace.as_ref() {
+            ws.verify_identity()?;
+        }
+
+        let effective_caps =
+            self.validate_job_capabilities(&req.capabilities, &session_caps, workspace.as_ref())?;
+
+        let (provider, local_name) =
+            resolve_validated_capability(&self.registry, &effective_caps, name, params)?;
+
+        if provider.trust() != ExecutionTrust::TrustedInProcess {
+            return Ok(None);
+        }
+        if !allow_in_process_providers {
+            return Err(Error::CapabilityDenied {
+                required: format!("in_process:{name}"),
+            });
+        }
+
+        let cwd = match &workspace {
+            Some(ws) => Some(crate::job::store::resolve_cwd_with_opacity(
+                req.cwd.as_deref(),
+                ws,
+                opaque_workspace,
+            )?),
+            None => {
+                if req.cwd.is_some() {
+                    return Err(Error::WorkspaceRequired);
+                }
+                None
+            }
+        };
+        let cwd_buf = cwd.clone().unwrap_or_default();
+
+        let admission = self.admit(req, &cwd_buf, None)?;
+        let id = admission.id.clone();
+        let handle = Arc::new(RwLock::new(Job::new(
+            id.clone(),
+            req.session_id.clone(),
+            req.payload.clone(),
+            cwd_buf.clone(),
+            Box::new(InMemoryJobReplayLog::with_cap(self.log_byte_cap)),
+        )));
+        let cancel_token = CancellationToken::new();
+        let approval_notify = Arc::new(tokio::sync::Notify::new());
+        let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
+        let emitter = JobEmitter::new(JobEmitterParts {
+            job_id: id.clone(),
+            session_id: req.session_id.clone(),
+            job: Arc::clone(&handle),
+            artifacts: self.artifacts.clone(),
+            sessions: self.sessions.clone(),
+            approvals: Arc::clone(&self.approvals),
+            cancel_token: cancel_token.clone(),
+            inline_approval_notify: Some(Arc::clone(&approval_notify)),
+        });
+        let ctx = InvocationContext {
+            workspace,
+            cwd,
+            effective_capabilities: effective_caps,
+            cancel_token: cancel_token.clone(),
+            byte_cap: self.log_byte_cap,
+            deadline,
+            emitter: Some(emitter),
+            dry_run: false,
+        };
+
+        let mut fut = Box::pin(execute_in_process_guarded(
+            provider,
+            local_name,
+            params.clone(),
+            ctx,
+            self.in_process_semaphore.clone(),
+            None,
+        ));
+
+        let sleep = tokio::time::sleep(Duration::from_millis(wait_ms.min(30_000)));
+        tokio::pin!(sleep);
+
+        enum InlineWaitOutcome {
+            Completed(InProcessGuardOutcome),
+            TimedOut,
+            AwaitingApproval,
+        }
+
+        let wait_outcome = tokio::select! {
+            outcome = &mut fut => InlineWaitOutcome::Completed(outcome),
+            _ = &mut sleep => InlineWaitOutcome::TimedOut,
+            _ = approval_notify.notified() => InlineWaitOutcome::AwaitingApproval,
+        };
+
+        match wait_outcome {
+            InlineWaitOutcome::Completed(outcome) => {
+                let final_status =
+                    self.in_process_outcome_to_status(&req.session_id, &handle, outcome, false);
+                self.jobs.insert_handle(Arc::clone(&handle));
+                self.record_session_audit(
+                    &req.session_id,
+                    AuditEventKind::JobStarted { job_id: id.clone() },
+                );
+                self.finish_job(
+                    id.clone(),
+                    req.session_id.clone(),
+                    Arc::clone(&handle),
+                    final_status,
+                );
+                drop(admission);
+                let job = handle.read().unwrap_or_else(|p| p.into_inner());
+                Ok(Some(Self::build_job_start_response(&id, &job)))
+            }
+            InlineWaitOutcome::TimedOut | InlineWaitOutcome::AwaitingApproval => {
+                let is_awaiting = matches!(wait_outcome, InlineWaitOutcome::AwaitingApproval);
+                self.jobs.insert_handle(Arc::clone(&handle));
+                let (signal, _cancel_rx) = oneshot::channel();
+                {
+                    let mut cancels = self.cancels.lock().unwrap_or_else(|p| p.into_inner());
+                    cancels.insert(
+                        id.clone(),
+                        CancelEntry {
+                            signal,
+                            #[cfg(feature = "codemode")]
+                            code_interrupt: None,
+                            #[cfg(feature = "codemode")]
+                            host_capability_cancel: None,
+                            cancel_token: Some(cancel_token),
+                            environment_binding: None,
+                            env_stop_mode: None,
+                        },
+                    );
+                }
+                let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+                {
+                    let mut active = self.active_tasks.lock().unwrap_or_else(|p| p.into_inner());
+                    active.insert(id.clone(), done_tx);
+                }
+                admission.keep();
+                self.record_session_audit(
+                    &req.session_id,
+                    AuditEventKind::JobStarted { job_id: id.clone() },
+                );
+                let engine = self.clone();
+                let spawn_id = id.clone();
+                let spawn_session_id = req.session_id.clone();
+                let spawn_handle = Arc::clone(&handle);
+                tokio::spawn(async move {
+                    let outcome = fut.await;
+                    let final_status = engine.in_process_outcome_to_status(
+                        &spawn_session_id,
+                        &spawn_handle,
+                        outcome,
+                        false,
+                    );
+                    engine.finish_job(spawn_id, spawn_session_id, spawn_handle, final_status);
+                });
+                if is_awaiting {
+                    let job = handle.read().unwrap_or_else(|p| p.into_inner());
+                    Ok(Some(Self::build_job_start_response(&id, &job)))
+                } else {
+                    Ok(Some(JobStartResponse {
+                        job_id: id,
+                        status: None,
+                        result: None,
+                        revision: None,
+                        undo_token: None,
+                        artifacts: Vec::new(),
+                    }))
+                }
+            }
+        }
     }
 
     fn push_in_process_output(
@@ -2103,6 +2337,49 @@ impl JobEngine {
     /// Retains the job handle across the wait so terminal eviction cannot lose the result.
     /// Returns inline status, latest `Result` fields, and `ArtifactRef` entries when the job
     /// completes or pauses for approval before the deadline, or a pending response on timeout.
+    fn build_job_start_response(job_id: &JobId, job: &Job) -> JobStartResponse {
+        let mut result = None;
+        let mut revision = None;
+        let mut undo_token = None;
+        let mut artifacts = Vec::new();
+        for frame in &job.structured_events {
+            match frame {
+                JobEventFrame::Result {
+                    value,
+                    revision: rev,
+                    undo_token: undo,
+                    ..
+                } => {
+                    result = Some(value.clone());
+                    revision = rev.clone();
+                    undo_token = undo.clone();
+                }
+                JobEventFrame::Artifact {
+                    artifact_id,
+                    media_type,
+                    byte_len,
+                    ..
+                } => {
+                    artifacts.push(ArtifactRef {
+                        artifact_id: artifact_id.clone(),
+                        media_type: media_type.clone(),
+                        byte_len: *byte_len,
+                        filename: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        JobStartResponse {
+            job_id: job_id.clone(),
+            status: Some(job.status.clone().into()),
+            result,
+            revision,
+            undo_token,
+            artifacts,
+        }
+    }
+
     pub async fn wait_for_completion(
         &self,
         session_id: &SessionId,
@@ -2126,46 +2403,7 @@ impl JobEngine {
                 if job.status.is_terminal()
                     || matches!(job.status, JobStatus::AwaitingApproval { .. })
                 {
-                    let mut result = None;
-                    let mut revision = None;
-                    let mut undo_token = None;
-                    let mut artifacts = Vec::new();
-                    for frame in &job.structured_events {
-                        match frame {
-                            JobEventFrame::Result {
-                                value,
-                                revision: rev,
-                                undo_token: undo,
-                                ..
-                            } => {
-                                result = Some(value.clone());
-                                revision = rev.clone();
-                                undo_token = undo.clone();
-                            }
-                            JobEventFrame::Artifact {
-                                artifact_id,
-                                media_type,
-                                byte_len,
-                                ..
-                            } => {
-                                artifacts.push(ArtifactRef {
-                                    artifact_id: artifact_id.clone(),
-                                    media_type: media_type.clone(),
-                                    byte_len: *byte_len,
-                                    filename: None,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(JobStartResponse {
-                        job_id: job_id.clone(),
-                        status: Some(job.status.clone().into()),
-                        result,
-                        revision,
-                        undo_token,
-                        artifacts,
-                    })
+                    Some(Self::build_job_start_response(job_id, &job))
                 } else {
                     None
                 }
@@ -3011,17 +3249,32 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn join_error_to_reason(join_err: tokio::task::JoinError) -> String {
-    if join_err.is_panic() {
-        match join_err.try_into_panic() {
-            Ok(payload) => format!(
-                "in-process handler panicked: {}",
-                panic_message(payload.as_ref())
-            ),
-            Err(err) => err.to_string(),
+fn panic_payload_to_reason(payload: Box<dyn std::any::Any + Send>) -> String {
+    format!(
+        "in-process handler panicked: {}",
+        panic_message(payload.as_ref())
+    )
+}
+
+struct CatchUnwind<F>(std::panic::AssertUnwindSafe<F>);
+
+impl<F> Future for CatchUnwind<F>
+where
+    F: Future + Unpin,
+{
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Pin::new(&mut self.0.0).poll(cx)
+        })) {
+            Ok(std::task::Poll::Ready(val)) => std::task::Poll::Ready(Ok(val)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(err) => std::task::Poll::Ready(Err(err)),
         }
-    } else {
-        join_err.to_string()
     }
 }
 
@@ -3040,17 +3293,13 @@ async fn wait_for_cancel(
     }
 }
 
-async fn drain_in_process(
-    run: &mut tokio::task::JoinHandle<Result<InProcessOutput>>,
-) -> Option<Result<InProcessOutput>> {
+async fn drain_in_process<F>(run: &mut CatchUnwind<F>) -> Option<Result<InProcessOutput>>
+where
+    F: Future<Output = Result<InProcessOutput>> + Unpin,
+{
     match tokio::time::timeout(DRAIN_GRACE_TIMEOUT, &mut *run).await {
         Ok(Ok(res)) => Some(res),
-        Ok(Err(_)) => None,
-        Err(_) => {
-            run.abort();
-            let _ = run.await;
-            None
-        }
+        Ok(Err(_)) | Err(_) => None,
     }
 }
 
@@ -3092,8 +3341,11 @@ async fn execute_in_process_guarded(
         }
     };
 
-    let mut run =
-        tokio::spawn(async move { provider.invoke_in_process(&local_name, &params, ctx).await });
+    let mut run = CatchUnwind(std::panic::AssertUnwindSafe(provider.invoke_in_process(
+        &local_name,
+        &params,
+        ctx,
+    )));
 
     let outcome = tokio::select! {
         biased;
@@ -3110,10 +3362,10 @@ async fn execute_in_process_guarded(
             InProcessGuardOutcome::TimedOut(drained)
         }
 
-        joined = &mut run => {
-            match joined {
+        res = &mut run => {
+            match res {
                 Ok(res) => InProcessGuardOutcome::Completed(res),
-                Err(join_err) => InProcessGuardOutcome::Panicked(join_error_to_reason(join_err)),
+                Err(panic_payload) => InProcessGuardOutcome::Panicked(panic_payload_to_reason(panic_payload)),
             }
         }
     };

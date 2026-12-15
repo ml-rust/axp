@@ -308,21 +308,24 @@ pub struct Session {
     /// Whether this session is in the process of closing (rejects new jobs).
     pub(crate) closing: bool,
     /// Bounded ordered audit log (drops oldest events when full).
-    pub(crate) audit_events: VecDeque<AuditEvent>,
-    /// Maximum number of audit events retained on this session.
-    pub(crate) max_audit_events: usize,
-    /// Maximum number of egress audit events recorded on this session.
-    pub(crate) max_egress_audit_events: usize,
-    /// Number of egress audit events recorded on this session so far.
-    pub(crate) egress_audit_count: usize,
-    /// Whether the per-session egress audit cap has been reached.
-    pub(crate) egress_audit_truncated: bool,
+    pub(crate) audit_events: std::sync::Mutex<VecDeque<AuditEvent>>,
+    /// Per-session audit caps and egress counters, guarded separately from
+    /// the main `Session` `RwLock` so `record_audit` only needs `&self`.
+    pub(crate) audit_meta: std::sync::Mutex<AuditMeta>,
     /// Bound execution environment `(environment_id, generation)` stamped at session open/delegate.
     pub bound_environment: Option<(String, u64)>,
     /// A directory the host created for this session alone and removes when it ends.
     pub ephemeral_workspace: Option<std::path::PathBuf>,
     /// Whether a durable host keeps this session across a restart.
     pub durable: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct AuditMeta {
+    max_audit_events: usize,
+    max_egress_audit_events: usize,
+    egress_audit_count: usize,
+    egress_audit_truncated: bool,
 }
 
 impl Session {
@@ -355,11 +358,13 @@ impl Session {
             last_activity_ns: AtomicU64::new(0),
             persisted_activity_ns: AtomicU64::new(0),
             closing: false,
-            audit_events: VecDeque::new(),
-            max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
-            max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
-            egress_audit_count: 0,
-            egress_audit_truncated: false,
+            audit_events: std::sync::Mutex::new(VecDeque::new()),
+            audit_meta: std::sync::Mutex::new(AuditMeta {
+                max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
+                max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
+                egress_audit_count: 0,
+                egress_audit_truncated: false,
+            }),
             bound_environment: None,
             ephemeral_workspace: None,
             durable: true,
@@ -401,7 +406,11 @@ impl Session {
                 .idle_timeout
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             last_activity_ms: to_millis(self.last_activity_at()),
-            max_egress_audit_events: self.max_egress_audit_events,
+            max_egress_audit_events: self
+                .audit_meta
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .max_egress_audit_events,
             bound_environment: self.bound_environment.clone(),
             ephemeral_workspace: self.ephemeral_workspace.clone(),
             ended: false,
@@ -455,7 +464,11 @@ impl Session {
         session.persisted_activity_ns = AtomicU64::new(last_ns);
         session.expires_at = record.expires_at_ms.map(from_millis);
         session.idle_timeout = record.idle_timeout_ms.map(Duration::from_millis);
-        session.max_egress_audit_events = record.max_egress_audit_events;
+        session
+            .audit_meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .max_egress_audit_events = record.max_egress_audit_events;
         session.bound_environment = record.bound_environment;
         session.ephemeral_workspace = record.ephemeral_workspace;
         session.durable = true;
@@ -561,43 +574,54 @@ impl Session {
 
     /// Override the maximum number of retained audit events on this session,
     /// trimming the oldest entries if the log already exceeds `max`.
-    pub fn set_max_audit_events(&mut self, max: usize) {
-        self.max_audit_events = max;
-        while self.audit_events.len() > self.max_audit_events {
-            self.audit_events.pop_front();
+    pub fn set_max_audit_events(&self, max: usize) {
+        let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
+        meta.max_audit_events = max;
+        let mut events = self.audit_events.lock().unwrap_or_else(|p| p.into_inner());
+        while events.len() > meta.max_audit_events {
+            events.pop_front();
         }
     }
 
     /// Override the maximum number of egress audit events recorded on this session.
-    pub fn set_max_egress_audit_events(&mut self, max: usize) {
-        self.max_egress_audit_events = max;
+    pub fn set_max_egress_audit_events(&self, max: usize) {
+        self.audit_meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .max_egress_audit_events = max;
     }
 
     /// Append an audit event to this session's log, enforcing the per-session
     /// egress audit cap (RFC 0005 §9) and dropping the oldest entry when the
     /// overall log has reached `max_audit_events`.
-    pub fn record_audit(&mut self, kind: AuditEventKind) {
-        if self.max_audit_events == 0 {
-            return;
-        }
+    pub fn record_audit(&self, kind: AuditEventKind) {
+        let max_audit_events = {
+            let meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
+            if meta.max_audit_events == 0 {
+                return;
+            }
+            meta.max_audit_events
+        };
         let kind = match kind {
             AuditEventKind::EgressDenied { .. } | AuditEventKind::EgressSummary { .. } => {
-                if self.egress_audit_truncated {
+                let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
+                if meta.egress_audit_truncated {
                     return;
                 }
-                if self.egress_audit_count >= self.max_egress_audit_events {
-                    self.egress_audit_truncated = true;
+                if meta.egress_audit_count >= meta.max_egress_audit_events {
+                    meta.egress_audit_truncated = true;
                     AuditEventKind::EgressAuditTruncated
                 } else {
-                    self.egress_audit_count += 1;
+                    meta.egress_audit_count += 1;
                     kind
                 }
             }
             AuditEventKind::EgressAuditTruncated => {
-                if self.egress_audit_truncated {
+                let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
+                if meta.egress_audit_truncated {
                     return;
                 }
-                self.egress_audit_truncated = true;
+                meta.egress_audit_truncated = true;
                 kind
             }
             other => other,
@@ -611,32 +635,29 @@ impl Session {
             )
         }
 
+        let mut events = self.audit_events.lock().unwrap_or_else(|p| p.into_inner());
         if is_egress_audit_kind(&kind) {
-            while self.audit_events.len() >= self.max_audit_events {
-                if let Some(idx) = self
-                    .audit_events
-                    .iter()
-                    .position(|e| is_egress_audit_kind(&e.kind))
-                {
-                    self.audit_events.remove(idx);
+            while events.len() >= max_audit_events {
+                if let Some(idx) = events.iter().position(|e| is_egress_audit_kind(&e.kind)) {
+                    events.remove(idx);
                 } else {
                     return;
                 }
             }
         } else {
-            while self.audit_events.len() >= self.max_audit_events {
-                self.audit_events.pop_front();
+            while events.len() >= max_audit_events {
+                events.pop_front();
             }
         }
-        self.audit_events.push_back(AuditEvent {
+        events.push_back(AuditEvent {
             timestamp: SystemTime::now(),
             kind,
         });
     }
 
     /// A read-only view of all audit events retained for this session.
-    pub fn audit_events(&self) -> &VecDeque<AuditEvent> {
-        &self.audit_events
+    pub fn audit_events(&self) -> std::sync::MutexGuard<'_, VecDeque<AuditEvent>> {
+        self.audit_events.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -815,7 +836,7 @@ impl SessionStore {
     }
 
     /// Insert a session rebuilt from its durable record.
-    pub(crate) fn insert_restored(&self, mut session: Session) -> Result<Arc<RwLock<Session>>> {
+    pub(crate) fn insert_restored(&self, session: Session) -> Result<Arc<RwLock<Session>>> {
         let mut map = self.write_map();
         if map.contains_key(&session.id) {
             return Err(Error::DuplicateSession(session.id));
@@ -909,7 +930,11 @@ impl SessionStore {
         session.negotiated_profiles = init.options.negotiated_profiles;
         session.resources = init.options.resources;
         session.opaque_workspace = init.options.opaque_workspace;
-        session.max_egress_audit_events = init.options.max_egress_audit_events;
+        session
+            .audit_meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .max_egress_audit_events = init.options.max_egress_audit_events;
         session.bound_environment = init.options.bound_environment;
         session.ephemeral_workspace = init.options.ephemeral_workspace;
         session.durable = init.options.durable && durable.is_some();
@@ -1411,7 +1436,7 @@ mod tests {
             )
             .expect("open session");
 
-        let mut session = handle.write().unwrap();
+        let session = handle.write().unwrap();
         session.set_max_audit_events(3);
         session.record_audit(AuditEventKind::JobStarted {
             job_id: JobId("j_1".into()),
@@ -1423,20 +1448,22 @@ mod tests {
             job_id: JobId("j_3".into()),
         });
 
-        let events = session.audit_events();
-        assert_eq!(events.len(), 3);
-        assert!(matches!(
-            &events[0].kind,
-            AuditEventKind::JobStarted { job_id } if job_id.0 == "j_1"
-        ));
-        assert!(matches!(
-            &events[1].kind,
-            AuditEventKind::JobStarted { job_id } if job_id.0 == "j_2"
-        ));
-        assert!(matches!(
-            &events[2].kind,
-            AuditEventKind::JobStarted { job_id } if job_id.0 == "j_3"
-        ));
+        {
+            let events = session.audit_events();
+            assert_eq!(events.len(), 3);
+            assert!(matches!(
+                &events[0].kind,
+                AuditEventKind::JobStarted { job_id } if job_id.0 == "j_1"
+            ));
+            assert!(matches!(
+                &events[1].kind,
+                AuditEventKind::JobStarted { job_id } if job_id.0 == "j_2"
+            ));
+            assert!(matches!(
+                &events[2].kind,
+                AuditEventKind::JobStarted { job_id } if job_id.0 == "j_3"
+            ));
+        }
 
         session.set_max_audit_events(0);
         assert!(session.audit_events().is_empty());
@@ -1685,7 +1712,7 @@ mod tests {
             .unwrap();
 
         {
-            let mut s = handle.write().unwrap();
+            let s = handle.write().unwrap();
             s.record_audit(AuditEventKind::EgressDenied {
                 job_id: Some(JobId("j_1".into())),
                 channel_id: None,
@@ -1722,7 +1749,8 @@ mod tests {
         }
 
         let s = handle.read().unwrap();
-        let events: Vec<_> = s.audit_events().iter().map(|e| &e.kind).collect();
+        let audit = s.audit_events();
+        let events: Vec<_> = audit.iter().map(|e| &e.kind).collect();
         // SessionOpened + 2 egress + 1 EgressAuditTruncated + 1 JobStarted = 5 events.
         assert_eq!(events.len(), 5);
         assert!(matches!(events[0], AuditEventKind::SessionOpened));
@@ -1755,7 +1783,7 @@ mod tests {
             )
             .unwrap();
         {
-            let mut s = handle.write().unwrap();
+            let s = handle.write().unwrap();
             s.set_max_audit_events(2);
             s.record_audit(AuditEventKind::JobStarted {
                 job_id: JobId("j_1".into()),
@@ -1770,7 +1798,8 @@ mod tests {
         }
         {
             let s = handle.read().unwrap();
-            let events: Vec<_> = s.audit_events().iter().map(|e| &e.kind).collect();
+            let audit = s.audit_events();
+            let events: Vec<_> = audit.iter().map(|e| &e.kind).collect();
             assert_eq!(events.len(), 2);
             assert!(matches!(events[0], AuditEventKind::SessionOpened));
             assert!(matches!(events[1], AuditEventKind::JobStarted { .. }));
@@ -1791,7 +1820,7 @@ mod tests {
             )
             .unwrap();
         {
-            let mut s = handle2.write().unwrap();
+            let s = handle2.write().unwrap();
             s.set_max_audit_events(3);
             s.record_audit(AuditEventKind::JobStarted {
                 job_id: JobId("j_1".into()),
@@ -1813,7 +1842,8 @@ mod tests {
         }
         {
             let s = handle2.read().unwrap();
-            let events: Vec<_> = s.audit_events().iter().map(|e| &e.kind).collect();
+            let audit = s.audit_events();
+            let events: Vec<_> = audit.iter().map(|e| &e.kind).collect();
             assert_eq!(events.len(), 3);
             assert!(matches!(events[0], AuditEventKind::SessionOpened));
             assert!(matches!(events[1], AuditEventKind::JobStarted { .. }));

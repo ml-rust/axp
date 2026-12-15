@@ -1450,6 +1450,17 @@ impl AxpRuntime {
 
     /// Start a job and wait for inline completion when `req.wait_ms` is set.
     pub async fn start_job_response(&self, req: &JobStartRequest) -> Result<JobStartResponse> {
+        if let Some(wait_ms) = req.wait_ms
+            && wait_ms > 0
+            && !req.dry_run
+            && req.idempotency_key.is_none()
+            && let Some(resp) = self
+                .engine
+                .start_in_process_and_wait_inline(req, wait_ms)
+                .await?
+        {
+            return Ok(resp);
+        }
         let job_id = self.start_job(req).await?;
         if let Some(wait_ms) = req.wait_ms {
             self.wait_job_response(&req.session_id, &job_id, wait_ms)
