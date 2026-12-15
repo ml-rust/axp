@@ -214,6 +214,157 @@ impl JsonRpcResponse {
     }
 }
 
+/// Zero-`Value` outbound JSON-RPC 2.0 success response borrowing the result.
+#[derive(Serialize)]
+pub(crate) struct JsonRpcSuccessResponse<'a, R: Serialize> {
+    pub jsonrpc: &'static str,
+    pub id: &'a serde_json::Value,
+    pub result: &'a R,
+}
+
+#[derive(Deserialize)]
+struct RawJsonRpcEnvelope<'a> {
+    #[serde(borrow, default)]
+    jsonrpc: Option<&'a serde_json::value::RawValue>,
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(borrow, default)]
+    method: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    params: Option<&'a serde_json::value::RawValue>,
+}
+
+pub(crate) struct ParsedRawRequest<'a> {
+    pub id: Option<serde_json::Value>,
+    pub method: std::borrow::Cow<'a, str>,
+    pub params: Option<&'a serde_json::value::RawValue>,
+}
+
+pub(crate) fn parse_raw_envelope(
+    body: &[u8],
+) -> Result<ParsedRawRequest<'_>, (serde_json::Value, JsonRpcError)> {
+    if body.iter().find(|b| !b.is_ascii_whitespace()).copied() != Some(b'{') {
+        return match serde_json::from_slice::<serde::de::IgnoredAny>(body) {
+            Ok(_) => Err((
+                serde_json::Value::Null,
+                invalid_request("request must be a JSON object"),
+            )),
+            Err(e) => Err((
+                serde_json::Value::Null,
+                JsonRpcError {
+                    code: PARSE_ERROR,
+                    message: format!("parse error: {e}"),
+                    data: None,
+                },
+            )),
+        };
+    }
+
+    let env: RawJsonRpcEnvelope<'_> = match serde_json::from_slice(body) {
+        Ok(env) => env,
+        Err(e) => {
+            if e.is_data()
+                && let Ok(_) = serde_json::from_slice::<serde::de::IgnoredAny>(body)
+            {
+                return Err((
+                    serde_json::Value::Null,
+                    invalid_request("request must be a JSON object"),
+                ));
+            }
+            return Err((
+                serde_json::Value::Null,
+                JsonRpcError {
+                    code: PARSE_ERROR,
+                    message: format!("parse error: {e}"),
+                    data: None,
+                },
+            ));
+        }
+    };
+
+    let id = match env.id {
+        None => None,
+        Some(id) if is_valid_id(&id) => Some(id),
+        Some(_) => {
+            return Err((
+                serde_json::Value::Null,
+                invalid_request("request id must be a string, number, or null"),
+            ));
+        }
+    };
+
+    let is_v2 = match env.jsonrpc {
+        Some(raw) => {
+            let s = raw.get();
+            if s == "\"2.0\"" {
+                true
+            } else if s.starts_with('"') && s.contains('\\') {
+                serde_json::from_str::<String>(s).is_ok_and(|v| v == "2.0")
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+    if !is_v2 {
+        return Err((
+            id.unwrap_or(serde_json::Value::Null),
+            invalid_request("jsonrpc must be \"2.0\""),
+        ));
+    }
+
+    let method: std::borrow::Cow<'_, str> = match env.method {
+        Some(raw) => {
+            let s = raw.get();
+            if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+                let inner = &s[1..s.len() - 1];
+                if !inner.contains('\\') {
+                    std::borrow::Cow::Borrowed(inner)
+                } else {
+                    match serde_json::from_str::<String>(s) {
+                        Ok(m) => std::borrow::Cow::Owned(m),
+                        Err(_) => {
+                            return Err((
+                                id.unwrap_or(serde_json::Value::Null),
+                                invalid_request("method must be a string"),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                return Err((
+                    id.unwrap_or(serde_json::Value::Null),
+                    invalid_request("method must be a string"),
+                ));
+            }
+        }
+        None => {
+            return Err((
+                id.unwrap_or(serde_json::Value::Null),
+                invalid_request("method must be a string"),
+            ));
+        }
+    };
+
+    let params = match env.params {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.get().trim_start();
+            match trimmed.as_bytes().first().copied() {
+                Some(b'{') | Some(b'[') | Some(b'n') => Some(raw),
+                _ => {
+                    return Err((
+                        id.unwrap_or(serde_json::Value::Null),
+                        invalid_request("params must be an object, array, or null"),
+                    ));
+                }
+            }
+        }
+    };
+
+    Ok(ParsedRawRequest { id, method, params })
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
