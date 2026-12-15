@@ -2158,12 +2158,23 @@ mod win_runner {
                 if axp_sandbox::keeper_link_os::accept_keeper_named_pipe(&pipe).is_err() {
                     continue;
                 }
-                if pending_conns
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        (cur < MAX_PENDING_CONNS).then_some(cur + 1)
-                    })
-                    .is_err()
-                {
+                let mut admitted = false;
+                let mut cur = pending_conns.load(Ordering::Acquire);
+                while cur < MAX_PENDING_CONNS {
+                    match pending_conns.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            admitted = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if !admitted {
                     drop(pipe);
                     continue;
                 }

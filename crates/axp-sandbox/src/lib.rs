@@ -76,9 +76,9 @@ pub use error::{Result, SandboxError};
 pub use keeper_link_os::keeper_pipe_name;
 #[cfg(windows)]
 pub use keeper_link_os::{
-    accept_keeper_named_pipe, connect_keeper_named_pipe, create_keeper_named_pipe,
-    create_keeper_named_pipe_server, stop_windows_process_by_identity, verify_named_pipe_peer,
-    verify_windows_pipe_peer,
+    accept_keeper_named_pipe, connect_keeper_named_pipe, connect_keeper_named_pipe_with_timeout,
+    create_keeper_named_pipe, create_keeper_named_pipe_server, stop_windows_process_by_identity,
+    verify_named_pipe_peer, verify_windows_pipe_peer, wait_named_pipe_readable,
 };
 #[cfg(unix)]
 pub use keeper_link_os::{
