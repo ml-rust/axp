@@ -1418,6 +1418,7 @@ impl JobEngine {
             windows_app_container,
         };
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut conn: KeeperJobConnection = match spawn_keeper_job(KeeperSpawnRequest {
             keeper_exe,
             keeper_dir: keeper_dir.clone(),
@@ -2209,6 +2210,7 @@ impl JobEngine {
             }
 
             let final_status = if let Some(env_handle) = adopted_handle {
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut drain_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
                 #[cfg(unix)]
                 if let Some((stdout_fd, stderr_fd)) = env_handle.take_kept_tree_fds(&tree_id) {
