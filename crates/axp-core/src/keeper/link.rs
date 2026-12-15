@@ -323,6 +323,8 @@ mod unix_link {
         listener: UnixListener,
         pending: VecDeque<PendingConn>,
         controller: Option<ControllerLink>,
+        /// The last step stopped before the listen backlog was empty.
+        backlog: bool,
     }
 
     impl PendingPool {
@@ -333,6 +335,7 @@ mod unix_link {
                 listener,
                 pending: VecDeque::new(),
                 controller: None,
+                backlog: false,
             }
         }
 
@@ -340,6 +343,13 @@ mod unix_link {
         #[must_use]
         pub fn listener(&self) -> &UnixListener {
             &self.listener
+        }
+
+        /// Whether the pool has work that no readiness event announces: a
+        /// pending connection, or a backlog that the last step did not empty.
+        #[must_use]
+        pub fn needs_step(&self) -> bool {
+            self.backlog || !self.pending.is_empty()
         }
 
         /// Number of unauthenticated connections currently pending.
@@ -420,6 +430,9 @@ mod unix_link {
             // 2. Accept up to `MAX_PENDING_CONNS` new connections per step, evicting
             //    the oldest `read_once` connection only when full and a new
             //    connection actually arrives.
+            //    Anything but `WouldBlock` leaves connections in the backlog, and
+            //    the listener's readiness is already used up.
+            self.backlog = true;
             for _ in 0..MAX_PENDING_CONNS {
                 match self.listener.accept() {
                     Ok((stream, _)) => {
@@ -447,9 +460,13 @@ mod unix_link {
                         });
                         stats.accepted += 1;
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        self.backlog = false;
+                        break;
+                    }
+                    // macOS reports a peer that already left as an error of
+                    // `accept`. The connections behind it still wait.
+                    Err(_) => {}
                 }
             }
 
@@ -1353,6 +1370,33 @@ mod tests {
         }
         let _c2 = h2.join().expect("h2").expect("c2");
         assert!(c1.recv_frame().is_err(), "prior controller must be closed");
+    }
+
+    /// The listener reports readiness once. A step that leaves connections in
+    /// the backlog must ask for another one.
+    #[cfg(unix)]
+    #[test]
+    fn pool_asks_for_a_step_until_the_backlog_is_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = generate_keeper_key().expect("key");
+        let mut challenges = ChallengeStore::init(dir.path()).expect("init challenge");
+        let listener = axp_sandbox::bind_keeper_unix_listener(dir.path()).expect("bind listener");
+        let mut pool = PendingPool::new(listener);
+        assert!(!pool.needs_step());
+
+        // Peers that already left, as a server that gave up leaves them.
+        for _ in 0..MAX_PENDING_CONNS + 10 {
+            drop(axp_sandbox::connect_keeper_unix_stream(dir.path()).expect("connect"));
+        }
+        let _ = pool.step(&key, &mut challenges);
+        assert!(pool.needs_step(), "ten connections still wait");
+        let mut steps = 1;
+        while pool.needs_step() {
+            let _ = pool.step(&key, &mut challenges);
+            steps += 1;
+            assert!(steps < 10, "the backlog never empties");
+        }
+        assert_eq!(pool.pending_len(), 0);
     }
 
     #[cfg(unix)]

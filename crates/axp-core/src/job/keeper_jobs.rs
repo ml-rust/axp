@@ -2482,27 +2482,18 @@ mod tests {
     fn spawn_dummy_keeper_identity(keeper_dir: &std::path::Path) -> ChildCleanup {
         use crate::keeper::records::{KeeperIdentity, write_identity_atomic};
 
-        let child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
+        // A leader of its own group, so that its start time can be read.
+        let child = std::os::unix::process::CommandExt::process_group(
+            std::process::Command::new("sleep").arg("30"),
+            0,
+        )
+        .spawn()
+        .expect("spawn sleep");
         let pid = child.id();
+        let start_time = axp_sandbox::process_group_identity(pid)
+            .expect("the child's start time")
+            .leader_start;
         let cur = KeeperIdentity::current().expect("current identity");
-        #[cfg(target_os = "linux")]
-        let start_time = {
-            let stat = std::fs::read(format!("/proc/{pid}/stat")).expect("proc stat");
-            let close = stat.iter().rposition(|&b| b == b')').expect("rparen");
-            let mut fields = stat[close + 1..]
-                .split(|b| b.is_ascii_whitespace())
-                .filter(|f| !f.is_empty());
-            let _state = fields.next().expect("state");
-            std::str::from_utf8(fields.nth(18).expect("starttime"))
-                .expect("utf8")
-                .parse::<u64>()
-                .expect("u64")
-        };
-        #[cfg(not(target_os = "linux"))]
-        let start_time = cur.start_time;
 
         write_identity_atomic(
             keeper_dir,

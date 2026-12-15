@@ -744,11 +744,15 @@ async fn rfc0009_env_01_job_keeps_output_exit_and_egress_across_a_restart() {
     std::fs::write(host.path("go2"), b"").expect("go2");
     let status = server.job_end(&auth, &job).await;
     assert_eq!(status, json!({ "status": "exited", "code": 7 }));
-    assert_eq!(
-        proxy_status(&socket, &password).await,
-        "407",
-        "the credential ends with the tree"
-    );
+    // The runtime withdraws the credential right after it reports the exit.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while proxy_status(&socket, &password).await != "407" {
+        assert!(
+            Instant::now() < deadline,
+            "the credential outlives the tree"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let log = axp_core::keeper::tail_reader::JobLogTailReader::open(
         host.path("state").join("jobs").join(format!("{job}.log")),
