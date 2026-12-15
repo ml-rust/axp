@@ -171,6 +171,9 @@ impl JobEngine {
                     break match link.read_exit().await {
                         Some(rec) => exit_record_to_job_status(&rec),
                         None => {
+                            // The keeper ended before its tree did, so nothing
+                            // else ends the tree.
+                            link.stop_keeper().await;
                             stopped_status(cancel_sent.unwrap_or(KeeperExitReason::Interrupted))
                         }
                     };

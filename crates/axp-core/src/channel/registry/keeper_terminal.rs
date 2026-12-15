@@ -1776,6 +1776,14 @@ async fn run_keeper_terminal_pump(
                             )));
                         }
                         if !channel.is_detached_for_restart() {
+                            // The keeper ended before its tree did, so nothing
+                            // else ends the tree.
+                            stop_keeper_by_identity_async(
+                                &keeper_dir,
+                                spawn_log_path.as_deref(),
+                                Duration::from_secs(2),
+                            )
+                            .await;
                             channel.transition_closed(ChannelCloseReason::Interrupted, None);
                         }
                         break;
