@@ -270,7 +270,7 @@ async fn handle_mcp_post(state: AppState, headers: HeaderMap, body: axum::body::
         "tools/list" => handle_tools_list(&state, &session_id),
         "tools/call" => handle_tools_call(&state, &session_id, req.params).await,
         "resources/list" => handle_resources_list(&state, &session_id),
-        "resources/read" => handle_resources_read(&state, &session_id, req.params),
+        "resources/read" => handle_resources_read(&state, &session_id, req.params).await,
         _ => {
             return crate::codec::json_response(
                 StatusCode::OK,
@@ -751,7 +751,7 @@ fn handle_resources_list(
     to_json_value(McpListResourcesResult { resources })
 }
 
-fn handle_resources_read(
+async fn handle_resources_read(
     state: &AppState,
     session_id: &SessionId,
     params: serde_json::Value,
@@ -807,7 +807,10 @@ fn handle_resources_read(
         });
     }
 
-    let entry = state.runtime.read_state(session_id, &read_params.uri)?;
+    let entry = state
+        .runtime
+        .read_state_when_known(session_id, &read_params.uri)
+        .await?;
     let is_json = entry.content_type.eq_ignore_ascii_case("application/json");
     let text = match entry.value {
         serde_json::Value::String(s) if !is_json => s,

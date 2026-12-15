@@ -372,7 +372,7 @@ A durable server with a window above `0` runs these steps at startup. They run a
 |---|---|
 | Alive and authenticated. Owner session restored and live. | Restore the job as `running` or the channel as open. Fetch the log position, the frames, the epoch and the lease table. Take the egress listeners. |
 | Alive and authenticated. Owner session ended, expired or was closing. | Send `kill`. Apply the session-end rules of today. |
-| Alive, not answered yet | Keep retrying. The job log stays readable through the tail reader. A terminal attach and a lease operation fail with `resource_unavailable`, `retryable: true`. `job.cancel` stops the keeper and its tree by identity, and the job ends `killed`. |
+| Alive, not answered yet | Keep retrying. The job log stays readable through the tail reader. A terminal attach, a lease operation and a read of the lease state wait up to 5 seconds. Then they fail with `resource_unavailable`, `retryable: true`. `channel.status` waits as long and then answers without `lease`. `job.cancel` stops the keeper and its tree by identity, and the job ends `killed`. |
 | Alive, not answered when the window passes, counted from this start | Stop the keeper and its tree by identity. The job is `interrupted`. The channel closes with `interrupted`. This covers a keeper that a tree stopped with `SIGSTOP`. |
 | Alive, keeper closes the connection after frame 1 | Treat it as not answered and retry. The challenge can rotate between the read and the connect. |
 | Alive, frame 2 fails the server's check | Stop the keeper and its tree by identity. The job is `interrupted`. The channel closes with `interrupted`. The log line names the owner. |

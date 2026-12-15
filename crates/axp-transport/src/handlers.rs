@@ -1663,7 +1663,8 @@ pub(crate) async fn state_read_typed(
     require_authorized_session_with_profile(state, &req.session_id, &req.cap_token, PROFILE_STATE)?;
     state
         .runtime
-        .read_state(&req.session_id, &req.uri)
+        .read_state_when_known(&req.session_id, &req.uri)
+        .await
         .map_err(map_session_missing_to_unauthorized)
 }
 
@@ -1686,7 +1687,8 @@ pub(crate) async fn state_read_batch(
     require_session_profile(state, &req.session_id, PROFILE_STATE)?;
     let resp = state
         .runtime
-        .read_state_batch(&req.session_id, &req.uris)
+        .read_state_batch_when_known(&req.session_id, &req.uris)
+        .await
         .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }
@@ -1894,7 +1896,8 @@ pub(crate) async fn channel_status(
     require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
     let resp = state
         .runtime
-        .channel_status(&req.session_id, &req.channel_id)
+        .channel_status_when_known(&req.session_id, &req.channel_id)
+        .await
         .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }

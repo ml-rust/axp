@@ -1315,6 +1315,49 @@ impl AxpRuntime {
         Ok(StateListResponse { entries })
     }
 
+    /// Like [`Self::read_state`], and waits for a lease state that is not known
+    /// yet because the keeper of a restored channel has not answered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::KeeperNotReady`] when the keeper stays silent for 5
+    /// seconds, and every error of [`Self::read_state`].
+    pub async fn read_state_when_known(
+        &self,
+        session_id: &SessionId,
+        uri: &str,
+    ) -> Result<StateReadResponse> {
+        match self.read_state(session_id, uri) {
+            Err(Error::KeeperNotReady { channel_id }) => {
+                self.channels.wait_lease_table(&channel_id).await?;
+                self.read_state(session_id, uri)
+            }
+            result => result,
+        }
+    }
+
+    /// Like [`Self::read_state_batch`], with the wait of
+    /// [`Self::read_state_when_known`] for each lease state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::KeeperNotReady`] when a keeper stays silent for 5
+    /// seconds, and every error of [`Self::read_state_batch`].
+    pub async fn read_state_batch_when_known(
+        &self,
+        session_id: &SessionId,
+        uris: &[String],
+    ) -> Result<StateReadBatchResponse> {
+        loop {
+            match self.read_state_batch(session_id, uris) {
+                Err(Error::KeeperNotReady { channel_id }) => {
+                    self.channels.wait_lease_table(&channel_id).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Read one host state entry by `uri` for an active session.
     pub fn read_state(&self, session_id: &SessionId, uri: &str) -> Result<StateReadResponse> {
         self.active_session(session_id)?;
@@ -1324,6 +1367,7 @@ impl AxpRuntime {
             });
         }
         if let Some(channel_id) = parse_lease_uri(uri) {
+            self.channels.check_lease_known(&channel_id)?;
             return self
                 .channels
                 .read_lease_state_entry(session_id, &channel_id)
@@ -1360,6 +1404,7 @@ impl AxpRuntime {
                 return Err(Error::StateNotFound { uri: uri.clone() });
             }
             let entry = if let Some(channel_id) = parse_lease_uri(uri) {
+                self.channels.check_lease_known(&channel_id)?;
                 self.channels
                     .read_lease_state_entry(session_id, &channel_id)
                     .ok_or_else(|| Error::StateNotFound { uri: uri.clone() })?
@@ -2096,6 +2141,24 @@ impl AxpRuntime {
     ) -> Result<ChannelStatusResponse> {
         let caps = self.active_channel_session_caps(session_id)?;
         self.channels.channel_status(session_id, &caps, channel_id)
+    }
+
+    /// Like [`Self::channel_status`], and waits up to 5 seconds for a lease
+    /// state that is not known yet because the keeper of a restored channel has
+    /// not answered. The status has no `lease` when the keeper stays silent.
+    ///
+    /// # Errors
+    ///
+    /// Returns every error of [`Self::channel_status`].
+    pub async fn channel_status_when_known(
+        &self,
+        session_id: &SessionId,
+        channel_id: &ChannelId,
+    ) -> Result<ChannelStatusResponse> {
+        // The access check comes first, so a wait reveals no channel.
+        self.channel_status(session_id, channel_id)?;
+        let _ = self.channels.wait_lease_table(channel_id).await;
+        self.channel_status(session_id, channel_id)
     }
 
     /// List all reachable channels covered by `session_id`'s grants, optionally

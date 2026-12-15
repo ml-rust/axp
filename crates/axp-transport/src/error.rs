@@ -153,6 +153,13 @@ impl TransportError {
                     field_path: None,
                     details: Some(serde_json::json!({ "reason": "resource_unavailable" })),
                 },
+                CoreError::KeeperNotReady { .. } => ErrorDetail {
+                    kind: ErrorKind::Conflict,
+                    retryable: true,
+                    retry_after_ms: None,
+                    field_path: None,
+                    details: Some(serde_json::json!({ "reason": "resource_unavailable" })),
+                },
                 CoreError::ResourceKindUnsupported { .. } => ErrorDetail {
                     kind: ErrorKind::InvalidParams,
                     retryable: false,
@@ -596,6 +603,7 @@ impl TransportError {
                 }
 
                 CoreError::ResourceUnavailable { .. }
+                | CoreError::KeeperNotReady { .. }
                 | CoreError::IdempotencyConflict
                 | CoreError::ReplayGap { .. }
                 | CoreError::ChannelControllerBusy { .. }

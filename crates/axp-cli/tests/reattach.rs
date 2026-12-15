@@ -1075,6 +1075,98 @@ async fn no_session_takes_control_before_the_keeper_returns_the_lease() {
     );
 }
 
+/// The reason and the `retryable` flag of a refused request.
+fn refusal(err: &axp_client::Error) -> (String, bool) {
+    let axp_client::Error::Rpc {
+        data: Some(data), ..
+    } = err
+    else {
+        panic!("expected an RPC error with details: {err}");
+    };
+    (
+        data["details"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        data["retryable"].as_bool().unwrap_or_default(),
+    )
+}
+
+/// Until the keeper answers, the server does not know the lease. It must say
+/// so, and never report a held lease as free or missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_lease_is_never_reported_free_or_missing_after_a_restart() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let open = server
+        .client
+        .open_session(&from(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "resources": [{ "kind": "workspace", "id": host.path("ws") }],
+            "sandbox_tier": "dev-none",
+            "capabilities": [
+                "fs.read($workspace)", "fs.write($workspace)", "proc.spawn",
+                "channel.open(terminal)", "channel.control(terminal)",
+                "channel.observe(terminal)",
+            ],
+            "profiles": {
+                "axp.execution": ["0.2"],
+                "axp.channel": ["0.1"],
+                "axp.terminal": ["0.1"],
+                "axp.lease": ["0.1"],
+                "axp.state": ["0.2"],
+            },
+        })))
+        .await
+        .expect("session.open");
+    let holder = Session(json!({ "session_id": open.session_id, "cap_token": open.cap_token }));
+    let channel = server.open_terminal(&holder, "sleep 300").await;
+    let lease = server
+        .client
+        .lease_acquire(&holder.with(json!({ "channel_id": channel, "mode": "if_free" })))
+        .await
+        .expect("lease.acquire")
+        .lease_id;
+    let uri = format!("state://channel/{}/lease", channel.as_str());
+    let keeper = host.keeper_pid(channel.as_str());
+    server.crash();
+
+    // The keeper stays silent for longer than a request waits for it.
+    signal("-STOP", keeper);
+    let server = host.start(60, &[]).await;
+    let client = &server.client;
+    let status_request = holder.with(json!({ "channel_id": channel }));
+    let read_request = holder.with(json!({ "uri": uri }));
+    let renew_request = holder.with(json!({ "lease_id": lease }));
+    let (status, read, renew) = tokio::join!(
+        client.channel_status(&status_request),
+        client.read_state(&read_request),
+        client.lease_renew(&renew_request),
+    );
+    let status = status.expect("channel.status");
+    assert_eq!(status.state, axp_proto::ChannelState::Open);
+    assert!(status.lease.is_none(), "{:?}", status.lease);
+    let unknown = ("resource_unavailable".to_owned(), true);
+    assert_eq!(refusal(&read.expect_err("state.read")), unknown);
+    assert_eq!(refusal(&renew.expect_err("lease.renew")), unknown);
+
+    // The keeper answers while the requests wait.
+    let resume = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        signal("-CONT", keeper);
+    });
+    let (status, renew) = tokio::join!(
+        client.channel_status(&status_request),
+        client.lease_renew(&renew_request),
+    );
+    resume.await.expect("resume the keeper");
+    let view = status.expect("channel.status").lease.expect("lease");
+    assert_eq!(view.status, axp_proto::LeaseStatus::Held);
+    assert_eq!(renew.expect("lease.renew").lease_id, lease);
+    let entry = client.read_state(&read_request).await.expect("state.read");
+    assert_eq!(entry.value["status"], "held");
+}
+
 /// A terminal takes longer to start than its session takes to close. The close
 /// cannot see the terminal yet, so the open must end it.
 #[tokio::test(flavor = "multi_thread")]
