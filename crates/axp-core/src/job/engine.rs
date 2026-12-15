@@ -2160,7 +2160,7 @@ impl JobEngine {
             let mut detached = false;
 
             if let (Some(reg), Some((env_id, _gen))) = (env_reg.as_ref(), env_binding.as_ref()) {
-                for _ in 0..40 {
+                for _ in 0..600 {
                     if let Some(h) = reg.get_handle(env_id) {
                         adopted_handle = Some(h);
                         break;
