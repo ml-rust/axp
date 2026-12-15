@@ -253,9 +253,9 @@ jobs:
       - name: Run macOS keeper restart tests
         if: matrix.os == 'macos-latest'
         run: |
-          cargo nextest run -p axp-cli --test reattach
-          cargo nextest run -p axp-core -E 'test(keeper)'
-          cargo nextest run -p axp-transport --test reattach_conformance --test env_reattach_conformance
+          cargo nextest run --no-fail-fast -p axp-cli --test reattach
+          cargo nextest run --no-fail-fast -p axp-core -E 'test(keeper)'
+          cargo nextest run --no-fail-fast -p axp-transport --test reattach_conformance --test env_reattach_conformance
       - name: Run Windows keeper restart tests
         if: matrix.os == 'windows-latest'
         run: cargo nextest run -p axp-cli --test reattach_windows --no-capture

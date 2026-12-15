@@ -13,6 +13,7 @@ use axp_proto::{
     ChannelState, ChannelStatusResponse, JobId, JobStatusProto, JobStatusResponse,
     PROTOCOL_VERSION,
 };
+use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -138,20 +139,27 @@ impl Server {
     }
 
     async fn open(&self, host: &Host) -> Session {
+        self.open_with(host, &[]).await
+    }
+
+    /// Open a session that also holds the `extra` capabilities.
+    async fn open_with(&self, host: &Host, extra: &[&str]) -> Session {
+        let mut capabilities = vec![
+            "fs.read($workspace)",
+            "fs.write($workspace)",
+            "proc.spawn",
+            "channel.open(terminal)",
+            "channel.control(terminal)",
+            "channel.observe(terminal)",
+        ];
+        capabilities.extend(extra);
         let open = self
             .client
             .open_session(&from(json!({
                 "protocol_version": PROTOCOL_VERSION,
                 "resources": [{ "kind": "workspace", "id": host.path("ws") }],
                 "sandbox_tier": "dev-none",
-                "capabilities": [
-                    "fs.read($workspace)",
-                    "fs.write($workspace)",
-                    "proc.spawn",
-                    "channel.open(terminal)",
-                    "channel.control(terminal)",
-                    "channel.observe(terminal)",
-                ],
+                "capabilities": capabilities,
                 "profiles": {
                     "axp.execution": ["0.2"],
                     "axp.channel": ["0.1"],
@@ -1025,21 +1033,74 @@ async fn forged_exit_record_is_ignored() {
     );
 }
 
-/// `(module (memory (export "memory") 1) (func (export "_start") (loop br 0)))`
-const ENDLESS_WASM: &str =
-    "AGFzbQEAAAABBAFgAAADAgEABQMBAAEHEwIGbWVtb3J5AgAGX3N0YXJ0AAAKCQEHAANADAALCw==";
+/// A component whose `run` calls the capability `slow` and waits for it. Code
+/// that only loops runs out of fuel within milliseconds.
+const WAITING_COMPONENT: &str = r#"
+    (component
+      (import "axp:capability/invoke"
+        (func $invoke (param "name" string) (param "params-json" string) (result string)))
+      (core module $memory
+        (memory (export "memory") 1)
+        (data (i32.const 32) "slow")
+        (data (i32.const 64) "{}")
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024))
+      (core instance $mem (instantiate $memory))
+      (alias core export $mem "memory" (core memory $bytes))
+      (alias core export $mem "cabi_realloc" (core func $realloc))
+      (core func $lowered
+        (canon lower (func $invoke) (memory $bytes) (realloc $realloc) string-encoding=utf8))
+      (core instance $host (export "invoke" (func $lowered)))
+      (core module $m
+        (import "host" "invoke" (func $call (param i32 i32 i32 i32 i32)))
+        (func (export "run")
+          (call $call (i32.const 32) (i32.const 4) (i32.const 64) (i32.const 2) (i32.const 128))))
+      (core instance $i (instantiate $m (with "host" (instance $host))))
+      (func (export "run") (canon lift (core func $i "run"))))
+"#;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn code_job_has_no_keeper_and_ends_with_the_server() {
     let host = Host::new();
-    let server = host.start(120, &[]).await;
-    let session = server.open(&host).await;
+    let bridge = host.path("bridge.sh");
+    let called = host.ws("called");
+    std::fs::write(
+        &bridge,
+        format!("#!/bin/sh\ntouch '{}'\nexec sleep 300\n", called.display()),
+    )
+    .expect("bridge script");
+    std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let bridge = bridge.to_string_lossy().into_owned();
+    let mcp = [
+        "--mcp-provider",
+        "test",
+        "--mcp-tool",
+        "slow",
+        "--mcp-desc",
+        "Never answers",
+        "--mcp-bridge",
+        &bridge,
+    ];
+    let server = host.start(120, &mcp).await;
+    let session = server.open_with(&host, &["tool:slow"]).await;
+    let component = wat::parse_str(WAITING_COMPONENT).expect("component");
+    let code = base64::engine::general_purpose::STANDARD.encode(component);
     let job = server
-        .start_job(&session, json!({ "kind": "code", "code": ENDLESS_WASM }))
+        .start_job(&session, json!({ "kind": "code", "code": code }))
         .await;
-    assert_eq!(server.job(&session, &job).await.reattachable, Some(false));
+    let deadline = Instant::now() + WAIT;
+    while !called.exists() {
+        let status = server.job(&session, &job).await.status;
+        assert!(
+            status == JobStatusProto::Running && Instant::now() < deadline,
+            "the code did not call its capability: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = server.job(&session, &job).await;
+    assert_eq!(status.status, JobStatusProto::Running);
+    assert_eq!(status.reattachable, Some(false));
     server.crash();
-    let server = host.start(120, &[]).await;
+    let server = host.start(120, &mcp).await;
     assert_eq!(
         server.job_end(&session, &job).await,
         JobStatusProto::Interrupted
