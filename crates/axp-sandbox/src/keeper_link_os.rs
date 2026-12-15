@@ -968,12 +968,12 @@ mod win_imp {
     use std::io;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ,
+        GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
@@ -989,7 +989,7 @@ mod win_imp {
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
@@ -1001,6 +1001,22 @@ mod win_imp {
 
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
+
+    /// Wait for a client to connect to a newly created Windows named pipe
+    /// server handle (`ConnectNamedPipe`), treating `ERROR_PIPE_CONNECTED` as
+    /// success.
+    pub fn accept_keeper_named_pipe(pipe: &std::fs::File) -> io::Result<()> {
+        // SAFETY: `pipe` is a valid open named pipe server handle.
+        let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle() as HANDLE, ptr::null_mut()) };
+        if ok != 0 {
+            return Ok(());
+        }
+        // SAFETY: `GetLastError` reads the calling thread's last-error code.
+        if unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
 
     struct LocalMemGuard(*mut c_void);
 
@@ -1353,8 +1369,9 @@ mod win_imp {
 
 #[cfg(windows)]
 pub use win_imp::{
-    connect_keeper_named_pipe, create_keeper_named_pipe, create_keeper_named_pipe_server,
-    stop_windows_process_by_identity, verify_named_pipe_peer, verify_windows_pipe_peer,
+    accept_keeper_named_pipe, connect_keeper_named_pipe, create_keeper_named_pipe,
+    create_keeper_named_pipe_server, stop_windows_process_by_identity, verify_named_pipe_peer,
+    verify_windows_pipe_peer,
 };
 
 #[cfg(test)]

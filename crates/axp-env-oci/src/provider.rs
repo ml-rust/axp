@@ -415,6 +415,40 @@ impl EnvironmentHandle for OciEnvironmentHandle {
             None
         }
     }
+
+    fn wait_kept_tree_exit(&self, tree_id: String) -> BoxFuture<'_, Result<ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        {
+            Box::pin(self.inner.wait_kept_tree_exit(tree_id))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = tree_id;
+            Box::pin(async {
+                Err(Error::EnvironmentBackendUnavailable {
+                    reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
+                })
+            })
+        }
+    }
+
+    fn kill_kept_tree(&self, tree_id: String) -> BoxFuture<'_, Result<()>> {
+        #[cfg(target_os = "linux")]
+        {
+            Box::pin(self.inner.kill_kept_tree(tree_id))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = tree_id;
+            Box::pin(async {
+                Err(Error::EnvironmentBackendUnavailable {
+                    reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
+                })
+            })
+        }
+    }
 }
 
 /// Handle to one isolated process tree inside an OCI container environment.
@@ -809,6 +843,17 @@ mod linux_impl {
                 check: None,
                 message: "environment control lost".to_owned(),
             })
+        }
+
+        pub(super) async fn wait_kept_tree_exit(&self, tree_id: String) -> Result<ExitStatus> {
+            match self.control.wait_kept_tree_exit(&tree_id).await? {
+                TreeExitOutcome::Exited(status) => Ok(status),
+                TreeExitOutcome::Lost(reason) => Err(Error::ResourceUnavailable { reason }),
+            }
+        }
+
+        pub(super) async fn kill_kept_tree(&self, tree_id: String) -> Result<()> {
+            self.control.kill_tree(tree_id).await
         }
 
         pub(super) async fn remove(&self) -> Result<()> {

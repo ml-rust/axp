@@ -145,6 +145,8 @@ struct ControlInner {
     tree_exits: Mutex<HashMap<String, watch::Sender<Option<TreeExitOutcome>>>>,
     #[allow(clippy::type_complexity)]
     retained_tree_fds: Mutex<HashMap<String, (Option<OwnedFd>, Option<OwnedFd>)>>,
+    retained_tree_exits: Mutex<HashMap<String, TreeExitOutcome>>,
+    retained_tree_exit_rxs: Mutex<HashMap<String, watch::Receiver<Option<TreeExitOutcome>>>>,
     last_heartbeat: Mutex<Option<Instant>>,
     loss_tx: watch::Sender<Option<EnvironmentLoss>>,
 }
@@ -241,6 +243,8 @@ impl ControlHandle {
             pending: Mutex::new(HashMap::new()),
             tree_exits: Mutex::new(HashMap::new()),
             retained_tree_fds: Mutex::new(HashMap::new()),
+            retained_tree_exits: Mutex::new(HashMap::new()),
+            retained_tree_exit_rxs: Mutex::new(HashMap::new()),
             last_heartbeat: Mutex::new(None),
             loss_tx,
         });
@@ -593,6 +597,59 @@ impl ControlHandle {
             .remove(tree_id)
     }
 
+    /// Wait for a retained kept tree `tree_id` to exit, checking any already-exited
+    /// outcome from [`Self::reconcile_kept_trees`] first and acknowledging the exit
+    /// record once consumed.
+    pub async fn wait_kept_tree_exit(&self, tree_id: &str) -> Result<TreeExitOutcome> {
+        let immediate = self
+            .inner
+            .retained_tree_exits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(tree_id);
+        if let Some(outcome) = immediate {
+            let _ = self.ack_tree_exit(tree_id.to_owned()).await;
+            return Ok(outcome);
+        }
+
+        let mut rx = self
+            .inner
+            .retained_tree_exit_rxs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tree_id)
+            .cloned()
+            .ok_or_else(|| Error::ResourceUnavailable {
+                reason: format!("kept tree `{tree_id}` not found"),
+            })?;
+
+        let initial = rx.borrow().clone();
+        if let Some(outcome) = initial {
+            self.inner
+                .retained_tree_exit_rxs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(tree_id);
+            let _ = self.ack_tree_exit(tree_id.to_owned()).await;
+            return Ok(outcome);
+        }
+
+        let _ = rx.wait_for(|v| v.is_some()).await;
+        let outcome = rx
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::ResourceUnavailable {
+                reason: format!("kept tree `{tree_id}` exit channel closed unexpectedly"),
+            })?;
+        self.inner
+            .retained_tree_exit_rxs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(tree_id);
+        let _ = self.ack_tree_exit(tree_id.to_owned()).await;
+        Ok(outcome)
+    }
+
     /// Acknowledge a retained exit record for `tree_id` (`AckExit`).
     pub async fn ack_tree_exit(&self, tree_id: String) -> Result<()> {
         if !self.supports_reattach_trees() {
@@ -625,10 +682,26 @@ impl ControlHandle {
         let mut retained = Vec::new();
         let mut unowned = Vec::new();
         let mut retained_fds = HashMap::new();
+        let mut retained_exits = HashMap::new();
+        let mut retained_exit_txs = Vec::new();
+        let mut retained_exit_rxs = HashMap::new();
         for (tree, stdout_fd, stderr_fd) in entries {
             if restored_tree_ids.contains(&tree.tree_id) {
                 if stdout_fd.is_some() || stderr_fd.is_some() {
                     retained_fds.insert(tree.tree_id.clone(), (stdout_fd, stderr_fd));
+                }
+                if tree.running {
+                    let (tx, rx) = watch::channel(None);
+                    retained_exit_txs.push((tree.tree_id.clone(), tx));
+                    retained_exit_rxs.insert(tree.tree_id.clone(), rx);
+                } else {
+                    retained_exits.insert(
+                        tree.tree_id.clone(),
+                        TreeExitOutcome::Exited(ExitStatus {
+                            code: tree.exit_code,
+                            signal: tree.signal.map(|s| s.to_string()),
+                        }),
+                    );
                 }
                 retained.push(tree);
             } else {
@@ -636,11 +709,31 @@ impl ControlHandle {
                 unowned.push(tree);
             }
         }
+        if !retained_exit_txs.is_empty() {
+            let mut exits = self
+                .inner
+                .tree_exits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (tree_id, tx) in retained_exit_txs {
+                exits.insert(tree_id, tx);
+            }
+        }
         *self
             .inner
             .retained_tree_fds
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = retained_fds;
+        *self
+            .inner
+            .retained_tree_exits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = retained_exits;
+        *self
+            .inner
+            .retained_tree_exit_rxs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = retained_exit_rxs;
         for tree in unowned {
             if tree.running {
                 self.kill_tree(tree.tree_id.clone()).await?;

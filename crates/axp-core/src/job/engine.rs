@@ -1366,6 +1366,12 @@ impl JobEngine {
             env_tree_id: None,
         };
         store.admit_job(&record)?;
+        #[cfg(windows)]
+        let mut admission = Admission {
+            id: job_id.clone(),
+            store: Some((Arc::clone(&store), record)),
+        };
+        #[cfg(not(windows))]
         let admission = Admission {
             id: job_id.clone(),
             store: Some((Arc::clone(&store), record)),
@@ -1439,6 +1445,16 @@ impl JobEngine {
                 return Err(err);
             }
         };
+
+        #[cfg(windows)]
+        if let Some(pipe_name) = conn.pipe_name.clone()
+            && let Some((store, record)) = &mut admission.store
+        {
+            if let Some(keeper) = record.keeper.as_mut() {
+                keeper.pipe_name = Some(pipe_name);
+            }
+            let _ = store.admit_job(record);
+        }
 
         #[cfg(unix)]
         let egress_proxy = if use_egress {
@@ -2089,7 +2105,7 @@ impl JobEngine {
         };
         let log_path = store.job_log_path(&record.id)?;
         let log = crate::job::log::FileJobReplayLog::open_recovering(&log_path, self.log_byte_cap)?;
-        let (events, _recovered) =
+        let (events, recovered) =
             crate::durable::JobEventFile::open_recovering(&store.job_events_path(&record.id)?)?;
         let mut job = Job::new(
             record.id.clone(),
@@ -2098,11 +2114,15 @@ impl JobEngine {
             record.cwd.clone(),
             Box::new(log),
         );
+        job.status = JobStatus::Running;
         job.reattachable = true;
+        job.environment_binding = record.environment_binding.clone();
+        job.next_event_seq = recovered.last().map_or(1, |f| f.seq().saturating_add(1));
+        job.structured_events = recovered;
         job.event_file = Some(events);
         let job_id = job.id.clone();
         let session_id = job.session_id.clone();
-        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
         self.cancels().insert(
             job_id.clone(),
             CancelEntry {
@@ -2116,6 +2136,16 @@ impl JobEngine {
                 env_stop_mode: None,
             },
         );
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id.clone(), done_tx);
+        let (detach_tx, mut detach_rx) = oneshot::channel();
+        self.detach_senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id.clone(), detach_tx);
         let handle = self.jobs.insert(job);
         let engine = self.clone();
         let env_binding = record.environment_binding.clone();
@@ -2125,26 +2155,74 @@ impl JobEngine {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         tokio::spawn(async move {
-            drop(cancel_rx);
             let mut adopted_handle: Option<Arc<dyn crate::environment::EnvironmentHandle>> = None;
+            let mut cancelled = false;
+            let mut detached = false;
+
             if let (Some(reg), Some((env_id, _gen))) = (env_reg.as_ref(), env_binding.as_ref()) {
                 for _ in 0..40 {
                     if let Some(h) = reg.get_handle(env_id) {
                         adopted_handle = Some(h);
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::select! {
+                        biased;
+                        res = &mut detach_rx => {
+                            if res.is_ok() {
+                                detached = true;
+                                break;
+                            }
+                        }
+                        _ = &mut cancel_rx => {
+                            cancelled = true;
+                            adopted_handle = reg.get_handle(env_id);
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                 }
             }
-            if let Some(env_handle) = adopted_handle {
+
+            if detached {
+                engine
+                    .detach_senders
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&job_id);
+                engine.cancels().remove(&job_id);
+                if let Some(done_tx) = engine
+                    .active_tasks
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&job_id)
+                {
+                    let _ = done_tx.send(true);
+                }
+                return;
+            }
+
+            if cancelled {
+                if let Some(env_handle) = adopted_handle {
+                    let _ = env_handle.kill_kept_tree(tree_id).await;
+                }
+                engine
+                    .detach_senders
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&job_id);
+                engine.finish_job(job_id, session_id, handle, JobStatus::Killed);
+                return;
+            }
+
+            let final_status = if let Some(env_handle) = adopted_handle {
+                let mut drain_tasks = Vec::new();
                 #[cfg(unix)]
                 if let Some((stdout_fd, stderr_fd)) = env_handle.take_kept_tree_fds(&tree_id) {
                     use std::io::Read as _;
-                    let mut tasks = Vec::new();
                     if let Some(fd) = stdout_fd {
                         let job_handle = Arc::clone(&handle);
                         let eng = engine.clone();
-                        tasks.push(tokio::task::spawn_blocking(move || {
+                        drain_tasks.push(tokio::task::spawn_blocking(move || {
                             let mut file = std::fs::File::from(fd);
                             let mut buf = [0u8; 8192];
                             while let Ok(n) = file.read(&mut buf) {
@@ -2162,7 +2240,7 @@ impl JobEngine {
                     if let Some(fd) = stderr_fd {
                         let job_handle = Arc::clone(&handle);
                         let eng = engine.clone();
-                        tasks.push(tokio::task::spawn_blocking(move || {
+                        drain_tasks.push(tokio::task::spawn_blocking(move || {
                             let mut file = std::fs::File::from(fd);
                             let mut buf = [0u8; 8192];
                             while let Ok(n) = file.read(&mut buf) {
@@ -2177,14 +2255,60 @@ impl JobEngine {
                             }
                         }));
                     }
-                    for t in tasks {
+                }
+
+                let wait_and_drain = async {
+                    let exit_res = env_handle.wait_kept_tree_exit(tree_id.clone()).await;
+                    for t in drain_tasks {
                         let _ = t.await;
                     }
+                    exit_res
+                };
+
+                tokio::select! {
+                    biased;
+                    res = &mut detach_rx => {
+                        if res.is_ok() {
+                            engine
+                                .detach_senders
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&job_id);
+                            engine.cancels().remove(&job_id);
+                            if let Some(done_tx) = engine
+                                .active_tasks
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&job_id)
+                            {
+                                let _ = done_tx.send(true);
+                            }
+                            return;
+                        }
+                        JobStatus::Interrupted
+                    }
+                    _ = &mut cancel_rx => {
+                        let _ = env_handle.kill_kept_tree(tree_id).await;
+                        JobStatus::Killed
+                    }
+                    exit_res = wait_and_drain => match exit_res {
+                        Ok(es) => match es.code {
+                            Some(c) => JobStatus::Exited { code: c },
+                            None => JobStatus::Killed,
+                        },
+                        Err(_) => JobStatus::Interrupted,
+                    }
                 }
-                let _ = env_handle.lost().await;
-            }
-            engine.finish_job(job_id.clone(), session_id, handle, JobStatus::Interrupted);
-            engine.cancels().remove(&job_id);
+            } else {
+                JobStatus::Interrupted
+            };
+
+            engine
+                .detach_senders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id);
+            engine.finish_job(job_id, session_id, handle, final_status);
         });
         Ok(())
     }
@@ -3213,6 +3337,16 @@ impl JobEngine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.clone(), done_tx);
+        let detach_rx = if env_tree_id.is_some() {
+            let (detach_tx, detach_rx) = oneshot::channel();
+            self.detach_senders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.clone(), detach_tx);
+            Some(detach_rx)
+        } else {
+            None
+        };
 
         job.status = JobStatus::Running;
         job.started_at = Some(SystemTime::now());
@@ -3222,6 +3356,10 @@ impl JobEngine {
         if !self.is_session_open(&req.session_id) {
             self.cancels().remove(&id);
             self.active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            self.detach_senders
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&id);
@@ -3258,6 +3396,7 @@ impl JobEngine {
                     stdout,
                     stderr,
                     cancel_rx,
+                    detach_rx,
                     env_stop_mode,
                     tree_guard,
                 )
@@ -3923,6 +4062,7 @@ impl JobEngine {
         mut stdout: Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>,
         mut stderr: Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>,
         mut cancel_rx: oneshot::Receiver<()>,
+        mut detach_rx: Option<oneshot::Receiver<()>>,
         env_stop_mode: Arc<Mutex<Option<EnvironmentJobStopMode>>>,
         tree_guard: Option<EnvironmentTreeGuard>,
     ) {
@@ -3935,6 +4075,7 @@ impl JobEngine {
         let mut out_done = stdout.is_none();
         let mut err_done = stderr.is_none();
         let mut cancelled = false;
+        let mut detached = false;
         let mut timed_out = false;
         let mut overflowed = false;
         let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -3947,6 +4088,19 @@ impl JobEngine {
         loop {
             tokio::select! {
                 biased;
+
+                res = async {
+                    match detach_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                }, if detach_rx.is_some() => {
+                    if res.is_ok() {
+                        detached = true;
+                        break;
+                    }
+                    detach_rx = None;
+                }
 
                 res = (&mut cancel_rx), if !cancelled => {
                     let _ = res;
@@ -4020,6 +4174,31 @@ impl JobEngine {
                 break;
             }
         }
+
+        if detached {
+            if let Some(guard) = tree_guard {
+                guard.finish().await;
+            }
+            self.detach_senders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id);
+            self.cancels().remove(&job_id);
+            if let Some(done_tx) = self
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id)
+            {
+                let _ = done_tx.send(true);
+            }
+            return;
+        }
+
+        self.detach_senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id);
 
         let wait_result = tokio::time::timeout(WAIT_TIMEOUT, proc.wait()).await;
         if wait_result.is_err() {
