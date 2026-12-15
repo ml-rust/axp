@@ -739,11 +739,7 @@ fn normalize_for_overlap(resolved: &Path) -> PathBuf {
         };
         PathBuf::from(stripped.to_ascii_lowercase())
     }
-    #[cfg(target_os = "macos")]
-    {
-        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         resolved.to_path_buf()
     }
@@ -3314,5 +3310,24 @@ mod tests {
         ]);
         check_grants_against_state_dir(&safe, Some(&ws), false, &state_dir)
             .expect("sibling workspace grants must succeed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_overlaps_reserved_respects_case_sensitive_unix_volumes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join("state");
+        let upper = tmp.path().join("STATE");
+        std::fs::create_dir_all(&lower).unwrap();
+        // On case-sensitive filesystems (Linux, case-sensitive APFS), creating
+        // `STATE` creates a distinct directory inode and must not overlap `state`.
+        if std::fs::create_dir(&upper).is_ok()
+            && std::fs::metadata(&lower).unwrap().ino() != std::fs::metadata(&upper).unwrap().ino()
+        {
+            assert!(!path_overlaps_reserved(&upper, &lower));
+            assert!(!path_overlaps_reserved(&upper.join("child"), &lower));
+        }
     }
 }

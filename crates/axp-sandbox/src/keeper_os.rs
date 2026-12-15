@@ -11,7 +11,7 @@
 //!   descendants (excluding `keeper_pid`) and non-blocking `libc::waitpid(-1, WNOHANG)`.
 
 #[cfg(target_os = "linux")]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Maximum number of `/proc/*/stat` scan rounds during Linux descendant teardown.
 #[cfg(target_os = "linux")]
@@ -34,6 +34,17 @@ pub fn configure_keeper_process() -> std::io::Result<()> {
             if err.raw_os_error() != Some(libc::EPERM) {
                 return Err(err);
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(err) = std::fs::metadata("/proc/self/stat") {
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "/proc filesystem is required on Linux for keeper process teardown/identity: {err}"
+                ),
+            ));
         }
     }
     #[cfg(target_os = "linux")]
@@ -142,11 +153,16 @@ pub(crate) fn parse_proc_stat_pid_ppid(stat: &[u8]) -> Option<(u32, u32)> {
 }
 
 #[cfg(target_os = "linux")]
-fn scan_proc_parents() -> HashMap<u32, u32> {
+fn scan_proc_parents_in(proc_root: &std::path::Path) -> std::io::Result<HashMap<u32, u32>> {
+    let entries = std::fs::read_dir(proc_root).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!(
+                "/proc filesystem is required on Linux for keeper process teardown/identity: {err}"
+            ),
+        )
+    })?;
     let mut parents = HashMap::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return parents;
-    };
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -166,7 +182,32 @@ fn scan_proc_parents() -> HashMap<u32, u32> {
             parents.insert(pid, ppid);
         }
     }
-    parents
+    Ok(parents)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_proc_parents() -> std::io::Result<HashMap<u32, u32>> {
+    scan_proc_parents_in(std::path::Path::new("/proc"))
+}
+
+#[cfg(target_os = "linux")]
+fn is_proc_pid_live(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close) = stat.iter().rposition(|&b| b == b')') else {
+        return false;
+    };
+    let Some(rest) = stat.get(close + 1..) else {
+        return false;
+    };
+    let Some(state) = rest
+        .split(|b| b.is_ascii_whitespace())
+        .find(|f| !f.is_empty())
+    else {
+        return false;
+    };
+    state != b"Z" && state != b"X"
 }
 
 #[cfg(target_os = "linux")]
@@ -219,8 +260,11 @@ fn signal_pid(pid: u32, sig: libc::c_int) {
         return;
     }
     // SAFETY: `c_pid > 1` targets a single non-init process.
-    unsafe {
-        let _ = libc::kill(c_pid, sig);
+    if unsafe { libc::kill(c_pid, sig) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EPERM) {
+            eprintln!("[axp-keeper] teardown EPERM killing pid {pid} (sig {sig}): {err}");
+        }
     }
 }
 
@@ -250,28 +294,55 @@ fn teardown_linux_descendants(keeper_pid: u32) {
         return;
     }
 
-    let mut stopped: HashSet<u32> = HashSet::new();
+    let is_self = keeper_pid == std::process::id();
+    let mut hit_limit = true;
     for _ in 0..MAX_TEARDOWN_ROUNDS {
-        let parents = scan_proc_parents();
-        let descendants = collect_descendants(&parents, keeper_pid);
-        let mut found_new = false;
-        for pid in descendants {
-            if pid != keeper_pid && stopped.insert(pid) {
-                signal_pid(pid, libc::SIGSTOP);
-                found_new = true;
+        let parents = match scan_proc_parents() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[axp-keeper] {err}");
+                return;
             }
-        }
-        if !found_new {
+        };
+        let to_kill: Vec<u32> = collect_descendants(&parents, keeper_pid)
+            .into_iter()
+            .filter(|&pid| pid != keeper_pid && is_proc_pid_live(pid))
+            .collect();
+        if to_kill.is_empty() {
+            hit_limit = false;
             break;
         }
+        for &pid in &to_kill {
+            signal_pid(pid, libc::SIGSTOP);
+        }
+        for &pid in &to_kill {
+            signal_pid(pid, libc::SIGKILL);
+        }
+        if is_self {
+            reap_nonblocking();
+        }
+        let poll_deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while std::time::Instant::now() < poll_deadline {
+            if is_self {
+                reap_nonblocking();
+            }
+            if to_kill.iter().all(|&pid| !is_proc_pid_live(pid)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
-    for &pid in &stopped {
-        signal_pid(pid, libc::SIGKILL);
-    }
-
-    if keeper_pid == std::process::id() {
-        reap_nonblocking();
+    if hit_limit && let Ok(parents) = scan_proc_parents() {
+        let remaining = collect_descendants(&parents, keeper_pid)
+            .into_iter()
+            .filter(|&pid| pid != keeper_pid && is_proc_pid_live(pid))
+            .count();
+        if remaining > 0 {
+            eprintln!(
+                "[axp-keeper] teardown hit {MAX_TEARDOWN_ROUNDS}-round limit with {remaining} remaining descendants"
+            );
+        }
     }
 }
 
@@ -412,5 +483,18 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_proc_root_returns_explicit_proc_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nonexistent-proc");
+        let err = scan_proc_parents_in(&missing).expect_err("must fail on missing /proc");
+        assert!(
+            err.to_string()
+                .contains("/proc filesystem is required on Linux"),
+            "unexpected error: {err}"
+        );
     }
 }

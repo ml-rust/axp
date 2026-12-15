@@ -473,6 +473,8 @@ impl Drop for FileJobReplayLog {
 /// Uses the exact [`FileJobReplayLog`] binary frame format without holding any
 /// event copy in memory. Tracks `(next_seq, total_bytes, file_len)`, enforces
 /// `byte_cap`, and rolls back `set_len(prev_len)` on partial or failed writes.
+const MAX_RETAINED_WRITE_BUF_BYTES: usize = 256 * 1024;
+
 #[derive(Debug)]
 pub struct JobLogAppender {
     path: PathBuf,
@@ -481,6 +483,8 @@ pub struct JobLogAppender {
     next_seq: Seq,
     total_bytes: usize,
     byte_cap: usize,
+    cursor_at_end: bool,
+    write_buf: Vec<u8>,
 }
 
 impl JobLogAppender {
@@ -541,6 +545,8 @@ impl JobLogAppender {
                 next_seq: 0,
                 total_bytes: 0,
                 byte_cap,
+                cursor_at_end: true,
+                write_buf: Vec::new(),
             });
         }
         Self::from_open_file(path, file, byte_cap)
@@ -577,6 +583,8 @@ impl JobLogAppender {
             next_seq,
             total_bytes,
             byte_cap,
+            cursor_at_end: true,
+            write_buf: Vec::new(),
         })
     }
 
@@ -596,45 +604,110 @@ impl JobLogAppender {
         data: &[u8],
         timestamp: SystemTime,
     ) -> Result<(Seq, u64)> {
-        let new_total = checked_event_charge(self.total_bytes, data.len(), self.byte_cap)?;
-        let seq = self.next_seq;
-        let frame = encode_frame_slice(&self.path, seq, stream, data, timestamp)?;
-        let frame_len = u64::try_from(frame.len()).map_err(|_| {
-            corrupt_err(&self.path, self.file_len, "frame length exceeds file range")
-        })?;
-        let new_file_len = self
-            .file_len
-            .checked_add(frame_len)
-            .ok_or_else(|| corrupt_err(&self.path, self.file_len, "file length overflows u64"))?;
+        self.append_batch(std::iter::once((stream, data, timestamp)))?
+            .ok_or_else(|| corrupt_err(&self.path, self.file_len, "single-chunk batch was empty"))
+    }
 
-        self.write_encoded_frame(seq, new_total, new_file_len, &frame, |file, bytes| {
-            file.write_all(bytes)
-        })
+    /// Coalesce and append multiple log chunks in a single `write_all` syscall,
+    /// enforcing `byte_cap` across the whole batch before writing and rolling
+    /// back `set_len` on write failure.
+    ///
+    /// Returns `Ok(None)` when `chunks` is empty, or `Ok(Some((last_seq, new_file_len)))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LogBufferOverflow`] if the batch exceeds `byte_cap`,
+    /// leaving the file untouched; or [`Error::ReplayLogIo`] /
+    /// [`Error::ReplayLogCorrupt`] on write or encoding failure.
+    pub fn append_batch<'a, I>(&mut self, chunks: I) -> Result<Option<(Seq, u64)>>
+    where
+        I: IntoIterator<Item = (LogStream, &'a [u8], SystemTime)>,
+    {
+        let mut buf = std::mem::take(&mut self.write_buf);
+        buf.clear();
+
+        let res = (|| -> Result<Option<(Seq, u64)>> {
+            let mut new_total = self.total_bytes;
+            let mut seq = self.next_seq;
+            let mut last_seq: Option<u64> = None;
+
+            for (stream, data, timestamp) in chunks {
+                new_total = checked_event_charge(new_total, data.len(), self.byte_cap)?;
+                if let Some(prev) = last_seq {
+                    seq = prev.checked_add(1).ok_or_else(|| {
+                        corrupt_err(
+                            &self.path,
+                            self.file_len,
+                            "event count exceeds sequence range",
+                        )
+                    })?;
+                }
+                encode_frame_into(&mut buf, &self.path, seq, stream, data, timestamp)?;
+                last_seq = Some(seq);
+            }
+
+            let Some(last_seq) = last_seq else {
+                return Ok(None);
+            };
+
+            let batch_len = u64::try_from(buf.len()).map_err(|_| {
+                corrupt_err(&self.path, self.file_len, "frame length exceeds file range")
+            })?;
+            let new_file_len = self.file_len.checked_add(batch_len).ok_or_else(|| {
+                corrupt_err(&self.path, self.file_len, "file length overflows u64")
+            })?;
+
+            self.write_encoded_frame(last_seq, new_total, new_file_len, &buf, |file, bytes| {
+                file.write_all(bytes)
+            })
+            .map(Some)
+        })();
+
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_WRITE_BUF_BYTES {
+            buf = Vec::new();
+        }
+        self.write_buf = buf;
+        res
     }
 
     fn write_encoded_frame(
         &mut self,
-        seq: Seq,
+        last_seq: Seq,
         new_total: usize,
         new_file_len: u64,
         frame: &[u8],
         write_fn: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
     ) -> Result<(Seq, u64)> {
         let prev_len = self.file_len;
-        if let Err(source) = self
-            .file
-            .seek(SeekFrom::Start(prev_len))
-            .and_then(|_| write_fn(&mut self.file, frame))
-        {
+        let seek_res = if self.cursor_at_end {
+            Ok(())
+        } else {
+            self.file.seek(SeekFrom::Start(prev_len)).map(|_| ())
+        };
+        if let Err(source) = seek_res.and_then(|()| write_fn(&mut self.file, frame)) {
             let _ = self.file.set_len(prev_len);
-            let _ = self.file.seek(SeekFrom::Start(prev_len));
+            self.cursor_at_end = self.file.seek(SeekFrom::Start(prev_len)).is_ok();
             return Err(io_err(&self.path, source));
         }
 
+        self.cursor_at_end = true;
         self.file_len = new_file_len;
         self.total_bytes = new_total;
-        self.next_seq = seq.saturating_add(1);
-        Ok((seq, new_file_len))
+        self.next_seq = last_seq.saturating_add(1);
+        Ok((last_seq, new_file_len))
+    }
+
+    /// Flush buffered log data to disk without forcing full metadata sync,
+    /// suitable for periodic / detach checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ReplayLogIo`] if `sync_data` fails.
+    pub fn sync_data(&self) -> Result<()> {
+        self.file
+            .sync_data()
+            .map_err(|source| io_err(&self.path, source))
     }
 
     /// Flush all buffered log data and metadata to disk before writing an exit
@@ -891,13 +964,14 @@ fn encode_frame(path: &Path, seq: Seq, event: &AppendLogEvent) -> Result<Vec<u8>
     encode_frame_slice(path, seq, event.stream, &event.data, event.timestamp)
 }
 
-pub(crate) fn encode_frame_slice(
+pub(crate) fn encode_frame_into(
+    out: &mut Vec<u8>,
     path: &Path,
     seq: Seq,
     stream: LogStream,
     data: &[u8],
     timestamp: SystemTime,
-) -> Result<Vec<u8>> {
+) -> Result<()> {
     let (secs, nanos) = encode_timestamp(timestamp, path, 0)?;
     let payload_len_usize = 1usize.checked_add(data.len()).ok_or_else(|| {
         corrupt_err(
@@ -912,16 +986,29 @@ pub(crate) fn encode_frame_slice(
         .checked_add(payload_len_usize)
         .and_then(|len| len.checked_add(FILE_LOG_FRAME_CRC_LEN))
         .ok_or_else(|| corrupt_err(path, 0, "frame length exceeds addressable memory"))?;
-    let mut frame = Vec::with_capacity(frame_cap);
-    frame.push(FRAME_KIND_LOG_CHUNK);
-    frame.extend_from_slice(&seq.to_le_bytes());
-    frame.extend_from_slice(&secs.to_le_bytes());
-    frame.extend_from_slice(&nanos.to_le_bytes());
-    frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.push(encode_stream(stream));
-    frame.extend_from_slice(data);
-    let crc = crc32c(&frame);
-    frame.extend_from_slice(&crc.to_le_bytes());
+    out.reserve(frame_cap);
+    let start = out.len();
+    out.push(FRAME_KIND_LOG_CHUNK);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&secs.to_le_bytes());
+    out.extend_from_slice(&nanos.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.push(encode_stream(stream));
+    out.extend_from_slice(data);
+    let crc = crc32c(&out[start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+pub(crate) fn encode_frame_slice(
+    path: &Path,
+    seq: Seq,
+    stream: LogStream,
+    data: &[u8],
+    timestamp: SystemTime,
+) -> Result<Vec<u8>> {
+    let mut frame = Vec::new();
+    encode_frame_into(&mut frame, path, seq, stream, data, timestamp)?;
     Ok(frame)
 }
 
@@ -1923,5 +2010,47 @@ mod tests {
         let reopened = FileJobReplayLog::open(&path).unwrap();
         assert_eq!(reopened.len(), 2);
         assert_eq!(reopened.since(0)[1].data.as_ref(), b"recovered");
+    }
+
+    #[test]
+    fn appender_batch_coalesces_writes_and_overflow_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch.log");
+        let cap = 2 * (EVENT_OVERHEAD_BYTES + 16);
+        let mut appender = JobLogAppender::create_or_open(&path, cap).unwrap();
+
+        assert_eq!(appender.append_batch(std::iter::empty()).unwrap(), None);
+
+        let ts = now();
+        let res = appender
+            .append_batch([
+                (LogStream::Stdout, b"chunk-one".as_slice(), ts),
+                (LogStream::Stderr, b"chunk-two".as_slice(), ts),
+            ])
+            .unwrap()
+            .expect("non-empty batch");
+        assert_eq!(res.0, 1);
+        assert_eq!(appender.next_seq(), 2);
+        let len_before_overflow = appender.file_len();
+
+        let err = appender
+            .append_batch([
+                (LogStream::Stdout, b"a".as_slice(), ts),
+                (LogStream::Stderr, b"0123456789abcdef0".as_slice(), ts),
+            ])
+            .unwrap_err();
+        assert!(matches!(err, Error::LogBufferOverflow { .. }));
+        assert_eq!(appender.file_len(), len_before_overflow);
+        assert_eq!(appender.next_seq(), 2);
+
+        appender.sync_data().unwrap();
+        drop(appender);
+
+        let reopened = FileJobReplayLog::with_cap(&path, cap).unwrap();
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.since(0)[0].stream, LogStream::Stdout);
+        assert_eq!(reopened.since(0)[0].data.as_ref(), b"chunk-one");
+        assert_eq!(reopened.since(0)[1].stream, LogStream::Stderr);
+        assert_eq!(reopened.since(0)[1].data.as_ref(), b"chunk-two");
     }
 }

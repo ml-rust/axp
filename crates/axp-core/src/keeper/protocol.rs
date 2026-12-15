@@ -33,6 +33,8 @@ pub const FRAME_HEADER_BYTES: usize = 5;
 
 const AUTH1_DOMAIN: &[u8] = b"axp-keeper runtime";
 const AUTH2_DOMAIN: &[u8] = b"axp-keeper keeper";
+const DATA_TAG_TERMINAL_DOWN: u8 = 0x01;
+const DATA_TAG_TERMINAL_UP: u8 = 0x02;
 
 /// Kind byte following the 4-byte big-endian payload length in every frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,34 +175,134 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<(FrameKind, Vec<u8>)> {
     Ok((kind, payload))
 }
 
+/// Encode a [`KeeperControl`] message into its wire [`FrameKind`] and payload bytes.
+///
+/// `TerminalDown` and `TerminalUp` are encoded as raw binary [`FrameKind::Data`]
+/// frames (`0x01 || seq_be || data` and `0x02 || seq_be || control_epoch_be || data`);
+/// all other variants are JSON-encoded as [`FrameKind::Control`].
+///
+/// # Errors
+///
+/// Returns [`Error::ExecutionFailed`] on serialization or frame bounds failure.
+pub fn encode_control_frame(msg: &KeeperControl) -> Result<(FrameKind, Vec<u8>)> {
+    match msg {
+        KeeperControl::TerminalDown { seq, data } => {
+            let mut payload = Vec::with_capacity(1 + 8 + data.len());
+            payload.push(DATA_TAG_TERMINAL_DOWN);
+            payload.extend_from_slice(&seq.to_be_bytes());
+            payload.extend_from_slice(data);
+            validate_frame_len(Some(FrameKind::Data), payload.len())?;
+            Ok((FrameKind::Data, payload))
+        }
+        KeeperControl::TerminalUp {
+            seq,
+            control_epoch,
+            data,
+        } => {
+            let mut payload = Vec::with_capacity(1 + 8 + 8 + data.len());
+            payload.push(DATA_TAG_TERMINAL_UP);
+            payload.extend_from_slice(&seq.to_be_bytes());
+            payload.extend_from_slice(&control_epoch.to_be_bytes());
+            payload.extend_from_slice(data);
+            validate_frame_len(Some(FrameKind::Data), payload.len())?;
+            Ok((FrameKind::Data, payload))
+        }
+        other => {
+            let json = serde_json::to_vec(other).map_err(|e| Error::ExecutionFailed {
+                reason: format!("failed serializing keeper control frame: {e}"),
+            })?;
+            validate_frame_len(Some(FrameKind::Control), json.len())?;
+            Ok((FrameKind::Control, json))
+        }
+    }
+}
+
+/// Decode a [`KeeperControl`] message from its wire [`FrameKind`] and payload bytes.
+///
+/// # Errors
+///
+/// Returns [`Error::ExecutionFailed`] on unexpected frame kind, unknown data
+/// tag, truncated binary header, or JSON deserialization failure.
+pub fn decode_control_frame(kind: FrameKind, payload: &[u8]) -> Result<KeeperControl> {
+    match kind {
+        FrameKind::Control => serde_json::from_slice(payload).map_err(|e| Error::ExecutionFailed {
+            reason: format!("failed parsing keeper control frame: {e}"),
+        }),
+        FrameKind::Data => {
+            let (&tag, rest) = payload
+                .split_first()
+                .ok_or_else(|| Error::ExecutionFailed {
+                    reason: "empty keeper data frame".to_owned(),
+                })?;
+            match tag {
+                DATA_TAG_TERMINAL_DOWN => {
+                    if rest.len() < 8 {
+                        return Err(Error::ExecutionFailed {
+                            reason: format!(
+                                "truncated TerminalDown data frame: {} bytes",
+                                payload.len()
+                            ),
+                        });
+                    }
+                    let seq = u64::from_be_bytes([
+                        rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+                    ]);
+                    let data = rest[8..].to_vec();
+                    Ok(KeeperControl::TerminalDown { seq, data })
+                }
+                DATA_TAG_TERMINAL_UP => {
+                    if rest.len() < 16 {
+                        return Err(Error::ExecutionFailed {
+                            reason: format!(
+                                "truncated TerminalUp data frame: {} bytes",
+                                payload.len()
+                            ),
+                        });
+                    }
+                    let seq = u64::from_be_bytes([
+                        rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+                    ]);
+                    let control_epoch = u64::from_be_bytes([
+                        rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14],
+                        rest[15],
+                    ]);
+                    let data = rest[16..].to_vec();
+                    Ok(KeeperControl::TerminalUp {
+                        seq,
+                        control_epoch,
+                        data,
+                    })
+                }
+                other => Err(Error::ExecutionFailed {
+                    reason: format!("unknown keeper data frame tag 0x{other:02x}"),
+                }),
+            }
+        }
+        FrameKind::Auth => Err(Error::ExecutionFailed {
+            reason: "unexpected keeper auth frame where control frame expected".to_owned(),
+        }),
+    }
+}
+
 /// Serialize and write a [`KeeperControl`] frame to `writer`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::ExecutionFailed`] on serialization, bounds, or I/O failure.
 pub fn write_control_frame<W: Write>(writer: &mut W, msg: &KeeperControl) -> Result<()> {
-    let json = serde_json::to_vec(msg).map_err(|e| Error::ExecutionFailed {
-        reason: format!("failed serializing keeper control frame: {e}"),
-    })?;
-    write_frame(writer, FrameKind::Control, &json)
+    let (kind, payload) = encode_control_frame(msg)?;
+    write_frame(writer, kind, &payload)
 }
 
 /// Read and deserialize a [`KeeperControl`] frame from `reader`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::ExecutionFailed`] if reading fails, the frame kind is not
-/// `Control`, or JSON deserialization fails.
+/// Returns [`Error::ExecutionFailed`] if reading fails, the frame kind is
+/// invalid, or payload decoding fails.
 pub fn read_control_frame<R: Read>(reader: &mut R) -> Result<KeeperControl> {
     let (kind, payload) = read_frame(reader)?;
-    if kind != FrameKind::Control {
-        return Err(Error::ExecutionFailed {
-            reason: format!("expected keeper control frame, got {kind:?}"),
-        });
-    }
-    serde_json::from_slice(&payload).map_err(|e| Error::ExecutionFailed {
-        reason: format!("failed parsing keeper control frame: {e}"),
-    })
+    decode_control_frame(kind, &payload)
 }
 
 /// First authentication frame sent by the connecting runtime to the keeper
@@ -431,8 +533,18 @@ pub enum KeeperControl {
         seq: u64,
         /// Control epoch authorizing this input frame.
         control_epoch: u64,
-        /// Base64-encoded input bytes.
-        data_b64: String,
+        /// Raw input bytes (encoded as binary `FrameKind::Data` on the wire).
+        data: Vec<u8>,
+    },
+    /// Keeper rejection of an upstream terminal frame (stale epoch, out of order,
+    /// or full window).
+    TerminalUpRejected {
+        /// Rejected upstream input sequence number.
+        seq: u64,
+        /// Keeper's next expected upstream sequence number.
+        up_next_seq: u64,
+        /// Human/machine-readable rejection reason.
+        reason: String,
     },
     /// Coalesced keeper acknowledgment that upstream frames up to `ack_seq`
     /// were written completely to the terminal.
@@ -449,8 +561,8 @@ pub enum KeeperControl {
     TerminalDown {
         /// Downstream sequence number.
         seq: u64,
-        /// Base64-encoded output/control bytes.
-        data_b64: String,
+        /// Raw output/control bytes (encoded as binary `FrameKind::Data` on the wire).
+        data: Vec<u8>,
     },
     /// Server confirmation of received downstream terminal frames up to `seq`.
     TerminalDownAck {
@@ -675,13 +787,18 @@ mod tests {
             KeeperControl::TerminalUp {
                 seq: 1,
                 control_epoch: 2,
-                data_b64: "aGk=".to_owned(),
+                data: b"hi".to_vec(),
+            },
+            KeeperControl::TerminalUpRejected {
+                seq: 2,
+                up_next_seq: 1,
+                reason: "out_of_order".to_owned(),
             },
             KeeperControl::TerminalWritten { ack_seq: 1 },
             KeeperControl::TerminalFetch { from_seq: 1 },
             KeeperControl::TerminalDown {
                 seq: 1,
-                data_b64: "aGk=".to_owned(),
+                data: b"hi".to_vec(),
             },
             KeeperControl::TerminalDownAck { seq: 1 },
             KeeperControl::TerminalResize {
@@ -715,13 +832,54 @@ mod tests {
         ];
 
         for msg in messages {
-            let json = serde_json::to_vec(&msg).expect("serialize");
-            let back: KeeperControl = serde_json::from_slice(&json).expect("deserialize");
+            let mut wire = Vec::new();
+            write_control_frame(&mut wire, &msg).expect("write control");
+            let mut cursor = Cursor::new(wire);
+            let back = read_control_frame(&mut cursor).expect("read control");
             assert_eq!(back, msg);
         }
         assert_eq!(
             KeeperControl::TerminalDownAck { seq: 7 },
             KeeperControl::TerminalDownAck { seq: 7 }
         );
+    }
+
+    #[test]
+    fn terminal_frames_use_raw_binary_data_encoding_without_base64_bloat() {
+        let raw = vec![0x00, 0xFF, 0x1B, b'[', b'3', b'1', b'm', 0x80];
+        let down = KeeperControl::TerminalDown {
+            seq: 0x0102_0304_0506_0708,
+            data: raw.clone(),
+        };
+        let (kind, payload) = encode_control_frame(&down).expect("encode down");
+        assert_eq!(kind, FrameKind::Data);
+        assert_eq!(payload.len(), 1 + 8 + raw.len());
+        assert_eq!(payload[0], DATA_TAG_TERMINAL_DOWN);
+        assert_eq!(&payload[1..9], &0x0102_0304_0506_0708u64.to_be_bytes());
+        assert_eq!(&payload[9..], raw.as_slice());
+        assert_eq!(
+            decode_control_frame(kind, &payload).expect("decode down"),
+            down
+        );
+
+        let up = KeeperControl::TerminalUp {
+            seq: 42,
+            control_epoch: 9,
+            data: raw.clone(),
+        };
+        let (kind, payload) = encode_control_frame(&up).expect("encode up");
+        assert_eq!(kind, FrameKind::Data);
+        assert_eq!(payload.len(), 1 + 8 + 8 + raw.len());
+        assert_eq!(payload[0], DATA_TAG_TERMINAL_UP);
+        assert_eq!(&payload[1..9], &42u64.to_be_bytes());
+        assert_eq!(&payload[9..17], &9u64.to_be_bytes());
+        assert_eq!(&payload[17..], raw.as_slice());
+        assert_eq!(decode_control_frame(kind, &payload).expect("decode up"), up);
+
+        // Reject unknown tags and truncated payloads.
+        assert!(decode_control_frame(FrameKind::Data, &[]).is_err());
+        assert!(decode_control_frame(FrameKind::Data, &[0x99, 1, 2, 3]).is_err());
+        assert!(decode_control_frame(FrameKind::Data, &[DATA_TAG_TERMINAL_DOWN, 1, 2]).is_err());
+        assert!(decode_control_frame(FrameKind::Data, &[DATA_TAG_TERMINAL_UP, 1, 2, 3]).is_err());
     }
 }
