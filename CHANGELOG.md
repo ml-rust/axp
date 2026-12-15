@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `axp serve --reattach-window-secs <N>` (up to `86400`, requiring `--state-dir`) and `--max-keepers <N>` (default `256`) keep running command jobs and terminal channels alive across a server restart under per-tree keeper processes. `session.open` then reports `lifecycle.reattach_running: true` (except when bound to an environment that does not survive restarts), and `job.status` includes `reattachable`.
+- `axp state stop --state-dir <PATH>` stops all kept process trees and finalizes unfinished jobs and channels offline after the server stops.
+- `ServerPolicy::with_reattach_window`, `ServerPolicy::with_max_keepers`, `AxpRuntime::enable_durable_with_reattach`, `axp_core::run_helper_if_requested`, and `axp_core::keeper::restart::stop_state_dir` for embedders.
+- OCI (`axp-env-oci`) and VM (`axp-env-vz`, `axp-env-hcs`, `axp-env-agent`) environment providers can retain and reattach running command trees and terminal sessions across host restarts when configured with a nonzero reattach window.
+
+### Changed
+
+- `JobStatusResponse` gained an optional `reattachable` field, omitted when `--reattach-window-secs` is `0`.
+- `JobRecord` and `ChannelRecord` gained optional keeper metadata (`KeeperRef`), and `EnvironmentTemplateInfo` / `EnvironmentSnapshot` capabilities govern whether bound sessions report `lifecycle.reattach_running: true`.
+
+### Security
+
+- File grants overlapping `--state-dir` (including parent directories, child paths, and symlinks) are now rejected with `grant_unenforced` (`reserved_path`) on all platforms and tiers, including `dev-none`. Legacy durable sessions restored with an overlapping grant are ended at restart.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

@@ -66,7 +66,14 @@ After a restart:
 - `job.start` with a known `idempotency_key` and the same request returns the recorded job. A different request returns `conflict` (`-32005`) with reason `idempotency_conflict`.
 - `channel.status` of a channel that was open returns `closed` with `close_reason: "interrupted"`. A retried `channel.open` with its `idempotency_key` returns that channel and starts nothing.
 - `state/subscribe` event numbers continue above every number issued before the restart.
-- `lifecycle.reattach_running` is `false`: no job or terminal continues running.
+- `lifecycle.reattach_running` is `false` when `--reattach-window-secs` is `0` (default) or when the session binds an environment that does not survive restarts (`survives_restart: false`).
+- With `--reattach-window-secs <N>` (`N > 0`, max `86400`, requires `--state-dir`) and `--max-keepers <N>` (default `256`), `lifecycle.reattach_running` is `true`:
+  - Reattachable command jobs and terminal channels run under per-tree keeper processes that survive server restarts within the window.
+  - `JobStatusResponse.reattachable` reports `true` for keeper-backed jobs, `false` when `max_keepers` is exhausted or `0`, and is omitted when `--reattach-window-secs` is `0`.
+  - Grants overlapping `--state-dir` fail `session.open` and `job.start` with `grant_unenforced` (`reserved_path`) on every tier, including `dev-none`.
+  - Run `axp state stop --state-dir <PATH>` after stopping the server to terminate all kept process trees and finalize their durable records.
+  - Embedders enabling `--reattach-window-secs > 0` must call `axp_core::run_helper_if_requested()` at process entry before initializing logging or async runtimes.
+  - Under `systemd`, `KillMode=control-group` (default) or `KillMode=mixed` kills keeper processes on restart; set `KillMode=process` so keepers survive `systemctl restart`, and run `axp state stop --state-dir <PATH>` after `systemctl stop`.
 
 ## Methods
 
@@ -83,7 +90,7 @@ After a restart:
 | `state.read` | `session_id`, `cap_token`, `uri` | `uri`, `content_type`, `revision`, `value` |
 | `state.read_batch` | `session_id`, `cap_token`, `uris` (string array) | `entries` (map of URI to state entry) |
 | `job.start` | `session_id`, `cap_token`, payload ([Job payloads](#job-payloads)), `cwd` (optional), `capabilities` (optional), `idempotency_key` (optional), `dry_run` (optional), `expected_revision` (optional), `wait_ms` (optional) | `job_id`, plus optional `status`, `result`, `revision`, `undo_token`, `artifacts` |
-| `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status` (`pending`, `running`, `awaiting_approval`, `exited`, `killed`, `failed`, `interrupted`), `seq`, optional `detail` (`ErrorDetail` on `failed`) |
+| `job.status` | `session_id`, `cap_token`, `job_id` | `job_id`, `status` (`pending`, `running`, `awaiting_approval`, `exited`, `killed`, `failed`, `interrupted`), `seq`, optional `detail` (`ErrorDetail` on `failed`), optional `reattachable` (`bool`, present when `reattach_window > 0`) |
 | `job.cancel` | `session_id`, `cap_token`, `job_id` | `ok` |
 | `job.respond` | `session_id`, `cap_token`, `job_id`, `approval_id`, `decision` (`approve` or `reject`), `input` (optional) | `ok` |
 | `job.attach_ticket` | `session_id`, `cap_token`, `kind` (`"job"` with `job_id`, or `"state_subscribe"` with optional `prefix`) | `ticket`, `expires_at_millis` |

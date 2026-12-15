@@ -177,6 +177,8 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 | `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
 | `--env-config <path>` | None | JSON file configuring execution environment providers (requires `--features env-oci`, `env-vz`, or `env-hcs`). |
 | `--state-dir <PATH>` | None | Keep sessions, jobs and artifacts across a restart. Must lie outside every workspace root. |
+| `--reattach-window-secs <N>` | `0` | Seconds kept job and terminal keepers wait for a restarting server (max `86400`; requires `--state-dir`). |
+| `--max-keepers <N>` | `256` | Maximum concurrent keeper processes when `--reattach-window-secs` is nonzero. |
 
 ### Keeping sessions across a restart
 
@@ -197,6 +199,10 @@ Session, job and channel ids are never issued twice. MCP sessions end at a resta
 On Linux and macOS, a crash can leave the processes of a job or terminal running. The next start kills them. Each process records itself in the state directory before it runs any command, so a crash at any moment leaves no process unrecorded. On Windows, a job's processes end with the server.
 
 A clean shutdown also marks running jobs `interrupted`. A second server on the same state directory stops with an error. So does a server whose host id differs from the one the directory was created with. On Unix, the server sets the state directory to mode `0700` and its files to `0600`.
+
+Grants overlapping `--state-dir` fail `session.open` and `job.start` with `grant_unenforced` (`reserved_path`) on every tier, including `dev-none`.
+
+With `--reattach-window-secs <N>` (`N > 0`), `session.open` reports `lifecycle.reattach_running: true`. Each reattachable command job and terminal channel runs under a per-tree keeper process that survives server restarts within the window, and `job.status` includes `reattachable`. Run `axp state stop --state-dir <PATH>` after stopping the server to terminate all kept process trees offline.
 
 ## Sandbox tiers
 
@@ -259,7 +265,6 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 ## Not available yet
 
 - Non-terminal interactive channel profiles are not specified yet (interactive terminal channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1` on Linux, macOS, and Windows).
-- Running jobs and terminals that continue across a server restart (`lifecycle.reattach_running` is always `false`).
 - Client libraries in languages other than Rust.
 
 ## Versions

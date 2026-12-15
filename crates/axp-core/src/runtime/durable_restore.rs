@@ -686,7 +686,7 @@ impl AxpRuntime {
             return;
         };
         let runtime = self.clone();
-        handle.spawn(async move {
+        let join = handle.spawn(async move {
             let delay = expires_at
                 .duration_since(SystemTime::now())
                 .unwrap_or(Duration::ZERO);
@@ -699,6 +699,9 @@ impl AxpRuntime {
                 )),
             }
         });
+        let mut tasks = self.expiry_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(join.abort_handle());
     }
 }
 
