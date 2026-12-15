@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime};
 use axp_proto::{JobEventFrame, JobStatusProto};
 
 use super::job_runner::exit_record_to_job_status;
-#[cfg(unix)]
 use super::records::KeeperExitReason;
 use super::records::{
     KeeperRef, is_keeper_identity_alive, read_and_verify_exit, read_and_verify_key, read_identity,
@@ -84,6 +83,19 @@ pub fn stop_keeper_by_identity(
     signaled
 }
 
+/// Run [`stop_keeper_by_identity`] on the blocking pool, for async callers.
+pub async fn stop_keeper_by_identity_async(
+    keeper_dir: &Path,
+    spawn_log_owner_path: Option<&Path>,
+    grace: Duration,
+) -> bool {
+    let dir = keeper_dir.to_path_buf();
+    let spawn = spawn_log_owner_path.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || stop_keeper_by_identity(&dir, spawn.as_deref(), grace))
+        .await
+        .unwrap_or(false)
+}
+
 /// Stop the keeper identified by `<keeper_dir>/identity` AND any recorded
 /// process group in `<spawn_dir>/spawn/<owner>` so frozen children cannot
 /// survive (RFC 0009 §12).
@@ -154,7 +166,7 @@ pub async fn stop_keeper_graceful_with_retry(
         }
     }
 
-    stop_keeper_by_identity(keeper_dir, spawn_log_owner_path, kill_grace)
+    stop_keeper_by_identity_async(keeper_dir, spawn_log_owner_path, kill_grace).await
 }
 
 /// Remove stale `<state_dir>/bin/axp-*` binaries that are neither `current_exe`
@@ -232,54 +244,71 @@ pub fn sweep_stale_keeper_binaries(
     removed
 }
 
-fn try_stop_keeper_ref(state_dir: &Path, kref: &KeeperRef) -> bool {
-    let Ok(Some(id)) = read_identity(&kref.dir) else {
+/// Most keepers [`stop_state_dir`] stops at once.
+const OFFLINE_STOP_CONCURRENCY: usize = 32;
+
+/// Stop one keeper while no server runs: `Kill` over its link, then by
+/// identity if it does not end within 500 ms. Returns `true` if a live
+/// keeper was stopped.
+async fn try_stop_keeper_ref(state_dir: PathBuf, kref: KeeperRef) -> bool {
+    let spawn_path = state_dir.join("spawn").join(&kref.owner);
+    let id_dir = kref.dir.clone();
+    let identity = tokio::task::spawn_blocking(move || read_identity(&id_dir).ok().flatten())
+        .await
+        .ok()
+        .flatten();
+    let Some(id) = identity else {
         return false;
     };
     if !is_keeper_identity_alive(&id) {
-        let spawn_path = state_dir.join("spawn").join(&kref.owner);
-        let _ = stop_keeper_by_identity(&kref.dir, Some(&spawn_path), Duration::from_millis(50));
+        stop_keeper_by_identity_async(&kref.dir, Some(&spawn_path), Duration::from_millis(50))
+            .await;
         return false;
     }
 
-    #[cfg(unix)]
-    if let Ok(key) = read_and_verify_key(&kref.dir, &kref.key_sha256)
-        && let Ok(mut link) = super::link::connect_and_authenticate_with_timeout(
-            &kref.dir,
-            &key,
-            Duration::from_secs(2),
-        )
-    {
+    let link_dir = kref.dir.clone();
+    let key_sha = kref.key_sha256.clone();
+    let killed = tokio::task::spawn_blocking(move || {
+        let Ok(key) = read_and_verify_key(&link_dir, &key_sha) else {
+            return false;
+        };
         let io_timeout = Duration::from_secs(2);
+        let Ok(mut link) =
+            super::link::connect_and_authenticate_with_timeout(&link_dir, &key, io_timeout)
+        else {
+            return false;
+        };
         let _ = link.set_write_timeout(Some(io_timeout));
         let _ = link.set_read_timeout(Some(io_timeout));
         if link
             .send_control(&super::protocol::KeeperControl::Kill {
                 reason: KeeperExitReason::Interrupted,
             })
-            .is_ok()
+            .is_err()
         {
-            while let Ok(msg) = link.recv_control() {
-                if matches!(msg, super::protocol::KeeperControl::Exited { .. }) {
-                    break;
-                }
-            }
-            let deadline = std::time::Instant::now() + Duration::from_millis(500);
-            while std::time::Instant::now() < deadline {
-                if !is_keeper_identity_alive(&id) {
-                    let spawn_path = state_dir.join("spawn").join(&kref.owner);
-                    if spawn_path.exists() {
-                        let _ = std::fs::remove_file(spawn_path);
-                    }
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            return false;
+        }
+        while let Ok(msg) = link.recv_control() {
+            if matches!(msg, super::protocol::KeeperControl::Exited { .. }) {
+                break;
             }
         }
-    }
+        true
+    })
+    .await
+    .unwrap_or(false);
 
-    let spawn_path = state_dir.join("spawn").join(&kref.owner);
-    stop_keeper_by_identity(&kref.dir, Some(&spawn_path), Duration::from_secs(5))
+    if killed {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline {
+            if !is_keeper_identity_alive(&id) {
+                let _ = std::fs::remove_file(&spawn_path);
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    stop_keeper_by_identity_async(&kref.dir, Some(&spawn_path), Duration::from_secs(5)).await
 }
 
 /// Stop every kept process tree under `state_dir` while no server holds the
@@ -297,6 +326,7 @@ pub async fn stop_state_dir(state_dir: &Path) -> Result<StateStopReport> {
     let mut report = StateStopReport::default();
 
     let mut seen_keepers = HashSet::new();
+    let mut stops = tokio::task::JoinSet::new();
     for kref in stored
         .jobs
         .iter()
@@ -306,7 +336,15 @@ pub async fn stop_state_dir(state_dir: &Path) -> Result<StateStopReport> {
         if !seen_keepers.insert(kref.owner.clone()) {
             continue;
         }
-        if try_stop_keeper_ref(state_dir, kref) {
+        if stops.len() >= OFFLINE_STOP_CONCURRENCY
+            && let Some(Ok(true)) = stops.join_next().await
+        {
+            report.stopped_keepers += 1;
+        }
+        stops.spawn(try_stop_keeper_ref(state_dir.to_path_buf(), kref.clone()));
+    }
+    while let Some(res) = stops.join_next().await {
+        if matches!(res, Ok(true)) {
             report.stopped_keepers += 1;
         }
     }
@@ -524,6 +562,7 @@ mod tests {
                     dir: keeper_dir.clone(),
                     key_sha256: sha256_hex(&key),
                     pipe_name: None,
+                    windows_profile: None,
                 }),
                 env_tree_id: None,
             };

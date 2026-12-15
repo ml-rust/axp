@@ -185,7 +185,7 @@ The server keeps every policy decision. The keeper only executes them.
 | Keeper, after the tree spawned and before `spawned` | The server sees the link close. It kills the tree's recorded group and fails `job.start` with `job_spawn_failed`. The job is `interrupted`. |
 | Keeper, before the tree spawned | The server fails `job.start` with `job_spawn_failed`. The job is `interrupted`. |
 
-**Windows:** the sandbox is an AppContainer, started through `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (RFC 0007 §3). The server creates the profile and the file grants as today. It journals the job profile with the keeper as owner (§14). The spec carries the profile SID and the capability set. The keeper calls `CreateProcessW` and creates the Job Object and, for a terminal, the ConPTY. The Job Object keeps `KILL_ON_JOB_CLOSE`, and the keeper holds its only handle. The tree therefore ends when the keeper ends, never when the server ends.
+**Windows:** the sandbox is an AppContainer, started through `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (RFC 0007 §3). The server creates the profile and the file grants as today. It journals the job profile with the keeper as owner (§14). The spec carries the profile SID and the capability set. The keeper calls `CreateProcessW` and creates the Job Object and, for a terminal, the ConPTY. The Job Object keeps `KILL_ON_JOB_CLOSE`, and the keeper holds its only handle. The tree therefore ends when the keeper ends, never when the server ends. A tree without an AppContainer gets a `TEMP` directory that its keeper creates and removes.
 
 ### 6. Keeper link
 
@@ -287,14 +287,14 @@ The keeper owns the terminal's data path. The server relays frames between attac
 
 - **`ack`:** the keeper sends `written` with the highest written `seq`. The server forwards it to the client as the cumulative `ack`. A client therefore never holds an `ack` for a frame that did not reach the terminal.
 - **Pipelining:** the server sends `up` frames to the keeper without waiting for a reply. A keystroke costs one local message to the keeper and one coalesced `written` back.
-- **`up_next_seq`:** the keeper owns it. `hello.up_next_seq` after a restart comes from the keeper. Every queued frame stays queued across a server restart, so the client never resends it.
+- **`up_next_seq`:** the keeper owns it. `hello.up_next_seq` after a restart comes from the keeper, together with the highest written `seq`. Every queued frame stays queued across a server restart, so the client never resends it.
 - **Partial writes:** a terminal that takes part of a frame keeps the rest at the head of the queue. The keeper writes the rest before any later frame.
 - **Epochs:** each `up` frame carries its `control_epoch`. A `fence` with a new epoch discards every queued frame of an older epoch that has not started. A started frame completes. The keeper returns `epoch_end_seq` as RFC 0004 defines it: one past the highest frame of the old epoch that applied. It keeps `epoch_end_seq` for the last 16 epochs.
 - **Keeper loss:** a killed keeper loses its queue. Those frames were never acknowledged, and the channel ends (§12).
 
 **Screen:** when the channel offers `snapshot`, the keeper holds the only screen model. That model is the full terminal parser state: modes, the alternate screen, the cursor and any partial escape sequence. The server reads `state://channel/<id>/screen` from the keeper on each request. No parser state crosses a restart, so none is lost.
 
-**Resize and signals:** `resize`, `signal` and `hup` go to the keeper. On Windows the keeper does the ConPTY resize and the console signals.
+**Resize and signals:** `resize` and `signal` go to the keeper with their `seq` and `control_epoch`. They share one sequence with the input around them, so the keeper counts them in `up_next_seq` and drops one of a stale epoch. On Windows the keeper does the ConPTY resize and the console signals. In `oci` the keeper does the resize, and the agent delivers the signal.
 
 **Exit:** when the tree ends, the keeper reads the terminal until it ends. It then waits until a server confirms receipt of every `down` frame, or until the window ends.
 
@@ -347,11 +347,13 @@ The keeper holds a tree's proxy listeners. The proxy itself stays in the server,
 
 - **Spawn:** `Spawn` gains `reattach: bool`, `window_secs` and the stop deadlines of §13. A `deadlines` request updates them. The control protocol version becomes `2`.
 - **Control loss:** the agent keeps marked trees. It kills every other tree, as today. It stops a marked tree at its first stop deadline, with the window counted from the control loss.
-- **Exit records:** the agent keeps the exit of a marked tree until the runtime acknowledges it.
-- **Streams:** the runtime passes the stream descriptors it receives from the agent to the tree's keeper. The keeper owns the data path as in §7 and §8. The agent owns the exit status.
-- **Adoption:** RFC 0006 §8.2 adoption gains a `trees` request. The agent returns each kept tree, with its exit if it ended, and passes its stream descriptors again. The runtime keeps a tree only when its keeper record and its owner session were restored. It kills every other tree.
+- **Exit records:** the agent keeps the exit of a marked tree until the runtime acknowledges it. It keeps each one for its window or 300 seconds, whichever is longer, and at most 1024 of them. An exit names the stop deadline that the agent enforced, if any.
+- **Streams:** the runtime passes the stream descriptors it receives from the agent to the tree's keeper. The keeper owns the data path as in §7 and §8. It spawns nothing and stops nothing in the environment. The agent owns the exit status, and the runtime forwards it to the keeper.
+- **Adoption:** RFC 0006 §8.2 adoption gains a `trees` request. The agent returns each kept tree, with its exit if it ended, and passes the pipe descriptors of a job again. The keeper still holds the originals, so the runtime closes them. The runtime keeps a tree only when its keeper record and its owner session were restored. It kills every other tree.
 - **Agent lost, keeper alive:** the keeper sees its streams end. It waits for an exit from the runtime. If none comes before its window ends, it records `interrupted`.
-- **Proxy socket:** the environment's proxy socket belongs to the server, as RFC 0006 defines. At startup the server removes the old socket file and binds the same path again. A tree that connects during the downtime gets a refused connection. No traffic leaves.
+- **Keeper lost or not reattached:** the runtime kills the tree through the agent.
+- **`axp state stop`:** it stops the keeper and cannot reach the agent. The agent stops the tree at its first deadline.
+- **Proxy socket:** the environment's proxy socket belongs to the server, as RFC 0006 defines. At startup the server removes the old socket file and binds the same path again. A tree that connects during the downtime gets a refused connection. No traffic leaves. After adoption the server registers the credential that the keeper held, so the tree's egress works again.
 
 **VM providers:** they never adopt (RFC 0008 §9). A session bound to one reports `reattach_running: false`, and its trees use no keeper.
 

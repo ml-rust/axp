@@ -444,9 +444,76 @@ pub struct KeeperSpawnSpec {
     /// Windows AppContainer identity for `ProcessToken` spawns (RFC 0009 §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_app_container: Option<axp_sandbox::WindowsAppContainerSpec>,
+    /// The tree runs in an `oci` environment (RFC 0009 §11). The keeper spawns
+    /// nothing. It receives the tree's stream descriptors right after `Spawn`
+    /// and its exit through [`KeeperControl::TreeExited`].
+    #[serde(default)]
+    pub env_tree: bool,
 }
 
 impl KeeperSpawnSpec {
+    /// The spec of a job tree that runs in an environment (RFC 0009 §11). Its
+    /// agent started it and enforces its job and session deadlines, so the
+    /// keeper gets neither a command nor those deadlines.
+    #[cfg(unix)]
+    pub(crate) fn for_env_job(
+        log_path: PathBuf,
+        log_cap_bytes: usize,
+        reattach_window: std::time::Duration,
+        egress_credential: Option<String>,
+    ) -> Self {
+        Self {
+            argv: Vec::new(),
+            env: Vec::new(),
+            cwd: PathBuf::new(),
+            // Never applied: the environment is the sandbox.
+            policy: axp_sandbox::SandboxPolicy::dev_none(),
+            tty: false,
+            cols: 0,
+            rows: 0,
+            log_path: Some(log_path),
+            log_cap_bytes: Some(log_cap_bytes),
+            spawn_log_path: None,
+            terminal_retention_bytes: None,
+            terminal_window_bytes: None,
+            terminal_max_frame_bytes: None,
+            terminal_snapshot: false,
+            reattach_window_ms: u64::try_from(reattach_window.as_millis()).unwrap_or(u64::MAX),
+            job_timeout_ms: None,
+            session_expires_at_ms: None,
+            session_idle_deadline_ms: None,
+            egress_proxy: false,
+            egress_credential,
+            windows_app_container: None,
+            env_tree: true,
+        }
+    }
+
+    /// The spec of a terminal tree that runs in an environment, with the same
+    /// split of duties as [`Self::for_env_job`].
+    #[cfg(unix)]
+    pub(crate) fn for_env_terminal(
+        (cols, rows): (u16, u16),
+        limits: &crate::channel::ChannelLimitsPolicy,
+        terminal_snapshot: bool,
+        reattach_window: std::time::Duration,
+        egress_credential: Option<String>,
+    ) -> Self {
+        let bytes = |n: u64| Some(usize::try_from(n).unwrap_or(usize::MAX));
+        Self {
+            tty: true,
+            cols,
+            rows,
+            log_path: None,
+            log_cap_bytes: None,
+            terminal_retention_bytes: bytes(limits.replay_bytes),
+            terminal_window_bytes: bytes(limits.window_bytes),
+            terminal_max_frame_bytes: bytes(limits.max_frame_bytes),
+            terminal_snapshot,
+            ..Self::for_env_job(PathBuf::new(), 0, reattach_window, egress_credential)
+        }
+    }
+
     /// Return whether this spawn spec supervises a terminal or a job.
     #[must_use]
     pub const fn kind(&self) -> KeeperKind {
@@ -518,6 +585,16 @@ pub enum KeeperControl {
     },
     /// Server-to-keeper clean shutdown detach notification.
     Detach,
+    /// Server-to-keeper exit of an environment tree, as its agent reported it
+    /// (RFC 0009 §11).
+    TreeExited {
+        /// Exit classification.
+        reason: KeeperExitReason,
+        /// Exit status code, if exited normally.
+        exit_code: Option<i32>,
+        /// Terminating signal, if signaled.
+        signal: Option<i32>,
+    },
     /// Keeper-to-server terminal exit notification before the keeper exits.
     Exited {
         /// Exit classification.
@@ -569,8 +646,13 @@ pub enum KeeperControl {
         /// Highest confirmed downstream sequence number.
         seq: u64,
     },
-    /// Terminal window resize request.
+    /// Terminal window resize request. It uses a number of the same sequence
+    /// as `TerminalUp`.
     TerminalResize {
+        /// Upstream input sequence number.
+        seq: u64,
+        /// Control epoch authorizing this request.
+        control_epoch: u64,
         /// New column count.
         cols: u16,
         /// New row count.
@@ -578,6 +660,10 @@ pub enum KeeperControl {
     },
     /// Terminal signal request (e.g. `"SIGINT"`, `"SIGHUP"`).
     TerminalSignal {
+        /// Upstream input sequence number, shared with `TerminalUp`.
+        seq: u64,
+        /// Control epoch authorizing this request.
+        control_epoch: u64,
         /// Signal name.
         signal: String,
     },
@@ -612,6 +698,10 @@ pub enum KeeperControl {
         seq: u64,
         /// Next expected upstream sequence number.
         up_next_seq: u64,
+        /// Highest upstream sequence number written to the terminal. Only the
+        /// keeper knows it after a server restart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_written_seq: Option<u64>,
         /// Active control epoch.
         control_epoch: u64,
         /// Stored lease table JSON, if any.
@@ -745,6 +835,7 @@ mod tests {
             egress_proxy: false,
             egress_credential: None,
             windows_app_container: None,
+            env_tree: false,
         };
 
         let messages = vec![
@@ -802,10 +893,14 @@ mod tests {
             },
             KeeperControl::TerminalDownAck { seq: 1 },
             KeeperControl::TerminalResize {
+                seq: 4,
+                control_epoch: 1,
                 cols: 120,
                 rows: 40,
             },
             KeeperControl::TerminalSignal {
+                seq: 5,
+                control_epoch: 1,
                 signal: "SIGINT".to_owned(),
             },
             KeeperControl::TerminalScreenReq,
@@ -825,6 +920,7 @@ mod tests {
                 running: true,
                 seq: 10,
                 up_next_seq: 5,
+                last_written_seq: Some(2),
                 control_epoch: 3,
                 lease_table_json: Some("{}".to_owned()),
                 egress_credential: Some("cred".to_owned()),

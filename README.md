@@ -182,7 +182,7 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 
 ### Keeping sessions across a restart
 
-Without `--state-dir`, a restart ends every session and job. With `--state-dir` and `--reattach-window-secs 0` (the default), `session.open` reports `lifecycle.durable: true` and unfinished jobs and open terminal channels end as `interrupted` at restart or shutdown. With `--reattach-window-secs <N>` (`N > 0`), keeper-backed command jobs and terminal channels keep running across restarts within the window:
+Without `--state-dir`, a restart ends every session and job. With `--state-dir` and `--reattach-window-secs 0` (the default), `session.open` reports `lifecycle.durable: true`. Unfinished jobs and open terminal channels then end as `interrupted` at restart or shutdown. With `--reattach-window-secs <N>` (`N > 0`), command jobs and terminal channels keep running for up to `N` seconds without a server:
 
 | Before the restart | After the restart |
 | ------------------ | ----------------- |
@@ -202,7 +202,9 @@ A clean shutdown also marks running jobs `interrupted`. A second server on the s
 
 Grants overlapping `--state-dir` fail `session.open` and `job.start` with `grant_unenforced` (`reserved_path`) on every tier, including `dev-none`.
 
-With `--reattach-window-secs <N>` (`N > 0`), `session.open` reports `lifecycle.reattach_running: true`. Each reattachable command job and terminal channel runs under a per-tree keeper process that survives server restarts within the window, and `job.status` includes `reattachable`. Run `axp state stop --state-dir <PATH>` after stopping the server to terminate all kept process trees offline.
+With `--reattach-window-secs <N>` (`N > 0`), `session.open` reports `lifecycle.reattach_running: true`, and `job.status` includes `reattachable`. Each command job and terminal channel runs under its own small keeper process. The keeper stores the output while no server runs. This works on Linux, macOS and Windows, and in `oci` environments.
+
+To end everything that still runs, stop the server and run `axp state stop --state-dir <PATH>`. It does not reach into an `oci` environment: a job there ends when the window passes.
 
 ## Sandbox tiers
 

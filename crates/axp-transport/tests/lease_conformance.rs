@@ -1638,6 +1638,7 @@ async fn rfc0004_08_changed_hello_and_restore_before_hello() {
         .state
         .runtime
         .attach_channel_with_epoch(&sid1, &ch_id, axp_proto::ChannelRole::Control, None, None)
+        .await
         .expect("pre-hello attach 1");
 
     let tk1 = server
@@ -1663,6 +1664,7 @@ async fn rfc0004_08_changed_hello_and_restore_before_hello() {
         .state
         .runtime
         .attach_channel_with_epoch(&sid1, &ch_id, axp_proto::ChannelRole::Control, None, None)
+        .await
         .expect("pre-hello attach 2");
     let tk2 = server
         .lease_acquire(&s2, &t2, &cid, "takeover", None, None, None)

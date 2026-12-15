@@ -1781,6 +1781,7 @@ pub(crate) async fn lease_acquire(
             req.actor,
             req.note,
         )
+        .await
         .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }
@@ -1800,6 +1801,7 @@ pub(crate) async fn lease_renew(
     let resp = state
         .runtime
         .lease_renew(&req.session_id, &req.lease_id, req.ttl_ms)
+        .await
         .map_err(map_session_missing_to_unauthorized)?;
     to_value(&resp)
 }

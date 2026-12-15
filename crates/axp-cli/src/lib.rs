@@ -335,11 +335,6 @@ fn build_serve_state(
     mut policy: axp_transport::ServerPolicy,
 ) -> std::io::Result<axp_transport::AppState> {
     policy.validate_startup().map_err(invalid_input)?;
-    if !policy.reattach_window.is_zero()
-        && let Some(state_dir) = policy.state_dir.as_deref()
-    {
-        axp_core::keeper::validate_reattach_startup(state_dir).map_err(invalid_input)?;
-    }
     // The directory of each config or token file is reserved: a grant that
     // covers it is refused (RFC 0007 §4, RFC 0008 §4).
     #[allow(unused_mut)]

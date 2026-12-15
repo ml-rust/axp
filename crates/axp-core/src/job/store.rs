@@ -38,7 +38,11 @@ pub struct Job {
     /// Accumulated stdout/stderr log chunks owned by the job.
     pub replay_log: Box<dyn JobReplayLog>,
     /// Ordered structured frames emitted by the job (`seq` starts at 1).
+    /// Replace them through [`Job::set_structured_events`] so the log frame
+    /// count stays right.
     pub structured_events: Vec<JobEventFrame>,
+    /// Number of `log` frames in `structured_events`.
+    pub(crate) log_frame_count: u64,
     /// Wake handle notified whenever a structured frame is appended or job stops.
     pub structured_notify: Arc<tokio::sync::Notify>,
     /// Next sequence number assigned to a pushed structured frame (starts at 1).
@@ -56,6 +60,8 @@ pub struct Job {
     pub(crate) released: bool,
     /// Whether a keeper process supervises this job across a host restart.
     pub reattachable: bool,
+    /// The kept tree in the bound environment that a keeper supervises.
+    pub(crate) env_tree_id: Option<String>,
 }
 
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
@@ -90,6 +96,7 @@ impl Job {
             finished_at: None,
             replay_log,
             structured_events: Vec::new(),
+            log_frame_count: 0,
             structured_notify: Arc::new(tokio::sync::Notify::new()),
             next_event_seq: 1,
             environment_binding: None,
@@ -97,6 +104,7 @@ impl Job {
             keyed: false,
             released: false,
             reattachable: false,
+            env_tree_id: None,
         }
     }
 
@@ -121,6 +129,7 @@ impl Job {
             })
             .map(|(_, f)| f)
             .collect();
+        self.log_frame_count = 0;
         self.event_file = None;
         self.released = true;
         self.structured_events.clone()
@@ -153,9 +162,22 @@ impl Job {
                 ));
             }
         }
+        if matches!(frame, JobEventFrame::Log { .. }) {
+            self.log_frame_count = self.log_frame_count.saturating_add(1);
+        }
         self.structured_events.push(frame);
         self.structured_notify.notify_waiters();
         seq
+    }
+
+    /// Replace the structured frames, as a restore does, and recount the
+    /// `log` frames among them.
+    pub(crate) fn set_structured_events(&mut self, frames: Vec<JobEventFrame>) {
+        self.log_frame_count = frames
+            .iter()
+            .filter(|f| matches!(f, JobEventFrame::Log { .. }))
+            .count() as u64;
+        self.structured_events = frames;
     }
 
     /// Return all structured frames with `seq >= from_seq` in ascending order.

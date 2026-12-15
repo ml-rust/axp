@@ -13,7 +13,7 @@ use axp_sandbox::windows::acl::{
 };
 use axp_sandbox::windows::journal::AclJournal;
 use axp_sandbox::windows::process::WindowsAppContainerLaunch;
-use axp_sandbox::windows::{GrantPartialCounts, WindowsSandboxError};
+use axp_sandbox::windows::{GrantPartialCounts, WindowsProfileId, WindowsSandboxError};
 use tokio::sync::watch;
 
 use axp_proto::SessionId;
@@ -189,6 +189,91 @@ pub(crate) fn shared_journal() -> Result<Arc<AclJournal>> {
     );
     *guard = Some(Arc::clone(&journal));
     Ok(journal)
+}
+
+/// Name the keeper in `keeper_dir` as the owner of `profile` in the ACL
+/// journal (RFC 0009 §14). The startup sweep then keeps the profile for as
+/// long as the keeper runs, across a runtime restart.
+pub(crate) async fn hand_profile_to_keeper(profile: &WindowsProfileId, keeper_dir: &Path) {
+    let name = profile.clone();
+    let dir = keeper_dir.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let identity =
+            crate::keeper::records::read_identity(&dir)?.ok_or_else(|| Error::ExecutionFailed {
+                reason: format!("keeper identity file is missing in `{}`", dir.display()),
+            })?;
+        shared_journal()?
+            .reassign_profile_owner(&name, identity.pid, identity.start_time)
+            .map_err(|e| super::engine::map_windows_sandbox_error("fs.read", e))
+    })
+    .await;
+    match res {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => axp_sandbox::windows::log_line(&format!(
+            "profile `{}` has no journal record, its keeper cannot own it",
+            profile.as_str()
+        )),
+        Ok(Err(err)) => axp_sandbox::windows::log_line(&format!(
+            "cannot hand profile `{}` to its keeper: {err}",
+            profile.as_str()
+        )),
+        Err(err) => axp_sandbox::windows::log_line(&format!(
+            "profile handover task error for `{}`: {err}",
+            profile.as_str()
+        )),
+    }
+}
+
+/// Remove a tree's own profile once its keeper has ended (RFC 0009 §14).
+/// A keeper that sent its exit can take a moment to end, so this waits up
+/// to 5 s for it. An error, or a keeper still running after that, leaves the
+/// record for the next startup sweep.
+pub(crate) async fn remove_keeper_profile(profile_name: &str) {
+    use axp_sandbox::windows::journal::JobProfileRemoval;
+
+    const KEEPER_END_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    const KEEPER_END_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+    let Ok(name) = WindowsProfileId::parse(profile_name) else {
+        axp_sandbox::windows::log_line(&format!(
+            "keeper record names an invalid profile `{profile_name}`"
+        ));
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + KEEPER_END_WAIT;
+    loop {
+        let attempt = name.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<JobProfileRemoval> {
+            shared_journal()?
+                .remove_dead_owner_job_profile(&attempt)
+                .map_err(|e| super::engine::map_windows_sandbox_error("fs.read", e))
+        })
+        .await;
+        match res {
+            Ok(Ok(JobProfileRemoval::OwnerRunning)) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(KEEPER_END_POLL).await;
+            }
+            Ok(Ok(JobProfileRemoval::OwnerRunning)) => {
+                axp_sandbox::windows::log_line(&format!(
+                    "keeper of profile `{profile_name}` still runs, the next sweep removes it"
+                ));
+                return;
+            }
+            Ok(Ok(JobProfileRemoval::Removed | JobProfileRemoval::NotJobProfile)) => return,
+            Ok(Err(err)) => {
+                axp_sandbox::windows::log_line(&format!(
+                    "keeper profile `{profile_name}` removal error, the next sweep retries it: {err}"
+                ));
+                return;
+            }
+            Err(err) => {
+                axp_sandbox::windows::log_line(&format!(
+                    "keeper profile removal task error for `{profile_name}`: {err}"
+                ));
+                return;
+            }
+        }
+    }
 }
 
 fn grant_label(err: &WindowsSandboxError, grants: &[GrantSpec]) -> &'static str {

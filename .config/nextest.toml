@@ -1,0 +1,9 @@
+# Every test of this suite starts the real server several times, and each start
+# hashes a debug binary of several hundred megabytes. Run at most two at once so
+# that they do not starve the tests that wait on a deadline.
+[test-groups]
+real-server = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(axp-cli) & binary(reattach)'
+test-group = 'real-server'

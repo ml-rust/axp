@@ -67,11 +67,15 @@ struct KeeperToStop {
     spawn_dir: PathBuf,
     owner: String,
     spawn_log_owner_path: PathBuf,
+    /// Ask over the link first, for up to 30 seconds. Only a server with
+    /// window `0` does. A keeper whose session ended is stopped by identity at
+    /// once (RFC 0009 §12).
+    ask_first: bool,
 }
 
 async fn stop_one_keeper_async(k: KeeperToStop, kill_grace: Duration) {
     let has_endpoint = k.keeper_dir.join("sock").exists() || k.keeper_dir.join("pipe").exists();
-    let retry_window = if has_endpoint {
+    let retry_window = if k.ask_first && has_endpoint {
         Duration::from_secs(30)
     } else {
         Duration::ZERO
@@ -85,12 +89,15 @@ async fn stop_one_keeper_async(k: KeeperToStop, kill_grace: Duration) {
     )
     .await;
     if !stopped {
-        let _ = crate::keeper::restart::stop_keeper_and_tree(
-            &k.keeper_dir,
-            Some(&k.spawn_dir),
-            &k.owner,
-            kill_grace,
-        );
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::keeper::restart::stop_keeper_and_tree(
+                &k.keeper_dir,
+                Some(&k.spawn_dir),
+                &k.owner,
+                kill_grace,
+            )
+        })
+        .await;
     }
 }
 
@@ -395,22 +402,6 @@ impl AxpRuntime {
         let spawn_dir = store.dir().join("spawn");
         for record in &stored.jobs {
             let Some(kref) = &record.keeper else {
-                if let Some(tree_id) = &record.env_tree_id
-                    && live.contains(&record.session_id)
-                    && !reattach_window.is_zero()
-                    && record.released_log_seq.is_none()
-                    && store
-                        .job_events_path(&record.id)
-                        .ok()
-                        .and_then(|p| crate::durable::JobEventFile::open_recovering(&p).ok())
-                        .is_none_or(|(_, evs)| {
-                            !evs.iter()
-                                .any(|e| matches!(e, axp_proto::JobEventFrame::Terminal { .. }))
-                        })
-                {
-                    alive_owners.insert(record.id.as_str().to_owned());
-                    reattached_env_trees.insert(tree_id.clone());
-                }
                 continue;
             };
             let id = crate::keeper::records::read_identity(&kref.dir)
@@ -428,6 +419,8 @@ impl AxpRuntime {
                     && record.released_log_seq.is_none()
                 {
                     alive_owners.insert(record.id.as_str().to_owned());
+                    // The agent keeps a tree only while its keeper lives.
+                    reattached_env_trees.extend(record.env_tree_id.clone());
                 } else {
                     let spawn_path = spawn_dir.join(&kref.owner);
                     let key =
@@ -441,6 +434,7 @@ impl AxpRuntime {
                         spawn_dir: spawn_dir.clone(),
                         owner: kref.owner.clone(),
                         spawn_log_owner_path: spawn_path,
+                        ask_first: reattach_window.is_zero(),
                     });
                 }
             }
@@ -464,6 +458,7 @@ impl AxpRuntime {
                     && record.close_reason.is_none()
                 {
                     alive_owners.insert(record.id().as_str().to_owned());
+                    reattached_env_trees.extend(record.env_tree_id.clone());
                 } else {
                     let spawn_path = spawn_dir.join(&kref.owner);
                     let key =
@@ -477,6 +472,7 @@ impl AxpRuntime {
                         spawn_dir: spawn_dir.clone(),
                         owner: kref.owner.clone(),
                         spawn_log_owner_path: spawn_path,
+                        ask_first: reattach_window.is_zero(),
                     });
                 }
             }
@@ -529,6 +525,7 @@ impl AxpRuntime {
             }
             let id = record.id.clone();
             let keeper_ref = record.keeper.clone();
+            let env_tree_id = record.env_tree_id.clone();
             if alive_owners.contains(id.as_str()) {
                 match self.restore_reattachable_job(
                     &store,
@@ -552,6 +549,9 @@ impl AxpRuntime {
                         // writing to it; stop the keeper in the background instead.
                         kept_jobs.insert(id.clone());
                         alive_owners.remove(id.as_str());
+                        if let Some(tree_id) = &env_tree_id {
+                            reattached_env_trees.remove(tree_id);
+                        }
                         if let Some(kref) = keeper_ref {
                             let spawn_path = spawn_dir.join(&kref.owner);
                             let key = crate::keeper::records::read_and_verify_key(
@@ -565,6 +565,7 @@ impl AxpRuntime {
                                 spawn_dir: spawn_dir.clone(),
                                 owner: kref.owner,
                                 spawn_log_owner_path: spawn_path,
+                                ask_first: reattach_window.is_zero(),
                             });
                         }
                     }
@@ -643,6 +644,9 @@ impl AxpRuntime {
                     channel_id.as_str()
                 ));
                 alive_owners.remove(channel_id.as_str());
+                if let Some(tree_id) = &record.env_tree_id {
+                    reattached_env_trees.remove(tree_id);
+                }
                 if record.close_reason.is_none() {
                     restored.interrupted_channels += 1;
                 }
@@ -745,24 +749,6 @@ impl AxpRuntime {
         reconnect_sem: Arc<tokio::sync::Semaphore>,
     ) -> Result<bool> {
         let Some(kref) = record.keeper.clone() else {
-            if !reattach_window.is_zero()
-                && record.env_tree_id.is_some()
-                && record.released_log_seq.is_none()
-            {
-                let (_events, frames) =
-                    JobEventFile::open_recovering(&store.job_events_path(&record.id)?)?;
-                let terminal = frames.iter().rev().find_map(|f| match f {
-                    JobEventFrame::Terminal {
-                        status, ts_millis, ..
-                    } => Some((status.clone(), *ts_millis)),
-                    _ => None,
-                });
-                if terminal.is_none() {
-                    self.engine
-                        .restore_reattachable_env_job(&record, Arc::clone(store))?;
-                    return Ok(true);
-                }
-            }
             return self.restore_job(store, record).map(|_| false);
         };
         let log_path = store.job_log_path(&record.id)?;
@@ -792,9 +778,10 @@ impl AxpRuntime {
         job.status = JobStatus::Running;
         job.reattachable = true;
         job.environment_binding = record.environment_binding;
+        job.env_tree_id = record.env_tree_id;
         job.keyed = record.idempotency.is_some();
         job.next_event_seq = frames.last().map_or(1, |f| f.seq().saturating_add(1));
-        job.structured_events = frames;
+        job.set_structured_events(frames);
         job.event_file = Some(events);
 
         self.engine.register_reattached_keeper_job(
@@ -842,7 +829,7 @@ impl AxpRuntime {
             } => Some((status.clone(), *ts_millis)),
             _ => None,
         });
-        job.structured_events = frames;
+        job.set_structured_events(frames);
         job.event_file = Some(events);
 
         let interrupted = match terminal {
@@ -1088,6 +1075,36 @@ mod tests {
         assert!(!status.success(), "the orphan group was killed");
     }
 
+    /// A server can die between dropping an ended session and stopping its
+    /// keeper. The spawn log is then the only trace of the process.
+    #[test]
+    fn process_that_outlives_its_sessions_rows_is_killed_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        let mut orphan = tokio.block_on(async {
+            let (runtime, _) = durable_runtime(dir.path());
+            let sid = open_dev_session(&runtime, ws.path());
+            let store = runtime.sessions().durable().expect("store").clone();
+            store
+                .admit_job(&job_record("j_904", &sid, ws.path()))
+                .expect("admit");
+            let orphan = spawn_recorded_sleep(&runtime, "j_904");
+            store.remove_sessions(&[sid]).expect("remove the session");
+            orphan
+        });
+        drop(tokio);
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        tokio.block_on(async {
+            let (_runtime, restored) = durable_runtime(dir.path());
+            assert_eq!(restored.killed_process_groups, 1);
+        });
+        assert!(!orphan.wait().expect("wait").success());
+        let left = std::fs::read_dir(dir.path().join("spawn")).map_or(0, |entries| entries.count());
+        assert_eq!(left, 0, "the next start removes the log");
+    }
+
     #[test]
     fn a_released_keyed_job_returns_with_its_outcome_and_no_output() {
         let dir = tempfile::tempdir().expect("state dir");
@@ -1251,6 +1268,7 @@ mod tests {
                 owner: "j_903".to_owned(),
                 key_sha256: crate::keeper::records::sha256_hex(&key),
                 pipe_name: None,
+                windows_profile: None,
             });
             store.admit_job(&rec).expect("admit");
 
@@ -1332,6 +1350,7 @@ mod tests {
                 owner: "j_904".to_owned(),
                 key_sha256: crate::keeper::records::sha256_hex(&key),
                 pipe_name: None,
+                windows_profile: None,
             });
             store.admit_job(&rec).expect("admit");
         }

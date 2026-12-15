@@ -468,12 +468,20 @@ impl DurableStore {
         }
     }
 
-    /// Remove the spawn logs of jobs or channels whose rows are gone.
+    /// Remove the spawn logs of jobs or channels whose rows are gone. A log
+    /// that names a running leader stays: without the row it is the only trace
+    /// of that process, and the next start or `axp state stop` ends it.
     fn remove_spawn_logs<'a>(&self, owners: impl IntoIterator<Item = &'a str>) {
         for owner in owners {
             let Ok(path) = self.spawn_log_path(owner) else {
                 continue;
             };
+            if axp_sandbox::read_spawn_log(&path)
+                .iter()
+                .any(axp_sandbox::process_group_leader_runs)
+            {
+                continue;
+            }
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1195,6 +1203,7 @@ mod tests {
             down_seq: 0,
             up_seq: 0,
             keeper: None,
+            env_tree_id: None,
         }
     }
 

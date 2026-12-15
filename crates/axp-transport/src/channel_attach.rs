@@ -259,13 +259,17 @@ pub(crate) async fn channel_attach_ws(State(state): State<AppState>, req: Reques
     }
 
     // 5. Attach to the channel pre-upgrade so domain errors return proper HTTP statuses.
-    let attachment = match state.runtime.attach_channel_with_epoch(
-        &session_id,
-        &channel_id,
-        role,
-        params.from_seq,
-        params.control_epoch,
-    ) {
+    let attachment = match state
+        .runtime
+        .attach_channel_with_epoch(
+            &session_id,
+            &channel_id,
+            role,
+            params.from_seq,
+            params.control_epoch,
+        )
+        .await
+    {
         Ok(att) => att,
         Err(err) => return ChannelAttachError::from(err).into_response(),
     };

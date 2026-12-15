@@ -12,8 +12,10 @@ use axp_core::Result;
 use axp_core::environment::{
     BoxFuture, EnvironmentExec, EnvironmentHandle, EnvironmentLoss, EnvironmentProcess,
     EnvironmentProvider, EnvironmentRecord, EnvironmentSpec, EnvironmentTemplate, ExitStatus,
-    InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, TerminalSize, TreeReattachSpec,
+    InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, TerminalSize,
 };
+#[cfg(unix)]
+use axp_core::environment::{KeptTree, TreeReattachSpec};
 
 /// Configuration for [`OciEnvironmentProvider`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,16 +252,6 @@ impl OciEnvironmentHandle {
         }
     }
 
-    /// Spawn a process tree inside the environment with explicit RFC 0009 reattach options.
-    #[cfg(target_os = "linux")]
-    pub async fn spawn_with_reattach(
-        &self,
-        spec: EnvironmentExec,
-        reattach: crate::control::TreeReattachOptions,
-    ) -> Result<Box<dyn EnvironmentProcess>> {
-        self.inner.spawn_with_reattach(spec, reattach).await
-    }
-
     /// Update stop deadlines on a running marked tree inside the container.
     pub async fn update_tree_deadlines(
         &self,
@@ -288,16 +280,6 @@ impl OciEnvironmentHandle {
     #[cfg(target_os = "linux")]
     pub async fn list_kept_trees(&self) -> Result<Vec<axp_env_agent::protocol::KeptTreeInfo>> {
         self.inner.control.list_kept_trees().await
-    }
-
-    /// Take the retained `(stdout, stderr)` descriptors re-handed off during adoption
-    /// for kept tree `tree_id`.
-    #[cfg(target_os = "linux")]
-    pub fn take_kept_tree_fds(
-        &self,
-        tree_id: &str,
-    ) -> Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
-        self.inner.control.take_kept_tree_fds(tree_id)
     }
 
     /// Acknowledge a retained exit record for `tree_id`.
@@ -372,21 +354,22 @@ impl EnvironmentHandle for OciEnvironmentHandle {
         self.supports_reattach_trees()
     }
 
-    fn spawn_with_reattach(
+    #[cfg(unix)]
+    fn spawn_kept(
         &self,
         spec: EnvironmentExec,
         reattach: TreeReattachSpec,
-    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentProcess>>> {
+    ) -> BoxFuture<'_, Result<KeptTree>> {
         #[cfg(target_os = "linux")]
         {
             let opts = crate::control::TreeReattachOptions {
-                reattach: reattach.reattach,
+                reattach: true,
                 window_secs: reattach.reattach_window_secs,
                 session_expires_at_ms: reattach.session_expires_at_ms,
                 session_idle_deadline_ms: reattach.session_idle_deadline_ms,
                 job_timeout_ms: reattach.job_timeout_ms,
             };
-            Box::pin(self.inner.spawn_with_reattach(spec, opts))
+            Box::pin(self.inner.spawn_kept(spec, opts))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -400,20 +383,42 @@ impl EnvironmentHandle for OciEnvironmentHandle {
         }
     }
 
-    #[cfg(unix)]
-    fn take_kept_tree_fds(
+    fn signal_kept_tree(
         &self,
-        tree_id: &str,
-    ) -> Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
+        tree_id: String,
+        signal: ProcessSignal,
+    ) -> BoxFuture<'_, Result<()>> {
         #[cfg(target_os = "linux")]
         {
-            self.inner.control.take_kept_tree_fds(tree_id)
+            Box::pin(
+                self.inner
+                    .control
+                    .signal(tree_id, linux_impl::agent_signal(signal)),
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = tree_id;
-            None
+            let _ = (tree_id, signal);
+            Box::pin(async {
+                Err(Error::EnvironmentBackendUnavailable {
+                    reason: "oci provider requires Linux".to_owned(),
+                    cause: None,
+                })
+            })
         }
+    }
+
+    fn update_kept_tree_deadlines(
+        &self,
+        tree_id: String,
+        session_expires_at_ms: Option<u64>,
+        session_idle_deadline_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.update_tree_deadlines(
+            tree_id,
+            session_expires_at_ms,
+            session_idle_deadline_ms,
+        ))
     }
 
     fn wait_kept_tree_exit(&self, tree_id: String) -> BoxFuture<'_, Result<ExitStatus>> {
@@ -542,17 +547,6 @@ impl EnvironmentProcess for OciEnvironmentProcess {
             })
         }
     }
-
-    fn tree_id(&self) -> Option<&str> {
-        #[cfg(target_os = "linux")]
-        {
-            Some(&self.inner.tree_id)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -571,7 +565,8 @@ mod linux_impl {
     use axp_core::environment::{
         BoxFuture, EnvironmentExec, EnvironmentHandle, EnvironmentLoss, EnvironmentProcess,
         EnvironmentRecord, EnvironmentSpec, EnvironmentTemplate, ExitStatus, ImagePullPolicy,
-        InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, ShareSpec, TerminalSize,
+        InstanceValidation, KeptTree, ProbeReport, ProcessOutput, ProcessSignal, ShareSpec,
+        TerminalSize,
     };
     use axp_core::{EnvironmentFailureCause, Error, Result};
     use axp_env_agent::protocol::{
@@ -720,46 +715,12 @@ mod linux_impl {
             &self,
             exec: EnvironmentExec,
         ) -> Result<Box<dyn EnvironmentProcess>> {
-            self.spawn_with_reattach(exec, TreeReattachOptions::default())
-                .await
-        }
-
-        pub(super) async fn spawn_with_reattach(
-            &self,
-            exec: EnvironmentExec,
-            reattach: TreeReattachOptions,
-        ) -> Result<Box<dyn EnvironmentProcess>> {
-            if self.removed.load(Ordering::Acquire) {
-                return Err(Error::ExecutionFailed {
-                    reason: "environment has been removed".to_owned(),
-                });
-            }
-            let tree_id = format!(
-                "t-{}-{}",
-                self.tree_seq.fetch_add(1, Ordering::Relaxed),
-                random_hex_4()
-            );
-            let term_size = exec.terminal_size.map(|s| (s.cols, s.rows));
-            let (_init_pid, mut fds, exit_rx) = self
-                .control
-                .spawn_tree_with_reattach(
-                    tree_id.clone(),
-                    exec.argv,
-                    exec.env,
-                    exec.cwd.to_string_lossy().into_owned(),
-                    exec.tty,
-                    term_size,
-                    exec.stdin,
-                    self.uid,
-                    self.gid,
-                    self.has_shares,
-                    reattach,
-                )
+            let tty = exec.tty;
+            let has_stdin = exec.stdin;
+            let (tree_id, mut fds, exit_rx) = self
+                .start_tree(exec, TreeReattachOptions::default())
                 .await?;
-
-            let (stdin, output): (Option<Pin<Box<dyn AsyncWrite + Send>>>, ProcessOutput) = if exec
-                .tty
-            {
+            let (stdin, output): (Option<Pin<Box<dyn AsyncWrite + Send>>>, ProcessOutput) = if tty {
                 if fds.len() != 1 {
                     return Err(Error::ExecutionFailed {
                         reason: format!("expected 1 PTY master fd, got {}", fds.len()),
@@ -783,11 +744,7 @@ mod linux_impl {
                 }
                 let stdout_fd = fds.remove(0);
                 let stderr_fd = fds.remove(0);
-                let stdin_fd = if exec.stdin {
-                    Some(fds.remove(0))
-                } else {
-                    None
-                };
+                let stdin_fd = if has_stdin { Some(fds.remove(0)) } else { None };
 
                 let stdout_async =
                     wrap_async_fd(stdout_fd).map_err(|e| Error::ExecutionFailed {
@@ -823,13 +780,72 @@ mod linux_impl {
             Ok(Box::new(OciEnvironmentProcess {
                 inner: LinuxProcess {
                     tree_id,
-                    tty: exec.tty,
+                    tty,
                     stdin,
                     output: Some(output),
                     exit_rx,
                     control: Arc::clone(&self.control),
                 },
             }))
+        }
+
+        /// Start a tree the agent keeps across control loss, for a keeper to
+        /// take over its streams (RFC 0009 §11).
+        pub(super) async fn spawn_kept(
+            &self,
+            exec: EnvironmentExec,
+            reattach: TreeReattachOptions,
+        ) -> Result<KeptTree> {
+            let tty = exec.tty;
+            let (tree_id, streams, exit_rx) = self.start_tree(exec, reattach).await?;
+            let expected = if tty { 1 } else { 2 };
+            if streams.len() != expected {
+                let _ = self.control.kill_tree(tree_id).await;
+                return Err(Error::ExecutionFailed {
+                    reason: format!(
+                        "expected {expected} stream fds for a kept tree, got {}",
+                        streams.len()
+                    ),
+                });
+            }
+            self.control.watch_kept_tree(tree_id.clone(), exit_rx);
+            Ok(KeptTree { tree_id, streams })
+        }
+
+        async fn start_tree(
+            &self,
+            exec: EnvironmentExec,
+            reattach: TreeReattachOptions,
+        ) -> Result<StartedTree> {
+            if self.removed.load(Ordering::Acquire) {
+                return Err(Error::ExecutionFailed {
+                    reason: "environment has been removed".to_owned(),
+                });
+            }
+            let tree_id = format!(
+                "t-{}-{}",
+                self.tree_seq.fetch_add(1, Ordering::Relaxed),
+                random_hex_4()
+            );
+            let term_size = exec.terminal_size.map(|s| (s.cols, s.rows));
+            let (_init_pid, fds, exit_rx) = self
+                .control
+                .spawn_tree_with_reattach(
+                    tree_id.clone(),
+                    exec.argv,
+                    exec.env,
+                    exec.cwd.to_string_lossy().into_owned(),
+                    exec.tty,
+                    term_size,
+                    exec.stdin,
+                    self.uid,
+                    self.gid,
+                    self.has_shares,
+                    reattach,
+                )
+                .await?;
+
+            Ok((tree_id, fds, exit_rx))
         }
 
         pub(super) async fn lost(&self) -> EnvironmentLoss {
@@ -896,8 +912,25 @@ mod linux_impl {
         }
     }
 
+    /// A started tree: its id, its raw stream descriptors and its exit watcher.
+    type StartedTree = (
+        String,
+        Vec<std::os::fd::OwnedFd>,
+        watch::Receiver<Option<TreeExitOutcome>>,
+    );
+
+    pub(super) fn agent_signal(signal: ProcessSignal) -> AgentSignal {
+        match signal {
+            ProcessSignal::Interrupt => AgentSignal::Interrupt,
+            ProcessSignal::Terminate => AgentSignal::Terminate,
+            ProcessSignal::Hangup => AgentSignal::Hangup,
+            ProcessSignal::Quit => AgentSignal::Quit,
+            ProcessSignal::Kill => AgentSignal::Kill,
+        }
+    }
+
     pub(super) struct LinuxProcess {
-        pub(super) tree_id: String,
+        tree_id: String,
         tty: bool,
         pub(super) stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
         output: Option<ProcessOutput>,
@@ -929,13 +962,7 @@ mod linux_impl {
         }
 
         pub(super) fn signal(&self, signal: ProcessSignal) -> BoxFuture<'static, Result<()>> {
-            let mapped = match signal {
-                ProcessSignal::Interrupt => AgentSignal::Interrupt,
-                ProcessSignal::Terminate => AgentSignal::Terminate,
-                ProcessSignal::Hangup => AgentSignal::Hangup,
-                ProcessSignal::Quit => AgentSignal::Quit,
-                ProcessSignal::Kill => AgentSignal::Kill,
-            };
+            let mapped = agent_signal(signal);
             let control = Arc::clone(&self.control);
             let tree_id = self.tree_id.clone();
             Box::pin(async move { control.signal(tree_id, mapped).await })

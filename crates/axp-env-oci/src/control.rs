@@ -597,10 +597,26 @@ impl ControlHandle {
             .remove(tree_id)
     }
 
+    /// Let [`Self::wait_kept_tree_exit`] wait on a kept tree that this runtime
+    /// started itself, as it does on one retained at adoption.
+    pub fn watch_kept_tree(
+        &self,
+        tree_id: String,
+        exit_rx: watch::Receiver<Option<TreeExitOutcome>>,
+    ) {
+        self.inner
+            .retained_tree_exit_rxs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(tree_id, exit_rx);
+    }
+
     /// Wait for a retained kept tree `tree_id` to exit, checking any already-exited
     /// outcome from [`Self::reconcile_kept_trees`] first and acknowledging the exit
-    /// record once consumed.
+    /// record once consumed. The tree's keeper holds its streams, so descriptors
+    /// the agent passed again at adoption are closed here.
     pub async fn wait_kept_tree_exit(&self, tree_id: &str) -> Result<TreeExitOutcome> {
+        drop(self.take_kept_tree_fds(tree_id));
         let immediate = self
             .inner
             .retained_tree_exits
@@ -700,6 +716,7 @@ impl ControlHandle {
                         TreeExitOutcome::Exited(ExitStatus {
                             code: tree.exit_code,
                             signal: tree.signal.map(|s| s.to_string()),
+                            reason: tree.exit_reason.clone(),
                         }),
                     );
                 }
@@ -1217,6 +1234,7 @@ fn read_loop(stream: &StdUnixStream, inner: &Arc<ControlInner>) {
                 tree_id,
                 code,
                 signal,
+                exit_reason,
             } => {
                 if !fds.is_empty() {
                     drop(fds);
@@ -1234,7 +1252,11 @@ fn read_loop(stream: &StdUnixStream, inner: &Arc<ControlInner>) {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&tree_id);
                 if let Some(tx) = sender {
-                    let _ = tx.send(Some(TreeExitOutcome::Exited(ExitStatus { code, signal })));
+                    let _ = tx.send(Some(TreeExitOutcome::Exited(ExitStatus {
+                        code,
+                        signal,
+                        reason: exit_reason,
+                    })));
                 }
                 if inner.agent_protocol_version.load(Ordering::Acquire) >= 2
                     && !inner.stopping.load(Ordering::Acquire)
@@ -2431,6 +2453,7 @@ mod tests {
                 tree_id: "t-kept".to_owned(),
                 code: Some(0),
                 signal: None,
+                exit_reason: None,
             },
         )
         .expect("write TreeExited");

@@ -107,6 +107,8 @@ jobs:
           echo "Podman OCI test image ready: docker.io/library/alpine@${DIGEST}"
       - name: Run live OCI Podman conformance test
         run: cargo nextest run -p axp-transport --test environment_conformance --no-capture -E 'test(rfc0006_05_oci_live_podman_isolation)'
+      - name: Run live OCI Podman restart test
+        run: cargo nextest run -p axp-transport --test env_reattach_conformance --no-capture -E 'test(rfc0009_env_06_live_podman_restart)'
       - name: Cache minimal QEMU guest kernel
         id: qemu-kernel-cache
         uses: actions/cache@v4
@@ -248,6 +250,15 @@ jobs:
           AXP_WINDOWS_APPCONTAINER_MODE: standard
           AXP_HELPER_EXE: ${{ github.workspace }}\target\debug\axp.exe
         run: cargo nextest run -p axp-transport --test windows_conformance --no-capture
+      - name: Run macOS keeper restart tests
+        if: matrix.os == 'macos-latest'
+        run: |
+          cargo nextest run -p axp-cli --test reattach
+          cargo nextest run -p axp-core -E 'test(keeper)'
+          cargo nextest run -p axp-transport --test reattach_conformance --test env_reattach_conformance
+      - name: Run Windows keeper restart tests
+        if: matrix.os == 'windows-latest'
+        run: cargo nextest run -p axp-cli --test reattach_windows --no-capture
 
   fuzz:
     name: Fuzz Parsers (Linux)

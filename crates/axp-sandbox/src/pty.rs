@@ -100,6 +100,7 @@ fn set_nonblock(fd: &OwnedFd) -> std::io::Result<()> {
 /// controller can share an `Arc<PtyIo>` without mutual exclusion.
 pub struct PtyIo {
     master: AsyncFd<OwnedFd>,
+    /// `0` when the tree runs in another PID namespace.
     pgid: libc::pid_t,
 }
 
@@ -113,6 +114,23 @@ impl std::fmt::Debug for PtyIo {
 }
 
 impl PtyIo {
+    /// Wrap the PTY master of a tree that runs in another PID namespace, such
+    /// as an environment container. [`PtyIo::signal`] fails on it: whoever
+    /// owns the namespace delivers signals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `master` cannot be set nonblocking or
+    /// registered with the tokio reactor.
+    pub fn from_master(master: OwnedFd) -> std::io::Result<Self> {
+        set_cloexec(&master)?;
+        set_nonblock(&master)?;
+        Ok(Self {
+            master: AsyncFd::new(master)?,
+            pgid: 0,
+        })
+    }
+
     /// Read available bytes from the PTY master.
     ///
     /// Returns `Ok(0)` on EOF, including Linux's `EIO` when all slave
@@ -202,7 +220,8 @@ impl PtyIo {
     }
 
     /// Update the PTY window size (`TIOCSWINSZ`) and deliver `SIGWINCH` to the
-    /// child's process group (ignoring `ESRCH` if the group has exited).
+    /// child's process group (ignoring `ESRCH` if the group has exited). For a
+    /// tree in another PID namespace the kernel alone delivers `SIGWINCH`.
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
         let ws = libc::winsize {
             ws_row: rows,
@@ -215,6 +234,9 @@ impl PtyIo {
         let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        if self.pgid == 0 {
+            return Ok(());
         }
         self.signal(libc::SIGWINCH)
     }

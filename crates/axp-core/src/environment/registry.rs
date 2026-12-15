@@ -651,6 +651,23 @@ impl EnvironmentRegistry {
             .and_then(|e| e.handle.clone())
     }
 
+    /// The state and live handle of `env_id` at `generation`, for a process
+    /// tree that outlived a runtime restart (RFC 0009 §11).
+    #[cfg(unix)]
+    pub(crate) fn kept_tree_environment(
+        &self,
+        env_id: &str,
+        generation: u64,
+    ) -> Option<(EnvironmentState, Option<Arc<dyn EnvironmentHandle>>)> {
+        self.inner
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(env_id)
+            .filter(|e| e.generation == generation)
+            .map(|e| (e.state, e.handle.clone()))
+    }
+
     /// Replace the active [`EnvironmentPolicy`], invalidating any stale probe cache entries.
     pub fn set_policy(&self, policy: EnvironmentPolicy) {
         let creating_permits = policy.max_environments_creating.max(1);
@@ -1949,6 +1966,36 @@ impl EnvironmentRegistry {
         };
         let registered = proxy.register_tree(owner, session_id, self.inner.sessions.clone())?;
         Ok(Some(registered))
+    }
+
+    /// Register a restored tree under the proxy credential it already has, so
+    /// its egress works again after a restart (RFC 0009 §10). Returns `None`
+    /// when the environment has no egress proxy.
+    #[cfg(unix)]
+    pub(crate) fn restore_egress_tree(
+        &self,
+        environment_id: &str,
+        owner: EgressOwner,
+        session_id: SessionId,
+        password: String,
+    ) -> Result<Option<EnvironmentTreeGuard>> {
+        let proxy = self
+            .inner
+            .environments
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(environment_id)
+            .and_then(|entry| entry.proxy.clone());
+        proxy
+            .map(|p| {
+                p.register_tree_with_password(
+                    owner,
+                    session_id,
+                    self.inner.sessions.clone(),
+                    password,
+                )
+            })
+            .transpose()
     }
 }
 

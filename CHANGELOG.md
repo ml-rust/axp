@@ -8,15 +8,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `axp serve --reattach-window-secs <N>` (up to `86400`, requiring `--state-dir`) and `--max-keepers <N>` (default `256`) keep running host-tier command jobs alive across a server restart on Unix and Windows, and terminal channels alive across a server restart on Unix, under per-tree keeper processes. `session.open` then reports `lifecycle.reattach_running: true` (except when bound to an environment that does not survive restarts), and `job.status` includes `reattachable`.
+- `axp serve --reattach-window-secs <N>` (up to `86400`, requiring `--state-dir`) and `--max-keepers <N>` (default `256`) keep running command jobs and terminal channels alive across a server restart on Linux, macOS and Windows. Each one runs under its own keeper process. `session.open` then reports `lifecycle.reattach_running: true`, except when the session is bound to an environment that does not survive restarts, and `job.status` includes `reattachable`.
+- A terminal channel that reattaches keeps its retained output, its screen, its explicit leases and its input position. A client that reconnects with its last `control_epoch` learns from `hello.prior_epoch_end_seq` which input reached the terminal.
 - `axp state stop --state-dir <PATH>` stops all kept process trees and finalizes unfinished jobs and channels offline after the server stops.
-- `ServerPolicy::with_reattach_window`, `ServerPolicy::with_max_keepers`, `AxpRuntime::enable_durable_with_reattach`, `axp_core::run_helper_if_requested`, and `axp_core::keeper::restart::stop_state_dir` for embedders.
-- OCI (`axp-env-oci`) environments running control protocol `2` (`axp-env-agent` v2) retain marked trees across control loss and reattach on adoption, while VM environments (`axp-env-vz`, `axp-env-hcs`) do not retain trees across host restarts.
+- `ServerPolicy::with_reattach_window`, `ServerPolicy::with_max_keepers`, `AxpRuntime::enable_durable_with_reattach`, `AppState::with_restored_state`, `axp_core::run_helper_if_requested`, and `axp_core::keeper::restart::stop_state_dir` for embedders. An embedder that enables the durable runtime itself must pass the returned `RestoredState` to `AppState::with_restored_state` before it serves.
+- Command jobs and terminal channels in `oci` environments keep running across a server restart. Their output goes to a keeper while no server runs, and their egress works again after the restart. The environment must run the agent of this release: recreate environments made by an earlier one. Trees in `vz` and `hcs` environments still end with the server.
 
 ### Changed
 
 - `JobStatusResponse` gained an optional `reattachable` field, omitted when `--reattach-window-secs` is `0`.
 - `JobRecord` and `ChannelRecord` gained optional keeper metadata (`KeeperRef`), and `EnvironmentBindingSnapshot` capabilities govern whether bound sessions report `lifecycle.reattach_running: true`.
+- `AxpRuntime::attach_channel`, `attach_channel_with_epoch`, `lease_acquire` and `lease_renew` are `async`. Add `.await` at each call.
+- `EnvironmentHandle` gained `spawn_kept`, `signal_kept_tree`, `update_kept_tree_deadlines`, `wait_kept_tree_exit`, `kill_kept_tree` and `supports_reattach_trees`, each with a default for providers that keep no trees. `environment::ExitStatus` gained `reason`: add it to struct literals.
+
+### Fixed
+
+- A Windows terminal whose `argv[0]` is a bare program name, such as `cmd.exe`, is looked up on `PATH`. Before, it failed to start.
+- A Windows terminal receives its whole `argv`. Before, its first argument was dropped.
 
 ### Security
 

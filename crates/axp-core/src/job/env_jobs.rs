@@ -3,11 +3,15 @@
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
+#[cfg(unix)]
+use super::engine::Admission;
 use super::engine::{
     CancelEntry, DRAIN_BUF_SIZE, DRAIN_GRACE_TIMEOUT, JobEngine, JobTask, WAIT_TIMEOUT, read_into,
     sleep_or_pending,
@@ -19,10 +23,21 @@ use crate::{
         BoundEnvironmentInfo, EnvironmentExec, EnvironmentJobStopMode, EnvironmentProcess,
         EnvironmentRegistry, ProcessOutput,
     },
-    job::{Job, JobStatus, LogStream},
+    job::{JobStatus, LogStream},
     session::AuditEventKind,
 };
 use axp_proto::{JobId, JobStartRequest};
+
+#[cfg(unix)]
+use super::{
+    keeper_jobs::{KeeperDirGuard, KeeperSlotGuard, StartedKeeperJob},
+    keeper_link::EnvJobTree,
+};
+#[cfg(unix)]
+use crate::{
+    environment::{TreeReattachSpec, kept_tree::KeptEnvTree},
+    keeper::protocol::KeeperSpawnSpec,
+};
 
 impl JobEngine {
     pub(super) async fn start_env_command_job(
@@ -57,10 +72,6 @@ impl JobEngine {
             (None, None)
         };
 
-        let reattach_window = self.reattach_window();
-        let reattach_env = !reattach_window.is_zero()
-            && admission.store.is_some()
-            && env.handle.supports_reattach_trees();
         let exec_spec = EnvironmentExec {
             argv: vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()],
             env: env_vars,
@@ -70,25 +81,36 @@ impl JobEngine {
             stdin: false,
             proxy_password,
         };
-        let spawn_res = if reattach_env {
-            let (session_expires_at_ms, session_idle_deadline_ms) =
-                self.session_deadline_snapshot(&req.session_id);
-            let reattach_spec = crate::environment::provider::TreeReattachSpec {
-                reattach: true,
-                reattach_window_secs: Some(reattach_window.as_secs()),
-                session_expires_at_ms,
-                session_idle_deadline_ms,
-                job_timeout_ms: self
-                    .job_timeout
-                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-            };
-            env.handle
-                .spawn_with_reattach(exec_spec, reattach_spec)
-                .await
-        } else {
-            env.spawn(exec_spec).await
-        };
-        let mut proc = match spawn_res {
+        #[cfg(unix)]
+        {
+            let reattach = self
+                .reattach
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if !reattach.reattach_window.is_zero()
+                && admission.store.is_some()
+                && env.handle.supports_reattach_trees()
+                && let Some(keeper_exe) = reattach.keeper_exe
+                && let Some(slot_guard) = self.try_acquire_keeper_slot(reattach.max_keepers)
+            {
+                return self
+                    .start_env_job_via_keeper(
+                        req,
+                        admission,
+                        env_reg,
+                        env,
+                        env_cwd,
+                        exec_spec,
+                        tree_guard,
+                        keeper_exe,
+                        reattach.reattach_window,
+                        slot_guard,
+                    )
+                    .await;
+            }
+        }
+        let mut proc = match env.spawn(exec_spec).await {
             Ok(p) => p,
             Err(e) => {
                 if let Some(guard) = tree_guard {
@@ -96,11 +118,6 @@ impl JobEngine {
                 }
                 return Err(e);
             }
-        };
-        let env_tree_id = if reattach_env {
-            proc.tree_id().map(str::to_owned)
-        } else {
-            None
         };
 
         let mut job = match self.new_job(&admission, req, env_cwd) {
@@ -113,14 +130,6 @@ impl JobEngine {
                 return Err(err);
             }
         };
-        if let Some(tree_id) = &env_tree_id {
-            job.reattachable = true;
-            if let Some((store, record)) = &admission.store {
-                let mut updated = record.clone();
-                updated.env_tree_id = Some(tree_id.clone());
-                let _ = store.admit_job(&updated);
-            }
-        }
         let env_stop_mode = Arc::new(Mutex::new(None));
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancels().insert(
@@ -141,17 +150,6 @@ impl JobEngine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.clone(), done_tx);
-        let detach_rx = if env_tree_id.is_some() {
-            let (detach_tx, detach_rx) = oneshot::channel();
-            self.detach_senders
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(id.clone(), detach_tx);
-            Some(detach_rx)
-        } else {
-            None
-        };
-
         job.status = JobStatus::Running;
         job.started_at = Some(SystemTime::now());
         job.environment_binding = Some(binding);
@@ -160,10 +158,6 @@ impl JobEngine {
         if !self.is_session_open(&req.session_id) {
             self.cancels().remove(&id);
             self.active_tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
-            self.detach_senders
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&id);
@@ -200,7 +194,6 @@ impl JobEngine {
                     stdout,
                     stderr,
                     cancel_rx,
-                    detach_rx,
                     env_stop_mode,
                     tree_guard,
                 )
@@ -210,229 +203,131 @@ impl JobEngine {
         Ok(id)
     }
 
-    /// Restore an unfinished reattachable environment job as `Running` and
-    /// spawn a background task that waits briefly for environment adoption,
-    /// drains recovered stream FDs into the replay log, and finalizes the job
-    /// (RFC 0009 §11).
-    pub fn restore_reattachable_env_job(
+    /// Start a job tree that its environment agent keeps across a runtime
+    /// restart, and hand its streams to a keeper (RFC 0009 §11).
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    async fn start_env_job_via_keeper(
         &self,
-        record: &crate::durable::JobRecord,
-        store: Arc<crate::durable::DurableStore>,
-    ) -> Result<()> {
-        let Some(tree_id) = record.env_tree_id.clone() else {
-            return Err(Error::InvalidParams {
-                reason: "job record has no env_tree_id".to_owned(),
+        req: &JobStartRequest,
+        mut admission: Admission,
+        env_reg: EnvironmentRegistry,
+        env: BoundEnvironmentInfo,
+        env_cwd: std::path::PathBuf,
+        exec: EnvironmentExec,
+        tree_guard: Option<EnvironmentTreeGuard>,
+        keeper_exe: std::path::PathBuf,
+        reattach_window: Duration,
+        slot_guard: KeeperSlotGuard,
+    ) -> Result<JobId> {
+        use crate::keeper::job_runner::{KeeperSpawnRequest, spawn_env_tree_keeper};
+        use crate::keeper::records::{KeeperRef, prepare_keeper_dir, sha256_hex};
+
+        let owner = admission.id.as_str().to_owned();
+        let log_cap = self.log_byte_cap;
+        let deadlines = self.session_deadline_snapshot(&req.session_id);
+        let egress_credential = exec.proxy_password.clone();
+        let Some((store, record)) = &mut admission.store else {
+            return Err(Error::ExecutionFailed {
+                reason: "a kept environment job needs a durable session".to_owned(),
             });
         };
-        let log_path = store.job_log_path(&record.id)?;
-        let log = crate::job::log::FileJobReplayLog::open_recovering(&log_path, self.log_byte_cap)?;
-        let (events, recovered) =
-            crate::durable::JobEventFile::open_recovering(&store.job_events_path(&record.id)?)?;
-        let mut job = Job::new(
-            record.id.clone(),
-            record.session_id.clone(),
-            record.payload.clone(),
-            record.cwd.clone(),
-            Box::new(log),
-        );
-        job.status = JobStatus::Running;
-        job.reattachable = true;
-        job.environment_binding = record.environment_binding.clone();
-        job.next_event_seq = recovered.last().map_or(1, |f| f.seq().saturating_add(1));
-        job.structured_events = recovered;
-        job.event_file = Some(events);
-        let job_id = job.id.clone();
-        let session_id = job.session_id.clone();
-        let (cancel_tx, mut cancel_rx) = oneshot::channel();
-        self.cancels().insert(
-            job_id.clone(),
-            CancelEntry {
-                signal: cancel_tx,
-                #[cfg(feature = "codemode")]
-                code_interrupt: None,
-                #[cfg(feature = "codemode")]
-                host_capability_cancel: None,
-                cancel_token: None,
-                environment_binding: record.environment_binding.clone(),
-                env_stop_mode: None,
-            },
-        );
-        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(job_id.clone(), done_tx);
-        let (detach_tx, mut detach_rx) = oneshot::channel();
-        self.detach_senders
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(job_id.clone(), detach_tx);
-        let handle = self.jobs.insert(job);
-        let engine = self.clone();
-        let env_binding = record.environment_binding.clone();
-        let env_reg = self
-            .environments
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        tokio::spawn(async move {
-            let mut adopted_handle: Option<Arc<dyn crate::environment::EnvironmentHandle>> = None;
-            let mut cancelled = false;
-            let mut detached = false;
 
-            if let (Some(reg), Some((env_id, _gen))) = (env_reg.as_ref(), env_binding.as_ref()) {
-                for _ in 0..600 {
-                    if let Some(h) = reg.get_handle(env_id) {
-                        adopted_handle = Some(h);
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        res = &mut detach_rx => {
-                            if res.is_ok() {
-                                detached = true;
-                                break;
-                            }
-                        }
-                        _ = &mut cancel_rx => {
-                            cancelled = true;
-                            adopted_handle = reg.get_handle(env_id);
-                            break;
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                    }
-                }
-            }
-
-            if detached {
-                engine
-                    .detach_senders
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&job_id);
-                engine.cancels().remove(&job_id);
-                if let Some(done_tx) = engine
-                    .active_tasks
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&job_id)
-                {
-                    let _ = done_tx.send(true);
-                }
-                return;
-            }
-
-            if cancelled {
-                if let Some(env_handle) = adopted_handle {
-                    let _ = env_handle.kill_kept_tree(tree_id).await;
-                }
-                engine
-                    .detach_senders
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&job_id);
-                engine.finish_job(job_id, session_id, handle, JobStatus::Killed);
-                return;
-            }
-
-            let final_status = if let Some(env_handle) = adopted_handle {
-                #[cfg_attr(not(unix), allow(unused_mut))]
-                let mut drain_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-                #[cfg(unix)]
-                if let Some((stdout_fd, stderr_fd)) = env_handle.take_kept_tree_fds(&tree_id) {
-                    use std::io::Read as _;
-                    if let Some(fd) = stdout_fd {
-                        let job_handle = Arc::clone(&handle);
-                        let eng = engine.clone();
-                        drain_tasks.push(tokio::task::spawn_blocking(move || {
-                            let mut file = std::fs::File::from(fd);
-                            let mut buf = [0u8; 8192];
-                            while let Ok(n) = file.read(&mut buf) {
-                                if n == 0 {
-                                    break;
-                                }
-                                let _ = eng.push_log(
-                                    &job_handle,
-                                    LogStream::Stdout,
-                                    Bytes::copy_from_slice(&buf[..n]),
-                                );
-                            }
-                        }));
-                    }
-                    if let Some(fd) = stderr_fd {
-                        let job_handle = Arc::clone(&handle);
-                        let eng = engine.clone();
-                        drain_tasks.push(tokio::task::spawn_blocking(move || {
-                            let mut file = std::fs::File::from(fd);
-                            let mut buf = [0u8; 8192];
-                            while let Ok(n) = file.read(&mut buf) {
-                                if n == 0 {
-                                    break;
-                                }
-                                let _ = eng.push_log(
-                                    &job_handle,
-                                    LogStream::Stderr,
-                                    Bytes::copy_from_slice(&buf[..n]),
-                                );
-                            }
-                        }));
-                    }
-                }
-
-                let wait_and_drain = async {
-                    let exit_res = env_handle.wait_kept_tree_exit(tree_id.clone()).await;
-                    for t in drain_tasks {
-                        let _ = t.await;
-                    }
-                    exit_res
-                };
-
-                tokio::select! {
-                    biased;
-                    res = &mut detach_rx => {
-                        if res.is_ok() {
-                            engine
-                                .detach_senders
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&job_id);
-                            engine.cancels().remove(&job_id);
-                            if let Some(done_tx) = engine
-                                .active_tasks
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&job_id)
-                            {
-                                let _ = done_tx.send(true);
-                            }
-                            return;
-                        }
-                        JobStatus::Interrupted
-                    }
-                    _ = &mut cancel_rx => {
-                        let _ = env_handle.kill_kept_tree(tree_id).await;
-                        JobStatus::Killed
-                    }
-                    exit_res = wait_and_drain => match exit_res {
-                        Ok(es) => match es.code {
-                            Some(c) => JobStatus::Exited { code: c },
-                            None => JobStatus::Killed,
-                        },
-                        Err(_) => JobStatus::Interrupted,
-                    }
-                }
-            } else {
-                JobStatus::Interrupted
-            };
-
-            engine
-                .detach_senders
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&job_id);
-            engine.finish_job(job_id, session_id, handle, final_status);
+        let (keeper_dir, key) = prepare_keeper_dir(store.dir(), &owner).await?;
+        let keeper_dir_guard = KeeperDirGuard(Some(keeper_dir.clone()));
+        record.keeper = Some(KeeperRef {
+            owner: owner.clone(),
+            dir: keeper_dir.clone(),
+            key_sha256: sha256_hex(&key),
+            pipe_name: None,
+            windows_profile: None,
         });
-        Ok(())
+        let log_path = store.job_log_path(&record.id)?;
+        drop(crate::job::FileJobReplayLog::with_cap(&log_path, log_cap)?);
+        let events = crate::durable::JobEventFile::create(&store.job_events_path(&record.id)?)?;
+
+        let spec = KeeperSpawnSpec::for_env_job(
+            log_path.clone(),
+            log_cap,
+            reattach_window,
+            egress_credential,
+        );
+        let kept = env
+            .handle
+            .spawn_kept(
+                exec,
+                TreeReattachSpec {
+                    reattach_window_secs: Some(reattach_window.as_secs()),
+                    session_expires_at_ms: deadlines.0,
+                    session_idle_deadline_ms: deadlines.1,
+                    job_timeout_ms: self
+                        .job_timeout
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                },
+            )
+            .await;
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(err) => {
+                if let Some(guard) = tree_guard {
+                    guard.finish().await;
+                }
+                return Err(err);
+            }
+        };
+        record.env_tree_id = Some(kept.tree_id.clone());
+        let tree = KeptEnvTree::new(
+            Some(env_reg),
+            (env.environment_id, env.generation),
+            kept.tree_id,
+            tree_guard,
+        );
+
+        let conn = match store.admit_job(record) {
+            Ok(()) => {
+                spawn_env_tree_keeper(
+                    KeeperSpawnRequest {
+                        keeper_exe,
+                        keeper_dir: keeper_dir.clone(),
+                        owner,
+                        spec,
+                        first_net_grant: "net.connect".to_owned(),
+                    },
+                    kept.streams,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        let conn = match conn {
+            Ok(conn) => conn,
+            Err(err) => {
+                tree.kill().await;
+                tree.finish_egress().await;
+                return Err(err);
+            }
+        };
+
+        self.run_started_keeper_job(StartedKeeperJob {
+            req,
+            admission,
+            cwd: env_cwd,
+            events,
+            conn,
+            keeper_dir_guard,
+            keeper_dir,
+            spawn_dir: None,
+            key,
+            log_path,
+            deadlines,
+            egress_proxy: None,
+            env: Some(EnvJobTree {
+                tree,
+                stop_mode: Arc::new(Mutex::new(None)),
+            }),
+            slot_guard,
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -443,7 +338,6 @@ impl JobEngine {
         mut stdout: Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>,
         mut stderr: Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>,
         mut cancel_rx: oneshot::Receiver<()>,
-        mut detach_rx: Option<oneshot::Receiver<()>>,
         env_stop_mode: Arc<Mutex<Option<EnvironmentJobStopMode>>>,
         tree_guard: Option<EnvironmentTreeGuard>,
     ) {
@@ -456,7 +350,6 @@ impl JobEngine {
         let mut out_done = stdout.is_none();
         let mut err_done = stderr.is_none();
         let mut cancelled = false;
-        let mut detached = false;
         let mut timed_out = false;
         let mut overflowed = false;
         let mut drain_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -469,19 +362,6 @@ impl JobEngine {
         loop {
             tokio::select! {
                 biased;
-
-                res = async {
-                    match detach_rx.as_mut() {
-                        Some(rx) => rx.await,
-                        None => std::future::pending().await,
-                    }
-                }, if detach_rx.is_some() => {
-                    if res.is_ok() {
-                        detached = true;
-                        break;
-                    }
-                    detach_rx = None;
-                }
 
                 res = (&mut cancel_rx), if !cancelled => {
                     let _ = res;
@@ -555,31 +435,6 @@ impl JobEngine {
                 break;
             }
         }
-
-        if detached {
-            if let Some(guard) = tree_guard {
-                guard.finish().await;
-            }
-            self.detach_senders
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&job_id);
-            self.cancels().remove(&job_id);
-            if let Some(done_tx) = self
-                .active_tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&job_id)
-            {
-                let _ = done_tx.send(true);
-            }
-            return;
-        }
-
-        self.detach_senders
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&job_id);
 
         let wait_result = tokio::time::timeout(WAIT_TIMEOUT, proc.wait()).await;
         if wait_result.is_err() {
@@ -678,46 +533,9 @@ impl JobEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::RwLock;
 
-    use axp_proto::{JobPayload, SessionId};
-
-    use crate::{
-        durable::{DurableStore, JobRecord},
-        job::JobStore,
-        registry::ProviderRegistry,
-        session::SessionStore,
-    };
-
-    #[test]
-    fn restore_reattachable_env_job_requires_env_tree_id() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(DurableStore::open(dir.path(), "host-env").expect("durable store"));
-        let engine = JobEngine::new(
-            SessionStore::new(),
-            JobStore::new(),
-            Arc::new(RwLock::new(ProviderRegistry::new())),
-        );
-        let record = JobRecord {
-            id: JobId("j_env_missing".to_owned()),
-            session_id: SessionId("s_env".to_owned()),
-            payload: JobPayload::Command {
-                command: "echo hi".to_owned(),
-            },
-            cwd: PathBuf::from("/"),
-            created_at_ms: 1,
-            environment_binding: Some(("env_1".to_owned(), 1)),
-            idempotency: None,
-            released_log_seq: None,
-            keeper: None,
-            env_tree_id: None,
-        };
-        let err = engine
-            .restore_reattachable_env_job(&record, store)
-            .expect_err("missing env_tree_id must error");
-        assert!(matches!(err, Error::InvalidParams { .. }));
-    }
+    use crate::{job::JobStore, registry::ProviderRegistry, session::SessionStore};
 
     #[tokio::test]
     async fn stop_jobs_for_environment_signals_matching_binding_only() {

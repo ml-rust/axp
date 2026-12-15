@@ -306,6 +306,11 @@ pub enum AgentMessage {
         tree_id: String,
         code: Option<i32>,
         signal: Option<String>,
+        /// The stop deadline the agent enforced: `interrupted`, `timed_out`
+        /// or `session_expired` (RFC 0009 §13). `None` when the tree ended
+        /// on its own or by `KillTree`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_reason: Option<String>,
     },
 }
 
@@ -1281,6 +1286,7 @@ mod tests {
                 tree_id: "tree_1".to_string(),
                 code: Some(0),
                 signal: None,
+                exit_reason: None,
             },
         ];
 

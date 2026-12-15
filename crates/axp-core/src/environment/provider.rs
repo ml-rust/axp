@@ -291,11 +291,9 @@ pub struct EnvironmentExec {
     pub proxy_password: Option<String>,
 }
 
-/// Optional RFC 0009 reattach metadata passed to [`EnvironmentHandle::spawn_with_reattach`].
+/// RFC 0009 reattach metadata passed to `EnvironmentHandle::spawn_kept`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeReattachSpec {
-    /// Whether the provider should retain this process tree across control loss.
-    pub reattach: bool,
     /// Reattach window in seconds.
     pub reattach_window_secs: Option<u64>,
     /// Session absolute expiry timestamp (Unix milliseconds).
@@ -341,6 +339,20 @@ pub struct ExitStatus {
     pub code: Option<i32>,
     /// Signal name if the process was terminated by a signal.
     pub signal: Option<String>,
+    /// The stop deadline that ended the tree, when the provider enforced one:
+    /// `interrupted`, `timed_out` or `session_expired` (RFC 0009 §13).
+    pub reason: Option<String>,
+}
+
+/// A started tree that outlives the runtime's control connection, with the raw
+/// stream descriptors its keeper takes over (RFC 0009 §11).
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct KeptTree {
+    /// Provider-assigned tree identifier.
+    pub tree_id: String,
+    /// The PTY master of a terminal tree, or stdout and stderr in that order.
+    pub streams: Vec<std::os::fd::OwnedFd>,
 }
 
 /// Backend provider managing isolated execution environments (RFC 0006 §8.1).
@@ -436,31 +448,42 @@ pub trait EnvironmentHandle: Send + Sync + 'static {
         false
     }
 
-    /// Start one process tree inside the environment with optional RFC 0009 reattach metadata.
-    fn spawn_with_reattach(
-        &self,
-        spec: EnvironmentExec,
-        _reattach: TreeReattachSpec,
-    ) -> BoxFuture<'_, Result<Box<dyn EnvironmentProcess>>> {
-        self.spawn(spec)
-    }
-
-    /// Take the retained `(stdout, stderr)` descriptors re-handed off during adoption
-    /// for kept tree `tree_id`.
+    /// Start one process tree that the provider keeps across control loss, and
+    /// return its raw stream descriptors (RFC 0009 §11).
     #[cfg(unix)]
-    fn take_kept_tree_fds(
+    fn spawn_kept(
         &self,
-        _tree_id: &str,
-    ) -> Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)> {
-        None
+        _spec: EnvironmentExec,
+        _reattach: TreeReattachSpec,
+    ) -> BoxFuture<'_, Result<KeptTree>> {
+        Box::pin(async { Err(crate::Error::NotImplemented("spawn_kept")) })
     }
 
-    /// Wait for a retained kept tree `tree_id` to exit after environment adoption.
+    /// Deliver a portable signal to the first process group of kept tree `tree_id`.
+    fn signal_kept_tree(
+        &self,
+        _tree_id: String,
+        _signal: ProcessSignal,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(crate::Error::NotImplemented("signal_kept_tree")) })
+    }
+
+    /// Replace the session stop deadlines of kept tree `tree_id`.
+    fn update_kept_tree_deadlines(
+        &self,
+        _tree_id: String,
+        _session_expires_at_ms: Option<u64>,
+        _session_idle_deadline_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(crate::Error::NotImplemented("update_kept_tree_deadlines")) })
+    }
+
+    /// Wait for kept tree `tree_id` to exit. Each exit is returned once.
     fn wait_kept_tree_exit(&self, _tree_id: String) -> BoxFuture<'_, Result<ExitStatus>> {
         Box::pin(async { Err(crate::Error::NotImplemented("wait_kept_tree_exit")) })
     }
 
-    /// Kill a retained kept tree `tree_id` after environment adoption.
+    /// Kill kept tree `tree_id`.
     fn kill_kept_tree(&self, _tree_id: String) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -485,9 +508,4 @@ pub trait EnvironmentProcess: Send + 'static {
 
     /// Wait for the tree's first process to exit.
     fn wait(&mut self) -> BoxFuture<'_, Result<ExitStatus>>;
-
-    /// Return the provider-assigned tree identifier when this process tree is reattachable.
-    fn tree_id(&self) -> Option<&str> {
-        None
-    }
 }

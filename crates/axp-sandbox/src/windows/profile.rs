@@ -203,8 +203,8 @@ mod win {
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_DELETE, DESKTOP_ENUMERATE,
         DESKTOP_HOOKCONTROL, DESKTOP_JOURNALPLAYBACK, DESKTOP_JOURNALRECORD, DESKTOP_READ_CONTROL,
-        DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_SYNCHRONIZE, DESKTOP_WRITE_DAC,
-        DESKTOP_WRITE_OWNER, DESKTOP_WRITEOBJECTS, HDESK,
+        DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITE_DAC, DESKTOP_WRITE_OWNER,
+        DESKTOP_WRITEOBJECTS, HDESK,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::core::{PCWSTR, PWSTR};
@@ -232,6 +232,9 @@ mod win {
     const SECURITY_APP_PACKAGE_BASE_RID: u32 = 2;
     const SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE: u32 = 2;
 
+    /// Every right a desktop has. `SYNCHRONIZE` is not one of them: asking for
+    /// it creates a desktop but fails to open an existing one, which a keeper
+    /// does with the desktop of a session profile.
     const DESKTOP_ALL_ACCESS: u32 = DESKTOP_READOBJECTS
         | DESKTOP_CREATEWINDOW
         | DESKTOP_CREATEMENU
@@ -244,8 +247,7 @@ mod win {
         | DESKTOP_DELETE
         | DESKTOP_READ_CONTROL
         | DESKTOP_WRITE_DAC
-        | DESKTOP_WRITE_OWNER
-        | DESKTOP_SYNCHRONIZE;
+        | DESKTOP_WRITE_OWNER;
 
     const DESKTOP_SANDBOX_ACCESS: u32 = DESKTOP_READOBJECTS
         | DESKTOP_CREATEWINDOW
@@ -253,8 +255,7 @@ mod win {
         | DESKTOP_ENUMERATE
         | DESKTOP_WRITEOBJECTS
         | DESKTOP_SWITCHDESKTOP
-        | DESKTOP_READ_CONTROL
-        | DESKTOP_SYNCHRONIZE;
+        | DESKTOP_READ_CONTROL;
 
     pub(crate) fn to_wide_nul(s: &str) -> Vec<u16> {
         std::ffi::OsStr::new(s)
