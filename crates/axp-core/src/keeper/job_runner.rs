@@ -8,7 +8,9 @@ use axp_proto::{ErrorDetail, ErrorKind};
 
 use super::protocol::KeeperSpawnSpec;
 use super::records::{KeeperExitReason, KeeperExitRecord};
-use crate::error::{Error, Result};
+#[cfg(unix)]
+use crate::error::Error;
+use crate::error::Result;
 use crate::job::JobStatus;
 
 /// Wait budget on the inherited first control link for `KeeperControl::Spawn`
