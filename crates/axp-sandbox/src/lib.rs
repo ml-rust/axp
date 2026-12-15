@@ -77,12 +77,13 @@ pub use keeper_link_os::keeper_pipe_name;
 #[cfg(unix)]
 pub use keeper_link_os::{
     bind_keeper_unix_listener, close_extra_fds_except, connect_keeper_unix_stream,
-    current_unix_process_identity, is_unix_process_alive, recv_fds_unix, send_fds_unix,
-    verify_unix_peer_same_uid,
+    current_unix_process_identity, is_unix_process_alive, live_exe_paths_for_pids, recv_fds_unix,
+    send_fds_unix, stop_unix_process_by_identity, verify_unix_peer_same_uid,
 };
 #[cfg(windows)]
 pub use keeper_link_os::{
-    connect_keeper_named_pipe, create_keeper_named_pipe_server, verify_named_pipe_peer,
+    connect_keeper_named_pipe, create_keeper_named_pipe_server, stop_windows_process_by_identity,
+    verify_named_pipe_peer,
 };
 pub use keeper_os::{
     configure_keeper_process, install_pdeathsig_hook, teardown_keeper_descendants,

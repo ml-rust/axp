@@ -8,6 +8,7 @@ pub mod job_runner;
 pub mod link;
 pub mod protocol;
 pub mod records;
+pub mod restart;
 pub mod tail_reader;
 pub mod terminal_runner;
 

@@ -1166,10 +1166,21 @@ impl AppState {
             self.runtime = self.runtime.with_artifacts(artifacts);
             self.engine = self.runtime.engine().clone();
         }
-        let restored = self
-            .runtime
-            .enable_durable(store)
-            .map_err(|e| e.to_string())?;
+        let restored = if !self.policy.reattach_window.is_zero() {
+            let keeper_exe = axp_core::keeper::validate_reattach_startup(dir)?;
+            self.runtime
+                .enable_durable_with_reattach(
+                    store,
+                    self.policy.reattach_window,
+                    self.policy.max_keepers,
+                    Some(keeper_exe),
+                )
+                .map_err(|e| e.to_string())?
+        } else {
+            self.runtime
+                .enable_durable(store)
+                .map_err(|e| e.to_string())?
+        };
         for (sid, ephemeral) in &restored.ephemeral_workspaces {
             self.register_ephemeral_workspace(sid.clone(), ephemeral.clone());
         }

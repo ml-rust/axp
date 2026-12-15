@@ -49,6 +49,10 @@ pub struct RestoredState {
     /// The per-session directories of sessions that ended at restart, which
     /// the host removes.
     pub ended_ephemeral_workspaces: Vec<PathBuf>,
+    /// How many running keeper-supervised jobs were reattached at startup.
+    pub reattached_jobs: usize,
+    /// How many running keeper-supervised channels were reattached at startup.
+    pub reattached_channels: usize,
 }
 
 /// The first id number of each kind this boot issues: above the stored floor
@@ -153,6 +157,23 @@ impl AxpRuntime {
     /// [`AxpRuntime::reap_expired_sessions`] to close expired sessions. Their
     /// tokens stop working at expiry either way.
     pub fn enable_durable(&self, store: DurableStore) -> Result<RestoredState> {
+        self.enable_durable_with_reattach(store, Duration::ZERO, 0, None)
+    }
+
+    /// Turn on durable host state with optional keeper reattach support
+    /// (RFC 0002 §5, RFC 0009 §12).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] when durability is already on or the
+    /// store cannot be read or written.
+    pub fn enable_durable_with_reattach(
+        &self,
+        store: DurableStore,
+        reattach_window: Duration,
+        max_keepers: usize,
+        keeper_exe: Option<PathBuf>,
+    ) -> Result<RestoredState> {
         let store = Arc::new(store);
         if !self.artifacts.is_persistent() {
             return Err(Error::DurableState {
@@ -172,6 +193,14 @@ impl AxpRuntime {
                 path: store.dir().to_path_buf(),
                 reason: "durable state is already enabled on this runtime".to_owned(),
             });
+        }
+        if !reattach_window.is_zero()
+            && let Some(exe) = keeper_exe.as_ref()
+        {
+            self.engine
+                .set_reattach_config(reattach_window, max_keepers, exe.clone());
+            self.channels
+                .set_reattach_config(reattach_window, max_keepers, exe.clone());
         }
         let mut floors = IdFloors::new(&stored);
         let now_ms = to_millis(SystemTime::now());
@@ -274,9 +303,60 @@ impl AxpRuntime {
             .iter()
             .filter_map(|id| ephemeral.get(id).cloned())
             .collect();
-        // Every process group the previous host started dies first, whether
-        // its job, channel or session returns or not: none of them runs on.
-        restored.killed_process_groups = store.kill_spawned_groups();
+        // RFC 0009 §12 Steps 1-2: classify live keepers before sweeping spawn logs.
+        let mut alive_owners: HashSet<String> = HashSet::new();
+        let mut live_keeper_pids: Vec<u32> = Vec::new();
+        for record in &stored.jobs {
+            let Some(kref) = &record.keeper else {
+                continue;
+            };
+            let id = crate::keeper::records::read_identity(&kref.dir)
+                .ok()
+                .flatten();
+            let alive = id
+                .as_ref()
+                .is_some_and(crate::keeper::records::is_keeper_identity_alive);
+            if alive {
+                if live.contains(&record.session_id)
+                    && !reattach_window.is_zero()
+                    && record.released_log_seq.is_none()
+                {
+                    alive_owners.insert(record.id.as_str().to_owned());
+                    if let Some(id) = id {
+                        live_keeper_pids.push(id.pid);
+                    }
+                } else {
+                    let spawn_path = store.dir().join("spawn").join(&kref.owner);
+                    let _ = crate::keeper::restart::stop_keeper_by_identity(
+                        &kref.dir,
+                        Some(&spawn_path),
+                        Duration::from_secs(2),
+                    );
+                }
+            }
+        }
+        for record in &stored.channels {
+            let Some(kref) = &record.keeper else {
+                continue;
+            };
+            let id = crate::keeper::records::read_identity(&kref.dir)
+                .ok()
+                .flatten();
+            if id
+                .as_ref()
+                .is_some_and(crate::keeper::records::is_keeper_identity_alive)
+            {
+                let spawn_path = store.dir().join("spawn").join(&kref.owner);
+                let _ = crate::keeper::restart::stop_keeper_by_identity(
+                    &kref.dir,
+                    Some(&spawn_path),
+                    Duration::from_secs(2),
+                );
+            }
+        }
+
+        // RFC 0009 §12 Step 6: kill spawned groups excluding live reattachable owners.
+        restored.killed_process_groups = store.kill_spawned_groups_excluding(&alive_owners);
         store.remove_sessions(&ended)?;
         // Rows whose session is gone, such as a job admitted while its
         // session closed, go now.
@@ -310,6 +390,7 @@ impl AxpRuntime {
         }
 
         // Restore the jobs of restored sessions.
+        let reconnect_sem = Arc::new(tokio::sync::Semaphore::new(64));
         let mut kept_jobs: HashSet<JobId> = HashSet::new();
         for record in stored.jobs {
             floors.see(IdKind::Job, record.id.as_str());
@@ -317,16 +398,39 @@ impl AxpRuntime {
                 continue;
             }
             let id = record.id.clone();
-            match self.restore_job(&store, record) {
-                Ok(interrupted) => {
-                    restored.jobs += 1;
-                    if interrupted {
-                        restored.interrupted_jobs += 1;
+            if alive_owners.contains(id.as_str()) {
+                match self.restore_reattachable_job(
+                    &store,
+                    record,
+                    reattach_window,
+                    Arc::clone(&reconnect_sem),
+                ) {
+                    Ok(reattached) => {
+                        restored.jobs += 1;
+                        if reattached {
+                            restored.reattached_jobs += 1;
+                        }
+                        kept_jobs.insert(id);
                     }
-                    kept_jobs.insert(id);
+                    Err(err) => {
+                        log_line(&format!(
+                            "cannot restore reattachable job `{}`: {err}",
+                            id.as_str()
+                        ));
+                    }
                 }
-                Err(err) => {
-                    log_line(&format!("cannot restore job `{}`: {err}", id.as_str()));
+            } else {
+                match self.restore_job(&store, record) {
+                    Ok(interrupted) => {
+                        restored.jobs += 1;
+                        if interrupted {
+                            restored.interrupted_jobs += 1;
+                        }
+                        kept_jobs.insert(id);
+                    }
+                    Err(err) => {
+                        log_line(&format!("cannot restore job `{}`: {err}", id.as_str()));
+                    }
                 }
             }
         }
@@ -403,7 +507,84 @@ impl AxpRuntime {
             }),
         );
 
+        // RFC 0009 §12 Step 7: sweep stale keeper binaries.
+        let current_exe = keeper_exe.or_else(|| std::env::current_exe().ok());
+        let _ = crate::keeper::restart::sweep_stale_keeper_binaries(
+            store.dir(),
+            current_exe.as_deref(),
+            &live_keeper_pids,
+        );
+
         Ok(restored)
+    }
+
+    /// Restore a running keeper-supervised job without truncating its log,
+    /// and enqueue its background reconnect task (RFC 0009 §12 Steps 3-5).
+    fn restore_reattachable_job(
+        &self,
+        store: &Arc<DurableStore>,
+        record: JobRecord,
+        reattach_window: Duration,
+        reconnect_sem: Arc<tokio::sync::Semaphore>,
+    ) -> Result<bool> {
+        let Some(kref) = record.keeper.clone() else {
+            return self.restore_job(store, record).map(|_| false);
+        };
+        let log_path = store.job_log_path(&record.id)?;
+        let cap = self.engine.log_byte_cap();
+        let (events, frames) = JobEventFile::open_recovering(&store.job_events_path(&record.id)?)?;
+        let terminal = frames.iter().rev().find_map(|f| match f {
+            JobEventFrame::Terminal {
+                status, ts_millis, ..
+            } => Some((status.clone(), *ts_millis)),
+            _ => None,
+        });
+        if terminal.is_some() {
+            drop(events);
+            return self.restore_job(store, record).map(|_| false);
+        }
+
+        let created_at = from_millis(record.created_at_ms);
+        let mut job = Job::new(
+            record.id.clone(),
+            record.session_id.clone(),
+            record.payload,
+            record.cwd,
+            Box::new(crate::job::log::InMemoryJobReplayLog::with_cap(cap)),
+        );
+        job.created_at = created_at;
+        job.started_at = Some(created_at);
+        job.status = JobStatus::Running;
+        job.reattachable = true;
+        job.environment_binding = record.environment_binding;
+        job.keyed = record.idempotency.is_some();
+        job.next_event_seq = frames.last().map_or(1, |f| f.seq().saturating_add(1));
+        job.structured_events = frames;
+        job.event_file = Some(events);
+
+        let tail_reader = if log_path.exists() {
+            let mut reader = crate::keeper::tail_reader::JobLogTailReader::open(&log_path, cap)?;
+            reader.sync_into_job(&mut job)?;
+            Some(reader)
+        } else {
+            None
+        };
+        if tail_reader.is_some()
+            && let Some(file) = job.event_file.as_ref()
+        {
+            file.sync()?;
+        }
+
+        self.engine.register_reattached_keeper_job(
+            job,
+            Arc::clone(store),
+            kref,
+            log_path,
+            tail_reader,
+            reattach_window,
+            reconnect_sem,
+        );
+        Ok(true)
     }
 
     /// Restore one job of a restored session. Returns whether the job had not
@@ -456,15 +637,28 @@ impl AxpRuntime {
                 false
             }
             None => {
-                // The outcome is unknown: the job may have started or made
-                // changes. It is never run again.
-                job.status = JobStatus::Interrupted;
+                // If a dead keeper wrote a verified HMAC exit record, apply it;
+                // otherwise mark the job interrupted.
+                let verified_status = record.keeper.as_ref().and_then(|kref| {
+                    let key =
+                        crate::keeper::records::read_and_verify_key(&kref.dir, &kref.key_sha256)
+                            .ok()?;
+                    let exit =
+                        crate::keeper::records::read_and_verify_exit(&kref.dir, &key, &kref.owner)
+                            .ok()??;
+                    Some(crate::keeper::job_runner::exit_record_to_job_status(&exit))
+                });
+                let final_status = verified_status.unwrap_or(JobStatus::Interrupted);
+                let proto_status = JobStatusProto::from(final_status.clone());
+                let is_interrupted = final_status == JobStatus::Interrupted;
+                job.status = final_status;
                 job.finished_at = Some(SystemTime::now());
+                let term_status = proto_status.clone();
                 job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Terminal {
                     job_id: job_id.clone(),
                     seq,
                     ts_millis,
-                    status: JobStatusProto::Interrupted,
+                    status: term_status,
                 });
                 if let Some(file) = job.event_file.as_ref() {
                     file.sync()?;
@@ -475,10 +669,10 @@ impl AxpRuntime {
                         .unwrap_or_else(|p| p.into_inner())
                         .record_audit(AuditEventKind::JobFinished {
                             job_id: record.id.clone(),
-                            status: JobStatusProto::Interrupted,
+                            status: proto_status,
                         });
                 }
-                true
+                is_interrupted
             }
         };
         self.jobs.insert(job);

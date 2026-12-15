@@ -219,13 +219,20 @@ pub fn run() -> std::process::ExitCode {
             }
         },
         Some(Command::State { command }) => match command {
-            StateCommand::Stop { state_dir } => {
-                eprintln!(
-                    "state error: `axp state stop --state-dir {}` is not yet wired",
+            StateCommand::Stop { state_dir } => run_current_thread("state error", async move {
+                let report = axp_core::keeper::restart::stop_state_dir(&state_dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "stopped {} keeper(s), killed {} process group(s), finalized {} job(s) and {} channel(s) in {}",
+                    report.stopped_keepers,
+                    report.killed_groups,
+                    report.finalized_jobs,
+                    report.finalized_channels,
                     state_dir.display()
                 );
-                std::process::ExitCode::FAILURE
-            }
+                Ok::<(), String>(())
+            }),
         },
         Some(Command::Demo(args)) => run_async("demo error", demo::run(args)),
     }
@@ -328,6 +335,11 @@ fn build_serve_state(
     mut policy: axp_transport::ServerPolicy,
 ) -> std::io::Result<axp_transport::AppState> {
     policy.validate_startup().map_err(invalid_input)?;
+    if !policy.reattach_window.is_zero()
+        && let Some(state_dir) = policy.state_dir.as_deref()
+    {
+        axp_core::keeper::validate_reattach_startup(state_dir).map_err(invalid_input)?;
+    }
     // The directory of each config or token file is reserved: a grant that
     // covers it is refused (RFC 0007 §4, RFC 0008 §4).
     #[allow(unused_mut)]

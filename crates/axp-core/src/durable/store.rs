@@ -273,6 +273,74 @@ impl DurableStore {
         })
     }
 
+    /// Open an existing or new store for offline maintenance (such as
+    /// `axp state stop`), taking the exclusive `redb` store lock without
+    /// enforcing a `host_id` match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] naming the store lock if another
+    /// runtime holds the database, or if the schema version is unknown.
+    pub(crate) fn open_for_maintenance(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        create_private_dir(&dir)?;
+        create_private_dir(&dir.join(JOBS_DIR))?;
+        create_private_dir(&dir.join(SPAWN_DIR))?;
+        let db_path = dir.join(DB_FILE);
+        create_private_file(&db_path)?;
+        let db = Database::create(&db_path).map_err(|e| match e {
+            redb::DatabaseError::DatabaseAlreadyOpen => db_err(
+                &db_path,
+                format!(
+                    "cannot acquire store lock on `{}`: another server holds it ({e})",
+                    db_path.display()
+                ),
+            ),
+            other => db_err(&db_path, other),
+        })?;
+
+        let txn = db.begin_write().map_err(|e| db_err(&db_path, e))?;
+        {
+            let mut meta = txn.open_table(META).map_err(|e| db_err(&db_path, e))?;
+            txn.open_table(SESSIONS).map_err(|e| db_err(&db_path, e))?;
+            txn.open_table(JOBS).map_err(|e| db_err(&db_path, e))?;
+            txn.open_multimap_table(SESSION_JOBS)
+                .map_err(|e| db_err(&db_path, e))?;
+            txn.open_table(IDEMPOTENCY)
+                .map_err(|e| db_err(&db_path, e))?;
+            txn.open_table(CHANNELS).map_err(|e| db_err(&db_path, e))?;
+            txn.open_multimap_table(SESSION_CHANNELS)
+                .map_err(|e| db_err(&db_path, e))?;
+
+            let schema = meta
+                .get(META_SCHEMA)
+                .map_err(|e| db_err(&db_path, e))?
+                .map(|v| read_u64(v.value()));
+            match schema {
+                None => {
+                    meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())
+                        .map_err(|e| db_err(&db_path, e))?;
+                }
+                Some(SCHEMA_VERSION) => {}
+                Some(other) => {
+                    return Err(db_err(
+                        &db_path,
+                        format!(
+                            "the store has schema version {other}; this runtime reads version {SCHEMA_VERSION}"
+                        ),
+                    ));
+                }
+            }
+        }
+        txn.commit().map_err(|e| db_err(&db_path, e))?;
+        Ok(Self {
+            dir,
+            db,
+            reserved: Default::default(),
+            reserve_lock: Mutex::new(()),
+        })
+    }
+
     /// Start this boot's id numbers of `kind` at `floor`, and reserve the first
     /// block above it.
     pub(crate) fn start_ids(&self, kind: IdKind, floor: u64) -> Result<()> {
@@ -415,6 +483,16 @@ impl DurableStore {
     /// channel starts: no group of the previous host is wanted afterward.
     /// Returns how many groups were killed.
     pub(crate) fn kill_spawned_groups(&self) -> usize {
+        self.kill_spawned_groups_excluding(&std::collections::HashSet::new())
+    }
+
+    /// Kill every process group a spawn log names whose owner stem is not in
+    /// `alive_owners`, removing only those swept spawn logs (RFC 0009 §12).
+    /// Returns how many groups were killed.
+    pub fn kill_spawned_groups_excluding(
+        &self,
+        alive_owners: &std::collections::HashSet<String>,
+    ) -> usize {
         let dir = self.dir.join(SPAWN_DIR);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return 0;
@@ -422,6 +500,13 @@ impl DurableStore {
         let mut killed = 0;
         for entry in entries.flatten() {
             let path = entry.path();
+            if path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| alive_owners.contains(stem))
+            {
+                continue;
+            }
             let owner = entry.file_name().to_string_lossy().into_owned();
             for identity in axp_sandbox::read_spawn_log(&path) {
                 match axp_sandbox::kill_orphaned_process_group(&identity) {
