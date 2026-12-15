@@ -408,6 +408,21 @@ fn build_reattach_state_with_report(
     build_reattach_state_from(AxpRuntime::new(), state_dir, wrapper, window, max_keepers)
 }
 
+/// Open the store once the last server of this process released it. The last
+/// task that holds it closes the database, and can do so after the shutdown.
+#[cfg(unix)]
+fn open_released_store(state_dir: &Path) -> DurableStore {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match DurableStore::open(state_dir, "reattach-host") {
+            Ok(store) => return store,
+            Err(err) => assert!(Instant::now() < deadline, "open DurableStore: {err}"),
+        }
+        // Every test here runs on several threads, so the old tasks progress.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(unix)]
 fn build_reattach_state_from(
     runtime: AxpRuntime,
@@ -416,7 +431,7 @@ fn build_reattach_state_from(
     window: Duration,
     max_keepers: usize,
 ) -> (AppState, axp_core::RestoredState) {
-    let store = DurableStore::open(state_dir, "reattach-host").expect("open DurableStore");
+    let store = open_released_store(state_dir);
     let artifacts = ArtifactStore::on_disk(state_dir.join("artifacts"), DEFAULT_ARTIFACT_MAX_BYTES)
         .expect("ArtifactStore::on_disk");
     let runtime = runtime.with_artifacts(artifacts);
