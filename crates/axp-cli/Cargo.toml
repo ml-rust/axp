@@ -25,7 +25,7 @@ env-hcs = ["dep:axp-env-hcs"]
 
 [dependencies]
 axp-client = { workspace = true, features = ["tls"] }
-axp-core = { workspace = true }
+axp-core = { workspace = true, features = ["codemode"] }
 axp-env-oci = { workspace = true, optional = true }
 axp-env-vm = { workspace = true }
 axp-env-vz = { workspace = true, optional = true }
@@ -33,7 +33,7 @@ axp-env-hcs = { workspace = true, optional = true }
 axp-proto = { workspace = true }
 axp-sandbox = { workspace = true }
 base64 = { workspace = true }
-axp-transport = { workspace = true }
+axp-transport = { workspace = true, features = ["codemode"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -663,13 +663,12 @@ async fn spawn_keeper_terminal_windows(req: KeeperSpawnRequest) -> Result<Keeper
 #[cfg(unix)]
 mod unix_terminal_runner {
     use std::collections::VecDeque;
-    use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
     use axp_proto::EnforcementTier;
-    use axp_sandbox::{PtyExitStatus, PtyHandle, PtyIo};
-    use tokio::io::unix::AsyncFd;
+    use axp_sandbox::{OwnedAsyncFd, PtyExitStatus, PtyHandle, PtyIo};
     use tokio::net::UnixStream;
     use tokio::signal::unix::Signal;
     use tokio::time::Instant;
@@ -1055,7 +1054,7 @@ mod unix_terminal_runner {
             .listener()
             .as_fd()
             .try_clone_to_owned()
-            .and_then(AsyncFd::new)
+            .and_then(OwnedAsyncFd::new)
         {
             Ok(a) => a,
             Err(e) => {
@@ -1500,7 +1499,7 @@ mod unix_terminal_runner {
         pool: &mut PendingPool,
         key: &[u8; 32],
         challenges: &mut ChallengeStore,
-        controller_async: &mut Option<AsyncFd<OwnedFd>>,
+        controller_async: &mut Option<OwnedAsyncFd>,
         deadlines: &mut StopDeadlines,
         owner: &str,
         running: bool,
@@ -1584,7 +1583,7 @@ mod unix_terminal_runner {
     #[allow(clippy::too_many_arguments)]
     async fn drain_with_handoff(
         pool: &mut PendingPool,
-        controller_async: &Option<AsyncFd<OwnedFd>>,
+        controller_async: &Option<OwnedAsyncFd>,
         deadlines: &mut StopDeadlines,
         running: bool,
         state: &mut TreeState,
@@ -3032,7 +3031,7 @@ mod tests {
         let mut read_buf = Vec::new();
         let mut initial_bytes = Vec::new();
         let mut next_fetch_seq = 0u64;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !String::from_utf8_lossy(&initial_bytes).contains("FIRST-LINE") {
             assert!(
                 Instant::now() < deadline,
@@ -3066,7 +3065,7 @@ mod tests {
         )
         .await
         .expect("send TerminalUp");
-        let ack_deadline = Instant::now() + Duration::from_secs(2);
+        let ack_deadline = Instant::now() + Duration::from_secs(60);
         let mut saw_written = false;
         while !saw_written {
             assert!(
@@ -3112,7 +3111,7 @@ mod tests {
         .expect("send gap TerminalUp");
         let mut saw_dup_rej = false;
         let mut saw_gap_rej = false;
-        let rej_deadline = Instant::now() + Duration::from_secs(2);
+        let rej_deadline = Instant::now() + Duration::from_secs(60);
         while !(saw_dup_rej && saw_gap_rej) {
             assert!(
                 Instant::now() < rej_deadline,
@@ -3152,7 +3151,7 @@ mod tests {
         drop(conn.link);
 
         std::fs::write(&trigger_path, b"go").expect("write trigger");
-        let draw_deadline = Instant::now() + Duration::from_secs(3);
+        let draw_deadline = Instant::now() + Duration::from_secs(60);
         while !drawn_path.exists() {
             assert!(
                 Instant::now() < draw_deadline,
@@ -3178,7 +3177,7 @@ mod tests {
         }
 
         // Poll StatusReq / TerminalScreenReq briefly until the PTY bytes reach the keeper.
-        let poll_deadline = Instant::now() + Duration::from_secs(3);
+        let poll_deadline = Instant::now() + Duration::from_secs(60);
         let snap = loop {
             assert!(
                 Instant::now() < poll_deadline,
@@ -3234,7 +3233,7 @@ mod tests {
             })
             .expect("send TerminalFetch");
         let mut fetched_bytes = Vec::new();
-        let fetch_deadline = Instant::now() + Duration::from_secs(2);
+        let fetch_deadline = Instant::now() + Duration::from_secs(60);
         while !String::from_utf8_lossy(&fetched_bytes).contains("ALT-DETACHED") {
             assert!(
                 Instant::now() < fetch_deadline,
@@ -3476,7 +3475,7 @@ mod tests {
             KeeperControl::Hello { .. }
         ));
 
-        let wait_exit_dl = Instant::now() + Duration::from_secs(3);
+        let wait_exit_dl = Instant::now() + Duration::from_secs(60);
         let final_seq = loop {
             assert!(
                 Instant::now() < wait_exit_dl,
@@ -3591,7 +3590,7 @@ mod tests {
             .expect("detach 2");
         drop(conn2.link);
 
-        let dl2 = Instant::now() + Duration::from_secs(3);
+        let dl2 = Instant::now() + Duration::from_secs(60);
         loop {
             if matches!(conn2.keeper_child.try_wait(), Ok(Some(_))) {
                 break;

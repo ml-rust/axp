@@ -1003,21 +1003,21 @@ impl AxpRuntime {
             return Err(err);
         }
 
-        if let Some(exp) = child_expires_at {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let runtime_clone = self.clone();
-                let child_id_clone = child_id.clone();
-                let join = handle.spawn(async move {
-                    let delay = exp
-                        .duration_since(std::time::SystemTime::now())
-                        .unwrap_or_default();
-                    tokio::time::sleep(delay).await;
-                    let _ = runtime_clone.close_session_async(&child_id_clone).await;
-                });
-                let mut tasks = self.expiry_tasks.lock().unwrap_or_else(|p| p.into_inner());
-                tasks.retain(|h| !h.is_finished());
-                tasks.push(join.abort_handle());
-            }
+        if let Some(exp) = child_expires_at
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let runtime_clone = self.clone();
+            let child_id_clone = child_id.clone();
+            let join = handle.spawn(async move {
+                let delay = exp
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default();
+                tokio::time::sleep(delay).await;
+                let _ = runtime_clone.close_session_async(&child_id_clone).await;
+            });
+            let mut tasks = self.expiry_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            tasks.retain(|h| !h.is_finished());
+            tasks.push(join.abort_handle());
         }
 
         Ok(DelegatedSession {

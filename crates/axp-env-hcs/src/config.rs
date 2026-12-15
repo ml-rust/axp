@@ -317,7 +317,7 @@ pub fn parse_guid(s: &str) -> Option<[u8; 16]> {
 ///
 /// `disk_bytes` must be non-zero and a multiple of `512` bytes.
 pub fn create_dynamic_vhdx(path: &Path, disk_bytes: u64) -> io::Result<()> {
-    if disk_bytes == 0 || disk_bytes % u64::from(VHDX_LOGICAL_SECTOR_SIZE) != 0 {
+    if disk_bytes == 0 || !disk_bytes.is_multiple_of(u64::from(VHDX_LOGICAL_SECTOR_SIZE)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(

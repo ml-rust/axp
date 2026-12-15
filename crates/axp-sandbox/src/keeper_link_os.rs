@@ -620,10 +620,12 @@ mod unix_imp {
                 }
                 // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
                 let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-                if let Some(fd) = parse_fd_decimal(name.to_bytes()) {
-                    if fd >= 3 && fd != dir_fd && !keep.contains(&fd) {
-                        to_close.push(fd);
-                    }
+                if let Some(fd) = parse_fd_decimal(name.to_bytes())
+                    && fd >= 3
+                    && fd != dir_fd
+                    && !keep.contains(&fd)
+                {
+                    to_close.push(fd);
                 }
             }
             // SAFETY: `dir` was opened by `opendir` and is closed once here.

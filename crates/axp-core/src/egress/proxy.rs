@@ -1489,54 +1489,50 @@ where
                 }
             }
 
-            if let Some(expected_sni) = expected_tls_sni {
-                if !server_spoke_first.load(Ordering::Acquire) && buf.first().copied() == Some(0x16)
-                {
-                    let deadline = Instant::now() + request_timeout;
-                    loop {
-                        match inspect_tls_client_hello(&buf) {
-                            ClientHelloOutcome::NoSni => break,
-                            ClientHelloOutcome::Sni(sni) => {
-                                if sni != expected_sni {
-                                    audit.record_denial(
-                                        audit_host,
-                                        port,
-                                        "egress_tls_name_mismatch",
-                                    );
-                                    cancel_ref.cancel();
-                                    return;
-                                }
-                                break;
+            if let Some(expected_sni) = expected_tls_sni
+                && !server_spoke_first.load(Ordering::Acquire)
+                && buf.first().copied() == Some(0x16)
+            {
+                let deadline = Instant::now() + request_timeout;
+                loop {
+                    match inspect_tls_client_hello(&buf) {
+                        ClientHelloOutcome::NoSni => break,
+                        ClientHelloOutcome::Sni(sni) => {
+                            if sni != expected_sni {
+                                audit.record_denial(audit_host, port, "egress_tls_name_mismatch");
+                                cancel_ref.cancel();
+                                return;
                             }
-                            ClientHelloOutcome::Invalid => {
+                            break;
+                        }
+                        ClientHelloOutcome::Invalid => {
+                            audit.record_denial(audit_host, port, "egress_tls_invalid");
+                            cancel_ref.cancel();
+                            return;
+                        }
+                        ClientHelloOutcome::NeedMore => {
+                            if buf.len() >= MAX_TLS_CLIENT_HELLO_BYTES {
                                 audit.record_denial(audit_host, port, "egress_tls_invalid");
                                 cancel_ref.cancel();
                                 return;
                             }
-                            ClientHelloOutcome::NeedMore => {
-                                if buf.len() >= MAX_TLS_CLIENT_HELLO_BYTES {
+                            let rem = MAX_TLS_CLIENT_HELLO_BYTES - buf.len();
+                            let mut tmp = [0u8; 4096];
+                            let read_cap = rem.min(tmp.len());
+                            match tokio::time::timeout_at(
+                                deadline,
+                                client_r.read(&mut tmp[..read_cap]),
+                            )
+                            .await
+                            {
+                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
                                     audit.record_denial(audit_host, port, "egress_tls_invalid");
                                     cancel_ref.cancel();
                                     return;
                                 }
-                                let rem = MAX_TLS_CLIENT_HELLO_BYTES - buf.len();
-                                let mut tmp = [0u8; 4096];
-                                let read_cap = rem.min(tmp.len());
-                                match tokio::time::timeout_at(
-                                    deadline,
-                                    client_r.read(&mut tmp[..read_cap]),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
-                                        audit.record_denial(audit_host, port, "egress_tls_invalid");
-                                        cancel_ref.cancel();
-                                        return;
-                                    }
-                                    Ok(Ok(n)) => {
-                                        touch_activity(tunnel_start, &last_activity_ms);
-                                        buf.extend_from_slice(&tmp[..n]);
-                                    }
+                                Ok(Ok(n)) => {
+                                    touch_activity(tunnel_start, &last_activity_ms);
+                                    buf.extend_from_slice(&tmp[..n]);
                                 }
                             }
                         }

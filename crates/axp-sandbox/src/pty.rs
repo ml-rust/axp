@@ -18,9 +18,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::unix::AsyncFd;
-
-use crate::{EgressHandoff, SandboxError, SandboxPolicy};
+use crate::{EgressHandoff, OwnedAsyncFd, SandboxError, SandboxPolicy};
 
 /// Exit status of a PTY-hosted child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +97,7 @@ fn set_nonblock(fd: &OwnedFd) -> std::io::Result<()> {
 /// All methods take `&self` so a reader task, writer task, and resize/signal
 /// controller can share an `Arc<PtyIo>` without mutual exclusion.
 pub struct PtyIo {
-    master: AsyncFd<OwnedFd>,
+    master: OwnedAsyncFd,
     /// `0` when the tree runs in another PID namespace.
     pgid: libc::pid_t,
 }
@@ -126,7 +124,7 @@ impl PtyIo {
         set_cloexec(&master)?;
         set_nonblock(&master)?;
         Ok(Self {
-            master: AsyncFd::new(master)?,
+            master: OwnedAsyncFd::new(master)?,
             pgid: 0,
         })
     }
@@ -422,7 +420,7 @@ impl PtyHandle {
             });
         }
 
-        let master = AsyncFd::new(master).map_err(|e| SandboxError::Apply {
+        let master = OwnedAsyncFd::new(master).map_err(|e| SandboxError::Apply {
             reason: format!("failed to register PTY master with tokio reactor: {e}"),
         })?;
 

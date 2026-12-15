@@ -1112,13 +1112,13 @@ impl SessionStore {
             .remove(id)
             .ok_or_else(|| Error::SessionNotFound(id.clone()))?;
         let stored = handle.read().unwrap_or_else(|p| p.into_inner()).durable;
-        if let (Some(store), true) = (self.durable.get(), stored) {
-            if let Err(err) = store.remove_sessions(std::slice::from_ref(id)) {
-                crate::durable::log_line(&format!(
-                    "cannot remove session `{}` from the store: {err}",
-                    id.as_str()
-                ));
-            }
+        if let (Some(store), true) = (self.durable.get(), stored)
+            && let Err(err) = store.remove_sessions(std::slice::from_ref(id))
+        {
+            crate::durable::log_line(&format!(
+                "cannot remove session `{}` from the store: {err}",
+                id.as_str()
+            ));
         }
 
         // Record the close event on the session.  Recover from poison for the

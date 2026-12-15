@@ -13,6 +13,7 @@
 //! # `unsafe` policy
 //! This crate is the only crate in the workspace permitted to use `unsafe`.
 //! `unsafe` is confined to:
+//! - `async_fd` (Unix): registers an owned descriptor with the tokio reactor.
 //! - `linux`, `seccomp`, and `macos` `pre_exec` hooks: run `setrlimit`,
 //!   Landlock `restrict_self`, seccomp `apply_filter`, or Seatbelt
 //!   `sandbox_init` / `sandbox_free_error` on pre-fork state without locks or
@@ -49,6 +50,8 @@
 //!   startup self-checks.
 pub use axp_proto::EnforcementTier;
 
+#[cfg(unix)]
+mod async_fd;
 #[cfg(target_os = "linux")]
 mod egress_linux;
 mod error;
@@ -70,6 +73,8 @@ mod seccomp;
 pub mod share;
 pub mod windows;
 
+#[cfg(unix)]
+pub use async_fd::OwnedAsyncFd;
 #[cfg(target_os = "linux")]
 pub use egress_linux::LINUX_PROXY_PORT;
 pub use error::{Result, SandboxError};

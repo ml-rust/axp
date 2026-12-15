@@ -80,7 +80,7 @@ const SHA256_K: [u32; 64] = [
 
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     for i in 16..64 {
@@ -155,13 +155,10 @@ impl Sha256Hasher {
                 self.buf_len = 0;
             }
         }
-        let mut chunks = data.chunks_exact(64);
-        for chunk in chunks.by_ref() {
-            if let Ok(block) = <&[u8; 64]>::try_from(chunk) {
-                compress_block(&mut self.state, block);
-            }
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            compress_block(&mut self.state, block);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();

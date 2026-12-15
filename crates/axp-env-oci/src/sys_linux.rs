@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use tokio::io::unix::AsyncFd;
+use axp_sandbox::OwnedAsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Exclusive non-blocking advisory lock held on an environment state directory.
@@ -193,21 +193,21 @@ pub fn host_pid_ns_inode() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Wrap an `OwnedFd` (pipe read end or PTY master) as an `AsyncFd` ready for async I/O.
-pub fn wrap_async_fd(fd: OwnedFd) -> io::Result<Arc<AsyncFd<OwnedFd>>> {
+/// Wrap an `OwnedFd` (pipe read end or PTY master) as an [`OwnedAsyncFd`] ready for async I/O.
+pub fn wrap_async_fd(fd: OwnedFd) -> io::Result<Arc<OwnedAsyncFd>> {
     set_nonblocking(fd.as_raw_fd())?;
-    Ok(Arc::new(AsyncFd::new(fd)?))
+    Ok(Arc::new(OwnedAsyncFd::new(fd)?))
 }
 
-/// `AsyncRead` wrapper over an `AsyncFd<OwnedFd>`.
+/// `AsyncRead` wrapper over an [`OwnedAsyncFd`].
 pub struct AsyncFdReader {
-    inner: Arc<AsyncFd<OwnedFd>>,
+    inner: Arc<OwnedAsyncFd>,
     eof_on_eio: bool,
 }
 
 impl AsyncFdReader {
     /// Create a new reader. Set `eof_on_eio = true` for Linux PTY masters.
-    pub fn new(inner: Arc<AsyncFd<OwnedFd>>, eof_on_eio: bool) -> Self {
+    pub fn new(inner: Arc<OwnedAsyncFd>, eof_on_eio: bool) -> Self {
         Self { inner, eof_on_eio }
     }
 }
@@ -257,16 +257,16 @@ impl AsyncRead for AsyncFdReader {
     }
 }
 
-/// `AsyncWrite` wrapper over an `AsyncFd<OwnedFd>`.
+/// `AsyncWrite` wrapper over an [`OwnedAsyncFd`].
 pub struct AsyncFdWriter {
-    inner: Option<Arc<AsyncFd<OwnedFd>>>,
+    inner: Option<Arc<OwnedAsyncFd>>,
     close_on_shutdown: bool,
 }
 
 impl AsyncFdWriter {
     /// Create a new writer. Set `close_on_shutdown = true` for stdin pipes so
     /// `shutdown()` closes the write descriptor and delivers EOF.
-    pub fn new(inner: Arc<AsyncFd<OwnedFd>>, close_on_shutdown: bool) -> Self {
+    pub fn new(inner: Arc<OwnedAsyncFd>, close_on_shutdown: bool) -> Self {
         Self {
             inner: Some(inner),
             close_on_shutdown,

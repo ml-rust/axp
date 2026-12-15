@@ -46,9 +46,9 @@ mod linux_test {
 
     impl VsockStream {
         fn new(fd: OwnedFd) -> io::Result<Self> {
-            Ok(Self {
-                inner: AsyncFd::new(fd)?,
-            })
+            // SAFETY: the `AsyncFd` owns `fd`, and this type never replaces it.
+            let inner = unsafe { AsyncFd::register(fd) }?;
+            Ok(Self { inner })
         }
     }
 
@@ -195,7 +195,8 @@ mod linux_test {
             return Err(io::Error::last_os_error());
         }
 
-        AsyncFd::new(owned)
+        // SAFETY: the `AsyncFd` owns `owned`, and no caller replaces it.
+        Ok(unsafe { AsyncFd::register(owned) }?)
     }
 
     fn accept_vsock_nonblock(listener_fd: libc::c_int) -> io::Result<VsockStream> {

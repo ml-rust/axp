@@ -12,9 +12,9 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-axp-core = { workspace = true, default-features = false }
+axp-core = { workspace = true }
 axp-proto = { workspace = true }
-axp-transport = { workspace = true, default-features = false }
+axp-transport = { workspace = true }
 axum = { workspace = true }
 reqwest = { workspace = true }
 rkyv = { workspace = true }

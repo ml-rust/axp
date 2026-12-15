@@ -831,11 +831,9 @@ fn probe_linux_egress_blocking() -> bool {
             }
         }
     };
-    if !accepted {
-        if let Ok((stream, _)) = listener.accept() {
-            accepted = true;
-            drop(stream);
-        }
+    if !accepted && let Ok((stream, _)) = listener.accept() {
+        accepted = true;
+        drop(stream);
     }
 
     let mut stdout = String::new();
@@ -994,11 +992,9 @@ fn probe_macos_egress_blocking() -> bool {
             }
         }
     };
-    if !accepted {
-        if let Ok((stream, _)) = v4_listener.accept() {
-            accepted = true;
-            drop(stream);
-        }
+    if !accepted && let Ok((stream, _)) = v4_listener.accept() {
+        accepted = true;
+        drop(stream);
     }
 
     let mut stdout = String::new();

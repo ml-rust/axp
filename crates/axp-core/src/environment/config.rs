@@ -392,7 +392,7 @@ impl EnvironmentTemplateConfig {
                 });
             }
             if self.memory_bytes < VM_MIN_MEMORY_BYTES
-                || self.memory_bytes % VM_MEMORY_ALIGNMENT_BYTES != 0
+                || !self.memory_bytes.is_multiple_of(VM_MEMORY_ALIGNMENT_BYTES)
             {
                 return Err(Error::InvalidParams {
                     reason: format!(

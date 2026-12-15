@@ -233,7 +233,7 @@ pub fn clone_from_fd(src_fd: RawFd, dst_path: &Path) -> io::Result<()> {
 
 /// Create an owner-only (`0600`) sparse disk image of `size` bytes at `path`.
 pub fn create_sparse_file(path: &Path, size: u64) -> io::Result<()> {
-    if size == 0 || size % 512 != 0 {
+    if size == 0 || !size.is_multiple_of(512) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("disk size {size} must be a non-zero multiple of 512 bytes"),
@@ -302,8 +302,10 @@ impl AsyncFdReader {
     /// Wrap a non-blocking `OwnedFd` in an async reader.
     pub fn new(fd: OwnedFd) -> io::Result<Self> {
         set_nonblocking(fd.as_raw_fd())?;
+        // SAFETY: the `AsyncFd` owns `fd`, and this type never replaces it.
+        let inner = unsafe { AsyncFd::register(fd) }?;
         Ok(Self {
-            inner: Arc::new(AsyncFd::new(fd)?),
+            inner: Arc::new(inner),
         })
     }
 }

@@ -271,7 +271,9 @@ pub fn validate_vz_template(template: &EnvironmentTemplate) -> std::result::Resu
             template.cpus
         ));
     }
-    if template.memory_bytes < MIN_VM_MEMORY_BYTES || template.memory_bytes % MIB_BYTES != 0 {
+    if template.memory_bytes < MIN_VM_MEMORY_BYTES
+        || !template.memory_bytes.is_multiple_of(MIB_BYTES)
+    {
         return Err(format!(
             "template memory_bytes `{}` must be a whole number of MiB and at least 512 MiB",
             template.memory_bytes

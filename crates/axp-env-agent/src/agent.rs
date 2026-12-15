@@ -3120,15 +3120,13 @@ fn run_per_tree_init(
         return 1;
     }
 
-    if vm_mode {
-        if let Err(err) = setup_vm_tree_dev(vm_memory_bytes) {
-            send_child_failure(
-                child_status_fd.as_raw_fd(),
-                "environment_agent_protocol",
-                format!("setup_vm_tree_dev failed: {err}"),
-            );
-            return 1;
-        }
+    if vm_mode && let Err(err) = setup_vm_tree_dev(vm_memory_bytes) {
+        send_child_failure(
+            child_status_fd.as_raw_fd(),
+            "environment_agent_protocol",
+            format!("setup_vm_tree_dev failed: {err}"),
+        );
+        return 1;
     }
 
     // Step 2: Mount private devpts on /dev/pts and bind /dev/pts/ptmx over /dev/ptmx.

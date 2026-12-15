@@ -755,7 +755,7 @@ const SHA256_K: [u32; 64] = [
 
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     for i in 16..64 {
@@ -803,14 +803,11 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
 /// Compute the lowercase 64-character FIPS 180-4 SHA-256 hex digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut state = SHA256_INIT;
-    let mut chunks = data.chunks_exact(64);
-    for chunk in chunks.by_ref() {
-        if let Ok(block) = <&[u8; 64]>::try_from(chunk) {
-            compress_block(&mut state, block);
-        }
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress_block(&mut state, block);
     }
 
-    let rem = chunks.remainder();
     let mut tail = [0u8; 64];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;

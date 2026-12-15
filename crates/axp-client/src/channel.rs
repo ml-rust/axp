@@ -238,10 +238,10 @@ impl ChannelConnection {
                                 current_role: role,
                                 control_epoch,
                             };
-                            if conn.hello.role != requested_role {
-                                if let Some(epoch) = conn.hello.control_epoch {
-                                    conn.send_role_ack(epoch).await?;
-                                }
+                            if conn.hello.role != requested_role
+                                && let Some(epoch) = conn.hello.control_epoch
+                            {
+                                conn.send_role_ack(epoch).await?;
                             }
                             return Ok(conn);
                         }
