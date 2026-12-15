@@ -151,8 +151,8 @@ The server reads `identity` on every platform to check whether a keeper is alive
 
 | Backend | Keeper alive | Keeper killed with `SIGKILL` |
 |---|---|---|
-| Linux host | Kills the process group. Then walks `/proc/*/stat` for every process whose parent chain reaches the keeper. It stops each one with `SIGSTOP` and walks again until no new process appears. Then it sends `SIGKILL` to all of them and reaps them. Orphans reparent to the keeper as subreaper, so a descendant that left the group is still reached. | The first process dies by `pdeathsig`. The rest of the group dies at the next server start or `axp state stop`, through the spawn log. A descendant that left the group survives. |
-| macOS host | Kills the process group. | The group dies at the next server start or `axp state stop`. A descendant that left the group survives. |
+| Linux host | Kills the process group. Then walks `/proc/*/stat` for every process whose parent chain reaches the keeper. It stops each one with `SIGSTOP` and walks again until no new process appears. Then it sends `SIGKILL` to all of them and reaps them. Orphans reparent to the keeper as subreaper, so a descendant that left the group is still reached. | The first process dies by `pdeathsig`. A running server kills the rest of the group at once, through the spawn log. With no server, the rest dies at the next server start or `axp state stop`. A descendant that left the group survives. |
+| macOS host | Kills the process group. | A running server kills the group at once, through the spawn log. With no server, the group dies at the next server start or `axp state stop`. A descendant that left the group survives. |
 | Windows | `TerminateJobObject`. | `KILL_ON_JOB_CLOSE` ends every process in the Job Object. |
 | `oci` | The per-tree init kills the tree. | The agent applies the stop deadlines (§11). |
 

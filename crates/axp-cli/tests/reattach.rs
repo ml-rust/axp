@@ -629,23 +629,41 @@ async fn lost_keeper_takes_its_job_with_it() {
     let job = server
         .start_job(
             &session,
-            json!({ "command": "echo $$ > leader; sleep 300" }),
+            json!({ "command": "sleep 300 & echo $! > child; echo $$ > leader; wait" }),
         )
         .await;
     let leader = read_pid(&host.ws("leader")).await;
+    let child = read_pid(&host.ws("child")).await;
     signal("-KILL", host.keeper_pid(job.as_str()));
     assert_eq!(
         server.job_end(&session, &job).await,
         JobStatusProto::Interrupted
     );
-    if cfg!(target_os = "linux") {
-        eventually("the first process dies with its keeper", || !alive(leader)).await;
-    } else {
-        // macOS has no parent-death signal: the next start kills the group.
-        server.crash();
-        let _server = host.start(60, &[]).await;
-        eventually("the next start kills the group", || !alive(leader)).await;
-    }
+    eventually("the group dies with its keeper", || {
+        !alive(leader) && !alive(child)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_keeper_takes_its_terminal_with_it() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let session = server.open(&host).await;
+    // The processes ignore the hangup that the closed terminal sends.
+    let channel = server
+        .open_terminal(
+            &session,
+            "trap '' HUP; sleep 300 & echo $! > child; echo $$ > leader; wait",
+        )
+        .await;
+    let leader = read_pid(&host.ws("leader")).await;
+    let child = read_pid(&host.ws("child")).await;
+    signal("-KILL", host.keeper_pid(channel.as_str()));
+    eventually("the group dies with its keeper", || {
+        !alive(leader) && !alive(child)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
