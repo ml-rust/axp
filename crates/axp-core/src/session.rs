@@ -500,18 +500,42 @@ impl Session {
         self.protocol_version == axp_proto::PROTOCOL_VERSION
     }
 
+    /// Returns `true` when this session uses a `1.x` protocol version.
+    pub fn is_v1(&self) -> bool {
+        axp_proto::is_v1_version(&self.protocol_version)
+    }
+
+    /// Returns the minor version component when this session uses `1.x`.
+    pub fn v1_minor(&self) -> Option<u32> {
+        axp_proto::parse_v1_minor(&self.protocol_version)
+    }
+
+    /// Returns `true` when this session uses `0.2.0` or any `1.x` protocol version.
+    pub fn is_v0_2_or_later(&self) -> bool {
+        self.is_v0_2() || self.is_v1()
+    }
+
     /// Returns `true` when `profile` is enabled for this session.
     pub fn has_profile(&self, profile: &str) -> bool {
-        !self.is_v0_2() || self.negotiated_profiles.contains_key(profile)
+        !self.is_v0_2_or_later() || self.negotiated_profiles.contains_key(profile)
     }
 
     /// Returns `true` when `member` is advertised under `axp.execution`.
     pub fn supports_execution_member(&self, member: &str) -> bool {
-        !self.is_v0_2()
+        !self.is_v0_2_or_later()
             || self
                 .negotiated_profiles
                 .get(axp_proto::PROFILE_EXECUTION)
                 .is_some_and(|p| p.optional.iter().any(|m| m == member))
+    }
+
+    /// Returns `true` when `code` jobs are enabled for this session.
+    pub fn supports_code_jobs(&self) -> bool {
+        if self.is_v1() {
+            self.has_profile(axp_proto::PROFILE_CODE)
+        } else {
+            self.supports_execution_member("code")
+        }
     }
 
     /// Returns `true` when this session is closing.

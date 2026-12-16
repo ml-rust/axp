@@ -623,6 +623,7 @@ impl JobEngine {
             allow_in_process_providers,
             current_revision,
             is_v0_2,
+            is_v1,
             opaque_workspace,
         ) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
@@ -635,7 +636,8 @@ impl JobEngine {
                 s.tier,
                 s.allow_in_process_providers,
                 s.current_revision.clone(),
-                s.is_v0_2(),
+                s.is_v0_2_or_later(),
+                s.is_v1(),
                 s.opaque_workspace,
             )
         };
@@ -741,6 +743,9 @@ impl JobEngine {
                 if tier == EnforcementTier::Container {
                     return Err(Error::EnvironmentRequired);
                 }
+                if is_v1 && let Err(reason) = crate::capability::host_can_run_tier(tier) {
+                    return Err(Error::TierUnavailable { tier, reason });
+                }
                 let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
                 let cmd_cwd = cwd.as_deref().ok_or(Error::WorkspaceRequired)?;
                 if req.dry_run {
@@ -826,6 +831,9 @@ impl JobEngine {
             }
             #[cfg(feature = "codemode")]
             JobPayload::Code { code, lang } => {
+                if bound_env.is_none() && tier == EnforcementTier::Container {
+                    return Err(Error::EnvironmentRequired);
+                }
                 let ws = workspace.clone().ok_or(Error::WorkspaceRequired)?;
                 let code_cwd = cwd.ok_or(Error::WorkspaceRequired)?;
                 let bytes = decode_code_payload(code, lang.as_deref())?;
@@ -869,6 +877,12 @@ impl JobEngine {
                     ExecutionTrust::SandboxedSubprocess => {
                         if bound_env.is_some() {
                             return Err(Error::EnvironmentJobUnsupported { kind: name.clone() });
+                        }
+                        if tier == EnforcementTier::Container {
+                            return Err(Error::EnvironmentRequired);
+                        }
+                        if is_v1 && let Err(reason) = crate::capability::host_can_run_tier(tier) {
+                            return Err(Error::TierUnavailable { tier, reason });
                         }
                         let (resolved, policy) = prepare_subprocess_capability(
                             &*provider,
@@ -3805,7 +3819,7 @@ impl JobEngine {
                 s.workspace.clone(),
                 s.capabilities.clone(),
                 s.tier,
-                s.is_v0_2(),
+                s.is_v0_2_or_later(),
             )
         };
         let mut sandbox = windows_profile::SessionSandbox::default();
@@ -4357,7 +4371,7 @@ impl JobEngine {
                     s.workspace.clone(),
                     s.capabilities.clone(),
                     s.tier,
-                    s.is_v0_2(),
+                    s.is_v0_2_or_later(),
                     s.parent_session_id.clone(),
                 )
             };
