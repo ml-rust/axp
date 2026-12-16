@@ -121,8 +121,12 @@ pub struct ServerPolicy {
     /// Absolute maximum TTL for MCP auto-opened sessions (default 24 hours).
     pub mcp_session_max_ttl: Duration,
 
-    /// Explicit loopback-only opt-in allowing MCP auto-session `initialize` when `bootstrap_token`
-    /// is `None` (default `false`; fail closed).
+    /// Explicit loopback-only opt-in allowing unauthenticated MCP auto-sessions when
+    /// `bootstrap_token` is `None` (default `false`; fail closed).
+    ///
+    /// Requires a known local peer (loopback TCP, including IPv4-mapped loopback, or a Unix domain
+    /// socket) and a loopback `Host` header. A reverse proxy on the same machine makes every caller
+    /// look local; do not enable this behind a local reverse proxy.
     pub allow_unauthenticated_mcp_auto_session: bool,
 
     /// Maximum HTTP request body size in bytes accepted by the router
@@ -566,7 +570,9 @@ impl ServerPolicy {
 
     /// Explicitly allow unauthenticated MCP auto-sessions when `bootstrap_token` is `None`.
     ///
-    /// Intended only for local loopback development; never enable on non-loopback bindings.
+    /// Requires a known local peer (loopback TCP, including IPv4-mapped loopback, or a Unix domain
+    /// socket) and a loopback `Host` header. A reverse proxy on the same machine makes every caller
+    /// look local; never enable on non-loopback bindings or behind a local reverse proxy.
     pub fn with_allow_unauthenticated_mcp_auto_session(mut self, allow: bool) -> Self {
         self.allow_unauthenticated_mcp_auto_session = allow;
         self

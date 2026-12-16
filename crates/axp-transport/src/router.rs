@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, Method, Request, StatusCode, header},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State, connect_info::Connected},
+    http::{Extensions, HeaderMap, Method, Request, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing,
@@ -41,6 +41,67 @@ impl axum::serve::Listener for NoDelayTcpListener {
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         self.0.local_addr()
+    }
+}
+
+/// Connection peer identity attached by `axp-transport` listeners via `ConnectInfo`.
+#[derive(Clone, Debug)]
+pub(crate) enum PeerAddr {
+    Tcp(std::net::SocketAddr),
+    #[cfg(unix)]
+    Unix,
+}
+
+impl PeerAddr {
+    pub(crate) fn is_local(&self) -> bool {
+        match self {
+            Self::Tcp(addr) => is_loopback_ip(addr.ip()),
+            #[cfg(unix)]
+            Self::Unix => true,
+        }
+    }
+}
+
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+pub(crate) fn peer_is_local(extensions: &Extensions) -> bool {
+    if let Some(ConnectInfo(peer)) = extensions.get::<ConnectInfo<PeerAddr>>() {
+        return peer.is_local();
+    }
+    if let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<std::net::SocketAddr>>() {
+        return is_loopback_ip(addr.ip());
+    }
+    false
+}
+
+/// Infallible extractor reporting whether the request came from a known local peer.
+pub(crate) struct PeerLocality(pub(crate) bool);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerLocality {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(peer_is_local(&parts.extensions)))
+    }
+}
+
+impl Connected<axum::serve::IncomingStream<'_, NoDelayTcpListener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, NoDelayTcpListener>) -> Self {
+        Self::Tcp(*stream.remote_addr())
+    }
+}
+
+#[cfg(unix)]
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for PeerAddr {
+    fn connect_info(_stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Self::Unix
     }
 }
 
@@ -82,6 +143,7 @@ async fn serve_listener_with_shutdown<L, F>(
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Debug,
+    for<'a> PeerAddr: Connected<axum::serve::IncomingStream<'a, L>>,
     F: Future<Output = ()> + Send + 'static,
 {
     state.init_windows_sandbox_if_needed().await;
@@ -127,9 +189,12 @@ where
         state.runtime.shutdown();
         state.cleanup_all_ephemeral_workspaces();
     };
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(signal)
-        .await;
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<PeerAddr>(),
+    )
+    .with_graceful_shutdown(signal)
+    .await;
     if let Some(handle) = reaper_handle {
         handle.abort();
         let _ = handle.await;
