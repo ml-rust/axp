@@ -94,6 +94,28 @@ impl StateStoreInner {
         self.events.push_back(ev);
         seq
     }
+
+    fn try_push_event(
+        &mut self,
+        uri: String,
+        content_type: Option<String>,
+        revision: u64,
+        kind: StateChangeKind,
+    ) -> crate::Result<u64> {
+        if revision > axp_proto::MAX_SAFE_INTEGER {
+            return Err(crate::Error::IntegerOutOfRange {
+                field_path: "revision".to_owned(),
+                value: revision,
+            });
+        }
+        if self.next_seq > axp_proto::MAX_SAFE_INTEGER {
+            return Err(crate::Error::IntegerOutOfRange {
+                field_path: "seq".to_owned(),
+                value: self.next_seq,
+            });
+        }
+        Ok(self.push_event(uri, content_type, revision, kind))
+    }
 }
 
 fn now_millis() -> u64 {
@@ -235,6 +257,62 @@ impl HostStateStore {
         self.set(HOST_PRESENCE_URI, "application/json", value)
     }
 
+    /// Fallible [`Self::set`] that rejects revisions or sequence numbers
+    /// exceeding [`axp_proto::MAX_SAFE_INTEGER`] before mutating state.
+    pub fn try_set(
+        &self,
+        uri: impl Into<String>,
+        content_type: impl Into<String>,
+        value: serde_json::Value,
+    ) -> crate::Result<u64> {
+        let uri = uri.into();
+        let content_type = content_type.into();
+        let rev = {
+            let mut inner = self.write_inner();
+            if inner.next_seq > axp_proto::MAX_SAFE_INTEGER {
+                return Err(crate::Error::IntegerOutOfRange {
+                    field_path: "seq".to_owned(),
+                    value: inner.next_seq,
+                });
+            }
+            let next_rev = match inner.entries.get(&uri) {
+                Some(existing) => existing
+                    .revision
+                    .checked_add(1)
+                    .filter(|&r| r <= axp_proto::MAX_SAFE_INTEGER)
+                    .ok_or(crate::Error::IntegerOutOfRange {
+                        field_path: "revision".to_owned(),
+                        value: existing.revision.saturating_add(1),
+                    })?,
+                None => 1,
+            };
+            match inner.entries.entry(uri.clone()) {
+                Entry::Occupied(mut occupied) => {
+                    let entry = occupied.get_mut();
+                    entry.content_type = content_type.clone();
+                    entry.revision = next_rev;
+                    entry.value = value;
+                }
+                Entry::Vacant(vacant) => {
+                    let key = vacant.key().clone();
+                    vacant.insert(StateEntry::new(key, content_type.clone(), next_rev, value));
+                }
+            }
+            inner.try_push_event(uri, Some(content_type), next_rev, StateChangeKind::Updated)?;
+            next_rev
+        };
+        self.notify.notify_waiters();
+        Ok(rev)
+    }
+
+    /// Fallible [`Self::set_presence`] that rejects revisions or sequence numbers
+    /// exceeding [`axp_proto::MAX_SAFE_INTEGER`] before mutating state.
+    pub fn try_set_presence(&self, presence: &HostPresence) -> crate::Result<u64> {
+        let value = serde_json::to_value(presence)
+            .expect("HostPresence serialization to JSON is infallible");
+        self.try_set(HOST_PRESENCE_URI, "application/json", value)
+    }
+
     /// Register a lazy [`StateProvider`] under `id` (replacing any previous provider with the same `id`).
     pub fn register_provider(&self, id: impl Into<String>, provider: Arc<dyn StateProvider>) {
         let id = id.into();
@@ -284,6 +362,38 @@ impl HostStateStore {
         };
         self.notify.notify_waiters();
         seq
+    }
+
+    /// Fallible [`Self::notify_changed`] that rejects `revision` or `seq`
+    /// exceeding [`axp_proto::MAX_SAFE_INTEGER`] before mutating state.
+    pub fn try_notify_changed(
+        &self,
+        uri: impl Into<String>,
+        content_type: impl Into<String>,
+        revision: u64,
+    ) -> crate::Result<u64> {
+        let seq = {
+            let mut inner = self.write_inner();
+            inner.try_push_event(
+                uri.into(),
+                Some(content_type.into()),
+                revision,
+                StateChangeKind::Updated,
+            )?
+        };
+        self.notify.notify_waiters();
+        Ok(seq)
+    }
+
+    /// Fallible [`Self::notify_removed`] that rejects `revision` or `seq`
+    /// exceeding [`axp_proto::MAX_SAFE_INTEGER`] before mutating state.
+    pub fn try_notify_removed(&self, uri: impl Into<String>, revision: u64) -> crate::Result<u64> {
+        let seq = {
+            let mut inner = self.write_inner();
+            inner.try_push_event(uri.into(), None, revision, StateChangeKind::Removed)?
+        };
+        self.notify.notify_waiters();
+        Ok(seq)
     }
 
     /// List summaries of all stored and lazy-provided state entries ordered by URI,
@@ -832,5 +942,75 @@ mod tests {
         );
         store.close_subscribers();
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn try_notify_rejects_revision_above_max_safe_integer_without_mutating() {
+        let store = HostStateStore::new();
+        let over = axp_proto::MAX_SAFE_INTEGER + 1;
+
+        let err = store
+            .try_notify_changed("state://test/a", "application/json", over)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::Error::IntegerOutOfRange {
+                ref field_path,
+                value,
+            } if field_path == "revision" && value == over
+        ));
+
+        let err2 = store
+            .try_notify_removed("state://test/a", over)
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            crate::Error::IntegerOutOfRange {
+                ref field_path,
+                value,
+            } if field_path == "revision" && value == over
+        ));
+
+        // Sequence number must not have advanced on rejected calls.
+        let seq = store
+            .try_notify_changed("state://test/a", "application/json", 1)
+            .unwrap();
+        assert_eq!(seq, 1);
+    }
+
+    #[test]
+    fn try_set_rejects_revision_above_max_safe_integer_without_mutating() {
+        let store = HostStateStore::new();
+        {
+            let mut inner = store.write_inner();
+            inner.entries.insert(
+                "state://test/max".to_owned(),
+                StateEntry::new(
+                    "state://test/max",
+                    "application/json",
+                    axp_proto::MAX_SAFE_INTEGER,
+                    serde_json::json!({"ok": true}),
+                ),
+            );
+        }
+
+        let err = store
+            .try_set(
+                "state://test/max",
+                "application/json",
+                serde_json::json!({"ok": false}),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::Error::IntegerOutOfRange {
+                ref field_path,
+                value,
+            } if field_path == "revision" && value == axp_proto::MAX_SAFE_INTEGER + 1
+        ));
+
+        let entry = store.read("state://test/max").unwrap();
+        assert_eq!(entry.revision, axp_proto::MAX_SAFE_INTEGER);
+        assert_eq!(entry.value, serde_json::json!({"ok": true}));
     }
 }
