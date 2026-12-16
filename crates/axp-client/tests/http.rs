@@ -81,11 +81,11 @@ async fn wait_for_terminal_job(
     let mut terminal = None;
     for _ in 0..100 {
         let status = client
-            .job_status(&JobStatusRequest {
-                session_id: session.session_id.clone(),
-                cap_token: session.cap_token.clone(),
-                job_id: started.job_id.clone(),
-            })
+            .job_status(&JobStatusRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                started.job_id.clone(),
+            ))
             .await
             .expect("job status");
         if is_terminal(&status.status) {
@@ -120,19 +120,13 @@ async fn finished_command_job(command: &str) -> FinishedCommandJob {
         .expect("open session");
 
     let started = client
-        .start_job(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            JobPayload::Command {
                 command: command.to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .expect("start job");
 
@@ -146,12 +140,12 @@ async fn finished_command_job(command: &str) -> FinishedCommandJob {
 }
 
 fn finished_command_attach_request(fixture: &FinishedCommandJob) -> JobAttachRequest {
-    JobAttachRequest {
-        session_id: fixture.session.session_id.clone(),
-        cap_token: fixture.session.cap_token.clone(),
-        job_id: fixture.started.job_id.clone(),
-        from_offset: 0,
-    }
+    JobAttachRequest::new(
+        fixture.session.session_id.clone(),
+        fixture.session.cap_token.clone(),
+        fixture.started.job_id.clone(),
+    )
+    .with_from_offset(0)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -174,14 +168,10 @@ async fn client_drives_session_job_and_attach_over_real_http() {
         .expect("open session");
 
     let index = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("index");
     assert!(
@@ -190,41 +180,37 @@ async fn client_drives_session_job_and_attach_over_real_http() {
     );
 
     let started = client
-        .start_job(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            JobPayload::Command {
                 command: "printf 'axp-client\\n'".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .expect("start job");
 
     wait_for_terminal_job(&client, &session, &started).await;
 
     let frames = client
-        .attach_job(&JobAttachRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            job_id: started.job_id.clone(),
-            from_offset: 0,
-        })
+        .attach_job(
+            &JobAttachRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                started.job_id.clone(),
+            )
+            .with_from_offset(0),
+        )
         .await
         .expect("attach");
     let output: Vec<u8> = frames.into_iter().flat_map(|frame| frame.data).collect();
     assert_eq!(String::from_utf8_lossy(&output), "axp-client\n");
 
     let audit = client
-        .session_audit(&SessionAuditRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-        })
+        .session_audit(&SessionAuditRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("session audit");
     assert!(
@@ -243,23 +229,16 @@ async fn client_drives_session_job_and_attach_over_real_http() {
     );
 
     let closed = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("close session");
     assert!(closed.ok);
 
     let err = client
-        .index(&IndexRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(session.session_id, session.cap_token))
         .await
         .expect_err("closed session should not authorize");
     assert!(matches!(err, Error::Rpc { code: -32004, .. }));
@@ -287,14 +266,10 @@ async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
         .expect("open session");
 
     let index = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("index");
     assert!(
@@ -307,21 +282,21 @@ async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
     );
 
     let detail = client
-        .describe(&DescribeRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            name: MCP_TOOL.to_owned(),
-        })
+        .describe(&DescribeRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            MCP_TOOL,
+        ))
         .await
         .expect("describe");
     assert_eq!(detail.signature, "mcp_search(input: object): string");
     assert_eq!(detail.schema, schema);
 
     let closed = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close session");
     assert!(closed.ok);
@@ -435,28 +410,22 @@ async fn attach_stream_next_frame_reads_live_running_job() {
         .expect("open session");
 
     let started = client
-        .start_job(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            JobPayload::Command {
                 command: "printf 'live-one\\n'; sleep 0.2; printf 'live-two\\n'".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .expect("start job");
 
-    let attach = JobAttachRequest {
-        session_id: session.session_id.clone(),
-        cap_token: session.cap_token.clone(),
-        job_id: started.job_id.clone(),
-        from_offset: 0,
-    };
+    let attach = JobAttachRequest::new(
+        session.session_id.clone(),
+        session.cap_token.clone(),
+        started.job_id.clone(),
+    )
+    .with_from_offset(0);
     let mut stream = client
         .attach_job_stream_with_options(&attach, AttachJobOptions::new())
         .await
@@ -470,11 +439,11 @@ async fn attach_stream_next_frame_reads_live_running_job() {
     assert_eq!(first.data, b"live-one\n");
 
     let status = client
-        .job_status(&JobStatusRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            job_id: started.job_id.clone(),
-        })
+        .job_status(&JobStatusRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            started.job_id.clone(),
+        ))
         .await
         .expect("job status");
     assert!(
@@ -512,12 +481,11 @@ async fn attach_job_decodes_rpc_error_response() {
     let fixture = finished_command_job("printf 'attach-error\\n'").await;
     let attach = finished_command_attach_request(&fixture);
 
+    let mut wrong_attach = attach;
+    wrong_attach.cap_token = "ct_wrong".to_owned();
     let err = fixture
         .client
-        .attach_job(&JobAttachRequest {
-            cap_token: "ct_wrong".to_owned(),
-            ..attach
-        })
+        .attach_job(&wrong_attach)
         .await
         .expect_err("structured attach should return an RPC error");
 
@@ -532,12 +500,14 @@ async fn attach_job_returns_http_status_for_non_rpc_not_found_response() {
     let client = missing_route_client().await;
 
     let err = client
-        .attach_job(&JobAttachRequest {
-            session_id: SessionId("s_dummy".to_owned()),
-            cap_token: "ct_dummy".to_owned(),
-            job_id: JobId("j_dummy".to_owned()),
-            from_offset: 0,
-        })
+        .attach_job(
+            &JobAttachRequest::new(
+                SessionId("s_dummy".to_owned()),
+                "ct_dummy",
+                JobId("j_dummy".to_owned()),
+            )
+            .with_from_offset(0),
+        )
         .await
         .expect_err("non-RPC 404 response");
 
@@ -549,14 +519,10 @@ async fn index_returns_http_status_for_non_rpc_not_found_response() {
     let client = missing_route_client().await;
 
     let err = client
-        .index(&IndexRequest {
-            session_id: SessionId("s_dummy".to_owned()),
-            cap_token: "ct_dummy".to_owned(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            SessionId("s_dummy".to_owned()),
+            "ct_dummy",
+        ))
         .await
         .expect_err("non-RPC 404 response");
 
@@ -568,14 +534,10 @@ async fn rpc_error_response_is_explicit() {
     let base = spawn_server().await;
     let client = Client::new(&base).expect("client");
     let err = client
-        .index(&IndexRequest {
-            session_id: axp_proto::SessionId("s_missing".to_owned()),
-            cap_token: "ct_missing".to_owned(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            axp_proto::SessionId("s_missing".to_owned()),
+            "ct_missing",
+        ))
         .await
         .expect_err("rpc error");
     assert!(matches!(err, Error::Rpc { code: -32004, .. }));
@@ -651,14 +613,7 @@ async fn rpc_decodes_null_id_error_over_real_http() {
     let (base, _req_rx, server) = spawn_one_shot_http_server(raw).await;
     let client = Client::new(&base).expect("client");
     let err = client
-        .index(&IndexRequest {
-            session_id: SessionId("s_1".to_owned()),
-            cap_token: "ct_1".to_owned(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(SessionId("s_1".to_owned()), "ct_1"))
         .await
         .expect_err("null id JSON-RPC error");
     assert!(
@@ -683,12 +638,9 @@ async fn attach_rejects_non_sse_content_type_on_200_ok() {
 
         let (base, _req_rx, server) = spawn_one_shot_http_server(raw).await;
         let client = Client::new(&base).expect("client");
-        let req = JobAttachRequest {
-            session_id: SessionId("s_1".to_owned()),
-            cap_token: "ct_1".to_owned(),
-            job_id: JobId("j_1".to_owned()),
-            from_offset: 0,
-        };
+        let req =
+            JobAttachRequest::new(SessionId("s_1".to_owned()), "ct_1", JobId("j_1".to_owned()))
+                .with_from_offset(0);
         let err = if content_type == "application/json" {
             client
                 .attach_job(&req)
@@ -710,13 +662,13 @@ async fn attach_rejects_non_sse_content_type_on_200_ok() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn attach_sends_bearer_auth_and_omits_query_cap_token() {
-    let frame = LogEventFrame {
-        job_id: JobId("j_bearer".to_owned()),
-        seq: 0,
-        stream: LogStreamProto::Stdout,
-        data: b"bearer-ok\n".to_vec(),
-        ts_millis: 42,
-    };
+    let frame = LogEventFrame::new(
+        JobId("j_bearer".to_owned()),
+        0,
+        LogStreamProto::Stdout,
+        b"bearer-ok\n".to_vec(),
+        42,
+    );
     let sse_body = format!(
         "id: 0\ndata: {}\n\n",
         serde_json::to_string(&frame).expect("json")
@@ -731,12 +683,14 @@ async fn attach_sends_bearer_auth_and_omits_query_cap_token() {
     let (base, req_rx, server) = spawn_one_shot_http_server(raw).await;
     let client = Client::new(&base).expect("client");
     let frames = client
-        .attach_job(&JobAttachRequest {
-            session_id: SessionId("s_bearer".to_owned()),
-            cap_token: "ct_bearer_secret".to_owned(),
-            job_id: JobId("j_bearer".to_owned()),
-            from_offset: 0,
-        })
+        .attach_job(
+            &JobAttachRequest::new(
+                SessionId("s_bearer".to_owned()),
+                "ct_bearer_secret",
+                JobId("j_bearer".to_owned()),
+            )
+            .with_from_offset(0),
+        )
         .await
         .expect("bearer attach");
     assert_eq!(frames, vec![frame]);
@@ -787,35 +741,32 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
 
     // 1. Version & feature negotiation (and incompatible major version rejection).
     let bad_ver = client
-        .open_session(&SessionOpenRequest {
-            workspace: Some(workspace.clone()),
-            sandbox_tier: Some(EnforcementTier::DevNone),
-            capabilities: Some(Vec::new()),
-            protocol_version: Some("1.0.0".to_owned()),
-            features: Vec::new(),
-            ..SessionOpenRequest::default()
-        })
+        .open_session(
+            &SessionOpenRequest::new(workspace.clone(), EnforcementTier::DevNone, Vec::new())
+                .with_protocol_version("1.0.0"),
+        )
         .await
         .expect_err("major version 1.0.0 must be rejected");
     assert!(matches!(bad_ver, Error::Rpc { code: -32602, .. }));
 
     let session = client
-        .open_session(&SessionOpenRequest {
-            workspace: Some(workspace),
-            sandbox_tier: Some(EnforcementTier::DevNone),
-            capabilities: Some(vec![
-                Capability("tool:git_diff".to_owned()),
-                Capability("tool:git_log".to_owned()),
-                Capability("tool:read_file".to_owned()),
-            ]),
-            protocol_version: Some("0.1.0".to_owned()),
-            features: vec![
+        .open_session(
+            &SessionOpenRequest::new(
+                workspace,
+                EnforcementTier::DevNone,
+                vec![
+                    Capability("tool:git_diff".to_owned()),
+                    Capability("tool:git_log".to_owned()),
+                    Capability("tool:read_file".to_owned()),
+                ],
+            )
+            .with_protocol_version("0.1.0")
+            .with_features(vec![
                 "state".to_owned(),
                 "nonexistent".to_owned(),
                 "delegation".to_owned(),
-            ],
-            ..SessionOpenRequest::default()
-        })
+            ]),
+        )
         .await
         .expect("open session");
     assert_eq!(session.protocol_version.as_deref(), Some("0.1.0"));
@@ -827,14 +778,11 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
 
     // 2. Paginated and namespace-filtered axp.index.
     let p1 = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: Some("native".to_owned()),
-            query: None,
-            limit: Some(2),
-            cursor: None,
-        })
+        .index(
+            &IndexRequest::new(session.session_id.clone(), session.cap_token.clone())
+                .with_namespace("native")
+                .with_limit(2),
+        )
         .await
         .expect("index page 1");
     assert_eq!(
@@ -847,14 +795,12 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
     assert_eq!(p1.next_cursor.as_deref(), Some("2"));
 
     let p2 = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: Some("native".to_owned()),
-            query: None,
-            limit: Some(2),
-            cursor: p1.next_cursor,
-        })
+        .index(
+            &IndexRequest::new(session.session_id.clone(), session.cap_token.clone())
+                .with_namespace("native")
+                .with_limit(2)
+                .with_cursor(p1.next_cursor.unwrap_or_default()),
+        )
         .await
         .expect("index page 2");
     assert_eq!(
@@ -868,26 +814,19 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
 
     // 3. session.delegate + attenuated index + state.list/state.read.
     let child = client
-        .delegate_session(&SessionDelegateRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            capabilities: vec![Capability("tool:git_diff".to_owned())],
-            ttl_secs: Some(120),
-            allow_in_process_providers: None,
-            resources: None,
-        })
+        .delegate_session(
+            &SessionDelegateRequest::new(session.session_id.clone(), session.cap_token.clone())
+                .with_capabilities(vec![Capability("tool:git_diff".to_owned())])
+                .with_ttl_secs(120),
+        )
         .await
         .expect("delegate session");
 
     let child_index = client
-        .index(&IndexRequest {
-            session_id: child.session_id.clone(),
-            cap_token: child.cap_token.clone(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            child.session_id.clone(),
+            child.cap_token.clone(),
+        ))
         .await
         .expect("child index");
     assert_eq!(
@@ -900,11 +839,10 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
     );
 
     let states = client
-        .list_state(&StateListRequest {
-            session_id: child.session_id.clone(),
-            cap_token: child.cap_token.clone(),
-            prefix: Some("state://project/".to_owned()),
-        })
+        .list_state(
+            &StateListRequest::new(child.session_id.clone(), child.cap_token.clone())
+                .with_prefix("state://project/"),
+        )
         .await
         .expect("list_state");
     assert_eq!(states.entries.len(), 1);
@@ -912,41 +850,37 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
     assert_eq!(states.entries[0].revision, 1);
 
     let read = client
-        .read_state(&StateReadRequest {
-            session_id: child.session_id.clone(),
-            cap_token: child.cap_token.clone(),
-            uri: "state://project/mesh".to_owned(),
-        })
+        .read_state(&StateReadRequest::new(
+            child.session_id.clone(),
+            child.cap_token.clone(),
+            "state://project/mesh",
+        ))
         .await
         .expect("read_state");
     assert_eq!(read.value, serde_json::json!({ "elements": 64 }));
 
     let missing = client
-        .read_state(&StateReadRequest {
-            session_id: child.session_id.clone(),
-            cap_token: child.cap_token.clone(),
-            uri: "state://missing".to_owned(),
-        })
+        .read_state(&StateReadRequest::new(
+            child.session_id.clone(),
+            child.cap_token.clone(),
+            "state://missing",
+        ))
         .await
         .expect_err("missing state must fail");
     assert!(matches!(missing, Error::Rpc { code: -32001, .. }));
 
     // 4. Closing parent revokes delegated child over HTTP.
     let closed = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close parent");
     assert!(closed.ok);
 
     let child_revoked = client
-        .list_state(&StateListRequest {
-            session_id: child.session_id,
-            cap_token: child.cap_token,
-            prefix: None,
-        })
+        .list_state(&StateListRequest::new(child.session_id, child.cap_token))
         .await
         .expect_err("child must be revoked after parent close");
     assert!(matches!(child_revoked, Error::Rpc { code: -32004, .. }));
@@ -969,46 +903,40 @@ async fn client_start_job_with_wait_ms_returns_inline_status_over_http() {
         .expect("open session");
 
     let fast = client
-        .start_job(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
-                command: "printf 'fast-http\\n'".to_owned(),
-            },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: Some(2_000),
-        })
+        .start_job(
+            &JobStartRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                JobPayload::Command {
+                    command: "printf 'fast-http\\n'".to_owned(),
+                },
+            )
+            .with_wait_ms(2_000),
+        )
         .await
         .expect("start fast job");
     assert_eq!(fast.status, Some(JobStatusProto::Exited { code: 0 }));
 
     let slow = client
-        .start_job(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
-                command: "sleep 1".to_owned(),
-            },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: Some(10),
-        })
+        .start_job(
+            &JobStartRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                JobPayload::Command {
+                    command: "sleep 1".to_owned(),
+                },
+            )
+            .with_wait_ms(10),
+        )
         .await
         .expect("start slow job");
     assert_eq!(slow.status, None);
 
     let _ = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await;
 }
 
@@ -1033,14 +961,10 @@ async fn client_query_filters_index_and_describe_batch_works_over_http() {
         .expect("open session");
 
     let filtered = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: None,
-            query: Some("GIT".to_owned()),
-            limit: None,
-            cursor: None,
-        })
+        .index(
+            &IndexRequest::new(session.session_id.clone(), session.cap_token.clone())
+                .with_query("GIT"),
+        )
         .await
         .expect("filtered index");
     assert_eq!(
@@ -1071,10 +995,10 @@ async fn client_query_filters_index_and_describe_batch_works_over_http() {
     );
 
     let _ = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await;
 }
 
@@ -1141,10 +1065,10 @@ async fn client_read_state_batch_works_over_http() {
     assert!(matches!(missing, Error::Rpc { code: -32001, .. }));
 
     let _ = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await;
 }
 
@@ -1180,23 +1104,19 @@ async fn client_open_session_with_bootstrap_token_over_http() {
         .await
         .expect("valid bootstrap token must open session");
     let index = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("index on bootstrap-opened session");
     assert!(index.entries.iter().any(|entry| entry.name == "git_diff"));
 
     let closed = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close session");
     assert!(closed.ok);
@@ -1403,12 +1323,14 @@ async fn client_attach_job_events_stream_and_respond_job_hitl_over_http() {
 
     let client = Client::new(&base).expect("client");
     let mut events = client
-        .attach_job_events_stream(&JobAttachRequest {
-            session_id: SessionId("s_hitl".to_owned()),
-            cap_token: "ct_hitl".to_owned(),
-            job_id: JobId("j_hitl".to_owned()),
-            from_offset: 0,
-        })
+        .attach_job_events_stream(
+            &JobAttachRequest::new(
+                SessionId("s_hitl".to_owned()),
+                "ct_hitl",
+                JobId("j_hitl".to_owned()),
+            )
+            .with_from_offset(0),
+        )
         .await
         .expect("attach_job_events_stream");
 
@@ -1434,14 +1356,16 @@ async fn client_attach_job_events_stream_and_respond_job_hitl_over_http() {
     };
 
     let respond = client
-        .respond_job(&JobRespondRequest {
-            session_id: SessionId("s_hitl".to_owned()),
-            cap_token: "ct_hitl".to_owned(),
-            job_id: JobId("j_hitl".to_owned()),
-            approval_id,
-            decision: ApprovalDecision::Approve,
-            input: Some(serde_json::json!({ "note": "approved" })),
-        })
+        .respond_job(
+            &JobRespondRequest::new(
+                SessionId("s_hitl".to_owned()),
+                "ct_hitl",
+                JobId("j_hitl".to_owned()),
+                approval_id,
+                ApprovalDecision::Approve,
+            )
+            .with_input(serde_json::json!({ "note": "approved" })),
+        )
         .await
         .expect("respond_job");
     assert!(respond.ok);
@@ -1553,14 +1477,13 @@ async fn client_attach_job_events_stream_and_respond_job_against_axp_transport()
 
     let respond_err = fixture
         .client
-        .respond_job(&JobRespondRequest {
-            session_id: fixture.session.session_id.clone(),
-            cap_token: fixture.session.cap_token.clone(),
-            job_id: fixture.started.job_id.clone(),
-            approval_id: "apr_missing".to_owned(),
-            decision: ApprovalDecision::Approve,
-            input: None,
-        })
+        .respond_job(&JobRespondRequest::new(
+            fixture.session.session_id.clone(),
+            fixture.session.cap_token.clone(),
+            fixture.started.job_id.clone(),
+            "apr_missing",
+            ApprovalDecision::Approve,
+        ))
         .await
         .expect_err("respond_job without pending approval must return NOT_FOUND");
     assert!(matches!(respond_err, Error::Rpc { code: -32001, .. }));
@@ -1638,10 +1561,10 @@ async fn client_put_get_and_range_artifact_over_http() {
     assert!(matches!(bad_range_err, Error::HttpStatus(416)));
 
     let _ = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await;
 }
 
@@ -1681,14 +1604,10 @@ async fn client_discovers_and_round_trips_under_base_path() {
         .expect("open_session under /axp");
 
     let index = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("index under /axp");
     assert!(index.entries.iter().any(|e| e.name == "read_file"));
@@ -1710,30 +1629,29 @@ async fn client_discovers_and_round_trips_under_base_path() {
     assert_eq!(bytes, b"base-path artifact");
 
     let started = client
-        .start_job(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
-                command: "echo base-path-ok".into(),
-            },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: Some(5_000),
-        })
+        .start_job(
+            &JobStartRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                JobPayload::Command {
+                    command: "echo base-path-ok".into(),
+                },
+            )
+            .with_wait_ms(5_000),
+        )
         .await
         .expect("start_job under /axp");
     assert_eq!(started.status, Some(JobStatusProto::Exited { code: 0 }));
 
     let frames = client
-        .attach_job(&JobAttachRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            job_id: started.job_id,
-            from_offset: 0,
-        })
+        .attach_job(
+            &JobAttachRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                started.job_id,
+            )
+            .with_from_offset(0),
+        )
         .await
         .expect("attach_job under /axp");
     let out: Vec<u8> = frames.into_iter().flat_map(|f| f.data).collect();
@@ -1788,21 +1706,21 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
 
     let mut sub = conn
         .client
-        .subscribe_state(&axp_proto::StateSubscribeRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            prefix: Some("state://host/".into()),
-            from_seq: 0,
-        })
+        .subscribe_state(
+            &axp_proto::StateSubscribeRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+            )
+            .with_prefix("state://host/")
+            .with_from_seq(0),
+        )
         .await
         .expect("subscribe_state");
 
-    runtime.state().set_presence(&axp_proto::HostPresence {
-        actor: axp_proto::HostActor::Human,
-        busy: true,
-        updated_at_millis: 1_733_520_000_001,
-        reason: Some("dragging curve".into()),
-    });
+    runtime.state().set_presence(
+        &axp_proto::HostPresence::new(axp_proto::HostActor::Human, true, 1_733_520_000_001)
+            .with_reason("dragging curve"),
+    );
 
     let evt = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
         .await
@@ -1815,21 +1733,21 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
 
     let presence_entry = conn
         .client
-        .read_state(&StateReadRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            uri: axp_proto::HOST_PRESENCE_URI.into(),
-        })
+        .read_state(&StateReadRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            axp_proto::HOST_PRESENCE_URI,
+        ))
         .await
         .expect("read presence");
     assert_eq!(presence_entry.value["actor"], "human");
     assert_eq!(presence_entry.value["busy"], true);
 
     conn.client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close session");
     assert_eq!(
@@ -1898,10 +1816,10 @@ async fn client_streaming_artifact_download_verifies_sha256_and_supports_filenam
     );
 
     client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close");
 }
@@ -1917,15 +1835,14 @@ async fn client_run_tool_sync_and_start_job_wait_handle_fast_and_slow_paths() {
     .await;
     let client = Client::new(&base).expect("client");
     let session = client
-        .open_session(&SessionOpenRequest {
-            workspace: Some(dir.path().to_string_lossy().into_owned()),
-            sandbox_tier: Some(EnforcementTier::DevNone),
-            capabilities: Some(vec![
+        .open_session(&SessionOpenRequest::new(
+            dir.path().to_string_lossy().into_owned(),
+            EnforcementTier::DevNone,
+            vec![
                 Capability("tool:read_file".into()),
                 Capability("proc.spawn".into()),
-            ]),
-            ..SessionOpenRequest::default()
-        })
+            ],
+        ))
         .await
         .expect("open_session");
 
@@ -1945,38 +1862,33 @@ async fn client_run_tool_sync_and_start_job_wait_handle_fast_and_slow_paths() {
     // 2. Slow path: wait_ms expires before command completes; start_job_wait falls back to
     //    structured SSE and returns the terminal status once finished.
     let slow = client
-        .start_job_wait(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
-                command: "sleep 0.12 && printf done".to_owned(),
-            },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: Some(10),
-        })
+        .start_job_wait(
+            &JobStartRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                JobPayload::Command {
+                    command: "sleep 0.12 && printf done".to_owned(),
+                },
+            )
+            .with_wait_ms(10),
+        )
         .await
         .expect("slow start_job_wait");
     assert_eq!(slow.status, Some(JobStatusProto::Exited { code: 0 }));
 
     // 3. Dry-run structured Result path via start_job_wait returns inline result in 1 RTT.
     let dry = client
-        .start_job_wait(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
-                command: "echo hi".to_owned(),
-            },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: true,
-            expected_revision: None,
-            wait_ms: Some(2_000),
-        })
+        .start_job_wait(
+            &JobStartRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                JobPayload::Command {
+                    command: "echo hi".to_owned(),
+                },
+            )
+            .with_dry_run(true)
+            .with_wait_ms(2_000),
+        )
         .await
         .expect("dry start_job_wait");
     assert_eq!(dry.status, Some(JobStatusProto::Exited { code: 0 }));
@@ -1986,10 +1898,10 @@ async fn client_run_tool_sync_and_start_job_wait_handle_fast_and_slow_paths() {
     );
 
     client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close");
 }
@@ -2035,19 +1947,16 @@ async fn client_start_job_wait_errors_on_premature_sse_eof_when_job_still_runnin
 
     let client = Client::new(format!("http://{addr}")).expect("client");
     let err = client
-        .start_job_wait(&JobStartRequest {
-            session_id: SessionId("s_1".into()),
-            cap_token: "ct_1".into(),
-            payload: JobPayload::Command {
-                command: "sleep 60".into(),
-            },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: Some(10),
-        })
+        .start_job_wait(
+            &JobStartRequest::new(
+                SessionId("s_1".into()),
+                "ct_1",
+                JobPayload::Command {
+                    command: "sleep 60".into(),
+                },
+            )
+            .with_wait_ms(10),
+        )
         .await
         .expect_err("premature SSE EOF while Running must error");
     assert!(
@@ -2119,15 +2028,10 @@ async fn client_opens_v0_2_session_and_delegates_resources_and_grants_over_http(
     // Attenuate by dropping workspace resource.
     let dropped = client
         .delegate_session(
-            &SessionDelegateRequest {
-                session_id: opened.session_id.clone(),
-                cap_token: opened.cap_token.clone(),
-                capabilities: vec![Capability("proc.spawn".to_owned())],
-                ttl_secs: Some(60),
-                allow_in_process_providers: None,
-                resources: None,
-            }
-            .with_resources(vec![]),
+            &SessionDelegateRequest::new(opened.session_id.clone(), opened.cap_token.clone())
+                .with_capabilities(vec![Capability("proc.spawn".to_owned())])
+                .with_ttl_secs(60)
+                .with_resources(vec![]),
         )
         .await
         .expect("delegate dropping workspace");
@@ -2142,15 +2046,10 @@ async fn client_opens_v0_2_session_and_delegates_resources_and_grants_over_http(
     // Attenuate keeping workspace resource.
     let kept = client
         .delegate_session(
-            &SessionDelegateRequest {
-                session_id: opened.session_id.clone(),
-                cap_token: opened.cap_token.clone(),
-                capabilities: vec![Capability("fs.read($workspace)".to_owned())],
-                ttl_secs: Some(60),
-                allow_in_process_providers: None,
-                resources: None,
-            }
-            .with_resources(vec![axp_proto::ResourceRef::workspace(&ws_str)]),
+            &SessionDelegateRequest::new(opened.session_id.clone(), opened.cap_token.clone())
+                .with_capabilities(vec![Capability("fs.read($workspace)".to_owned())])
+                .with_ttl_secs(60)
+                .with_resources(vec![axp_proto::ResourceRef::workspace(&ws_str)]),
         )
         .await
         .expect("delegate keeping workspace");
@@ -2164,17 +2063,12 @@ async fn client_opens_v0_2_session_and_delegates_resources_and_grants_over_http(
     let other_ws = tempfile::tempdir().expect("other tempdir");
     let widen_err = client
         .delegate_session(
-            &SessionDelegateRequest {
-                session_id: opened.session_id,
-                cap_token: opened.cap_token,
-                capabilities: vec![Capability("proc.spawn".to_owned())],
-                ttl_secs: Some(60),
-                allow_in_process_providers: None,
-                resources: None,
-            }
-            .with_resources(vec![axp_proto::ResourceRef::workspace(
-                other_ws.path().to_string_lossy().into_owned(),
-            )]),
+            &SessionDelegateRequest::new(opened.session_id, opened.cap_token)
+                .with_capabilities(vec![Capability("proc.spawn".to_owned())])
+                .with_ttl_secs(60)
+                .with_resources(vec![axp_proto::ResourceRef::workspace(
+                    other_ws.path().to_string_lossy().into_owned(),
+                )]),
         )
         .await
         .expect_err("widening resources must fail");
@@ -2240,31 +2134,27 @@ async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
         .expect("open_session over UDS");
 
     let started = client
-        .start_job(&JobStartRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            JobPayload::Command {
                 command: "echo uds-ok".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .expect("start_job over UDS");
 
     wait_for_terminal_job(&client, &session, &started).await;
 
     let attached = client
-        .attach_job(&JobAttachRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            job_id: started.job_id.clone(),
-            from_offset: 0,
-        })
+        .attach_job(
+            &JobAttachRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                started.job_id.clone(),
+            )
+            .with_from_offset(0),
+        )
         .await
         .expect("attach_job over UDS");
 
@@ -2274,22 +2164,24 @@ async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
     assert!(saw_output, "expected job output frame over UDS SSE");
 
     let ticket = client
-        .attach_ticket(&axp_proto::JobAttachTicketRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            target: axp_proto::AttachTicketTarget::Job {
-                job_id: started.job_id.clone(),
-            },
-        })
+        .attach_ticket(
+            &axp_proto::JobAttachTicketRequest::new(
+                session.session_id.clone(),
+                axp_proto::AttachTicketTarget::Job {
+                    job_id: started.job_id.clone(),
+                },
+            )
+            .with_cap_token(session.cap_token.clone()),
+        )
         .await
         .expect("attach_ticket over UDS");
     assert!(!ticket.ticket.is_empty());
 
     client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close_session over UDS");
 
@@ -2566,10 +2458,10 @@ async fn client_drives_terminal_channel_over_tcp() {
     obs.close().await.expect("close observer ws");
 
     client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close_session");
 }
@@ -2732,10 +2624,10 @@ async fn client_drives_terminal_channel_over_unix_socket() {
     conn.close().await.expect("close UDS ws");
 
     client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close_session over UDS");
 
@@ -2788,18 +2680,15 @@ async fn run_lease_lifecycle_scenario(client: &Client, ws_str: &str) {
         .expect("open human session");
 
     let agent = client
-        .delegate_session(&SessionDelegateRequest {
-            session_id: human.session_id.clone(),
-            cap_token: human.cap_token.clone(),
-            capabilities: vec![
-                Capability("proc.spawn".to_owned()),
-                Capability("channel.control(terminal)".to_owned()),
-                Capability("channel.observe(terminal)".to_owned()),
-            ],
-            ttl_secs: Some(60),
-            allow_in_process_providers: None,
-            resources: None,
-        })
+        .delegate_session(
+            &SessionDelegateRequest::new(human.session_id.clone(), human.cap_token.clone())
+                .with_capabilities(vec![
+                    Capability("proc.spawn".to_owned()),
+                    Capability("channel.control(terminal)".to_owned()),
+                    Capability("channel.observe(terminal)".to_owned()),
+                ])
+                .with_ttl_secs(60),
+        )
         .await
         .expect("delegate agent session");
 
@@ -3206,17 +3095,11 @@ async fn run_lease_lifecycle_scenario(client: &Client, ws_str: &str) {
     assert!(closed.ok);
 
     client
-        .close_session(&SessionCloseRequest {
-            session_id: agent.session_id,
-            cap_token: agent.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(agent.session_id, agent.cap_token))
         .await
         .expect("close agent session");
     client
-        .close_session(&SessionCloseRequest {
-            session_id: human.session_id,
-            cap_token: human.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(human.session_id, human.cap_token))
         .await
         .expect("close human session");
 }

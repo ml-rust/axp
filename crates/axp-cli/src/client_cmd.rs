@@ -490,19 +490,14 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
     };
 
     let discovery = client.discover().await?;
-    let resources = args.workspace.as_ref().map(|id| {
-        vec![ResourceRef {
-            host: None,
-            kind: "workspace".to_owned(),
-            id: id.clone(),
-        }]
-    });
-    let open_req = SessionOpenRequest {
-        sandbox_tier: tier,
-        capabilities: caps.clone(),
-        resources,
-        ..SessionOpenRequest::v0_2()
-    };
+    let resources = args
+        .workspace
+        .as_ref()
+        .map(|id| vec![ResourceRef::workspace(id.clone())]);
+    let mut open_req = SessionOpenRequest::v0_2();
+    open_req.sandbox_tier = tier;
+    open_req.capabilities = caps.clone();
+    open_req.resources = resources;
     let session = match bootstrap_token.as_deref() {
         Some(tok) => client.open_session_with_token(&open_req, tok).await?,
         None => client.open_session(&open_req).await?,
@@ -550,19 +545,14 @@ async fn try_reopen_local_profile(
         return Ok(None);
     };
     let conn = Client::connect_local(app)?;
-    let resources = profile.workspace.as_ref().map(|id| {
-        vec![ResourceRef {
-            host: None,
-            kind: "workspace".to_owned(),
-            id: id.clone(),
-        }]
-    });
-    let open_req = SessionOpenRequest {
-        sandbox_tier: profile.sandbox_tier,
-        capabilities: profile.capabilities.clone(),
-        resources,
-        ..SessionOpenRequest::v0_2()
-    };
+    let resources = profile
+        .workspace
+        .as_ref()
+        .map(|id| vec![ResourceRef::workspace(id.clone())]);
+    let mut open_req = SessionOpenRequest::v0_2();
+    open_req.sandbox_tier = profile.sandbox_tier;
+    open_req.capabilities = profile.capabilities.clone();
+    open_req.resources = resources;
     let session = match conn.manifest.bootstrap_token.as_deref() {
         Some(tok) => conn.client.open_session_with_token(&open_req, tok).await?,
         None => conn.client.open_session(&open_req).await?,
@@ -596,13 +586,13 @@ pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut profile = load_profile()?;
     let mut client = Client::new(&profile.url)?;
 
-    let make_req = |p: &SavedProfile| IndexRequest {
-        session_id: SessionId(p.session_id.clone()),
-        cap_token: p.cap_token.clone(),
-        namespace: args.namespace.clone(),
-        query: args.query.clone(),
-        limit: args.limit,
-        cursor: args.cursor.clone(),
+    let make_req = |p: &SavedProfile| {
+        let mut req = IndexRequest::new(SessionId(p.session_id.clone()), p.cap_token.clone());
+        req.namespace = args.namespace.clone();
+        req.query = args.query.clone();
+        req.limit = args.limit;
+        req.cursor = args.cursor.clone();
+        req
     };
 
     let resp = match client.index(&make_req(&profile)).await {
@@ -642,10 +632,12 @@ pub async fn describe(args: DescribeArgs) -> Result<(), Box<dyn std::error::Erro
     let mut profile = load_profile()?;
     let mut client = Client::new(&profile.url)?;
 
-    let make_req = |p: &SavedProfile| DescribeRequest {
-        session_id: SessionId(p.session_id.clone()),
-        cap_token: p.cap_token.clone(),
-        name: args.name.clone(),
+    let make_req = |p: &SavedProfile| {
+        DescribeRequest::new(
+            SessionId(p.session_id.clone()),
+            p.cap_token.clone(),
+            args.name.clone(),
+        )
     };
 
     let detail = match client.describe(&make_req(&profile)).await {
@@ -679,19 +671,16 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     let mut profile = load_profile()?;
     let mut client = Client::new(&profile.url)?;
 
-    let make_req = |p: &SavedProfile| JobStartRequest {
-        session_id: SessionId(p.session_id.clone()),
-        cap_token: p.cap_token.clone(),
-        payload: JobPayload::Capability {
-            name: args.capability.clone(),
-            params: params_val.clone(),
-        },
-        cwd: None,
-        capabilities: Vec::new(),
-        idempotency_key: None,
-        dry_run: false,
-        expected_revision: None,
-        wait_ms: Some(args.wait_ms),
+    let make_req = |p: &SavedProfile| {
+        JobStartRequest::new(
+            SessionId(p.session_id.clone()),
+            p.cap_token.clone(),
+            JobPayload::Capability {
+                name: args.capability.clone(),
+                params: params_val.clone(),
+            },
+        )
+        .with_wait_ms(args.wait_ms)
     };
 
     let started = match client.start_job(&make_req(&profile)).await {
@@ -721,12 +710,11 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
             && !matches!(final_status, Some(JobStatusProto::AwaitingApproval { .. })));
     if needs_stream {
         let mut stream = client
-            .attach_job_events_stream(&JobAttachRequest {
-                session_id: SessionId(profile.session_id.clone()),
-                cap_token: profile.cap_token.clone(),
-                job_id: started.job_id.clone(),
-                from_offset: 0,
-            })
+            .attach_job_events_stream(&JobAttachRequest::new(
+                SessionId(profile.session_id.clone()),
+                profile.cap_token.clone(),
+                started.job_id.clone(),
+            ))
             .await?;
         while let Some(frame) = stream.next_event().await? {
             match frame {
@@ -745,12 +733,11 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
                     ..
                 } => {
                     if !artifacts.iter().any(|a| a.artifact_id == artifact_id) {
-                        artifacts.push(axp_proto::ArtifactRef {
+                        artifacts.push(axp_proto::ArtifactRef::new(
                             artifact_id,
                             media_type,
                             byte_len,
-                            filename: None,
-                        });
+                        ));
                     }
                 }
                 JobEventFrame::AwaitingApproval {
@@ -994,10 +981,10 @@ pub async fn disconnect(args: DisconnectArgs) -> Result<(), Box<dyn std::error::
         && let Ok(client) = Client::new(&profile.url)
     {
         let _ = client
-            .close_session(&SessionCloseRequest {
-                session_id: SessionId(profile.session_id),
-                cap_token: profile.cap_token,
-            })
+            .close_session(&SessionCloseRequest::new(
+                SessionId(profile.session_id),
+                profile.cap_token,
+            ))
             .await;
     }
     match fs::remove_file(&path) {

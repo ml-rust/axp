@@ -73,19 +73,13 @@ fn spawn_session(runtime: &AxpRuntime, ws: &Path, options: SessionOptions) -> (S
 
 #[cfg(unix)]
 fn command(sid: &SessionId, command: &str) -> JobStartRequest {
-    JobStartRequest {
-        session_id: sid.clone(),
-        cap_token: String::new(),
-        payload: JobPayload::Command {
+    JobStartRequest::new(
+        sid.clone(),
+        String::new(),
+        JobPayload::Command {
             command: command.to_owned(),
         },
-        cwd: None,
-        capabilities: Vec::new(),
-        idempotency_key: None,
-        dry_run: false,
-        expected_revision: None,
-        wait_ms: None,
-    }
+    )
 }
 
 #[cfg(unix)]

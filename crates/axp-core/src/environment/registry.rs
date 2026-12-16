@@ -387,11 +387,11 @@ impl EnvironmentStateSource for EnvironmentRegistryInner {
             if prefix.is_some_and(|p| !uri.starts_with(p)) {
                 continue;
             }
-            out.push(StateSummary {
+            out.push(StateSummary::new(
                 uri,
-                content_type: ENVIRONMENT_STATE_CONTENT_TYPE.to_owned(),
-                revision: entry.state_revision,
-            });
+                ENVIRONMENT_STATE_CONTENT_TYPE.to_owned(),
+                entry.state_revision,
+            ));
         }
         out
     }
@@ -411,12 +411,12 @@ impl EnvironmentStateSource for EnvironmentRegistryInner {
         let revision = entry.state_revision;
         drop(envs);
         let value = serde_json::to_value(report).ok()?;
-        Some(StateEntry {
-            uri: environment_uri(environment_id),
-            content_type: ENVIRONMENT_STATE_CONTENT_TYPE.to_owned(),
+        Some(StateEntry::new(
+            environment_uri(environment_id),
+            ENVIRONMENT_STATE_CONTENT_TYPE.to_owned(),
             revision,
             value,
-        })
+        ))
     }
 
     fn can_observe_env(&self, session_id: &SessionId, environment_id: &str) -> bool {
@@ -1115,11 +1115,7 @@ impl EnvironmentRegistry {
         let initial_grants: Vec<GrantReport> = pinned
             .resolved_grants
             .iter()
-            .map(|g| GrantReport {
-                grant: g.wire_grant().clone(),
-                enforced_by: grant_enforced_by(g),
-                guarantees: Vec::new(),
-            })
+            .map(|g| GrantReport::new(g.wire_grant().clone(), grant_enforced_by(g)))
             .collect();
         let limits = EnvironmentLimits {
             cpus: template.cpus,
@@ -2266,11 +2262,8 @@ pub(super) fn populate_grant_reports(
             } else {
                 Vec::new()
             };
-            GrantReport {
-                grant: g.wire_grant().clone(),
-                enforced_by: grant_enforced_by(g),
-                guarantees,
-            }
+            GrantReport::new(g.wire_grant().clone(), grant_enforced_by(g))
+                .with_guarantees(guarantees)
         })
         .collect()
 }
@@ -2400,17 +2393,13 @@ pub(super) fn failure_error_detail(
             serde_json::Value::String(chk.to_owned()),
         );
     }
-    ErrorDetail {
-        kind: match cause {
-            EnvironmentFailureCause::CreateTimeout => ErrorKind::Timeout,
-            EnvironmentFailureCause::AdoptFailed => ErrorKind::Conflict,
-            _ => ErrorKind::Internal,
-        },
-        retryable: matches!(cause, EnvironmentFailureCause::AdoptFailed),
-        retry_after_ms: None,
-        field_path: None,
-        details: Some(details),
-    }
+    ErrorDetail::new(match cause {
+        EnvironmentFailureCause::CreateTimeout => ErrorKind::Timeout,
+        EnvironmentFailureCause::AdoptFailed => ErrorKind::Conflict,
+        _ => ErrorKind::Internal,
+    })
+    .with_retryable(matches!(cause, EnvironmentFailureCause::AdoptFailed))
+    .with_details(details)
 }
 
 pub(super) fn is_adopt_lock_error(err: &Error) -> bool {

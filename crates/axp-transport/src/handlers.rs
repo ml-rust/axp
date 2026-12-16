@@ -274,10 +274,7 @@ fn negotiate_profiles(
     let mut negotiated = BTreeMap::new();
     negotiated.insert(
         PROFILE_CORE.to_owned(),
-        NegotiatedProfile {
-            version: core_version.to_owned(),
-            optional: Vec::new(),
-        },
+        NegotiatedProfile::new(core_version),
     );
 
     let is_vendor_profile = |name: &str| -> bool {
@@ -321,10 +318,7 @@ fn negotiate_profiles(
         };
         negotiated.insert(
             name.to_owned(),
-            NegotiatedProfile {
-                version: version.to_owned(),
-                optional,
-            },
+            NegotiatedProfile::new(version).with_optional(optional),
         );
     };
 
@@ -621,10 +615,10 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
             )));
         }
     };
-    Ok(SessionAuditEvent {
-        ts_millis: system_time_to_millis(event.timestamp),
+    Ok(SessionAuditEvent::new(
+        system_time_to_millis(event.timestamp),
         kind,
-    })
+    ))
 }
 
 // ── Method handlers ────────────────────────────────────────────────────────────
@@ -837,11 +831,10 @@ pub(crate) async fn open_session_with_durability(
                             path: PathBuf::from("$workspace"),
                         }
                     })?;
-                    let res = vec![ResourceRef {
-                        host: Some(state.policy.host_id.clone()),
-                        kind: "workspace".to_owned(),
-                        id: "ws_default".to_owned(),
-                    }];
+                    let res = vec![
+                        ResourceRef::new("workspace", "ws_default")
+                            .with_host(state.policy.host_id.clone()),
+                    ];
                     (Some(ws), res, true, EphemeralDirGuard(None), None)
                 }
                 Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
@@ -863,11 +856,10 @@ pub(crate) async fn open_session_with_durability(
                             path: PathBuf::from("$workspace"),
                         }
                     })?;
-                    let res = vec![ResourceRef {
-                        host: Some(state.policy.host_id.clone()),
-                        kind: "workspace".to_owned(),
-                        id: "ws_default".to_owned(),
-                    }];
+                    let res = vec![
+                        ResourceRef::new("workspace", "ws_default")
+                            .with_host(state.policy.host_id.clone()),
+                    ];
                     (Some(ws), res, true, guard, None)
                 }
                 Some(crate::DefaultWorkspace::Empty) => {
@@ -943,11 +935,10 @@ pub(crate) async fn open_session_with_durability(
                             }
                             .into());
                         }
-                        resolved_refs.push(ResourceRef {
-                            host: Some(state.policy.host_id.clone()),
-                            kind: "environment".to_owned(),
-                            id: r.id.clone(),
-                        });
+                        resolved_refs.push(
+                            ResourceRef::new("environment", r.id.clone())
+                                .with_host(state.policy.host_id.clone()),
+                        );
                         bound_env = Some(snap);
                         continue;
                     }
@@ -973,11 +964,10 @@ pub(crate) async fn open_session_with_durability(
                     }
                     let ws = Workspace::new(&r.id)?;
                     check_workspace_roots(&ws)?;
-                    resolved_refs.push(ResourceRef {
-                        host: Some(state.policy.host_id.clone()),
-                        kind: "workspace".to_owned(),
-                        id: ws.root().to_string_lossy().into_owned(),
-                    });
+                    resolved_refs.push(
+                        ResourceRef::new("workspace", ws.root().to_string_lossy().into_owned())
+                            .with_host(state.policy.host_id.clone()),
+                    );
                     bound_ws = Some(ws);
                 }
                 (
@@ -1090,25 +1080,20 @@ pub(crate) async fn open_session_with_durability(
             && state.runtime.is_durable()
             && !state.policy.reattach_window.is_zero()
             && !bound_env_never_adopts;
-        let resp = SessionOpenResponse {
-            session_id: id.clone(),
-            granted_tier: sandbox_tier,
-            cap_token: cap_token.expose().to_owned(),
-            protocol_version: Some(PROTOCOL_VERSION.to_owned()),
-            features: Vec::new(),
-            host_id: Some(state.policy.host_id.clone()),
-            resources: Some(resources.clone()),
-            profiles: Some(negotiated_profiles.clone()),
-            grants: Some(grants),
-            lifecycle: Some(SessionLifecycle {
-                durable: durable && state.runtime.is_durable(),
-                idle_timeout_ms: state
-                    .policy
-                    .session_idle_timeout
-                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-                reattach_running: Some(reattach_running),
-            }),
-        };
+        let mut lifecycle = SessionLifecycle::new()
+            .with_durable(durable && state.runtime.is_durable())
+            .with_reattach_running(reattach_running);
+        lifecycle.idle_timeout_ms = state
+            .policy
+            .session_idle_timeout
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let resp = SessionOpenResponse::new(id.clone(), sandbox_tier, cap_token.expose())
+            .with_protocol_version(PROTOCOL_VERSION)
+            .with_host_id(state.policy.host_id.clone())
+            .with_resources(resources.clone())
+            .with_profiles(negotiated_profiles.clone())
+            .with_grants(grants)
+            .with_lifecycle(lifecycle);
         state.sessions.open_with_options(
             id.clone(),
             workspace,
@@ -1206,18 +1191,9 @@ pub(crate) async fn open_session_with_durability(
     let negotiated_features = negotiate_features(&req.features);
     let id = state.next_session_id()?;
     let cap_token = axp_core::CapToken::generate()?;
-    let resp = SessionOpenResponse {
-        cap_token: cap_token.expose().to_owned(),
-        session_id: id.clone(),
-        granted_tier: sandbox_tier,
-        protocol_version: Some(PROTOCOL_VERSION_0_1.to_owned()),
-        features: negotiated_features,
-        host_id: None,
-        resources: None,
-        profiles: None,
-        grants: None,
-        lifecycle: None,
-    };
+    let resp = SessionOpenResponse::new(id.clone(), sandbox_tier, cap_token.expose())
+        .with_protocol_version(PROTOCOL_VERSION_0_1)
+        .with_features(negotiated_features);
     state.sessions.open_with_options(
         id.clone(),
         Some(workspace),
@@ -1345,13 +1321,14 @@ pub(crate) async fn session_delegate(
         return Err(err.into());
     }
     let is_v0_2 = delegated.is_v0_2;
-    to_value(&SessionDelegateResponse {
-        session_id: delegated.session_id,
-        granted_tier: delegated.granted_tier,
-        cap_token: delegated.cap_token.expose().to_owned(),
-        resources: is_v0_2.then_some(delegated.resources),
-        grants: is_v0_2.then_some(delegated.grants),
-    })
+    let mut resp = SessionDelegateResponse::new(
+        delegated.session_id,
+        delegated.granted_tier,
+        delegated.cap_token.expose(),
+    );
+    resp.resources = is_v0_2.then_some(delegated.resources);
+    resp.grants = is_v0_2.then_some(delegated.grants);
+    to_value(&resp)
 }
 
 /// Handle `session.close`: close a live session.
@@ -1373,7 +1350,7 @@ pub(crate) async fn session_close(
         .map_err(|_| TransportError::Unauthorized)?;
     state.cleanup_ephemeral_workspace(&req.session_id);
     state.purge_inactive_attach_tickets();
-    to_value(&SessionCloseResponse { ok: true })
+    to_value(&SessionCloseResponse::new(true))
 }
 
 /// Handle `session.audit`: return audit events for a live session.
@@ -1400,7 +1377,7 @@ pub(crate) async fn session_audit(
             .map(audit_event_to_wire)
             .collect::<Result<Vec<_>, _>>()?
     };
-    let resp = SessionAuditResponse { events };
+    let resp = SessionAuditResponse::new(events);
     to_value(&resp)
 }
 
@@ -1499,14 +1476,15 @@ pub(crate) fn parse_index_raw(
     }
     let p: IndexParamsOptionalAuth =
         crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    Ok(IndexRequest {
-        session_id: resolve_session_id(p.session_id, session_header)?,
-        cap_token: resolve_cap_token(p.cap_token, bearer)?,
-        namespace: p.namespace,
-        query: p.query,
-        limit: p.limit,
-        cursor: p.cursor,
-    })
+    let mut req = IndexRequest::new(
+        resolve_session_id(p.session_id, session_header)?,
+        resolve_cap_token(p.cap_token, bearer)?,
+    );
+    req.namespace = p.namespace;
+    req.query = p.query;
+    req.limit = p.limit;
+    req.cursor = p.cursor;
+    Ok(req)
 }
 
 pub(crate) fn parse_state_read_raw(
@@ -1529,11 +1507,11 @@ pub(crate) fn parse_state_read_raw(
     }
     let p: StateReadParamsOptionalAuth =
         crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    Ok(StateReadRequest {
-        session_id: resolve_session_id(p.session_id, session_header)?,
-        cap_token: resolve_cap_token(p.cap_token, bearer)?,
-        uri: p.uri,
-    })
+    Ok(StateReadRequest::new(
+        resolve_session_id(p.session_id, session_header)?,
+        resolve_cap_token(p.cap_token, bearer)?,
+        p.uri,
+    ))
 }
 
 pub(crate) fn parse_describe_raw(
@@ -1556,11 +1534,11 @@ pub(crate) fn parse_describe_raw(
     }
     let p: DescribeParamsOptionalAuth =
         crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    Ok(DescribeRequest {
-        session_id: resolve_session_id(p.session_id, session_header)?,
-        cap_token: resolve_cap_token(p.cap_token, bearer)?,
-        name: p.name,
-    })
+    Ok(DescribeRequest::new(
+        resolve_session_id(p.session_id, session_header)?,
+        resolve_cap_token(p.cap_token, bearer)?,
+        p.name,
+    ))
 }
 
 pub(crate) fn parse_job_start_raw(
@@ -1596,17 +1574,18 @@ pub(crate) fn parse_job_start_raw(
     }
     let p: JobStartParamsOptionalAuth =
         crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    Ok(JobStartRequest {
-        session_id: resolve_session_id(p.session_id, session_header)?,
-        cap_token: resolve_cap_token(p.cap_token, bearer)?,
-        payload: p.payload,
-        cwd: p.cwd,
-        capabilities: p.capabilities,
-        idempotency_key: p.idempotency_key,
-        dry_run: p.dry_run,
-        expected_revision: p.expected_revision,
-        wait_ms: p.wait_ms,
-    })
+    let mut req = JobStartRequest::new(
+        resolve_session_id(p.session_id, session_header)?,
+        resolve_cap_token(p.cap_token, bearer)?,
+        p.payload,
+    )
+    .with_capabilities(p.capabilities)
+    .with_dry_run(p.dry_run);
+    req.cwd = p.cwd;
+    req.idempotency_key = p.idempotency_key;
+    req.expected_revision = p.expected_revision;
+    req.wait_ms = p.wait_ms;
+    Ok(req)
 }
 
 /// Handle `axp.index`: return the capability catalog for a session.
@@ -1810,11 +1789,11 @@ pub(crate) async fn job_attach_ticket(
     match &req.target {
         axp_proto::AttachTicketTarget::Job { job_id } => {
             require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
-            let _ = state.engine.status(&JobStatusRequest {
-                session_id: req.session_id.clone(),
-                cap_token: req.cap_token.clone(),
-                job_id: job_id.clone(),
-            })?;
+            let _ = state.engine.status(&JobStatusRequest::new(
+                req.session_id.clone(),
+                req.cap_token.clone(),
+                job_id.clone(),
+            ))?;
         }
         axp_proto::AttachTicketTarget::StateSubscribe { .. } => {
             require_session_profile(state, &req.session_id, PROFILE_STATE)?;
@@ -2183,13 +2162,7 @@ fn default_error_detail_for_code(code: i64) -> axp_proto::ErrorDetail {
         | crate::jsonrpc::NOT_IMPLEMENTED => ErrorKind::InvalidParams,
         _ => ErrorKind::Internal,
     };
-    ErrorDetail {
-        kind,
-        retryable: false,
-        retry_after_ms: None,
-        field_path: None,
-        details: None,
-    }
+    ErrorDetail::new(kind)
 }
 
 /// Build a JSON error response with an HTTP `status` and `{ error: { code, message, data } }` body.

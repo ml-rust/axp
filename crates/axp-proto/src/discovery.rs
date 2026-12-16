@@ -16,11 +16,22 @@ pub const MAX_CAPABILITY_DESC_LEN: usize = 120;
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct IndexEntry {
     /// The capability name.
     pub name: String,
     /// A one-line human-readable description.
     pub desc: String,
+}
+
+impl IndexEntry {
+    #[must_use]
+    pub fn new(name: impl Into<String>, desc: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            desc: desc.into(),
+        }
+    }
 }
 
 /// Safety and behavioral annotations for a capability returned by `axp.describe`.
@@ -30,6 +41,7 @@ pub struct IndexEntry {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct CapabilityAnnotations {
     /// Whether the capability only reads state without mutating it.
     #[serde(default)]
@@ -45,8 +57,40 @@ pub struct CapabilityAnnotations {
     pub requires_approval: bool,
 }
 
+impl CapabilityAnnotations {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    #[must_use]
+    pub fn with_destructive(mut self, destructive: bool) -> Self {
+        self.destructive = destructive;
+        self
+    }
+
+    #[must_use]
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
+        self
+    }
+
+    #[must_use]
+    pub fn with_requires_approval(mut self, requires_approval: bool) -> Self {
+        self.requires_approval = requires_approval;
+        self
+    }
+}
+
 /// Full on-demand detail for one capability, returned by `axp.describe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CapabilityDetail {
     /// TypeScript-style signature string, e.g. `git_diff(): string`.
     pub signature: String,
@@ -60,6 +104,30 @@ pub struct CapabilityDetail {
     pub annotations: Option<CapabilityAnnotations>,
 }
 
+impl CapabilityDetail {
+    #[must_use]
+    pub fn new(signature: impl Into<String>, schema: serde_json::Value) -> Self {
+        Self {
+            signature: signature.into(),
+            schema,
+            output_schema: None,
+            annotations: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_output_schema(mut self, output_schema: serde_json::Value) -> Self {
+        self.output_schema = Some(output_schema);
+        self
+    }
+
+    #[must_use]
+    pub fn with_annotations(mut self, annotations: CapabilityAnnotations) -> Self {
+        self.annotations = Some(annotations);
+        self
+    }
+}
+
 /// `axp.index` request — session-scoped.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -67,6 +135,7 @@ pub struct CapabilityDetail {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct IndexRequest {
     /// The session to query capabilities for.
     pub session_id: SessionId,
@@ -84,6 +153,44 @@ pub struct IndexRequest {
     /// Optional opaque pagination cursor from a previous `axp.index` response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+impl IndexRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            namespace: None,
+            query: None,
+            limit: None,
+            cursor: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_query(mut self, query: impl Into<String>) -> Self {
+        self.query = Some(query.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    #[must_use]
+    pub fn with_cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
 }
 
 impl std::fmt::Debug for IndexRequest {
@@ -106,12 +213,29 @@ impl std::fmt::Debug for IndexRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct IndexResponse {
     /// Available capabilities in the session's catalog.
     pub entries: Vec<IndexEntry>,
     /// Opaque cursor for fetching the next page when more entries remain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+
+impl IndexResponse {
+    #[must_use]
+    pub fn new(entries: Vec<IndexEntry>) -> Self {
+        Self {
+            entries,
+            next_cursor: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_next_cursor(mut self, next_cursor: impl Into<String>) -> Self {
+        self.next_cursor = Some(next_cursor.into());
+        self
+    }
 }
 
 /// `axp.describe` request — fetch full detail for one capability within a session's catalog.
@@ -123,6 +247,7 @@ pub struct IndexResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct DescribeRequest {
     /// The session whose catalog to query.
     pub session_id: SessionId,
@@ -130,6 +255,21 @@ pub struct DescribeRequest {
     pub cap_token: String,
     /// The name of the capability to describe.
     pub name: String,
+}
+
+impl DescribeRequest {
+    #[must_use]
+    pub fn new(
+        session_id: SessionId,
+        cap_token: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            name: name.into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for DescribeRequest {
@@ -152,6 +292,7 @@ pub type DescribeResponse = CapabilityDetail;
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct DescribeBatchRequest {
     /// The session whose catalog to query.
     pub session_id: SessionId,
@@ -159,6 +300,17 @@ pub struct DescribeBatchRequest {
     pub cap_token: String,
     /// The names of the capabilities to describe.
     pub names: Vec<String>,
+}
+
+impl DescribeBatchRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>, names: Vec<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            names,
+        }
+    }
 }
 
 impl std::fmt::Debug for DescribeBatchRequest {
@@ -173,9 +325,17 @@ impl std::fmt::Debug for DescribeBatchRequest {
 
 /// `axp.describe_batch` response — capability details keyed by exposed capability name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DescribeBatchResponse {
     /// Full capability details keyed by capability name.
     pub capabilities: std::collections::BTreeMap<String, CapabilityDetail>,
+}
+
+impl DescribeBatchResponse {
+    #[must_use]
+    pub fn new(capabilities: std::collections::BTreeMap<String, CapabilityDetail>) -> Self {
+        Self { capabilities }
+    }
 }
 
 /// Origin-relative HTTP endpoint paths advertised by L0 endpoint discovery (`GET <base>`).
@@ -185,6 +345,7 @@ pub struct DescribeBatchResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct DiscoveryEndpoints {
     /// JSON-RPC 2.0 `POST` endpoint path (e.g. `"/"` or `"/axp"`).
     pub rpc: String,
@@ -205,6 +366,44 @@ pub struct DiscoveryEndpoints {
     pub mcp: Option<String>,
 }
 
+impl DiscoveryEndpoints {
+    #[must_use]
+    pub fn new(
+        rpc: impl Into<String>,
+        attach: impl Into<String>,
+        artifacts: impl Into<String>,
+        artifact: impl Into<String>,
+    ) -> Self {
+        Self {
+            rpc: rpc.into(),
+            attach: attach.into(),
+            artifacts: artifacts.into(),
+            artifact: artifact.into(),
+            state_subscribe: None,
+            channel_attach: None,
+            mcp: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_state_subscribe(mut self, state_subscribe: impl Into<String>) -> Self {
+        self.state_subscribe = Some(state_subscribe.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_channel_attach(mut self, channel_attach: impl Into<String>) -> Self {
+        self.channel_attach = Some(channel_attach.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: impl Into<String>) -> Self {
+        self.mcp = Some(mcp.into());
+        self
+    }
+}
+
 /// Unauthenticated Layer 0 (L0) endpoint discovery document served on `GET <base>`.
 ///
 /// Exposes strictly basic AXP protocol metadata so humans and unfamiliar AI agents can
@@ -216,6 +415,7 @@ pub struct DiscoveryEndpoints {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct DiscoveryDocument {
     /// Protocol identifier; always `"axp"`.
     pub protocol: String,
@@ -238,6 +438,39 @@ pub struct DiscoveryDocument {
     pub quickstart: Vec<String>,
 }
 
+impl DiscoveryDocument {
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        protocol: impl Into<String>,
+        protocol_version: impl Into<String>,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        spec_url: impl Into<String>,
+        docs_url: impl Into<String>,
+        endpoints: DiscoveryEndpoints,
+        quickstart: Vec<String>,
+    ) -> Self {
+        Self {
+            protocol: protocol.into(),
+            protocol_version: protocol_version.into(),
+            supported_versions: Vec::new(),
+            title: title.into(),
+            summary: summary.into(),
+            spec_url: spec_url.into(),
+            docs_url: docs_url.into(),
+            endpoints,
+            quickstart,
+        }
+    }
+
+    #[must_use]
+    pub fn with_supported_versions(mut self, supported_versions: Vec<String>) -> Self {
+        self.supported_versions = supported_versions;
+        self
+    }
+}
+
 /// Local run-directory endpoint discovery manifest written to
 /// `<run_dir>/<app>/<pid>.json` (and `latest.json`) with `0600` permissions.
 ///
@@ -249,6 +482,7 @@ pub struct DiscoveryDocument {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct LocalEndpointManifest {
     /// Protocol identifier; always `"axp"`.
     pub protocol: String,
@@ -271,6 +505,48 @@ pub struct LocalEndpointManifest {
     /// Optional public display title of the host instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+}
+
+impl LocalEndpointManifest {
+    #[must_use]
+    pub fn new(
+        protocol: impl Into<String>,
+        protocol_version: impl Into<String>,
+        app: impl Into<String>,
+        pid: u32,
+        started_at_millis: u64,
+        url: impl Into<String>,
+    ) -> Self {
+        Self {
+            protocol: protocol.into(),
+            protocol_version: protocol_version.into(),
+            supported_versions: Vec::new(),
+            app: app.into(),
+            pid,
+            started_at_millis,
+            url: url.into(),
+            bootstrap_token: None,
+            title: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_supported_versions(mut self, supported_versions: Vec<String>) -> Self {
+        self.supported_versions = supported_versions;
+        self
+    }
+
+    #[must_use]
+    pub fn with_bootstrap_token(mut self, bootstrap_token: impl Into<String>) -> Self {
+        self.bootstrap_token = Some(bootstrap_token.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
 }
 
 impl std::fmt::Debug for LocalEndpointManifest {

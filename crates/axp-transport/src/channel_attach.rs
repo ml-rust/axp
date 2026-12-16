@@ -98,16 +98,10 @@ impl IntoResponse for ChannelAttachError {
 }
 
 fn profile_unavailable_response(profile: &str) -> Response {
-    let detail = ErrorDetail {
-        kind: ErrorKind::InvalidParams,
-        retryable: false,
-        retry_after_ms: None,
-        field_path: None,
-        details: Some(serde_json::json!({
-            "reason": "profile_unavailable",
-            "missing": [profile],
-        })),
-    };
+    let detail = ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
+        "reason": "profile_unavailable",
+        "missing": [profile],
+    }));
     crate::codec::json_response(
         StatusCode::NOT_IMPLEMENTED,
         &serde_json::json!({
@@ -310,16 +304,14 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
 }
 
 async fn send_rate_limited_and_close(socket: &mut WebSocket) {
-    let err_frame = ChannelControlFrame::Error(ErrorDetail {
-        kind: ErrorKind::RateLimited,
-        retryable: true,
-        retry_after_ms: None,
-        field_path: None,
-        details: Some(serde_json::json!({
-            "reason": "rate_limited",
-            "message": "channel sequenced frame rate limit exceeded",
-        })),
-    });
+    let err_frame = ChannelControlFrame::Error(
+        ErrorDetail::new(ErrorKind::RateLimited)
+            .with_retryable(true)
+            .with_details(serde_json::json!({
+                "reason": "rate_limited",
+                "message": "channel sequenced frame rate limit exceeded",
+            })),
+    );
     let _ = send_control_frame(socket, &err_frame).await;
     send_close(socket, 1008, "rate limited").await;
 }
@@ -333,17 +325,15 @@ enum UpWorkResult {
 }
 
 async fn send_up_window_full_and_close(socket: &mut WebSocket, up_next_seq: u64) {
-    let err_frame = ChannelControlFrame::Error(ErrorDetail {
-        kind: ErrorKind::Conflict,
-        retryable: true,
-        retry_after_ms: None,
-        field_path: None,
-        details: Some(serde_json::json!({
-            "reason": "up_window_full",
-            "up_next_seq": up_next_seq,
-            "message": "channel input window full",
-        })),
-    });
+    let err_frame = ChannelControlFrame::Error(
+        ErrorDetail::new(ErrorKind::Conflict)
+            .with_retryable(true)
+            .with_details(serde_json::json!({
+                "reason": "up_window_full",
+                "up_next_seq": up_next_seq,
+                "message": "channel input window full",
+            })),
+    );
     let _ = send_control_frame(socket, &err_frame).await;
     send_close(socket, 1013, "try again later").await;
 }
@@ -567,30 +557,26 @@ async fn handle_channel_ws(
                                 earliest_seq,
                                 latest_seq,
                             } => {
-                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
-                                    kind: ErrorKind::Conflict,
-                                    retryable: true,
-                                    retry_after_ms: None,
-                                    field_path: None,
-                                    details: Some(serde_json::json!({
-                                        "reason": "slow_consumer",
-                                        "earliest_seq": earliest_seq,
-                                        "latest_seq": latest_seq,
-                                    })),
-                                });
+                                let err_frame = ChannelControlFrame::Error(
+                                    ErrorDetail::new(ErrorKind::Conflict)
+                                        .with_retryable(true)
+                                        .with_details(serde_json::json!({
+                                            "reason": "slow_consumer",
+                                            "earliest_seq": earliest_seq,
+                                            "latest_seq": latest_seq,
+                                        })),
+                                );
                                 let _ = send_control_frame(&mut socket, &err_frame).await;
                                 send_close(&mut socket, 1013, "slow consumer").await;
                             }
                             ChannelDetachReason::ControllerStalled => {
-                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
-                                    kind: ErrorKind::Conflict,
-                                    retryable: true,
-                                    retry_after_ms: None,
-                                    field_path: None,
-                                    details: Some(serde_json::json!({
-                                        "reason": "slow_consumer",
-                                    })),
-                                });
+                                let err_frame = ChannelControlFrame::Error(
+                                    ErrorDetail::new(ErrorKind::Conflict)
+                                        .with_retryable(true)
+                                        .with_details(serde_json::json!({
+                                            "reason": "slow_consumer",
+                                        })),
+                                );
                                 let _ = send_control_frame(&mut socket, &err_frame).await;
                                 send_close(&mut socket, 1013, "controller stalled").await;
                             }
@@ -598,31 +584,27 @@ async fn handle_channel_ws(
                                 control_epoch,
                                 epoch_end_seq,
                             } => {
-                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
-                                    kind: ErrorKind::Conflict,
-                                    retryable: false,
-                                    retry_after_ms: None,
-                                    field_path: None,
-                                    details: Some(serde_json::json!({
-                                        "reason": "control_taken",
-                                        "control_epoch": control_epoch,
-                                        "epoch_end_seq": epoch_end_seq,
-                                    })),
-                                });
+                                let err_frame = ChannelControlFrame::Error(
+                                    ErrorDetail::new(ErrorKind::Conflict).with_details(
+                                        serde_json::json!({
+                                            "reason": "control_taken",
+                                            "control_epoch": control_epoch,
+                                            "epoch_end_seq": epoch_end_seq,
+                                        }),
+                                    ),
+                                );
                                 let _ = send_control_frame(&mut socket, &err_frame).await;
                                 send_close(&mut socket, 1008, "control taken").await;
                             }
                             ChannelDetachReason::ObserverLimit => {
-                                let err_frame = ChannelControlFrame::Error(ErrorDetail {
-                                    kind: ErrorKind::InvalidParams,
-                                    retryable: false,
-                                    retry_after_ms: None,
-                                    field_path: None,
-                                    details: Some(serde_json::json!({
-                                        "reason": "resource_limit",
-                                        "limit": "max_observers",
-                                    })),
-                                });
+                                let err_frame = ChannelControlFrame::Error(
+                                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(
+                                        serde_json::json!({
+                                            "reason": "resource_limit",
+                                            "limit": "max_observers",
+                                        }),
+                                    ),
+                                );
                                 let _ = send_control_frame(&mut socket, &err_frame).await;
                                 send_close(&mut socket, 1008, "max_observers exceeded").await;
                             }
@@ -682,32 +664,28 @@ async fn handle_channel_ws(
                         control_epoch,
                         epoch_end_seq,
                     }) => {
-                        let err_frame = ChannelControlFrame::Error(ErrorDetail {
-                            kind: ErrorKind::Conflict,
-                            retryable: false,
-                            retry_after_ms: None,
-                            field_path: None,
-                            details: Some(serde_json::json!({
-                                "reason": "control_taken",
-                                "control_epoch": control_epoch,
-                                "epoch_end_seq": epoch_end_seq,
-                            })),
-                        });
+                        let err_frame = ChannelControlFrame::Error(
+                            ErrorDetail::new(ErrorKind::Conflict).with_details(
+                                serde_json::json!({
+                                    "reason": "control_taken",
+                                    "control_epoch": control_epoch,
+                                    "epoch_end_seq": epoch_end_seq,
+                                }),
+                            ),
+                        );
                         let _ = send_control_frame(&mut socket, &err_frame).await;
                         send_close(&mut socket, 1008, "control taken").await;
                         break;
                     }
                     Some(AttachmentCommand::EvictObserver) => {
-                        let err_frame = ChannelControlFrame::Error(ErrorDetail {
-                            kind: ErrorKind::InvalidParams,
-                            retryable: false,
-                            retry_after_ms: None,
-                            field_path: None,
-                            details: Some(serde_json::json!({
-                                "reason": "resource_limit",
-                                "limit": "max_observers",
-                            })),
-                        });
+                        let err_frame = ChannelControlFrame::Error(
+                            ErrorDetail::new(ErrorKind::InvalidParams).with_details(
+                                serde_json::json!({
+                                    "reason": "resource_limit",
+                                    "limit": "max_observers",
+                                }),
+                            ),
+                        );
                         let _ = send_control_frame(&mut socket, &err_frame).await;
                         send_close(&mut socket, 1008, "max_observers exceeded").await;
                         break;
@@ -960,10 +938,7 @@ mod tests {
                     protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
                     negotiated_profiles: std::collections::BTreeMap::from([(
                         axp_proto::PROFILE_CORE.to_owned(),
-                        axp_proto::NegotiatedProfile {
-                            version: "0.2".to_owned(),
-                            optional: Vec::new(),
-                        },
+                        axp_proto::NegotiatedProfile::new("0.2"),
                     )]),
                     ..axp_core::SessionOptions::default()
                 },
@@ -1016,17 +991,11 @@ mod tests {
                     negotiated_profiles: std::collections::BTreeMap::from([
                         (
                             axp_proto::PROFILE_CORE.to_owned(),
-                            axp_proto::NegotiatedProfile {
-                                version: "0.2".to_owned(),
-                                optional: Vec::new(),
-                            },
+                            axp_proto::NegotiatedProfile::new("0.2"),
                         ),
                         (
                             axp_proto::PROFILE_CHANNEL.to_owned(),
-                            axp_proto::NegotiatedProfile {
-                                version: "0.1".to_owned(),
-                                optional: Vec::new(),
-                            },
+                            axp_proto::NegotiatedProfile::new("0.1"),
                         ),
                     ]),
                     ..axp_core::SessionOptions::default()

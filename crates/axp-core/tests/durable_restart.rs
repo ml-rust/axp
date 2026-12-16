@@ -49,19 +49,15 @@ fn number(id: &str) -> u64 {
 
 #[cfg(unix)]
 fn command(sid: &SessionId, command: &str, key: Option<&str>) -> JobStartRequest {
-    JobStartRequest {
-        session_id: sid.clone(),
-        cap_token: String::new(),
-        payload: JobPayload::Command {
+    let mut req = JobStartRequest::new(
+        sid.clone(),
+        String::new(),
+        JobPayload::Command {
             command: command.to_owned(),
         },
-        cwd: None,
-        capabilities: Vec::new(),
-        idempotency_key: key.map(str::to_owned),
-        dry_run: false,
-        expected_revision: None,
-        wait_ms: None,
-    }
+    );
+    req.idempotency_key = key.map(str::to_owned);
+    req
 }
 
 #[cfg(unix)]
@@ -357,13 +353,7 @@ mod channels {
             (axp_proto::PROFILE_CHANNEL, "0.1"),
             (axp_proto::PROFILE_TERMINAL, "0.1"),
         ] {
-            profiles.insert(
-                name.to_owned(),
-                NegotiatedProfile {
-                    version: version.to_owned(),
-                    optional: Vec::new(),
-                },
-            );
+            profiles.insert(name.to_owned(), NegotiatedProfile::new(version.to_owned()));
         }
         SessionOptions {
             protocol_version: PROTOCOL_VERSION.to_owned(),

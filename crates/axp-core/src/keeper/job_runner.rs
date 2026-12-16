@@ -35,13 +35,7 @@ pub fn exit_record_to_job_status(record: &KeeperExitRecord) -> JobStatus {
         KeeperExitReason::Killed | KeeperExitReason::SessionExpired => JobStatus::Killed,
         KeeperExitReason::TimedOut => JobStatus::Failed {
             reason: "job timed out".to_owned(),
-            detail: Some(ErrorDetail {
-                kind: ErrorKind::Timeout,
-                retryable: true,
-                retry_after_ms: None,
-                field_path: None,
-                details: None,
-            }),
+            detail: Some(ErrorDetail::new(ErrorKind::Timeout).with_retryable(true)),
         },
         KeeperExitReason::LogOverflow => JobStatus::Failed {
             reason: "log buffer overflow".to_owned(),

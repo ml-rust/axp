@@ -118,11 +118,10 @@ impl StudioHost {
         capabilities: CapabilitySet,
     ) -> Result<(SessionId, CapToken)> {
         let ws = Workspace::new(workspace)?;
-        let resources = vec![ResourceRef {
-            host: Some("local".to_owned()),
-            kind: "workspace".to_owned(),
-            id: ws.root().to_string_lossy().into_owned(),
-        }];
+        let resources = vec![
+            ResourceRef::new("workspace", ws.root().to_string_lossy().into_owned())
+                .with_host("local"),
+        ];
         Ok(self.runtime.open_session(
             Some(ws),
             tier,
@@ -270,20 +269,17 @@ impl StudioHost {
         session_id: &SessionId,
         call: RunTool,
     ) -> Result<JobStartResponse> {
-        let req = JobStartRequest {
-            session_id: session_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let mut req = JobStartRequest::new(
+            session_id.clone(),
+            "",
+            JobPayload::Capability {
                 name: call.name,
                 params: call.params,
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: call.dry_run,
-            expected_revision: call.expected_revision,
-            wait_ms: call.wait_ms,
-        };
+        )
+        .with_dry_run(call.dry_run);
+        req.expected_revision = call.expected_revision;
+        req.wait_ms = call.wait_ms;
         Ok(self.runtime.start_job_response(&req).await?)
     }
 
@@ -354,14 +350,11 @@ fn default_v0_2_options(resources: Vec<ResourceRef>) -> SessionOptions {
     ] {
         negotiated_profiles.insert(
             profile.to_owned(),
-            NegotiatedProfile {
-                version: "0.2".to_owned(),
-                optional: if profile == PROFILE_EXECUTION {
-                    vec!["capability".to_owned()]
-                } else {
-                    Vec::new()
-                },
-            },
+            NegotiatedProfile::new("0.2").with_optional(if profile == PROFILE_EXECUTION {
+                vec!["capability".to_owned()]
+            } else {
+                Vec::new()
+            }),
         );
     }
     SessionOptions {
@@ -395,11 +388,10 @@ mod tests {
         let guard = session.read().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(
             guard.resources,
-            vec![ResourceRef {
-                host: Some("local".to_owned()),
-                kind: "workspace".to_owned(),
-                id: canonical.to_string_lossy().into_owned(),
-            }]
+            vec![
+                ResourceRef::new("workspace", canonical.to_string_lossy().into_owned(),)
+                    .with_host("local")
+            ]
         );
         assert_eq!(
             guard

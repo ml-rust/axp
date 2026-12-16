@@ -278,12 +278,8 @@ impl ArtifactBackend for InMemoryArtifactBackend {
             }
         }
 
-        let meta = ArtifactMeta {
-            id: id.clone(),
-            media_type,
-            byte_len,
-            filename,
-        };
+        let mut meta = ArtifactMeta::new(id.clone(), media_type, byte_len);
+        meta.filename = filename;
         let added_bytes = data.len();
         let artifact = Artifact {
             meta: meta.clone(),
@@ -489,12 +485,8 @@ impl ArtifactBackend for DiskArtifactBackend {
             return Ok(existing);
         }
 
-        let meta = ArtifactMeta {
-            id: id.clone(),
-            media_type,
-            byte_len,
-            filename,
-        };
+        let mut meta = ArtifactMeta::new(id.clone(), media_type, byte_len);
+        meta.filename = filename;
         let meta_bytes = serde_json::to_vec(&meta).map_err(|e| Error::InvalidParams {
             reason: format!("failed to serialize artifact metadata: {e}"),
         })?;

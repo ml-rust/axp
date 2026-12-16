@@ -49,154 +49,76 @@ impl TransportError {
         use axp_proto::{ErrorDetail, ErrorKind};
 
         match self {
-            TransportError::Parse(_) | TransportError::InvalidParams(_) => ErrorDetail {
-                kind: ErrorKind::InvalidParams,
-                retryable: false,
-                retry_after_ms: None,
-                field_path: None,
-                details: None,
-            },
-            TransportError::Unauthorized => ErrorDetail {
-                kind: ErrorKind::Unauthorized,
-                retryable: false,
-                retry_after_ms: None,
-                field_path: None,
-                details: None,
-            },
-            TransportError::PolicyDenied(_) => ErrorDetail {
-                kind: ErrorKind::Forbidden,
-                retryable: false,
-                retry_after_ms: None,
-                field_path: None,
-                details: None,
-            },
-            TransportError::Internal(_) => ErrorDetail {
-                kind: ErrorKind::Internal,
-                retryable: false,
-                retry_after_ms: None,
-                field_path: None,
-                details: None,
-            },
+            TransportError::Parse(_) | TransportError::InvalidParams(_) => {
+                ErrorDetail::new(ErrorKind::InvalidParams)
+            }
+            TransportError::Unauthorized => ErrorDetail::new(ErrorKind::Unauthorized),
+            TransportError::PolicyDenied(_) => ErrorDetail::new(ErrorKind::Forbidden),
+            TransportError::Internal(_) => ErrorDetail::new(ErrorKind::Internal),
             TransportError::Runtime(core_err) => match core_err {
                 CoreError::SessionNotFound(_)
                 | CoreError::JobNotFound(_)
                 | CoreError::CapabilityNotFound { .. }
                 | CoreError::ApprovalNotFound { .. }
                 | CoreError::StateNotFound { .. }
-                | CoreError::ChannelNotFound { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "not_found" })),
-                },
-                CoreError::RevisionConflict { expected, current } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
-                        "reason": "revision_conflict",
-                        "expected": expected,
-                        "current": current,
-                    })),
-                },
-                CoreError::CapabilityDenied { required } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "required": required })),
-                },
-                CoreError::NotImplemented(_) => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "not_implemented" })),
-                },
-                CoreError::SchemaValidation { field_path, .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: Some(field_path.clone()),
-                    details: None,
-                },
-                CoreError::UnsupportedProtocolVersion { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "unsupported_protocol_version" })),
-                },
-                CoreError::VersionFieldMismatch { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "version_field_mismatch" })),
-                },
-                CoreError::ProfileUnavailable { missing } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
+                | CoreError::ChannelNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "not_found" })),
+                CoreError::RevisionConflict { expected, current } => {
+                    ErrorDetail::new(ErrorKind::Conflict)
+                        .with_retryable(true)
+                        .with_details(serde_json::json!({
+                            "reason": "revision_conflict",
+                            "expected": expected,
+                            "current": current,
+                        }))
+                }
+                CoreError::CapabilityDenied { required } => ErrorDetail::new(ErrorKind::Forbidden)
+                    .with_details(serde_json::json!({ "required": required })),
+                CoreError::NotImplemented(_) => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "not_implemented" })),
+                CoreError::SchemaValidation { field_path, .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_field_path(field_path.clone())
+                }
+                CoreError::UnsupportedProtocolVersion { .. } => ErrorDetail::new(
+                    ErrorKind::InvalidParams,
+                )
+                .with_details(serde_json::json!({ "reason": "unsupported_protocol_version" })),
+                CoreError::VersionFieldMismatch { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "version_field_mismatch" }))
+                }
+                CoreError::ProfileUnavailable { missing } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
                         "reason": "profile_unavailable",
                         "missing": missing,
-                    })),
-                },
-                CoreError::ResourceUnavailable { .. } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "resource_unavailable" })),
-                },
-                CoreError::KeeperNotReady { .. } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "resource_unavailable" })),
-                },
-                CoreError::ResourceKindUnsupported { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "resource_kind_unsupported" })),
-                },
-                CoreError::ResourceLimit { limit, .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
+                    }))
+                }
+                CoreError::ResourceUnavailable { .. } => ErrorDetail::new(ErrorKind::Conflict)
+                    .with_details(serde_json::json!({ "reason": "resource_unavailable" })),
+                CoreError::KeeperNotReady { .. } => ErrorDetail::new(ErrorKind::Conflict)
+                    .with_retryable(true)
+                    .with_details(serde_json::json!({ "reason": "resource_unavailable" })),
+                CoreError::ResourceKindUnsupported { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "resource_kind_unsupported" }))
+                }
+                CoreError::ResourceLimit { limit, .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
                         "reason": "resource_limit",
                         "limit": limit,
-                    })),
-                },
-                CoreError::WorkspaceRequired => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "workspace_required" })),
-                },
-                CoreError::DelegationWidens { uncovered, .. } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(match uncovered {
+                    }))
+                }
+                CoreError::WorkspaceRequired => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "workspace_required" })),
+                CoreError::DelegationWidens { uncovered, .. } => {
+                    ErrorDetail::new(ErrorKind::Forbidden).with_details(match uncovered {
                         Some(uncovered) => serde_json::json!({
                             "reason": "delegation_widens",
                             "uncovered": uncovered,
                         }),
                         None => serde_json::json!({ "reason": "delegation_widens" }),
-                    }),
-                },
+                    })
+                }
                 CoreError::GrantUnenforced {
                     cause,
                     path,
@@ -217,104 +139,45 @@ impl TransportError {
                     if let Some(m) = message {
                         map.insert("message".to_owned(), serde_json::Value::String(m.clone()));
                     }
-                    ErrorDetail {
-                        kind: ErrorKind::Forbidden,
-                        retryable: false,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: Some(serde_json::Value::Object(map)),
-                    }
+                    ErrorDetail::new(ErrorKind::Forbidden)
+                        .with_details(serde_json::Value::Object(map))
                 }
-                CoreError::PathReserved { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "path_reserved" })),
-                },
-                CoreError::BatchProgram { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "batch_program" })),
-                },
-                CoreError::CommandMultiline => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "command_multiline" })),
-                },
-                CoreError::CommandTooLong { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "command_too_long" })),
-                },
-                CoreError::ProgramNotFound { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "program_not_found" })),
-                },
-                CoreError::GrantUnimplemented { .. } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "grant_unimplemented" })),
-                },
-                CoreError::GuaranteeUnavailable { missing } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
+                CoreError::PathReserved { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "path_reserved" })),
+                CoreError::BatchProgram { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "batch_program" })),
+                CoreError::CommandMultiline => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "command_multiline" })),
+                CoreError::CommandTooLong { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "command_too_long" })),
+                CoreError::ProgramNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "program_not_found" })),
+                CoreError::GrantUnimplemented { .. } => ErrorDetail::new(ErrorKind::Forbidden)
+                    .with_details(serde_json::json!({ "reason": "grant_unimplemented" })),
+                CoreError::GuaranteeUnavailable { missing } => {
+                    ErrorDetail::new(ErrorKind::Forbidden).with_details(serde_json::json!({
                         "reason": "guarantee_unavailable",
                         "missing": missing,
-                    })),
-                },
-                CoreError::IdempotencyConflict => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "idempotency_conflict" })),
-                },
+                    }))
+                }
+                CoreError::IdempotencyConflict => ErrorDetail::new(ErrorKind::Conflict)
+                    .with_details(serde_json::json!({ "reason": "idempotency_conflict" })),
                 CoreError::ReplayGap {
                     earliest_seq,
                     latest_seq,
-                } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
-                        "reason": "replay_gap",
-                        "earliest_seq": earliest_seq,
-                        "latest_seq": latest_seq,
-                    })),
-                },
-                CoreError::ChannelKindUnsupported { kind } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
+                } => ErrorDetail::new(ErrorKind::Conflict).with_details(serde_json::json!({
+                    "reason": "replay_gap",
+                    "earliest_seq": earliest_seq,
+                    "latest_seq": latest_seq,
+                })),
+                CoreError::ChannelKindUnsupported { kind } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
                         "reason": "channel_kind_unsupported",
                         "kind": kind,
-                    })),
-                },
-                CoreError::BindingUnsupported { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "binding_unsupported" })),
-                },
+                    }))
+                }
+                CoreError::BindingUnsupported { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "binding_unsupported" })),
                 CoreError::ChannelControllerBusy {
                     attached_at_millis,
                     lease,
@@ -329,128 +192,60 @@ impl TransportError {
                     {
                         obj.insert("lease".into(), serde_json::json!(lease));
                     }
-                    ErrorDetail {
-                        kind: ErrorKind::Conflict,
-                        retryable: false,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: Some(details),
-                    }
+                    ErrorDetail::new(ErrorKind::Conflict).with_details(details)
                 }
-                CoreError::LeaseNotHeld { .. } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "lease_not_held" })),
-                },
-                CoreError::LeaseUnsupported { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "lease_unsupported" })),
-                },
-                CoreError::LeaseNotFound { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "not_found" })),
-                },
-                CoreError::ChannelClosed { .. } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "channel_closed" })),
-                },
+                CoreError::LeaseNotHeld { .. } => ErrorDetail::new(ErrorKind::Conflict)
+                    .with_details(serde_json::json!({ "reason": "lease_not_held" })),
+                CoreError::LeaseUnsupported { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "lease_unsupported" })),
+                CoreError::LeaseNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "not_found" })),
+                CoreError::ChannelClosed { .. } => ErrorDetail::new(ErrorKind::Conflict)
+                    .with_details(serde_json::json!({ "reason": "channel_closed" })),
                 CoreError::InvalidWorkspace { .. }
                 | CoreError::CapabilityParse { .. }
                 | CoreError::InvalidCodePayload { .. }
                 | CoreError::WorkspaceViolation { .. }
                 | CoreError::InvalidPagination { .. }
-                | CoreError::InvalidParams { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                },
-                CoreError::EnvironmentTemplateUnknown { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_template_unknown" })),
-                },
-                CoreError::EnvironmentGrantClass { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_grant_class" })),
-                },
-                CoreError::EnvironmentPathReserved { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_path_reserved" })),
-                },
-                CoreError::EnvironmentShareInvalid { cause, .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
+                | CoreError::InvalidParams { .. } => ErrorDetail::new(ErrorKind::InvalidParams),
+                CoreError::EnvironmentTemplateUnknown { .. } => ErrorDetail::new(
+                    ErrorKind::InvalidParams,
+                )
+                .with_details(serde_json::json!({ "reason": "environment_template_unknown" })),
+                CoreError::EnvironmentGrantClass { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "environment_grant_class" }))
+                }
+                CoreError::EnvironmentPathReserved { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "environment_path_reserved" }))
+                }
+                CoreError::EnvironmentShareInvalid { cause, .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
                         "reason": "environment_share_invalid",
                         "cause": cause,
-                    })),
-                },
-                CoreError::EnvironmentWriteWithoutRead { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(
-                        serde_json::json!({ "reason": "environment_write_without_read" }),
-                    ),
-                },
-                CoreError::EnvironmentCwdInvalid { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_cwd_invalid" })),
-                },
-                CoreError::EnvironmentTierMismatch { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_tier_mismatch" })),
-                },
-                CoreError::EnvironmentRequired => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_required" })),
-                },
-                CoreError::EnvironmentJobUnsupported { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_job_unsupported" })),
-                },
-                CoreError::EnvironmentGrantMismatch { uncovered } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(match uncovered {
+                    }))
+                }
+                CoreError::EnvironmentWriteWithoutRead { .. } => ErrorDetail::new(
+                    ErrorKind::InvalidParams,
+                )
+                .with_details(serde_json::json!({ "reason": "environment_write_without_read" })),
+                CoreError::EnvironmentCwdInvalid { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "environment_cwd_invalid" }))
+                }
+                CoreError::EnvironmentTierMismatch { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "environment_tier_mismatch" }))
+                }
+                CoreError::EnvironmentRequired => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "environment_required" })),
+                CoreError::EnvironmentJobUnsupported { .. } => ErrorDetail::new(
+                    ErrorKind::InvalidParams,
+                )
+                .with_details(serde_json::json!({ "reason": "environment_job_unsupported" })),
+                CoreError::EnvironmentGrantMismatch { uncovered } => {
+                    ErrorDetail::new(ErrorKind::Forbidden).with_details(match uncovered {
                         Some(uncovered) => serde_json::json!({
                             "reason": "environment_grant_mismatch",
                             "uncovered": uncovered,
@@ -458,22 +253,12 @@ impl TransportError {
                         None => serde_json::json!({
                             "reason": "environment_grant_mismatch",
                         }),
-                    }),
-                },
-                CoreError::EnvironmentPolicyDenied { .. } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_policy_denied" })),
-                },
-                CoreError::EnvironmentHostManaged { .. } => ErrorDetail {
-                    kind: ErrorKind::Forbidden,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_host_managed" })),
-                },
+                    })
+                }
+                CoreError::EnvironmentPolicyDenied { .. } => ErrorDetail::new(ErrorKind::Forbidden)
+                    .with_details(serde_json::json!({ "reason": "environment_policy_denied" })),
+                CoreError::EnvironmentHostManaged { .. } => ErrorDetail::new(ErrorKind::Forbidden)
+                    .with_details(serde_json::json!({ "reason": "environment_host_managed" })),
                 CoreError::EnvironmentBackendUnavailable { cause, .. } => {
                     let details = match cause {
                         Some(c) => serde_json::json!({
@@ -484,52 +269,21 @@ impl TransportError {
                             "reason": "environment_backend_unavailable",
                         }),
                     };
-                    ErrorDetail {
-                        kind: ErrorKind::Forbidden,
-                        retryable: false,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: Some(details),
-                    }
+                    ErrorDetail::new(ErrorKind::Forbidden).with_details(details)
                 }
-                CoreError::EnvironmentNotReady { .. } => ErrorDetail {
-                    kind: ErrorKind::Conflict,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_not_ready" })),
-                },
-                CoreError::EnvironmentNotFound { .. } => ErrorDetail {
-                    kind: ErrorKind::InvalidParams,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "not_found" })),
-                },
-                CoreError::EnvironmentValidationFailed { check, .. } => ErrorDetail {
-                    kind: ErrorKind::Internal,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({
+                CoreError::EnvironmentNotReady { .. } => ErrorDetail::new(ErrorKind::Conflict)
+                    .with_details(serde_json::json!({ "reason": "environment_not_ready" })),
+                CoreError::EnvironmentNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_details(serde_json::json!({ "reason": "not_found" })),
+                CoreError::EnvironmentValidationFailed { check, .. } => {
+                    ErrorDetail::new(ErrorKind::Internal).with_details(serde_json::json!({
                         "reason": "environment_validation_failed",
                         "check": check,
-                    })),
-                },
-                CoreError::EnvironmentAgentProtocol { .. } => ErrorDetail {
-                    kind: ErrorKind::Internal,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: Some(serde_json::json!({ "reason": "environment_agent_protocol" })),
-                },
-                _ => ErrorDetail {
-                    kind: ErrorKind::Internal,
-                    retryable: false,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                },
+                    }))
+                }
+                CoreError::EnvironmentAgentProtocol { .. } => ErrorDetail::new(ErrorKind::Internal)
+                    .with_details(serde_json::json!({ "reason": "environment_agent_protocol" })),
+                _ => ErrorDetail::new(ErrorKind::Internal),
             },
         }
     }

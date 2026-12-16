@@ -307,12 +307,10 @@ impl Provider for MockSubprocessProvider {
                 name: local_name.to_owned(),
             });
         }
-        Ok(CapabilityDetail {
-            signature: format!("{local_name}(): string"),
-            schema: serde_json::json!({ "type": "object", "properties": {} }),
-            output_schema: None,
-            annotations: None,
-        })
+        Ok(CapabilityDetail::new(
+            format!("{local_name}(): string"),
+            serde_json::json!({ "type": "object", "properties": {} }),
+        ))
     }
 
     fn resolve(
@@ -342,13 +340,7 @@ fn v02_env_options(resources: Vec<ResourceRef>) -> SessionOptions {
         axp_proto::PROFILE_LEASE,
         axp_proto::PROFILE_ENVIRONMENT,
     ] {
-        profiles.insert(
-            p.to_owned(),
-            NegotiatedProfile {
-                version: "0.1".to_owned(),
-                optional: Vec::new(),
-            },
-        );
+        profiles.insert(p.to_owned(), NegotiatedProfile::new("0.1"));
     }
     SessionOptions {
         protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
@@ -434,11 +426,7 @@ async fn point1a_open_session_binding_invariant_and_redaction() {
         Capability("environment.observe(shared-env)".into()),
     ])
     .unwrap();
-    let opts = v02_env_options(vec![ResourceRef {
-        kind: "environment".to_owned(),
-        id: "shared-env".to_owned(),
-        host: None,
-    }]);
+    let opts = v02_env_options(vec![ResourceRef::environment("shared-env")]);
     let err = rt
         .open_session(None, EnforcementTier::Container, caps_obs, opts.clone())
         .unwrap_err();
@@ -504,19 +492,13 @@ async fn point1b_2_3_and_errors_in_bound_and_unbound_container() {
         )
         .unwrap();
     let err = rt
-        .start_job(&JobStartRequest {
-            session_id: unbound_sid,
-            cap_token: String::new(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            unbound_sid,
+            String::new(),
+            JobPayload::Command {
                 command: "echo hi".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::EnvironmentRequired));
@@ -570,11 +552,7 @@ async fn point1b_2_3_and_errors_in_bound_and_unbound_container() {
                 Capability("channel.open(terminal)".into()),
                 Capability("tool:ping".into()),
             ],
-            Some(&[ResourceRef {
-                kind: "environment".to_owned(),
-                id: env_id.to_string(),
-                host: None,
-            }]),
+            Some(&[ResourceRef::environment(env_id.to_string())]),
             None,
             None,
             false,
@@ -584,19 +562,13 @@ async fn point1b_2_3_and_errors_in_bound_and_unbound_container() {
 
     // Point 2: Command job runs inside bound env WITHOUT workspace
     let job_id = rt
-        .start_job(&JobStartRequest {
-            session_id: child.session_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            child.session_id.clone(),
+            String::new(),
+            JobPayload::Command {
                 command: "echo hi".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .unwrap();
 
@@ -606,20 +578,14 @@ async fn point1b_2_3_and_errors_in_bound_and_unbound_container() {
 
     // SandboxedSubprocess capability job in bound env -> EnvironmentJobUnsupported
     let err = rt
-        .start_job(&JobStartRequest {
-            session_id: child.session_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        .start_job(&JobStartRequest::new(
+            child.session_id.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "ping".to_owned(),
                 params: serde_json::json!({}),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .unwrap_err();
     assert!(
@@ -643,19 +609,16 @@ async fn point1b_2_3_and_errors_in_bound_and_unbound_container() {
 
     // Point 2 uncovered check via job-level capability attenuation (omitting fs.read)
     let err = rt
-        .start_job(&JobStartRequest {
-            session_id: child.session_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Command {
-                command: "echo hi".to_owned(),
-            },
-            cwd: None,
-            capabilities: vec![Capability("proc.spawn".into())],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        .start_job(
+            &JobStartRequest::new(
+                child.session_id.clone(),
+                String::new(),
+                JobPayload::Command {
+                    command: "echo hi".to_owned(),
+                },
+            )
+            .with_capabilities(vec![Capability("proc.spawn".into())]),
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -680,11 +643,7 @@ async fn point4_5_6_channel_attach_lease_and_handoff() {
         Capability("channel.takeover(terminal)".into()),
     ])
     .unwrap();
-    let opts = v02_env_options(vec![ResourceRef {
-        kind: "environment".to_owned(),
-        id: "shared-env".to_owned(),
-        host: None,
-    }]);
+    let opts = v02_env_options(vec![ResourceRef::environment("shared-env")]);
 
     let (holder_sid, _) = rt
         .open_session(
@@ -831,11 +790,7 @@ async fn owner_close_and_provider_lost_lifecycle_and_state_visibility() {
                 Capability("proc.spawn".into()),
                 Capability("channel.open(terminal)".into()),
             ],
-            Some(&[ResourceRef {
-                kind: "environment".to_owned(),
-                id: owned_env_id.to_string(),
-                host: None,
-            }]),
+            Some(&[ResourceRef::environment(owned_env_id.to_string())]),
             None,
             None,
             false,
@@ -843,19 +798,13 @@ async fn owner_close_and_provider_lost_lifecycle_and_state_visibility() {
         .unwrap();
 
     let job_id = rt
-        .start_job(&JobStartRequest {
-            session_id: child.session_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            child.session_id.clone(),
+            String::new(),
+            JobPayload::Command {
                 command: "sleep 60".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .unwrap();
 
@@ -935,28 +884,18 @@ async fn owner_close_and_provider_lost_lifecycle_and_state_visibility() {
                 Capability("channel.open(terminal)".into()),
             ])
             .unwrap(),
-            v02_env_options(vec![ResourceRef {
-                kind: "environment".to_owned(),
-                id: "shared-env".to_owned(),
-                host: None,
-            }]),
+            v02_env_options(vec![ResourceRef::environment("shared-env")]),
         )
         .unwrap();
 
     let host_job = rt
-        .start_job(&JobStartRequest {
-            session_id: host_sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            host_sid.clone(),
+            String::new(),
+            JobPayload::Command {
                 command: "sleep 60".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .unwrap();
     let host_ch = rt

@@ -129,12 +129,11 @@ fn build_demo(workspace: &Path) -> Result<(Demo, SessionId), Error> {
     let rev_add = Arc::clone(&revision);
     let calls_add = Arc::clone(&calls);
     let calls_reset = Arc::clone(&calls);
-    let destructive = CapabilityAnnotations {
-        read_only: false,
-        destructive: true,
-        idempotent: false,
-        requires_approval: false,
-    };
+    let destructive = CapabilityAnnotations::new()
+        .with_read_only(false)
+        .with_destructive(true)
+        .with_idempotent(false)
+        .with_requires_approval(false);
     let provider = InProcessProvider::builder("demo")
         .capability(
             "demo.add_box",

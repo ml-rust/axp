@@ -15,24 +15,15 @@ fn v0_2_terminal_options() -> SessionOptions {
     let mut profiles = BTreeMap::new();
     profiles.insert(
         axp_proto::PROFILE_CORE.to_owned(),
-        NegotiatedProfile {
-            version: "0.2".to_owned(),
-            optional: Vec::new(),
-        },
+        NegotiatedProfile::new("0.2"),
     );
     profiles.insert(
         axp_proto::PROFILE_CHANNEL.to_owned(),
-        NegotiatedProfile {
-            version: "0.1".to_owned(),
-            optional: Vec::new(),
-        },
+        NegotiatedProfile::new("0.1"),
     );
     profiles.insert(
         axp_proto::PROFILE_TERMINAL.to_owned(),
-        NegotiatedProfile {
-            version: "0.1".to_owned(),
-            optional: Vec::new(),
-        },
+        NegotiatedProfile::new("0.1"),
     );
     SessionOptions {
         protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
@@ -1146,17 +1137,11 @@ fn v0_2_lease_options() -> SessionOptions {
     let mut opts = v0_2_terminal_options();
     opts.negotiated_profiles.insert(
         axp_proto::PROFILE_LEASE.to_owned(),
-        NegotiatedProfile {
-            version: "0.1".to_owned(),
-            optional: Vec::new(),
-        },
+        NegotiatedProfile::new("0.1"),
     );
     opts.negotiated_profiles.insert(
         axp_proto::PROFILE_STATE.to_owned(),
-        NegotiatedProfile {
-            version: "0.1".to_owned(),
-            optional: Vec::new(),
-        },
+        NegotiatedProfile::new("0.1"),
     );
     opts
 }

@@ -17,6 +17,7 @@ pub const HOST_PRESENCE_URI: &str = "state://host/presence";
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct StateSummary {
     /// Unique resource URI (e.g. `"state://project/mesh"`).
     pub uri: String,
@@ -26,8 +27,20 @@ pub struct StateSummary {
     pub revision: u64,
 }
 
+impl StateSummary {
+    #[must_use]
+    pub fn new(uri: impl Into<String>, content_type: impl Into<String>, revision: u64) -> Self {
+        Self {
+            uri: uri.into(),
+            content_type: content_type.into(),
+            revision,
+        }
+    }
+}
+
 /// Full host state entry returned by `state.read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StateEntry {
     /// Unique resource URI.
     pub uri: String,
@@ -39,6 +52,23 @@ pub struct StateEntry {
     pub value: serde_json::Value,
 }
 
+impl StateEntry {
+    #[must_use]
+    pub fn new(
+        uri: impl Into<String>,
+        content_type: impl Into<String>,
+        revision: u64,
+        value: serde_json::Value,
+    ) -> Self {
+        Self {
+            uri: uri.into(),
+            content_type: content_type.into(),
+            revision,
+            value,
+        }
+    }
+}
+
 /// `state.list` request — session-scoped, optionally filtered by URI prefix.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -46,6 +76,7 @@ pub struct StateEntry {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct StateListRequest {
     /// Live session identifier.
     pub session_id: SessionId,
@@ -54,6 +85,23 @@ pub struct StateListRequest {
     /// Optional URI prefix filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+}
+
+impl StateListRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            prefix: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
 }
 
 impl std::fmt::Debug for StateListRequest {
@@ -73,9 +121,17 @@ impl std::fmt::Debug for StateListRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct StateListResponse {
     /// State summaries ordered by URI.
     pub entries: Vec<StateSummary>,
+}
+
+impl StateListResponse {
+    #[must_use]
+    pub fn new(entries: Vec<StateSummary>) -> Self {
+        Self { entries }
+    }
 }
 
 /// `state.read` request — reads one host state entry by URI.
@@ -85,6 +141,7 @@ pub struct StateListResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct StateReadRequest {
     /// Live session identifier.
     pub session_id: SessionId,
@@ -92,6 +149,21 @@ pub struct StateReadRequest {
     pub cap_token: String,
     /// Resource URI to read.
     pub uri: String,
+}
+
+impl StateReadRequest {
+    #[must_use]
+    pub fn new(
+        session_id: SessionId,
+        cap_token: impl Into<String>,
+        uri: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            uri: uri.into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for StateReadRequest {
@@ -114,6 +186,7 @@ pub type StateReadResponse = StateEntry;
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct StateReadBatchRequest {
     /// Live session identifier.
     pub session_id: SessionId,
@@ -121,6 +194,17 @@ pub struct StateReadBatchRequest {
     pub cap_token: String,
     /// Resource URIs to read.
     pub uris: Vec<String>,
+}
+
+impl StateReadBatchRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>, uris: Vec<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            uris,
+        }
+    }
 }
 
 impl std::fmt::Debug for StateReadBatchRequest {
@@ -135,9 +219,17 @@ impl std::fmt::Debug for StateReadBatchRequest {
 
 /// `state.read_batch` response — state entries keyed by URI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StateReadBatchResponse {
     /// Full state entries keyed by resource URI.
     pub entries: std::collections::BTreeMap<String, StateReadResponse>,
+}
+
+impl StateReadBatchResponse {
+    #[must_use]
+    pub fn new(entries: std::collections::BTreeMap<String, StateReadResponse>) -> Self {
+        Self { entries }
+    }
 }
 
 /// Active actor reported on [`HOST_PRESENCE_URI`].
@@ -168,6 +260,7 @@ pub enum HostActor {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct HostPresence {
     /// Currently active actor (`human`, `agent`, or `idle`).
     pub actor: HostActor,
@@ -178,6 +271,24 @@ pub struct HostPresence {
     /// Optional short human-readable reason (e.g. `"dragging slider"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl HostPresence {
+    #[must_use]
+    pub fn new(actor: HostActor, busy: bool, updated_at_millis: u64) -> Self {
+        Self {
+            actor,
+            busy,
+            updated_at_millis,
+            reason: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
 }
 
 /// Kind of mutation emitted on a `state.subscribe` SSE stream.
@@ -209,6 +320,7 @@ pub enum StateChangeKind {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct StateChangeEvent {
     /// Strictly monotonic per-runtime sequence number (also sent as SSE `id:`).
     pub seq: u64,
@@ -225,6 +337,32 @@ pub struct StateChangeEvent {
     pub ts_millis: u64,
 }
 
+impl StateChangeEvent {
+    #[must_use]
+    pub fn new(
+        seq: u64,
+        uri: impl Into<String>,
+        revision: u64,
+        kind: StateChangeKind,
+        ts_millis: u64,
+    ) -> Self {
+        Self {
+            seq,
+            uri: uri.into(),
+            content_type: None,
+            revision,
+            kind,
+            ts_millis,
+        }
+    }
+
+    #[must_use]
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+}
+
 /// `state.subscribe` SSE request parameters — session-scoped, optionally filtered by URI prefix.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -232,6 +370,7 @@ pub struct StateChangeEvent {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct StateSubscribeRequest {
     /// The session authorizing the subscription.
     pub session_id: SessionId,
@@ -243,6 +382,30 @@ pub struct StateSubscribeRequest {
     /// Inclusive sequence cursor to resume from (defaults to `0`, i.e. replay buffered events).
     #[serde(default)]
     pub from_seq: u64,
+}
+
+impl StateSubscribeRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            prefix: None,
+            from_seq: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_from_seq(mut self, from_seq: u64) -> Self {
+        self.from_seq = from_seq;
+        self
+    }
 }
 
 impl std::fmt::Debug for StateSubscribeRequest {

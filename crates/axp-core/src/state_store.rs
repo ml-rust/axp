@@ -89,14 +89,9 @@ impl StateStoreInner {
         if self.events.len() >= self.event_capacity {
             self.events.pop_front();
         }
-        self.events.push_back(StateChangeEvent {
-            seq,
-            uri,
-            content_type,
-            revision,
-            kind,
-            ts_millis,
-        });
+        let mut ev = StateChangeEvent::new(seq, uri, revision, kind, ts_millis);
+        ev.content_type = content_type;
+        self.events.push_back(ev);
         seq
     }
 }
@@ -222,12 +217,7 @@ impl HostStateStore {
                 }
                 Entry::Vacant(vacant) => {
                     let key = vacant.key().clone();
-                    vacant.insert(StateEntry {
-                        uri: key,
-                        content_type: content_type.clone(),
-                        revision: 1,
-                        value,
-                    });
+                    vacant.insert(StateEntry::new(key, content_type.clone(), 1, value));
                     1
                 }
             };
@@ -303,10 +293,12 @@ impl HostStateStore {
     pub fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
         let (eager, providers) = {
             let inner = self.read_inner();
-            let to_summary = |entry: &StateEntry| StateSummary {
-                uri: entry.uri.clone(),
-                content_type: entry.content_type.clone(),
-                revision: entry.revision,
+            let to_summary = |entry: &StateEntry| {
+                StateSummary::new(
+                    entry.uri.clone(),
+                    entry.content_type.clone(),
+                    entry.revision,
+                )
             };
             let eager: Vec<StateSummary> = match prefix {
                 Some(p) => inner
@@ -599,11 +591,7 @@ mod tests {
 
     impl StateProvider for CountingLazyProvider {
         fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
-            let summary = StateSummary {
-                uri: "state://scene/camera".into(),
-                content_type: "application/json".into(),
-                revision: 7,
-            };
+            let summary = StateSummary::new("state://scene/camera", "application/json", 7);
             if prefix.is_none_or(|p| summary.uri.starts_with(p)) {
                 vec![summary]
             } else {
@@ -616,12 +604,12 @@ mod tests {
                 return None;
             }
             let count = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-            Some(StateEntry {
-                uri: uri.to_owned(),
-                content_type: "application/json".into(),
-                revision: 7,
-                value: serde_json::json!({ "read_count": count }),
-            })
+            Some(StateEntry::new(
+                uri.to_owned(),
+                "application/json",
+                7,
+                serde_json::json!({ "read_count": count }),
+            ))
         }
     }
 
@@ -735,12 +723,9 @@ mod tests {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             store_bg.remove("state://mesh/1");
-            store_bg.set_presence(&HostPresence {
-                actor: HostActor::Human,
-                busy: true,
-                updated_at_millis: 1234,
-                reason: Some("dragging".into()),
-            });
+            store_bg.set_presence(
+                &HostPresence::new(HostActor::Human, true, 1234).with_reason("dragging"),
+            );
             store_bg.close_subscribers();
         });
 

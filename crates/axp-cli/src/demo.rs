@@ -78,14 +78,10 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let result = async {
         let (index, index_ms) = timed_async(async {
             client
-                .index(&axp_proto::IndexRequest {
-                    session_id: session.session_id.clone(),
-                    cap_token: session.cap_token.clone(),
-                    namespace: None,
-                    query: None,
-                    limit: None,
-                    cursor: None,
-                })
+                .index(&axp_proto::IndexRequest::new(
+                    session.session_id.clone(),
+                    session.cap_token.clone(),
+                ))
                 .await
         })
         .await?;
@@ -98,30 +94,24 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("server returned an empty capability index")?;
         let (described, describe_ms) = timed_async(async {
             client
-                .describe(&axp_proto::DescribeRequest {
-                    session_id: session.session_id.clone(),
-                    cap_token: session.cap_token.clone(),
-                    name: described_name.clone(),
-                })
+                .describe(&axp_proto::DescribeRequest::new(
+                    session.session_id.clone(),
+                    session.cap_token.clone(),
+                    described_name.clone(),
+                ))
                 .await
         })
         .await?;
 
         let (started, job_start_ms) = timed_async(async {
             client
-                .start_job(&axp_proto::JobStartRequest {
-                    session_id: session.session_id.clone(),
-                    cap_token: session.cap_token.clone(),
-                    payload: axp_proto::JobPayload::Command {
+                .start_job(&axp_proto::JobStartRequest::new(
+                    session.session_id.clone(),
+                    session.cap_token.clone(),
+                    axp_proto::JobPayload::Command {
                         command: format!("printf '{RUNTIME_MARKER}\\n'"),
                     },
-                    cwd: None,
-                    capabilities: Vec::new(),
-                    idempotency_key: None,
-                    dry_run: false,
-                    expected_revision: None,
-                    wait_ms: None,
-                })
+                ))
                 .await
         })
         .await?;
@@ -140,11 +130,11 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
             Ok(status) => status,
             Err(e) => {
                 let _ = client
-                    .cancel_job(&axp_proto::JobCancelRequest {
-                        session_id: session.session_id.clone(),
-                        cap_token: session.cap_token.clone(),
-                        job_id: started.job_id.clone(),
-                    })
+                    .cancel_job(&axp_proto::JobCancelRequest::new(
+                        session.session_id.clone(),
+                        session.cap_token.clone(),
+                        started.job_id.clone(),
+                    ))
                     .await;
                 return Err(e);
             }
@@ -158,12 +148,11 @@ async fn runtime(args: RuntimeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
         let (frames, job_attach_ms) = timed_async(async {
             client
-                .attach_job(&axp_proto::JobAttachRequest {
-                    session_id: session.session_id.clone(),
-                    cap_token: session.cap_token.clone(),
-                    job_id: started.job_id,
-                    from_offset: 0,
-                })
+                .attach_job(&axp_proto::JobAttachRequest::new(
+                    session.session_id.clone(),
+                    session.cap_token.clone(),
+                    started.job_id,
+                ))
                 .await
         })
         .await?;
@@ -223,11 +212,11 @@ async fn wait_terminal(
 
     loop {
         let status = client
-            .job_status(&axp_proto::JobStatusRequest {
-                session_id: session.session_id.clone(),
-                cap_token: session.cap_token.clone(),
-                job_id: job_id.clone(),
-            })
+            .job_status(&axp_proto::JobStatusRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                job_id.clone(),
+            ))
             .await?;
         poll_count += 1;
         if is_terminal(&status.status) {
@@ -263,10 +252,10 @@ async fn close_session(
     session: &axp_proto::SessionOpenResponse,
 ) -> Result<(), Box<dyn std::error::Error>> {
     client
-        .close_session(&axp_proto::SessionCloseRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-        })
+        .close_session(&axp_proto::SessionCloseRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await?;
     Ok(())
 }

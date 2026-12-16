@@ -2125,37 +2125,23 @@ mod tests {
     }
 
     fn command_req(session_id: &SessionId, command: &str) -> JobStartRequest {
-        JobStartRequest {
-            session_id: session_id.clone(),
-            cap_token: "ct_test".into(),
-            payload: JobPayload::Command {
+        JobStartRequest::new(
+            session_id.clone(),
+            "ct_test",
+            JobPayload::Command {
                 command: command.into(),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        }
+        )
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn attach_req(session_id: &SessionId, job_id: &JobId, from_offset: u64) -> JobAttachRequest {
-        JobAttachRequest {
-            session_id: session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: job_id.clone(),
-            from_offset,
-        }
+        JobAttachRequest::new(session_id.clone(), "ct_test", job_id.clone())
+            .with_from_offset(from_offset)
     }
 
     fn status_req(session_id: &SessionId, job_id: &JobId) -> JobStatusRequest {
-        JobStatusRequest {
-            session_id: session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: job_id.clone(),
-        }
+        JobStatusRequest::new(session_id.clone(), "ct_test", job_id.clone())
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -2321,11 +2307,11 @@ mod tests {
             Some(true)
         );
         let cancel_resp = engine
-            .cancel(&axp_proto::JobCancelRequest {
-                session_id: session_id.clone(),
-                cap_token: "ct_test".into(),
-                job_id: id3.clone(),
-            })
+            .cancel(&axp_proto::JobCancelRequest::new(
+                session_id.clone(),
+                "ct_test",
+                id3.clone(),
+            ))
             .expect("cancel");
         assert!(cancel_resp.ok);
         assert_eq!(poll_terminal(&engine, &id3).await, JobStatus::Killed);

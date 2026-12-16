@@ -453,13 +453,9 @@ impl JobEngine {
         } else if timed_out {
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(axp_proto::ErrorDetail {
-                    kind: axp_proto::ErrorKind::Timeout,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                }),
+                detail: Some(
+                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true),
+                ),
             }
         } else if cancelled {
             let mode = *env_stop_mode.lock().unwrap_or_else(|p| p.into_inner());
@@ -482,13 +478,10 @@ impl JobEngine {
                 }
                 Err(_) => JobStatus::Failed {
                     reason: "timed out waiting for child exit".into(),
-                    detail: Some(axp_proto::ErrorDetail {
-                        kind: axp_proto::ErrorKind::Timeout,
-                        retryable: true,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: None,
-                    }),
+                    detail: Some(
+                        axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
+                            .with_retryable(true),
+                    ),
                 },
             }
         };

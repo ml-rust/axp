@@ -1312,7 +1312,7 @@ impl AxpRuntime {
             .into_iter()
             .filter(|entry| self.can_access_channel_state(session_id, &entry.uri))
             .collect();
-        Ok(StateListResponse { entries })
+        Ok(StateListResponse::new(entries))
     }
 
     /// Like [`Self::read_state`], and waits for a lease state that is not known
@@ -1415,7 +1415,7 @@ impl AxpRuntime {
             };
             entries.insert(uri.clone(), entry);
         }
-        Ok(StateReadBatchResponse { entries })
+        Ok(StateReadBatchResponse::new(entries))
     }
 
     /// Open a resumable state change stream for an active session, optionally filtered by `prefix`.
@@ -1482,9 +1482,7 @@ impl AxpRuntime {
             let detail = reg.describe_for_capabilities(name, &capabilities)?;
             details.insert(name.clone(), detail);
         }
-        Ok(DescribeBatchResponse {
-            capabilities: details,
-        })
+        Ok(DescribeBatchResponse::new(details))
     }
 
     /// Start a job directly without wire token authentication.
@@ -1500,14 +1498,7 @@ impl AxpRuntime {
             self.wait_job_response(&req.session_id, &job_id, wait_ms)
                 .await
         } else {
-            Ok(JobStartResponse {
-                job_id,
-                status: None,
-                result: None,
-                revision: None,
-                undo_token: None,
-                artifacts: Vec::new(),
-            })
+            Ok(JobStartResponse::new(job_id))
         }
     }
 
@@ -1536,14 +1527,12 @@ impl AxpRuntime {
     ) -> Result<JobId> {
         // The key the caller names is the one the job is admitted and stored
         // under, also when `req.idempotency_key` differs.
-        let normalized;
+        let mut normalized;
         let req = if req.idempotency_key.as_deref() == idempotency_key {
             req
         } else {
-            normalized = JobStartRequest {
-                idempotency_key: idempotency_key.map(str::to_owned),
-                ..req.clone()
-            };
+            normalized = req.clone();
+            normalized.idempotency_key = idempotency_key.map(str::to_owned);
             &normalized
         };
         let Some(key) = idempotency_key else {
@@ -1650,20 +1639,20 @@ impl AxpRuntime {
 
     /// Return current status and log sequence count for a job owned by `session_id`.
     pub fn job_status(&self, session_id: &SessionId, job_id: &JobId) -> Result<JobStatusResponse> {
-        self.engine.status(&JobStatusRequest {
-            session_id: session_id.clone(),
-            cap_token: String::new(),
-            job_id: job_id.clone(),
-        })
+        self.engine.status(&JobStatusRequest::new(
+            session_id.clone(),
+            String::new(),
+            job_id.clone(),
+        ))
     }
 
     /// Cancel a running job owned by `session_id`.
     pub fn cancel_job(&self, session_id: &SessionId, job_id: &JobId) -> Result<JobCancelResponse> {
-        self.engine.cancel(&JobCancelRequest {
-            session_id: session_id.clone(),
-            cap_token: String::new(),
-            job_id: job_id.clone(),
-        })
+        self.engine.cancel(&JobCancelRequest::new(
+            session_id.clone(),
+            String::new(),
+            job_id.clone(),
+        ))
     }
 
     /// Attach to a job's log stream starting from sequence `from_offset`.
@@ -1673,12 +1662,10 @@ impl AxpRuntime {
         job_id: &JobId,
         from_offset: u64,
     ) -> Result<JobLogStream> {
-        self.engine.attach(&JobAttachRequest {
-            session_id: session_id.clone(),
-            cap_token: String::new(),
-            job_id: job_id.clone(),
-            from_offset,
-        })
+        self.engine.attach(
+            &JobAttachRequest::new(session_id.clone(), String::new(), job_id.clone())
+                .with_from_offset(from_offset),
+        )
     }
 
     /// Attach to a job's structured event stream starting from sequence `from_offset`.
@@ -1688,12 +1675,10 @@ impl AxpRuntime {
         job_id: &JobId,
         from_offset: u64,
     ) -> Result<JobEventStream> {
-        self.engine.attach_events(&JobAttachRequest {
-            session_id: session_id.clone(),
-            cap_token: String::new(),
-            job_id: job_id.clone(),
-            from_offset,
-        })
+        self.engine.attach_events(
+            &JobAttachRequest::new(session_id.clone(), String::new(), job_id.clone())
+                .with_from_offset(from_offset),
+        )
     }
 
     /// Resolve a pending approval prompt for a job owned by `session_id`.
@@ -1705,14 +1690,15 @@ impl AxpRuntime {
         decision: ApprovalDecision,
         input: Option<serde_json::Value>,
     ) -> Result<JobRespondResponse> {
-        self.engine.respond(&JobRespondRequest {
-            session_id: session_id.clone(),
-            cap_token: String::new(),
-            job_id: job_id.clone(),
-            approval_id: approval_id.into(),
+        let mut req = JobRespondRequest::new(
+            session_id.clone(),
+            String::new(),
+            job_id.clone(),
+            approval_id,
             decision,
-            input,
-        })
+        );
+        req.input = input;
+        self.engine.respond(&req)
     }
 
     fn active_channel_session_caps(&self, session_id: &SessionId) -> Result<CapabilitySet> {
@@ -2626,20 +2612,14 @@ mod tests {
         let detail = runtime.describe(&sid, "greet").expect("describe");
         assert_eq!(detail.signature, "greet(name: string): string");
 
-        let greet_req = JobStartRequest {
-            session_id: sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let greet_req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "greet".into(),
                 params: serde_json::json!({ "name": "axp" }),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let greet_id = runtime.start_job(&greet_req).await.expect("start greet");
 
         let mut stream = runtime.attach_job(&sid, &greet_id, 0).expect("attach");
@@ -2675,20 +2655,14 @@ mod tests {
 
         let wait_started = started.notified();
         tokio::pin!(wait_started);
-        let wait_req = JobStartRequest {
-            session_id: sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let wait_req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "wait_cancel".into(),
                 params: serde_json::json!({}),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let wait_id = runtime
             .start_job(&wait_req)
             .await
@@ -2742,20 +2716,14 @@ mod tests {
             )
             .expect("open session");
 
-        let req = JobStartRequest {
-            session_id: sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "greet".into(),
                 params: serde_json::json!({ "name": "idem" }),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
 
         let first = runtime
             .start_job_idempotent(&req, Some("seq-key"))
@@ -2850,20 +2818,14 @@ mod tests {
             .expect("open session");
 
         // Invalid params fail schema validation before spawning a job.
-        let bad_req = JobStartRequest {
-            session_id: sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let bad_req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "greet".into(),
                 params: serde_json::json!({}),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let err = runtime
             .start_job_idempotent(&bad_req, Some("retry-key"))
             .await
@@ -2871,20 +2833,14 @@ mod tests {
         assert!(matches!(err, Error::SchemaValidation { .. }));
 
         // Retrying with the same key and valid params must succeed cleanly.
-        let good_req = JobStartRequest {
-            session_id: sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let good_req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "greet".into(),
                 params: serde_json::json!({ "name": "ok" }),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let job_id = runtime
             .start_job_idempotent(&good_req, Some("retry-key"))
             .await
@@ -2935,20 +2891,14 @@ mod tests {
 
         let wait_started = started.notified();
         tokio::pin!(wait_started);
-        let req = JobStartRequest {
-            session_id: sid,
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let req = JobStartRequest::new(
+            sid,
+            String::new(),
+            JobPayload::Capability {
                 name: "wait_cancel".into(),
                 params: serde_json::json!({}),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let job_id = runtime.start_job(&req).await.expect("start job");
         wait_started.await;
 
@@ -3047,20 +2997,17 @@ mod tests {
 
         // 1. expected_revision mismatch before any revision is set returns RevisionConflict.
         let conflict_err = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
-                    name: "solve".into(),
-                    params: serde_json::json!({ "steps": 4 }),
-                },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: Some("rev_1".into()),
-                wait_ms: None,
-            })
+            .start_job(
+                &JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
+                        name: "solve".into(),
+                        params: serde_json::json!({ "steps": 4 }),
+                    },
+                )
+                .with_expected_revision("rev_1"),
+            )
             .await
             .expect_err("stale revision must fail");
         assert!(matches!(
@@ -3070,20 +3017,17 @@ mod tests {
 
         // 2. dry_run passes ctx.dry_run=true to handler without approval or revision mutation.
         let dry_id = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
-                    name: "solve".into(),
-                    params: serde_json::json!({ "steps": 4 }),
-                },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: true,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            .start_job(
+                &JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
+                        name: "solve".into(),
+                        params: serde_json::json!({ "steps": 4 }),
+                    },
+                )
+                .with_dry_run(true),
+            )
             .await
             .expect("dry_run succeeds");
         let dry_resp = runtime
@@ -3132,20 +3076,14 @@ mod tests {
 
         // 3. Full run: Progress -> Artifact -> AwaitingApproval -> respond_approval -> Result -> Terminal.
         let job_id = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
+            .start_job(&JobStartRequest::new(
+                sid.clone(),
+                String::new(),
+                JobPayload::Capability {
                     name: "solve".into(),
                     params: serde_json::json!({ "steps": 8 }),
                 },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            ))
             .await
             .expect("start solve");
 
@@ -3252,20 +3190,18 @@ mod tests {
 
         // Session current_revision updated to rev_2; matching expected_revision passes, mismatch conflicts.
         let conflict_after = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
-                    name: "solve".into(),
-                    params: serde_json::json!({ "steps": 1 }),
-                },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: true,
-                expected_revision: Some("rev_1".into()),
-                wait_ms: None,
-            })
+            .start_job(
+                &JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
+                        name: "solve".into(),
+                        params: serde_json::json!({ "steps": 1 }),
+                    },
+                )
+                .with_dry_run(true)
+                .with_expected_revision("rev_1"),
+            )
             .await
             .expect_err("old revision must conflict");
         assert!(matches!(
@@ -3277,20 +3213,18 @@ mod tests {
         ));
 
         let matching_ok = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
-                    name: "solve".into(),
-                    params: serde_json::json!({ "steps": 1 }),
-                },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: true,
-                expected_revision: Some("rev_2".into()),
-                wait_ms: None,
-            })
+            .start_job(
+                &JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
+                        name: "solve".into(),
+                        params: serde_json::json!({ "steps": 1 }),
+                    },
+                )
+                .with_dry_run(true)
+                .with_expected_revision("rev_2"),
+            )
             .await
             .expect("matching revision succeeds");
         assert_eq!(
@@ -3373,20 +3307,14 @@ mod tests {
             .expect("open session");
 
         let job_id = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
+            .start_job(&JobStartRequest::new(
+                sid.clone(),
+                String::new(),
+                JobPayload::Capability {
                     name: "pause_for_approval".into(),
                     params: serde_json::json!({}),
                 },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            ))
             .await
             .expect("start job");
 
@@ -3560,20 +3488,14 @@ mod tests {
             "ttl_secs = 0 session must be immediately expired"
         );
         let expired_start = runtime
-            .start_job(&JobStartRequest {
-                session_id: expired_id.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
+            .start_job(&JobStartRequest::new(
+                expired_id.clone(),
+                String::new(),
+                JobPayload::Capability {
                     name: "greet".into(),
                     params: serde_json::json!({ "name": "late" }),
                 },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            ))
             .await
             .expect_err("expired session start_job must fail");
         assert!(matches!(expired_start, Error::SessionNotFound(_)));
@@ -3582,20 +3504,14 @@ mod tests {
         let wait_started = started.notified();
         tokio::pin!(wait_started);
         let job_id = runtime
-            .start_job(&JobStartRequest {
-                session_id: grandchild_id.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
+            .start_job(&JobStartRequest::new(
+                grandchild_id.clone(),
+                String::new(),
+                JobPayload::Capability {
                     name: "wait_cancel".into(),
                     params: serde_json::json!({}),
                 },
-                cwd: None,
-                capabilities: vec![],
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            ))
             .await
             .expect("start grandchild job");
         wait_started.await;
@@ -4145,20 +4061,17 @@ mod tests {
             .expect("open session");
 
         let wait_resp = runtime
-            .start_job_response(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
-                    name: "fast_meta".into(),
-                    params: serde_json::json!({}),
-                },
-                cwd: None,
-                capabilities: Vec::new(),
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: Some(2_000),
-            })
+            .start_job_response(
+                &JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
+                        name: "fast_meta".into(),
+                        params: serde_json::json!({}),
+                    },
+                )
+                .with_wait_ms(2_000),
+            )
             .await
             .expect("start_job_response with wait_ms");
         assert_eq!(wait_resp.status, Some(JobStatusProto::Exited { code: 0 }));
@@ -4170,20 +4083,14 @@ mod tests {
         assert_eq!(wait_resp.artifacts[0].byte_len, 10);
 
         let async_resp = runtime
-            .start_job_response(&JobStartRequest {
-                session_id: sid,
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
+            .start_job_response(&JobStartRequest::new(
+                sid,
+                String::new(),
+                JobPayload::Capability {
                     name: "gated".into(),
                     params: serde_json::json!({}),
                 },
-                cwd: None,
-                capabilities: Vec::new(),
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            ))
             .await
             .expect("start_job_response without wait_ms");
         assert_eq!(async_resp.status, None);
@@ -4239,20 +4146,16 @@ mod tests {
     }
 
     fn run_request(session_id: &SessionId, wait_ms: Option<u64>) -> JobStartRequest {
-        JobStartRequest {
-            session_id: session_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let mut req = JobStartRequest::new(
+            session_id.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "run".into(),
                 params: serde_json::json!({}),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            dry_run: false,
-            wait_ms,
-            idempotency_key: None,
-            expected_revision: None,
-        }
+        );
+        req.wait_ms = wait_ms;
+        req
     }
 
     /// A handler can panic before it returns its future. The job must fail, not
@@ -4347,20 +4250,17 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let resp = runtime
-            .start_job_response(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
-                    name: "needs_ok".into(),
-                    params: serde_json::json!({}),
-                },
-                cwd: None,
-                capabilities: Vec::new(),
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: Some(5_000),
-            })
+            .start_job_response(
+                &JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
+                        name: "needs_ok".into(),
+                        params: serde_json::json!({}),
+                    },
+                )
+                .with_wait_ms(5_000),
+            )
             .await
             .expect("start_job_response");
         assert!(
@@ -4427,26 +4327,18 @@ mod tests {
             CanonicalValue::from_json(&serde_json::Value::Object(map_b)),
         );
 
-        let req1 = JobStartRequest {
-            session_id: sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let req1 = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
                 name: "greet".into(),
                 params: serde_json::json!({ "name": "alpha" }),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
-        let req2 = JobStartRequest {
-            payload: JobPayload::Capability {
-                name: "greet".into(),
-                params: serde_json::json!({ "name": "beta" }),
-            },
-            ..req1.clone()
+        );
+        let mut req2 = req1.clone();
+        req2.payload = JobPayload::Capability {
+            name: "greet".into(),
+            params: serde_json::json!({ "name": "beta" }),
         };
 
         let id = runtime
@@ -4494,11 +4386,7 @@ mod tests {
             .expect_err("resources on v0.1 parent must fail with VersionFieldMismatch");
         assert!(matches!(v01_err, Error::VersionFieldMismatch { .. }));
 
-        let bound_ref = ResourceRef {
-            host: Some("h_1".to_owned()),
-            kind: "workspace".to_owned(),
-            id: ws_id.clone(),
-        };
+        let bound_ref = ResourceRef::workspace(ws_id.clone()).with_host("h_1");
         let (v02_parent, _) = runtime
             .open_session(
                 Some(ws),
@@ -4524,11 +4412,7 @@ mod tests {
             .delegate_session_with_resources(
                 &v02_parent,
                 &[],
-                Some(&[ResourceRef {
-                    host: None,
-                    kind: "workspace".to_owned(),
-                    id: "/other/ws".to_owned(),
-                }]),
+                Some(&[ResourceRef::workspace("/other/ws")]),
                 None,
                 None,
                 true,
@@ -4589,11 +4473,7 @@ mod tests {
             .delegate_session_with_resources(
                 &v02_parent,
                 &[Capability("fs.read($workspace/sub)".into())],
-                Some(&[ResourceRef {
-                    host: None,
-                    kind: "workspace".to_owned(),
-                    id: ws_id,
-                }]),
+                Some(&[ResourceRef::workspace(ws_id)]),
                 None,
                 None,
                 true,
@@ -4642,19 +4522,13 @@ mod tests {
             .expect("delegate with 1s ttl");
 
         let job_id = runtime
-            .start_job(&JobStartRequest {
-                session_id: delegated.session_id.clone(),
-                cap_token: delegated.cap_token.expose().to_owned(),
-                payload: JobPayload::Command {
+            .start_job(&JobStartRequest::new(
+                delegated.session_id.clone(),
+                delegated.cap_token.expose().to_owned(),
+                JobPayload::Command {
                     command: "sleep 10".to_owned(),
                 },
-                cwd: None,
-                capabilities: Vec::new(),
-                dry_run: false,
-                wait_ms: None,
-                idempotency_key: None,
-                expected_revision: None,
-            })
+            ))
             .await
             .expect("start sleep job");
 
@@ -4717,19 +4591,13 @@ mod tests {
 
         // Start a long-running job on the child session.
         let job_id = runtime
-            .start_job(&JobStartRequest {
-                session_id: delegated.session_id.clone(),
-                cap_token: delegated.cap_token.expose().to_owned(),
-                payload: JobPayload::Command {
+            .start_job(&JobStartRequest::new(
+                delegated.session_id.clone(),
+                delegated.cap_token.expose().to_owned(),
+                JobPayload::Command {
                     command: "sleep 10".to_owned(),
                 },
-                cwd: None,
-                capabilities: Vec::new(),
-                dry_run: false,
-                wait_ms: None,
-                idempotency_key: None,
-                expected_revision: None,
-            })
+            ))
             .await
             .expect("start sleep job");
 

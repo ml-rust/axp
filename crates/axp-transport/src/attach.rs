@@ -179,12 +179,8 @@ pub(crate) async fn attach_sse(
         let session_id = state
             .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
             .ok_or_else(|| AttachError::from(TransportError::Unauthorized))?;
-        axp_proto::JobAttachRequest {
-            session_id,
-            cap_token: String::new(),
-            job_id: axp_proto::JobId(params.job_id),
-            from_offset,
-        }
+        axp_proto::JobAttachRequest::new(session_id, "", axp_proto::JobId(params.job_id))
+            .with_from_offset(from_offset)
     } else {
         let cap_token = match crate::router::extract_bearer_token(&headers) {
             Some(bearer) => bearer.to_owned(),
@@ -214,12 +210,12 @@ pub(crate) async fn attach_sse(
             }
         };
 
-        let req = axp_proto::JobAttachRequest {
-            session_id: axp_proto::SessionId(session_id),
+        let req = axp_proto::JobAttachRequest::new(
+            axp_proto::SessionId(session_id),
             cap_token,
-            job_id: axp_proto::JobId(params.job_id),
-            from_offset,
-        };
+            axp_proto::JobId(params.job_id),
+        )
+        .with_from_offset(from_offset);
 
         // Authenticate BEFORE touching the engine. Unknown session and bad token are
         // rejected identically (UNAUTHORIZED) — no existence oracle.
@@ -277,12 +273,8 @@ pub(crate) async fn attach_sse_post(
         .map(|id| id.saturating_add(1))
         .unwrap_or(body.from_offset);
 
-    let req = axp_proto::JobAttachRequest {
-        session_id,
-        cap_token,
-        job_id: body.job_id,
-        from_offset,
-    };
+    let req = axp_proto::JobAttachRequest::new(session_id, cap_token, body.job_id)
+        .with_from_offset(from_offset);
 
     if !state.sessions.authorize(&req.session_id, &req.cap_token) {
         return Err(AttachError::from(TransportError::Unauthorized));
@@ -408,19 +400,13 @@ mod tests {
                 cap_token,
             )
             .expect("open session");
-        let req = JobStartRequest {
-            session_id: sid.clone(),
-            cap_token: token.clone(),
-            payload: JobPayload::Command {
+        let req = JobStartRequest::new(
+            sid.clone(),
+            token.clone(),
+            JobPayload::Command {
                 command: "echo hello".into(),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let jid = state.engine.start(&req).await.expect("start");
         poll_terminal(&state, &jid).await;
         (state, sid, token, jid, dir)

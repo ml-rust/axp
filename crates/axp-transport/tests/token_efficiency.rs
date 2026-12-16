@@ -382,14 +382,8 @@ async fn collect_paginated_index(
     let mut rpc_id = 1u64;
 
     loop {
-        let req_params = IndexRequest {
-            session_id: sid.clone(),
-            cap_token: token.to_owned(),
-            namespace: None,
-            query: None,
-            limit: Some(page_limit),
-            cursor: cursor.clone(),
-        };
+        let mut req_params = IndexRequest::new(sid.clone(), token).with_limit(page_limit);
+        req_params.cursor = cursor.clone();
         let payload = json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -493,11 +487,7 @@ async fn verify_discovery_efficiency_at_scale(n: usize) {
             "jsonrpc": "2.0",
             "id": 100 + idx,
             "method": "axp.describe",
-            "params": DescribeRequest {
-                session_id: sid.clone(),
-                cap_token: token.clone(),
-                name: tool_name.clone(),
-            },
+            "params": DescribeRequest::new(sid.clone(), token.clone(), tool_name.clone()),
         });
         let (status, raw, resp) = post_json(&router, "/", &[], &payload).await;
         assert_eq!(status, StatusCode::OK, "axp.describe HTTP status");

@@ -364,11 +364,7 @@ impl Client {
         cap_token: &str,
         names: Vec<String>,
     ) -> Result<DescribeBatchResponse> {
-        let request = DescribeBatchRequest {
-            session_id: session_id.clone(),
-            cap_token: cap_token.to_owned(),
-            names,
-        };
+        let request = DescribeBatchRequest::new(session_id.clone(), cap_token, names);
         self.rpc("axp.describe_batch", &request).await
     }
 
@@ -389,11 +385,7 @@ impl Client {
         cap_token: &str,
         uris: Vec<String>,
     ) -> Result<StateReadBatchResponse> {
-        let request = StateReadBatchRequest {
-            session_id: session_id.clone(),
-            cap_token: cap_token.to_owned(),
-            uris,
-        };
+        let request = StateReadBatchRequest::new(session_id.clone(), cap_token, uris);
         self.rpc("state.read_batch", &request).await
     }
 
@@ -645,12 +637,14 @@ impl Client {
             return Ok(resp);
         }
         let mut stream = self
-            .attach_job_events_stream(&JobAttachRequest {
-                session_id: request.session_id.clone(),
-                cap_token: request.cap_token.clone(),
-                job_id: resp.job_id.clone(),
-                from_offset: 0,
-            })
+            .attach_job_events_stream(
+                &JobAttachRequest::new(
+                    request.session_id.clone(),
+                    request.cap_token.clone(),
+                    resp.job_id.clone(),
+                )
+                .with_from_offset(0),
+            )
             .await?;
         while let Some(frame) = stream.next_event().await? {
             match frame {
@@ -671,12 +665,8 @@ impl Client {
                     ..
                 } => {
                     if !resp.artifacts.iter().any(|a| a.artifact_id == artifact_id) {
-                        resp.artifacts.push(ArtifactRef {
-                            artifact_id,
-                            media_type,
-                            byte_len,
-                            filename: None,
-                        });
+                        resp.artifacts
+                            .push(ArtifactRef::new(artifact_id, media_type, byte_len));
                     }
                 }
                 JobEventFrame::AwaitingApproval {
@@ -699,11 +689,11 @@ impl Client {
         }
 
         let st = self
-            .job_status(&JobStatusRequest {
-                session_id: request.session_id.clone(),
-                cap_token: request.cap_token.clone(),
-                job_id: resp.job_id.clone(),
-            })
+            .job_status(&JobStatusRequest::new(
+                request.session_id.clone(),
+                request.cap_token.clone(),
+                resp.job_id.clone(),
+            ))
             .await?;
         resp.status = Some(st.status);
         if !is_settled_status(resp.status.as_ref()) {
@@ -725,20 +715,15 @@ impl Client {
         params: serde_json::Value,
         wait_ms: u64,
     ) -> Result<JobStartResponse> {
-        let req = JobStartRequest {
-            session_id: session_id.clone(),
-            cap_token: cap_token.into(),
-            payload: JobPayload::Capability {
+        let req = JobStartRequest::new(
+            session_id.clone(),
+            cap_token,
+            JobPayload::Capability {
                 name: name.into(),
                 params,
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: Some(wait_ms),
-        };
+        )
+        .with_wait_ms(wait_ms);
         self.start_job_wait(&req).await
     }
 

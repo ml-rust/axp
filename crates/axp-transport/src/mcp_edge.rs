@@ -657,20 +657,14 @@ async fn handle_tools_call(
         Some(v) => v,
     };
 
-    let job_req = JobStartRequest {
-        session_id: session_id.clone(),
-        cap_token: String::new(),
-        payload: JobPayload::Capability {
+    let job_req = JobStartRequest::new(
+        session_id.clone(),
+        "",
+        JobPayload::Capability {
             name: call_params.name,
             params: arguments,
         },
-        cwd: None,
-        capabilities: Vec::new(),
-        idempotency_key: None,
-        dry_run: false,
-        expected_revision: None,
-        wait_ms: None,
-    };
+    );
 
     let job_id = state.runtime.start_job(&job_req).await?;
     let mut stream = state.runtime.attach_job_events(session_id, &job_id, 0)?;
@@ -907,40 +901,28 @@ mod tests {
                 "additionalProperties": true
             });
             match local_name {
-                "succeed_tool" => Ok(CapabilityDetail {
-                    signature: "succeed_tool(input: object): object".to_owned(),
+                "succeed_tool" => Ok(CapabilityDetail::new(
+                    "succeed_tool(input: object): object",
                     schema,
-                    output_schema: None,
-                    annotations: Some(CapabilityAnnotations {
-                        read_only: true,
-                        destructive: false,
-                        idempotent: true,
-                        requires_approval: false,
-                    }),
-                }),
-                "json_only_tool" => Ok(CapabilityDetail {
-                    signature: "json_only_tool(input: object): object".to_owned(),
+                )
+                .with_annotations(
+                    CapabilityAnnotations::new()
+                        .with_read_only(true)
+                        .with_idempotent(true),
+                )),
+                "json_only_tool" => Ok(CapabilityDetail::new(
+                    "json_only_tool(input: object): object",
                     schema,
-                    output_schema: None,
-                    annotations: None,
-                }),
-                "fail_tool" => Ok(CapabilityDetail {
-                    signature: "fail_tool(input: object): object".to_owned(),
+                )),
+                "fail_tool" => Ok(CapabilityDetail::new(
+                    "fail_tool(input: object): object",
                     schema,
-                    output_schema: None,
-                    annotations: Some(CapabilityAnnotations {
-                        read_only: false,
-                        destructive: true,
-                        idempotent: false,
-                        requires_approval: false,
-                    }),
-                }),
-                "hidden_tool" => Ok(CapabilityDetail {
-                    signature: "hidden_tool(input: object): string".to_owned(),
+                )
+                .with_annotations(CapabilityAnnotations::new().with_destructive(true))),
+                "hidden_tool" => Ok(CapabilityDetail::new(
+                    "hidden_tool(input: object): string",
                     schema,
-                    output_schema: None,
-                    annotations: None,
-                }),
+                )),
                 _ => Err(Error::CapabilityNotFound {
                     name: local_name.to_owned(),
                 }),

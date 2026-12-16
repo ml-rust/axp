@@ -920,11 +920,7 @@ impl EnvironmentRegistry {
         let initial_grants: Vec<GrantReport> = prepared
             .resolved_grants
             .iter()
-            .map(|g| GrantReport {
-                grant: g.wire_grant().clone(),
-                enforced_by: grant_enforced_by(g),
-                guarantees: Vec::new(),
-            })
+            .map(|g| GrantReport::new(g.wire_grant().clone(), grant_enforced_by(g)))
             .collect();
 
         let cancel_create = Arc::new(Notify::new());
