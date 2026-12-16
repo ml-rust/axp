@@ -312,12 +312,12 @@ async fn serve_rejects_dev_none_when_allow_dev_none_is_omitted() {
                 );
                 break;
             }
-            Err(axp_client::Error::Http(err)) => {
+            Err(axp_client::Error::Http { message, .. }) => {
                 if let Some(status) = child.try_wait().expect("poll server process") {
                     panic!("axp serve exited before accepting sessions: {status}");
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    panic!("timed out waiting for axp serve: {err}");
+                    panic!("timed out waiting for axp serve: {message}");
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

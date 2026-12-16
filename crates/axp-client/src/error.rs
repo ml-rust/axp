@@ -27,8 +27,16 @@ pub enum Error {
     #[error("url error: {0}")]
     Url(String),
     /// HTTP request or response handling failed.
-    #[error("http error: {0}")]
-    Http(reqwest::Error),
+    #[error("http error: {message}")]
+    Http {
+        /// Human-readable HTTP error description.
+        message: String,
+        /// Optional HTTP status code reported by the transport, if any.
+        status: Option<u16>,
+        /// Optional underlying transport error source.
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
     /// The server returned a non-success HTTP status without a JSON-RPC body.
     #[error("http status {0}")]
     HttpStatus(u16),
@@ -51,17 +59,43 @@ pub enum Error {
     /// Local run-directory endpoint discovery failed.
     #[error("local discovery error: {0}")]
     LocalDiscovery(String),
+    /// The requested feature, profile, or operation is not supported by the target server version.
+    #[error("unsupported by server: {0}")]
+    UnsupportedByServer(String),
     /// WebSocket handshake or frame transport failed.
-    #[error("websocket error: {0}")]
-    WebSocket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
+    #[cfg(feature = "preview")]
+    #[error("websocket error: {message}")]
+    WebSocket {
+        /// Human-readable WebSocket error description.
+        message: String,
+        /// Optional underlying WebSocket error source.
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
     /// Underlying network or stream I/O failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-impl From<reqwest::Error> for Error {
-    fn from(err: reqwest::Error) -> Self {
-        Self::Http(err.without_url())
+impl Error {
+    pub(crate) fn from_reqwest(err: reqwest::Error) -> Self {
+        let err = err.without_url();
+        let status = err.status().map(|s| s.as_u16());
+        let message = err.to_string();
+        Self::Http {
+            message,
+            status,
+            source: Some(Box::new(err)),
+        }
+    }
+
+    #[cfg(feature = "preview")]
+    pub(crate) fn from_tungstenite(err: tokio_tungstenite::tungstenite::Error) -> Self {
+        let message = err.to_string();
+        Self::WebSocket {
+            message,
+            source: Some(Box::new(err)),
+        }
     }
 }
 
@@ -72,11 +106,5 @@ impl From<RpcError> for Error {
             message: error.message,
             data: error.data,
         }
-    }
-}
-
-impl From<tokio_tungstenite::tungstenite::Error> for Error {
-    fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
-        Self::WebSocket(Box::new(err))
     }
 }

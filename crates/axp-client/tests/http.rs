@@ -3,15 +3,43 @@
 
 use std::time::Duration;
 
-use axp_client::{AttachJobOptions, Client, Error};
+use axp_client::{AttachJobOptions, Client, ClientBuilder, Error};
 use axp_proto::{
     ApprovalDecision, Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest,
     JobEventFrame, JobId, JobPayload, JobRespondRequest, JobStartRequest, JobStartResponse,
     JobStatusProto, JobStatusRequest, LogEventFrame, LogStreamProto, PROTOCOL_VERSION,
-    SUPPORTED_FEATURES, SessionAuditRequest, SessionCloseRequest, SessionDelegateRequest,
-    SessionId, SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadRequest,
+    SessionAuditRequest, SessionCloseRequest, SessionDelegateRequest, SessionId,
+    SessionOpenRequest, SessionOpenResponse, StateListRequest, StateReadRequest,
 };
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn decode_base64_str(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in input.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'\n' | b'\r' | b' ' | b'\t' => continue,
+            other => panic!("unexpected base64 byte: {other}"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
 
 const MCP_PROVIDER: &str = "mcp_docs";
 const MCP_BRIDGE: &str = "axp-mcp-bridge";
@@ -111,11 +139,12 @@ async fn finished_command_job(command: &str) -> FinishedCommandJob {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            vec![Capability("proc.spawn".to_owned())],
-        ))
+        .open_session(
+            &SessionOpenRequest::v0_2()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![Capability("proc.spawn".to_owned())]),
+        )
         .await
         .expect("open session");
 
@@ -156,16 +185,22 @@ async fn client_drives_session_job_and_attach_over_real_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            vec![
-                Capability("proc.spawn".to_owned()),
-                Capability("tool:git_diff".to_owned()),
-            ],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
+                    Capability("proc.spawn".to_owned()),
+                    Capability("tool:git_diff".to_owned()),
+                ]),
+        )
         .await
         .expect("open session");
+    assert_eq!(session.protocol_version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        client.session_version(&session.session_id).as_deref(),
+        Some("1.0.0")
+    );
 
     let index = client
         .index(&IndexRequest::new(
@@ -192,7 +227,7 @@ async fn client_drives_session_job_and_attach_over_real_http() {
 
     wait_for_terminal_job(&client, &session, &started).await;
 
-    let frames = client
+    let legacy_err = client
         .attach_job(
             &JobAttachRequest::new(
                 session.session_id.clone(),
@@ -202,8 +237,33 @@ async fn client_drives_session_job_and_attach_over_real_http() {
             .with_from_offset(0),
         )
         .await
-        .expect("attach");
-    let output: Vec<u8> = frames.into_iter().flat_map(|frame| frame.data).collect();
+        .expect_err("format=log attach_job must be rejected on 1.x");
+    assert!(matches!(legacy_err, Error::UnsupportedByServer(_)));
+
+    let mut events = client
+        .attach_job_events_stream(
+            &JobAttachRequest::new(
+                session.session_id.clone(),
+                session.cap_token.clone(),
+                started.job_id.clone(),
+            )
+            .with_from_offset(0),
+        )
+        .await
+        .expect("attach structured stream");
+    let mut output = Vec::new();
+    let mut saw_terminal = false;
+    while let Some(frame) = events.next_event().await.expect("next_event") {
+        match frame {
+            JobEventFrame::Log { data, .. } => output.extend_from_slice(&decode_base64_str(&data)),
+            JobEventFrame::Terminal {
+                status: JobStatusProto::Exited { code: 0 },
+                ..
+            } => saw_terminal = true,
+            _ => {}
+        }
+    }
+    assert!(saw_terminal, "expected Terminal Exited(0) frame");
     assert_eq!(String::from_utf8_lossy(&output), "axp-client\n");
 
     let audit = client
@@ -257,11 +317,12 @@ async fn client_discovers_and_describes_mcp_mounted_tool_over_real_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            vec![Capability(format!("tool:{MCP_TOOL}"))],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![Capability(format!("tool:{MCP_TOOL}"))]),
+        )
         .await
         .expect("open session");
 
@@ -401,11 +462,12 @@ async fn attach_stream_next_frame_reads_live_running_job() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            vec![Capability("proc.spawn".to_owned())],
-        ))
+        .open_session(
+            &SessionOpenRequest::v0_2()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![Capability("proc.spawn".to_owned())]),
+        )
         .await
         .expect("open session");
 
@@ -590,11 +652,8 @@ fn client_rejects_bad_base_urls_for_query_fragment_and_credentials() {
             "Client::new must reject {bad}"
         );
         assert!(
-            matches!(
-                Client::with_http_client(bad, reqwest::Client::new()),
-                Err(Error::InvalidBaseUrl(_))
-            ),
-            "Client::with_http_client must reject {bad}"
+            matches!(ClientBuilder::new(bad), Err(Error::InvalidBaseUrl(_))),
+            "ClientBuilder::new must reject {bad}"
         );
     }
 }
@@ -739,42 +798,45 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
     let dir = tempfile::tempdir().expect("tempdir");
     let workspace = dir.path().to_string_lossy().into_owned();
 
-    // 1. Version & feature negotiation (and incompatible major version rejection).
-    let bad_ver = client
+    // 1. Version negotiation (refuse 0.1.0 and incompatible major version 2.0.0; accept 1.0.0).
+    let rejected_0_1 = client
         .open_session(
             &SessionOpenRequest::new(workspace.clone(), EnforcementTier::DevNone, Vec::new())
-                .with_protocol_version("1.0.0"),
+                .with_protocol_version("0.1.0"),
         )
         .await
-        .expect_err("major version 1.0.0 must be rejected");
+        .expect_err("legacy 0.1.0 must be rejected");
+    assert!(matches!(rejected_0_1, Error::Rpc { code: -32602, .. }));
+
+    let bad_ver = client
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace.clone())
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_protocol_version("2.0.0"),
+        )
+        .await
+        .expect_err("major version 2.0.0 must be rejected");
     assert!(matches!(bad_ver, Error::Rpc { code: -32602, .. }));
 
     let session = client
         .open_session(
-            &SessionOpenRequest::new(
-                workspace,
-                EnforcementTier::DevNone,
-                vec![
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
                     Capability("tool:git_diff".to_owned()),
                     Capability("tool:git_log".to_owned()),
                     Capability("tool:read_file".to_owned()),
-                ],
-            )
-            .with_protocol_version("0.1.0")
-            .with_features(vec![
-                "state".to_owned(),
-                "nonexistent".to_owned(),
-                "delegation".to_owned(),
-            ]),
+                ]),
         )
         .await
         .expect("open session");
-    assert_eq!(session.protocol_version.as_deref(), Some("0.1.0"));
+    assert_eq!(session.protocol_version.as_deref(), Some("1.0.0"));
     assert_eq!(
-        session.features,
-        vec!["delegation".to_owned(), "state".to_owned()]
+        client.session_version(&session.session_id).as_deref(),
+        Some("1.0.0")
     );
-    assert!(SUPPORTED_FEATURES.contains(&"delegation"));
 
     // 2. Paginated and namespace-filtered axp.index.
     let p1 = client
@@ -821,6 +883,10 @@ async fn client_negotiates_version_paginates_index_delegates_and_reads_state_ove
         )
         .await
         .expect("delegate session");
+    assert_eq!(
+        client.session_version(&child.session_id).as_deref(),
+        Some("1.0.0")
+    );
 
     let child_index = client
         .index(&IndexRequest::new(
@@ -894,11 +960,12 @@ async fn client_start_job_with_wait_ms_returns_inline_status_over_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            vec![Capability("proc.spawn".to_owned())],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![Capability("proc.spawn".to_owned())]),
+        )
         .await
         .expect("open session");
 
@@ -948,15 +1015,16 @@ async fn client_query_filters_index_and_describe_batch_works_over_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            vec![
-                Capability("tool:git_diff".to_owned()),
-                Capability("tool:git_log".to_owned()),
-                Capability("tool:read_file".to_owned()),
-            ],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
+                    Capability("tool:git_diff".to_owned()),
+                    Capability("tool:git_log".to_owned()),
+                    Capability("tool:read_file".to_owned()),
+                ]),
+        )
         .await
         .expect("open session");
 
@@ -1022,11 +1090,11 @@ async fn client_read_state_batch_works_over_http() {
     let workspace = dir.path().to_string_lossy().into_owned();
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            Vec::new(),
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone),
+        )
         .await
         .expect("open session");
 
@@ -1081,11 +1149,10 @@ async fn client_open_session_with_bootstrap_token_over_http() {
     let base = spawn_server_with_state(axp_transport::AppState::new().with_policy(policy)).await;
     let client = Client::new(&base).expect("client");
     let dir = tempfile::tempdir().expect("tempdir");
-    let req = SessionOpenRequest::new(
-        dir.path().to_string_lossy().into_owned(),
-        EnforcementTier::DevNone,
-        vec![Capability("tool:git_diff".to_owned())],
-    );
+    let req = SessionOpenRequest::v1_0()
+        .with_workspace_resource(dir.path().to_string_lossy().into_owned())
+        .with_sandbox_tier(EnforcementTier::DevNone)
+        .with_capabilities(vec![Capability("tool:git_diff".to_owned())]);
 
     let missing_err = client
         .open_session(&req)
@@ -1198,8 +1265,8 @@ async fn client_attach_job_events_stream_and_respond_job_hitl_over_http() {
             if request_line.starts_with("POST /job/attach") {
                 let body_str = String::from_utf8_lossy(&body);
                 assert!(
-                    body_str.contains("\"format\":\"structured\""),
-                    "expected format=structured in {body_str}"
+                    !body_str.contains("\"format\""),
+                    "expected 1.x job/attach to omit format in {body_str}"
                 );
                 assert!(body_str.contains("\"job_id\":\"j_hitl\""));
                 assert!(has_header_value(&headers, "x-axp-session-id", "s_hitl"));
@@ -1496,11 +1563,12 @@ async fn client_put_get_and_range_artifact_over_http() {
     let dir = tempfile::tempdir().expect("tempdir");
 
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            dir.path().to_string_lossy().into_owned(),
-            EnforcementTier::DevNone,
-            vec![Capability("artifact.read(*)".into())],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(dir.path().to_string_lossy().into_owned())
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![Capability("artifact.read(*)".into())]),
+        )
         .await
         .expect("open session");
 
@@ -1591,15 +1659,16 @@ async fn client_discovers_and_round_trips_under_base_path() {
 
     let workspace = tempfile::tempdir().expect("tempdir");
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace.path().to_string_lossy().into_owned(),
-            EnforcementTier::DevNone,
-            vec![
-                Capability("tool:read_file".into()),
-                Capability("proc.spawn".into()),
-                Capability("artifact.read(*)".into()),
-            ],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace.path().to_string_lossy().into_owned())
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
+                    Capability("tool:read_file".into()),
+                    Capability("proc.spawn".into()),
+                    Capability("artifact.read(*)".into()),
+                ]),
+        )
         .await
         .expect("open_session under /axp");
 
@@ -1643,8 +1712,8 @@ async fn client_discovers_and_round_trips_under_base_path() {
         .expect("start_job under /axp");
     assert_eq!(started.status, Some(JobStatusProto::Exited { code: 0 }));
 
-    let frames = client
-        .attach_job(
+    let mut events = client
+        .attach_job_events_stream(
             &JobAttachRequest::new(
                 session.session_id.clone(),
                 session.cap_token.clone(),
@@ -1653,8 +1722,13 @@ async fn client_discovers_and_round_trips_under_base_path() {
             .with_from_offset(0),
         )
         .await
-        .expect("attach_job under /axp");
-    let out: Vec<u8> = frames.into_iter().flat_map(|f| f.data).collect();
+        .expect("attach_job_events_stream under /axp");
+    let mut out = Vec::new();
+    while let Some(frame) = events.next_event().await.expect("next_event") {
+        if let JobEventFrame::Log { data, .. } = frame {
+            out.extend_from_slice(&decode_base64_str(&data));
+        }
+    }
     assert!(String::from_utf8_lossy(&out).contains("base-path-ok"));
 }
 
@@ -1691,11 +1765,9 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
     let session = conn
         .client
         .open_session_with_token(
-            &SessionOpenRequest::new(
-                workspace.path().to_string_lossy().into_owned(),
-                EnforcementTier::DevNone,
-                Vec::new(),
-            ),
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace.path().to_string_lossy().into_owned())
+                .with_sandbox_tier(EnforcementTier::DevNone),
             conn.manifest
                 .bootstrap_token
                 .as_deref()
@@ -1835,14 +1907,16 @@ async fn client_run_tool_sync_and_start_job_wait_handle_fast_and_slow_paths() {
     .await;
     let client = Client::new(&base).expect("client");
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            dir.path().to_string_lossy().into_owned(),
-            EnforcementTier::DevNone,
-            vec![
-                Capability("tool:read_file".into()),
-                Capability("proc.spawn".into()),
-            ],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(dir.path().to_string_lossy().into_owned())
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![
+                    Capability("tool:read_file".into()),
+                    Capability("fs.read($workspace)".into()),
+                    Capability("proc.spawn".into()),
+                ]),
+        )
         .await
         .expect("open_session");
 
@@ -1993,6 +2067,10 @@ async fn client_opens_v0_2_session_and_delegates_resources_and_grants_over_http(
 
     let opened = client.open_session(&open_req).await.expect("open_session");
     assert_eq!(opened.protocol_version.as_deref(), Some("0.2.0"));
+    assert_eq!(
+        client.session_version(&opened.session_id).as_deref(),
+        Some("0.2.0")
+    );
     assert!(opened.host_id.is_some());
 
     let bound_resources = opened.resources.as_ref().expect("resources");
@@ -2035,6 +2113,10 @@ async fn client_opens_v0_2_session_and_delegates_resources_and_grants_over_http(
         )
         .await
         .expect("delegate dropping workspace");
+    assert_eq!(
+        client.session_version(&dropped.session_id).as_deref(),
+        Some("0.2.0")
+    );
     assert_eq!(dropped.resources, Some(vec![]));
     assert!(
         dropped
@@ -2125,11 +2207,12 @@ async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
     // Open session, start command job, attach SSE stream, mint attach ticket, and close session.
     let workspace = tmp.path().to_string_lossy().into_owned();
     let session = client
-        .open_session(&SessionOpenRequest::new(
-            workspace,
-            EnforcementTier::DevNone,
-            vec![Capability("proc.spawn".to_owned())],
-        ))
+        .open_session(
+            &SessionOpenRequest::v1_0()
+                .with_workspace_resource(workspace)
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_capabilities(vec![Capability("proc.spawn".to_owned())]),
+        )
         .await
         .expect("open_session over UDS");
 
@@ -2146,8 +2229,8 @@ async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
 
     wait_for_terminal_job(&client, &session, &started).await;
 
-    let attached = client
-        .attach_job(
+    let mut events = client
+        .attach_job_events_stream(
             &JobAttachRequest::new(
                 session.session_id.clone(),
                 session.cap_token.clone(),
@@ -2156,12 +2239,17 @@ async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
             .with_from_offset(0),
         )
         .await
-        .expect("attach_job over UDS");
-
-    let saw_output = attached
-        .iter()
-        .any(|frame| String::from_utf8_lossy(&frame.data).contains("uds-ok"));
-    assert!(saw_output, "expected job output frame over UDS SSE");
+        .expect("attach_job_events_stream over UDS");
+    let mut out = Vec::new();
+    while let Some(frame) = events.next_event().await.expect("next_event") {
+        if let JobEventFrame::Log { data, .. } = frame {
+            out.extend_from_slice(&decode_base64_str(&data));
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&out).contains("uds-ok"),
+        "expected job output frame over UDS SSE"
+    );
 
     let ticket = client
         .attach_ticket(
@@ -2196,7 +2284,7 @@ async fn client_connects_over_unix_socket_for_rpc_sse_and_tickets() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "preview"))]
 async fn recv_channel_frame_with_timeout(
     conn: &mut axp_client::ChannelConnection,
 ) -> Option<axp_client::ChannelFrame> {
@@ -2206,7 +2294,7 @@ async fn recv_channel_frame_with_timeout(
         .expect("channel recv error")
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "preview"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn client_drives_terminal_channel_over_tcp() {
     use axp_client::ChannelFrame;
@@ -2466,7 +2554,7 @@ async fn client_drives_terminal_channel_over_tcp() {
         .expect("close_session");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "preview"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn client_drives_terminal_channel_over_unix_socket() {
     use std::os::unix::fs::PermissionsExt;
@@ -2642,7 +2730,7 @@ async fn client_drives_terminal_channel_over_unix_socket() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "preview"))]
 async fn run_lease_lifecycle_scenario(client: &Client, ws_str: &str) {
     use axp_client::{ChannelFrame, UpFrameSettlement};
     use axp_proto::{
@@ -3104,7 +3192,7 @@ async fn run_lease_lifecycle_scenario(client: &Client, ws_str: &str) {
         .expect("close human session");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "preview"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn client_drives_control_lease_lifecycle_over_tcp() {
     let base = spawn_server().await;
@@ -3119,7 +3207,7 @@ async fn client_drives_control_lease_lifecycle_over_tcp() {
     run_lease_lifecycle_scenario(&client, &ws_str).await;
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "preview"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn client_drives_control_lease_lifecycle_over_unix_socket() {
     use std::os::unix::fs::PermissionsExt;

@@ -13,11 +13,36 @@ use crate::{Client, Error, Result};
 
 /// Connected local AXP client paired with its discovered [`LocalEndpointManifest`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LocalConnection {
     /// Configured HTTP/SSE client targeting `manifest.url`.
     pub client: Client,
     /// Manifest discovered from `<run_dir>/<app>/`.
     pub manifest: LocalEndpointManifest,
+}
+
+impl LocalConnection {
+    /// Create a [`LocalConnection`] from a connected [`Client`] and its discovered [`LocalEndpointManifest`].
+    #[must_use]
+    pub fn new(client: Client, manifest: LocalEndpointManifest) -> Self {
+        Self { client, manifest }
+    }
+}
+
+/// Select the highest AXP protocol version supported by both this client and
+/// the endpoint described by `manifest`.
+///
+/// - If `manifest.supported_versions` is non-empty, picks the highest version
+///   this client implements (`"1.0.0"` > `"0.2.0"`).
+/// - If `manifest.supported_versions` is empty (pre-1.0 endpoint), selects
+///   `"0.2.0"` only when `manifest.protocol_version == "0.2.0"`, and never
+///   blindly copies `manifest.protocol_version`.
+#[must_use]
+pub fn select_protocol_version_from_manifest(manifest: &LocalEndpointManifest) -> Option<String> {
+    crate::client::select_supported_protocol_version(
+        &manifest.supported_versions,
+        &manifest.protocol_version,
+    )
 }
 
 /// Resolve the default per-user local AXP run directory.

@@ -24,7 +24,7 @@ env-vz = ["dep:axp-env-vz"]
 env-hcs = ["dep:axp-env-hcs"]
 
 [dependencies]
-axp-client = { workspace = true, features = ["tls"] }
+axp-client = { workspace = true, features = ["tls", "preview"] }
 axp-core = { workspace = true, features = ["codemode"] }
 axp-env-oci = { workspace = true, optional = true }
 axp-env-vm = { workspace = true }

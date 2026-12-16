@@ -30,7 +30,7 @@ codemode = ["axp-core/codemode"]
 sonic = ["dep:sonic-rs"]
 
 [dev-dependencies]
-axp-client = { path = "../axp-client" }
+axp-client = { path = "../axp-client", features = ["preview"] }
 axp-env-vm = { workspace = true }
 axp-env-agent = { workspace = true }
 futures-util = { workspace = true }
