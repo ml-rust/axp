@@ -1441,6 +1441,9 @@ async fn rfc0005_05_spawn_paths_env_attenuation_and_audit_ordering() {
         .await
         != EgressAvailability::Available
     {
+        if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+            panic!("rfc0005_05: egress backend unavailable with AXP_LINUX_SANDBOX_REQUIRED=1");
+        }
         eprintln!("SKIP rfc0005_05: egress backend unavailable on this host");
         return;
     }
@@ -1800,4 +1803,90 @@ time.sleep(30)
             .expect("SessionClosed");
         assert!(denied_i < summary_i && summary_i < closed_i);
     }
+}
+
+// ── 6. Proxy crash / abrupt drop closes active tunnels and refuses new ones ───
+
+#[tokio::test]
+async fn rfc0005_06_proxy_crash_closes_active_tunnel_and_refuses_new_connections() {
+    let (echo_addr, echo_task) = spawn_echo_server().await;
+    let echo_port = echo_addr.port();
+
+    let (proxy, proxy_addr, _sessions, _sid) = spawn_proxy(
+        vec!["127.0.0.1"],
+        EgressPolicy::default(),
+        TrackingDns::fixed(vec![]),
+    )
+    .await;
+    let auth = basic_auth(proxy.password());
+
+    // Open an HTTP CONNECT tunnel and verify traffic flows.
+    let mut tunnel = TcpStream::connect(proxy_addr)
+        .await
+        .expect("connect to proxy");
+    let connect_req =
+        format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n");
+    tunnel
+        .write_all(connect_req.as_bytes())
+        .await
+        .expect("write CONNECT");
+    let mut header_buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut header_buf))
+        .await
+        .expect("CONNECT response timed out")
+        .expect("read CONNECT response");
+    let resp = String::from_utf8_lossy(&header_buf[..n]);
+    assert!(
+        resp.starts_with("HTTP/1.1 200 "),
+        "expected 200 Connection Established, got: {resp}"
+    );
+
+    tunnel.write_all(b"ping").await.expect("write ping");
+    let mut echo_buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(2), tunnel.read_exact(&mut echo_buf))
+        .await
+        .expect("echo timed out")
+        .expect("read echo");
+    assert_eq!(&echo_buf, b"ping");
+
+    // Simulate proxy crash/loss without graceful shutdown().
+    drop(proxy);
+
+    // Active tunnel must close promptly (EOF or error within 2s, no hang).
+    let mut after_drop = [0u8; 64];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut after_drop))
+        .await
+        .expect("active tunnel did not close within 2s after proxy drop");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "expected EOF or error on active tunnel after proxy drop, got: {read_res:?}"
+    );
+
+    // New connections must either fail to connect or close immediately on CONNECT.
+    let connect_outcome = tokio::time::timeout(Duration::from_secs(2), async {
+        match TcpStream::connect(proxy_addr).await {
+            Err(_) => true,
+            Ok(mut stream) => {
+                if stream.write_all(connect_req.as_bytes()).await.is_err() {
+                    return true;
+                }
+                let mut buf = [0u8; 256];
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => true,
+                    Ok(m) => {
+                        let s = String::from_utf8_lossy(&buf[..m]);
+                        !s.starts_with("HTTP/1.1 200 ")
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("new connection probe timed out after proxy drop");
+    assert!(
+        connect_outcome,
+        "new connection after proxy drop must not establish a tunnel"
+    );
+
+    echo_task.abort();
 }
