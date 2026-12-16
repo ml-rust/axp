@@ -1,7 +1,9 @@
 //! `job.start` request and response types.
 use serde::{Deserialize, Serialize};
 
-use crate::{Capability, ChannelId, ChannelRole, JobId, SessionId};
+use crate::{Capability, JobId, SessionId};
+#[cfg(feature = "preview")]
+use crate::{ChannelId, ChannelRole};
 
 /// The work a job runs: a shell command, a code submission, or a named capability invocation.
 /// Internally tagged on `kind` so the receiver knows the execution path.
@@ -10,6 +12,7 @@ use crate::{Capability, ChannelId, ChannelRole, JobId, SessionId};
 /// is `PartialEq` but not `Eq`. `assert_eq!` only requires `PartialEq`, so existing tests
 /// are unaffected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobPayload {
     /// A shell command string.
@@ -19,6 +22,7 @@ pub enum JobPayload {
     },
     /// A code submission executed inside the sandbox (code-mode). `lang` optionally selects
     /// the runtime; absent means the server's default runtime.
+    #[cfg(feature = "preview")]
     Code {
         /// The source code to execute.
         code: String,
@@ -256,6 +260,7 @@ impl std::fmt::Debug for JobAttachRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AttachTicketTarget {
     /// Attach to a job's SSE log/event stream (`GET /job/attach`).
@@ -270,6 +275,7 @@ pub enum AttachTicketTarget {
         prefix: Option<String>,
     },
     /// Attach to a channel's data plane (`GET /channel/attach`).
+    #[cfg(feature = "preview")]
     Channel {
         /// The channel to attach to.
         channel_id: ChannelId,
@@ -477,6 +483,7 @@ pub struct JobRespondResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// Request parameters failed validation.
@@ -493,6 +500,9 @@ pub enum ErrorKind {
     RateLimited,
     /// Unexpected internal runtime error.
     Internal,
+    /// Unrecognized error kind from a newer protocol version.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(feature = "rkyv")]
@@ -586,8 +596,8 @@ pub struct ErrorDetail {
 
 /// Structured union frame streamed over `GET /job/attach?format=structured`
 /// and in-process event streams.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum JobEventFrame {
     /// Standard output or error chunk with base64-encoded `data`.
     Log {
@@ -615,7 +625,6 @@ pub enum JobEventFrame {
         /// Human-readable status message.
         message: String,
         /// Optional structured progress metrics.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         metrics: Option<serde_json::Value>,
     },
     /// Typed JSON result with optional post-mutation revision and undo handle.
@@ -629,10 +638,8 @@ pub enum JobEventFrame {
         /// Structured capability result payload.
         value: serde_json::Value,
         /// Optional post-mutation revision string.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
         /// Optional undo handle for reversing mutations.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         undo_token: Option<String>,
     },
     /// Reference to a content-addressed SHA-256 binary artifact.
@@ -650,7 +657,6 @@ pub enum JobEventFrame {
         /// Exact byte length of the artifact payload.
         byte_len: u64,
         /// Optional base64-encoded inline payload for small artifacts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         inline_base64: Option<String>,
     },
     /// Execution paused until `job.respond` resolves `approval_id`.
@@ -668,7 +674,6 @@ pub enum JobEventFrame {
         /// Description of the impact of approving the action.
         impact: String,
         /// Optional JSON Schema for structured response input.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         input_schema: Option<serde_json::Value>,
     },
     /// Final frame emitted once when the job reaches a terminal status.
@@ -682,6 +687,364 @@ pub enum JobEventFrame {
         /// Terminal lifecycle status reached by the job.
         status: JobStatusProto,
     },
+    /// Forward-compatible catch-all for an unrecognized frame `kind`.
+    Unknown {
+        /// The job this frame belongs to.
+        job_id: JobId,
+        /// Monotonic sequence number within the job's structured stream.
+        seq: u64,
+        /// Milliseconds since the Unix epoch when the event was recorded.
+        ts_millis: u64,
+        /// The unrecognized `"kind"` tag value.
+        kind: String,
+        /// The full raw JSON object.
+        raw: serde_json::Value,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum KnownJobEventFrame {
+    Log {
+        job_id: JobId,
+        seq: u64,
+        ts_millis: u64,
+        stream: LogStreamProto,
+        data: String,
+    },
+    Progress {
+        job_id: JobId,
+        seq: u64,
+        ts_millis: u64,
+        percent: f32,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: Option<serde_json::Value>,
+    },
+    Result {
+        job_id: JobId,
+        seq: u64,
+        ts_millis: u64,
+        value: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_token: Option<String>,
+    },
+    Artifact {
+        job_id: JobId,
+        seq: u64,
+        ts_millis: u64,
+        artifact_id: String,
+        media_type: String,
+        byte_len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_base64: Option<String>,
+    },
+    AwaitingApproval {
+        job_id: JobId,
+        seq: u64,
+        ts_millis: u64,
+        approval_id: String,
+        summary: String,
+        impact: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_schema: Option<serde_json::Value>,
+    },
+    Terminal {
+        job_id: JobId,
+        seq: u64,
+        ts_millis: u64,
+        status: JobStatusProto,
+    },
+}
+
+impl KnownJobEventFrame {
+    fn into_frame(self) -> JobEventFrame {
+        match self {
+            Self::Log {
+                job_id,
+                seq,
+                ts_millis,
+                stream,
+                data,
+            } => JobEventFrame::Log {
+                job_id,
+                seq,
+                ts_millis,
+                stream,
+                data,
+            },
+            Self::Progress {
+                job_id,
+                seq,
+                ts_millis,
+                percent,
+                message,
+                metrics,
+            } => JobEventFrame::Progress {
+                job_id,
+                seq,
+                ts_millis,
+                percent,
+                message,
+                metrics,
+            },
+            Self::Result {
+                job_id,
+                seq,
+                ts_millis,
+                value,
+                revision,
+                undo_token,
+            } => JobEventFrame::Result {
+                job_id,
+                seq,
+                ts_millis,
+                value,
+                revision,
+                undo_token,
+            },
+            Self::Artifact {
+                job_id,
+                seq,
+                ts_millis,
+                artifact_id,
+                media_type,
+                byte_len,
+                inline_base64,
+            } => JobEventFrame::Artifact {
+                job_id,
+                seq,
+                ts_millis,
+                artifact_id,
+                media_type,
+                byte_len,
+                inline_base64,
+            },
+            Self::AwaitingApproval {
+                job_id,
+                seq,
+                ts_millis,
+                approval_id,
+                summary,
+                impact,
+                input_schema,
+            } => JobEventFrame::AwaitingApproval {
+                job_id,
+                seq,
+                ts_millis,
+                approval_id,
+                summary,
+                impact,
+                input_schema,
+            },
+            Self::Terminal {
+                job_id,
+                seq,
+                ts_millis,
+                status,
+            } => JobEventFrame::Terminal {
+                job_id,
+                seq,
+                ts_millis,
+                status,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum KnownJobEventFrameRef<'a> {
+    Log {
+        job_id: &'a JobId,
+        seq: u64,
+        ts_millis: u64,
+        stream: &'a LogStreamProto,
+        data: &'a str,
+    },
+    Progress {
+        job_id: &'a JobId,
+        seq: u64,
+        ts_millis: u64,
+        percent: f32,
+        message: &'a str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: &'a Option<serde_json::Value>,
+    },
+    Result {
+        job_id: &'a JobId,
+        seq: u64,
+        ts_millis: u64,
+        value: &'a serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: &'a Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_token: &'a Option<String>,
+    },
+    Artifact {
+        job_id: &'a JobId,
+        seq: u64,
+        ts_millis: u64,
+        artifact_id: &'a str,
+        media_type: &'a str,
+        byte_len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_base64: &'a Option<String>,
+    },
+    AwaitingApproval {
+        job_id: &'a JobId,
+        seq: u64,
+        ts_millis: u64,
+        approval_id: &'a str,
+        summary: &'a str,
+        impact: &'a str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_schema: &'a Option<serde_json::Value>,
+    },
+    Terminal {
+        job_id: &'a JobId,
+        seq: u64,
+        ts_millis: u64,
+        status: &'a JobStatusProto,
+    },
+}
+
+impl Serialize for JobEventFrame {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Log {
+                job_id,
+                seq,
+                ts_millis,
+                stream,
+                data,
+            } => KnownJobEventFrameRef::Log {
+                job_id,
+                seq: *seq,
+                ts_millis: *ts_millis,
+                stream,
+                data,
+            }
+            .serialize(serializer),
+            Self::Progress {
+                job_id,
+                seq,
+                ts_millis,
+                percent,
+                message,
+                metrics,
+            } => KnownJobEventFrameRef::Progress {
+                job_id,
+                seq: *seq,
+                ts_millis: *ts_millis,
+                percent: *percent,
+                message,
+                metrics,
+            }
+            .serialize(serializer),
+            Self::Result {
+                job_id,
+                seq,
+                ts_millis,
+                value,
+                revision,
+                undo_token,
+            } => KnownJobEventFrameRef::Result {
+                job_id,
+                seq: *seq,
+                ts_millis: *ts_millis,
+                value,
+                revision,
+                undo_token,
+            }
+            .serialize(serializer),
+            Self::Artifact {
+                job_id,
+                seq,
+                ts_millis,
+                artifact_id,
+                media_type,
+                byte_len,
+                inline_base64,
+            } => KnownJobEventFrameRef::Artifact {
+                job_id,
+                seq: *seq,
+                ts_millis: *ts_millis,
+                artifact_id,
+                media_type,
+                byte_len: *byte_len,
+                inline_base64,
+            }
+            .serialize(serializer),
+            Self::AwaitingApproval {
+                job_id,
+                seq,
+                ts_millis,
+                approval_id,
+                summary,
+                impact,
+                input_schema,
+            } => KnownJobEventFrameRef::AwaitingApproval {
+                job_id,
+                seq: *seq,
+                ts_millis: *ts_millis,
+                approval_id,
+                summary,
+                impact,
+                input_schema,
+            }
+            .serialize(serializer),
+            Self::Terminal {
+                job_id,
+                seq,
+                ts_millis,
+                status,
+            } => KnownJobEventFrameRef::Terminal {
+                job_id,
+                seq: *seq,
+                ts_millis: *ts_millis,
+                status,
+            }
+            .serialize(serializer),
+            Self::Unknown { raw, .. } => raw.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JobEventFrame {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if let Ok(known) = serde_json::from_value::<KnownJobEventFrame>(raw.clone()) {
+            return Ok(known.into_frame());
+        }
+        let job_id = raw
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .map(|s| JobId(s.to_owned()))
+            .ok_or_else(|| serde::de::Error::missing_field("job_id"))?;
+        let seq = raw
+            .get("seq")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| serde::de::Error::missing_field("seq"))?;
+        let ts_millis = raw
+            .get("ts_millis")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| serde::de::Error::missing_field("ts_millis"))?;
+        let kind = raw
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        Ok(Self::Unknown {
+            job_id,
+            seq,
+            ts_millis,
+            kind,
+            raw,
+        })
+    }
 }
 
 impl JobEventFrame {
@@ -693,7 +1056,8 @@ impl JobEventFrame {
             | JobEventFrame::Result { seq, .. }
             | JobEventFrame::Artifact { seq, .. }
             | JobEventFrame::AwaitingApproval { seq, .. }
-            | JobEventFrame::Terminal { seq, .. } => *seq,
+            | JobEventFrame::Terminal { seq, .. }
+            | JobEventFrame::Unknown { seq, .. } => *seq,
         }
     }
 
@@ -705,7 +1069,8 @@ impl JobEventFrame {
             | JobEventFrame::Result { job_id, .. }
             | JobEventFrame::Artifact { job_id, .. }
             | JobEventFrame::AwaitingApproval { job_id, .. }
-            | JobEventFrame::Terminal { job_id, .. } => job_id,
+            | JobEventFrame::Terminal { job_id, .. }
+            | JobEventFrame::Unknown { job_id, .. } => job_id,
         }
     }
 
@@ -717,7 +1082,8 @@ impl JobEventFrame {
             | JobEventFrame::Result { ts_millis, .. }
             | JobEventFrame::Artifact { ts_millis, .. }
             | JobEventFrame::AwaitingApproval { ts_millis, .. }
-            | JobEventFrame::Terminal { ts_millis, .. } => *ts_millis,
+            | JobEventFrame::Terminal { ts_millis, .. }
+            | JobEventFrame::Unknown { ts_millis, .. } => *ts_millis,
         }
     }
 }
@@ -773,6 +1139,7 @@ mod tests {
         assert_eq!(req, req2);
     }
 
+    #[cfg(feature = "preview")]
     #[test]
     fn code_payload_with_lang_round_trips() {
         let req = JobStartRequest {
@@ -798,6 +1165,7 @@ mod tests {
         assert_eq!(req, req2);
     }
 
+    #[cfg(feature = "preview")]
     #[test]
     fn code_payload_without_lang_omits_field() {
         let req = JobStartRequest {
@@ -1045,6 +1413,7 @@ mod tests {
             JobPayload::Command {
                 command: "git diff".into(),
             },
+            #[cfg(feature = "preview")]
             JobPayload::Code {
                 code: "print(1)".into(),
                 lang: Some("python".into()),
@@ -1357,5 +1726,32 @@ mod tests {
         assert_eq!(value, serde_json::json!({"status": "interrupted"}));
         let back: JobStatusProto = serde_json::from_value(value).unwrap();
         assert_eq!(status, back);
+    }
+
+    #[test]
+    fn unknown_error_kind_deserializes_to_unknown() {
+        let kind: ErrorKind = serde_json::from_str(r#""quota_exceeded""#).unwrap();
+        assert_eq!(kind, ErrorKind::Unknown);
+    }
+
+    #[test]
+    fn unknown_job_event_frame_round_trips() {
+        let raw = serde_json::json!({
+            "kind": "future_frame",
+            "job_id": "j_9",
+            "seq": 42,
+            "ts_millis": 1_700_000_000_123u64,
+            "extra": {"nested": true}
+        });
+        let frame: JobEventFrame = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(frame.job_id(), &JobId("j_9".into()));
+        assert_eq!(frame.seq(), 42);
+        assert_eq!(frame.ts_millis(), 1_700_000_000_123);
+        assert!(matches!(
+            &frame,
+            JobEventFrame::Unknown { kind, .. } if kind == "future_frame"
+        ));
+        let re_encoded = serde_json::to_value(&frame).unwrap();
+        assert_eq!(re_encoded, raw);
     }
 }

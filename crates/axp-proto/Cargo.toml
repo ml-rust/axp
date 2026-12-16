@@ -18,6 +18,7 @@ rkyv = { workspace = true, optional = true }
 
 [features]
 rkyv = ["dep:rkyv"]
+preview = []
 
 [lints]
 workspace = true

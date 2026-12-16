@@ -1,10 +1,11 @@
 //! Session lifecycle request, response, and audit event types.
 use serde::{Deserialize, Serialize};
 
+use crate::{ApprovalDecision, Capability, EnforcementTier, JobId, JobStatusProto, SessionId};
+#[cfg(feature = "preview")]
 use crate::{
-    ApprovalDecision, Capability, ChannelCloseReason, ChannelId, ChannelRole, EnforcementTier,
-    JobId, JobStatusProto, LeaseActor, LeaseEndReason, LeaseId, LeaseMode, LeaseOrigin,
-    LeasePassReason, SessionId,
+    ChannelCloseReason, ChannelId, ChannelRole, LeaseActor, LeaseEndReason, LeaseId, LeaseMode,
+    LeaseOrigin, LeasePassReason,
 };
 use std::collections::BTreeMap;
 
@@ -64,12 +65,16 @@ pub struct NegotiatedProfile {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum EnforcedBy {
     Runtime,
     Os,
     Provider,
     None,
+    /// Unrecognized enforcement authority from a newer protocol version.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Per-grant enforcement and guarantee report (v0.2+).
@@ -167,7 +172,16 @@ impl SessionOpenRequest {
     #[must_use]
     pub fn v0_2() -> Self {
         Self {
-            protocol_version: Some(crate::PROTOCOL_VERSION.to_owned()),
+            protocol_version: Some(crate::PROTOCOL_VERSION_0_2.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Convenience constructor for a v1.0.0 `session.open` request.
+    #[must_use]
+    pub fn v1_0() -> Self {
+        Self {
+            protocol_version: Some(crate::PROTOCOL_VERSION_1_0.to_owned()),
             ..Self::default()
         }
     }
@@ -468,14 +482,67 @@ pub struct EgressDestinationSummary {
     pub bytes_down: u64,
 }
 
+#[cfg(feature = "rkyv")]
+mod rkyv_json {
+    use rkyv::{
+        Place,
+        rancor::{Fallible, Source},
+        string::{ArchivedString, StringResolver},
+        with::{ArchiveWith, DeserializeWith, SerializeWith},
+    };
+
+    pub struct JsonVal;
+
+    impl ArchiveWith<serde_json::Value> for JsonVal {
+        type Archived = ArchivedString;
+        type Resolver = StringResolver;
+
+        fn resolve_with(
+            field: &serde_json::Value,
+            resolver: Self::Resolver,
+            out: Place<Self::Archived>,
+        ) {
+            let s = serde_json::to_string(field).unwrap_or_else(|_| "null".to_owned());
+            ArchivedString::resolve_from_str(&s, resolver, out);
+        }
+    }
+
+    impl<S> SerializeWith<serde_json::Value, S> for JsonVal
+    where
+        S: Fallible + rkyv::ser::Writer + rkyv::ser::Allocator + ?Sized,
+        S::Error: Source,
+    {
+        fn serialize_with(
+            field: &serde_json::Value,
+            serializer: &mut S,
+        ) -> Result<Self::Resolver, S::Error> {
+            let s = serde_json::to_string(field).unwrap_or_else(|_| "null".to_owned());
+            ArchivedString::serialize_from_str(&s, serializer)
+        }
+    }
+
+    impl<D> DeserializeWith<ArchivedString, serde_json::Value, D> for JsonVal
+    where
+        D: Fallible + ?Sized,
+        D::Error: Source,
+    {
+        fn deserialize_with(
+            field: &ArchivedString,
+            _deserializer: &mut D,
+        ) -> Result<serde_json::Value, D::Error> {
+            serde_json::from_str(field.as_str()).map_err(Source::new)
+        }
+    }
+}
+
 /// Serializable audit event payloads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-#[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SessionAuditEventKind {
     /// The session was opened.
     SessionOpened,
@@ -523,6 +590,7 @@ pub enum SessionAuditEventKind {
         decision: ApprovalDecision,
     },
     /// A channel was opened in this session.
+    #[cfg(feature = "preview")]
     ChannelOpened {
         /// The id of the channel that opened.
         channel_id: ChannelId,
@@ -530,6 +598,7 @@ pub enum SessionAuditEventKind {
         kind: String,
     },
     /// A session attached to a channel.
+    #[cfg(feature = "preview")]
     ChannelAttached {
         /// The id of the channel.
         channel_id: ChannelId,
@@ -539,6 +608,7 @@ pub enum SessionAuditEventKind {
         attaching_session_id: SessionId,
     },
     /// A session detached from a channel.
+    #[cfg(feature = "preview")]
     ChannelDetached {
         /// The id of the channel.
         channel_id: ChannelId,
@@ -548,6 +618,7 @@ pub enum SessionAuditEventKind {
         attaching_session_id: SessionId,
     },
     /// A channel was closed.
+    #[cfg(feature = "preview")]
     ChannelClosed {
         /// The id of the channel that closed.
         channel_id: ChannelId,
@@ -555,31 +626,31 @@ pub enum SessionAuditEventKind {
         close_reason: ChannelCloseReason,
     },
     /// A control lease was acquired on a channel.
+    #[cfg(feature = "preview")]
     LeaseAcquired {
         /// The id of the channel.
         channel_id: ChannelId,
         /// The id of the acquired lease.
         lease_id: LeaseId,
         /// Acquisition mode, if acquired explicitly.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<LeaseMode>,
         /// How the lease was established.
         origin: LeaseOrigin,
         /// Optional actor kind of the lease holder.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<LeaseActor>,
     },
     /// A control lease was requested on a channel.
+    #[cfg(feature = "preview")]
     LeaseRequested {
         /// The id of the channel.
         channel_id: ChannelId,
         /// The id of the pending lease.
         lease_id: LeaseId,
         /// Optional actor kind of the requester.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<LeaseActor>,
     },
     /// A control lease was taken over by another session.
+    #[cfg(feature = "preview")]
     LeaseTaken {
         /// The id of the channel.
         channel_id: ChannelId,
@@ -590,10 +661,10 @@ pub enum SessionAuditEventKind {
         /// The session that previously held control.
         previous_holder_session_id: SessionId,
         /// Optional actor kind of the taker.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<LeaseActor>,
     },
     /// A control lease was passed between sessions.
+    #[cfg(feature = "preview")]
     LeasePassed {
         /// The id of the channel.
         channel_id: ChannelId,
@@ -605,6 +676,7 @@ pub enum SessionAuditEventKind {
         reason: LeasePassReason,
     },
     /// A control lease ended.
+    #[cfg(feature = "preview")]
     LeaseEnded {
         /// The id of the channel.
         channel_id: ChannelId,
@@ -616,10 +688,9 @@ pub enum SessionAuditEventKind {
     /// An outbound network egress attempt was denied by policy.
     EgressDenied {
         /// The id of the job that attempted egress, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         job_id: Option<JobId>,
         /// The id of the channel that attempted egress, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg(feature = "preview")]
         channel_id: Option<ChannelId>,
         /// Target hostname or IP literal.
         host: String,
@@ -631,10 +702,9 @@ pub enum SessionAuditEventKind {
     /// Aggregated outbound network egress summary emitted on session close or flush.
     EgressSummary {
         /// The id of the job associated with this summary, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         job_id: Option<JobId>,
         /// The id of the channel associated with this summary, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg(feature = "preview")]
         channel_id: Option<ChannelId>,
         /// Per-destination traffic and decision counters.
         destinations: Vec<EgressDestinationSummary>,
@@ -644,6 +714,7 @@ pub enum SessionAuditEventKind {
     /// Per-session egress audit cap was reached; subsequent egress audit events were dropped.
     EgressAuditTruncated,
     /// An environment was created.
+    #[cfg(feature = "preview")]
     EnvironmentCreated {
         /// The id of the created environment.
         environment_id: crate::EnvironmentId,
@@ -653,6 +724,7 @@ pub enum SessionAuditEventKind {
         template: String,
     },
     /// An environment failed during provisioning or execution.
+    #[cfg(feature = "preview")]
     EnvironmentFailed {
         /// The id of the failed environment.
         environment_id: crate::EnvironmentId,
@@ -662,6 +734,7 @@ pub enum SessionAuditEventKind {
         cause: String,
     },
     /// An environment was removed.
+    #[cfg(feature = "preview")]
     EnvironmentRemoved {
         /// The id of the removed environment.
         environment_id: crate::EnvironmentId,
@@ -670,27 +743,782 @@ pub enum SessionAuditEventKind {
         /// Reason the environment was removed.
         reason: crate::EnvironmentRemoveReason,
         /// Session that removed the environment, if applicable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         by_session_id: Option<SessionId>,
     },
     /// An environment operation was denied.
+    #[cfg(feature = "preview")]
     EnvironmentDenied {
         /// Operation that was denied.
         operation: crate::EnvironmentOperation,
         /// Template name, if applicable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         template: Option<String>,
         /// Environment id, if applicable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         environment_id: Option<crate::EnvironmentId>,
         /// Reason for denial.
         reason: String,
     },
     /// Forward-compatible catch-all for an event this version does not know.
-    /// A newer host can add events without breaking `session.audit` for older
-    /// clients. Its fields are dropped.
-    #[serde(other)]
-    Unknown,
+    /// Preserves the `"event"` tag and remaining fields in `data`.
+    Unknown {
+        /// The unrecognized `"event"` tag value.
+        event: String,
+        /// Remaining fields of the event object (without `"event"`).
+        #[cfg_attr(feature = "rkyv", rkyv(with = rkyv_json::JsonVal))]
+        data: serde_json::Value,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum KnownSessionAuditEventKind {
+    SessionOpened,
+    SessionClosed,
+    GrantAclPartial {
+        grant: String,
+        skipped_hard_links: u64,
+        skipped_reparse_points: u64,
+        labelled: u64,
+    },
+    JobStarted {
+        job_id: JobId,
+    },
+    JobFinished {
+        job_id: JobId,
+        status: JobStatusProto,
+    },
+    ApprovalRequested {
+        job_id: JobId,
+        approval_id: String,
+        summary: String,
+    },
+    ApprovalResponded {
+        job_id: JobId,
+        approval_id: String,
+        decision: ApprovalDecision,
+    },
+    #[cfg(feature = "preview")]
+    ChannelOpened {
+        channel_id: ChannelId,
+        kind: String,
+    },
+    #[cfg(feature = "preview")]
+    ChannelAttached {
+        channel_id: ChannelId,
+        role: ChannelRole,
+        attaching_session_id: SessionId,
+    },
+    #[cfg(feature = "preview")]
+    ChannelDetached {
+        channel_id: ChannelId,
+        role: ChannelRole,
+        attaching_session_id: SessionId,
+    },
+    #[cfg(feature = "preview")]
+    ChannelClosed {
+        channel_id: ChannelId,
+        close_reason: ChannelCloseReason,
+    },
+    #[cfg(feature = "preview")]
+    LeaseAcquired {
+        channel_id: ChannelId,
+        lease_id: LeaseId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<LeaseMode>,
+        origin: LeaseOrigin,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+    },
+    #[cfg(feature = "preview")]
+    LeaseRequested {
+        channel_id: ChannelId,
+        lease_id: LeaseId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+    },
+    #[cfg(feature = "preview")]
+    LeaseTaken {
+        channel_id: ChannelId,
+        lease_id: LeaseId,
+        taker_session_id: SessionId,
+        previous_holder_session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<LeaseActor>,
+    },
+    #[cfg(feature = "preview")]
+    LeasePassed {
+        channel_id: ChannelId,
+        from_session_id: SessionId,
+        to_session_id: SessionId,
+        reason: LeasePassReason,
+    },
+    #[cfg(feature = "preview")]
+    LeaseEnded {
+        channel_id: ChannelId,
+        lease_id: LeaseId,
+        end_reason: LeaseEndReason,
+    },
+    EgressDenied {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<JobId>,
+        #[cfg(feature = "preview")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<ChannelId>,
+        host: String,
+        port: u16,
+        reason: String,
+    },
+    EgressSummary {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<JobId>,
+        #[cfg(feature = "preview")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<ChannelId>,
+        destinations: Vec<EgressDestinationSummary>,
+        truncated: bool,
+    },
+    EgressAuditTruncated,
+    #[cfg(feature = "preview")]
+    EnvironmentCreated {
+        environment_id: crate::EnvironmentId,
+        generation: u64,
+        template: String,
+    },
+    #[cfg(feature = "preview")]
+    EnvironmentFailed {
+        environment_id: crate::EnvironmentId,
+        generation: u64,
+        cause: String,
+    },
+    #[cfg(feature = "preview")]
+    EnvironmentRemoved {
+        environment_id: crate::EnvironmentId,
+        generation: u64,
+        reason: crate::EnvironmentRemoveReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_session_id: Option<SessionId>,
+    },
+    #[cfg(feature = "preview")]
+    EnvironmentDenied {
+        operation: crate::EnvironmentOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment_id: Option<crate::EnvironmentId>,
+        reason: String,
+    },
+}
+
+impl KnownSessionAuditEventKind {
+    fn into_kind(self) -> SessionAuditEventKind {
+        match self {
+            Self::SessionOpened => SessionAuditEventKind::SessionOpened,
+            Self::SessionClosed => SessionAuditEventKind::SessionClosed,
+            Self::GrantAclPartial {
+                grant,
+                skipped_hard_links,
+                skipped_reparse_points,
+                labelled,
+            } => SessionAuditEventKind::GrantAclPartial {
+                grant,
+                skipped_hard_links,
+                skipped_reparse_points,
+                labelled,
+            },
+            Self::JobStarted { job_id } => SessionAuditEventKind::JobStarted { job_id },
+            Self::JobFinished { job_id, status } => {
+                SessionAuditEventKind::JobFinished { job_id, status }
+            }
+            Self::ApprovalRequested {
+                job_id,
+                approval_id,
+                summary,
+            } => SessionAuditEventKind::ApprovalRequested {
+                job_id,
+                approval_id,
+                summary,
+            },
+            Self::ApprovalResponded {
+                job_id,
+                approval_id,
+                decision,
+            } => SessionAuditEventKind::ApprovalResponded {
+                job_id,
+                approval_id,
+                decision,
+            },
+            #[cfg(feature = "preview")]
+            Self::ChannelOpened { channel_id, kind } => {
+                SessionAuditEventKind::ChannelOpened { channel_id, kind }
+            }
+            #[cfg(feature = "preview")]
+            Self::ChannelAttached {
+                channel_id,
+                role,
+                attaching_session_id,
+            } => SessionAuditEventKind::ChannelAttached {
+                channel_id,
+                role,
+                attaching_session_id,
+            },
+            #[cfg(feature = "preview")]
+            Self::ChannelDetached {
+                channel_id,
+                role,
+                attaching_session_id,
+            } => SessionAuditEventKind::ChannelDetached {
+                channel_id,
+                role,
+                attaching_session_id,
+            },
+            #[cfg(feature = "preview")]
+            Self::ChannelClosed {
+                channel_id,
+                close_reason,
+            } => SessionAuditEventKind::ChannelClosed {
+                channel_id,
+                close_reason,
+            },
+            #[cfg(feature = "preview")]
+            Self::LeaseAcquired {
+                channel_id,
+                lease_id,
+                mode,
+                origin,
+                actor,
+            } => SessionAuditEventKind::LeaseAcquired {
+                channel_id,
+                lease_id,
+                mode,
+                origin,
+                actor,
+            },
+            #[cfg(feature = "preview")]
+            Self::LeaseRequested {
+                channel_id,
+                lease_id,
+                actor,
+            } => SessionAuditEventKind::LeaseRequested {
+                channel_id,
+                lease_id,
+                actor,
+            },
+            #[cfg(feature = "preview")]
+            Self::LeaseTaken {
+                channel_id,
+                lease_id,
+                taker_session_id,
+                previous_holder_session_id,
+                actor,
+            } => SessionAuditEventKind::LeaseTaken {
+                channel_id,
+                lease_id,
+                taker_session_id,
+                previous_holder_session_id,
+                actor,
+            },
+            #[cfg(feature = "preview")]
+            Self::LeasePassed {
+                channel_id,
+                from_session_id,
+                to_session_id,
+                reason,
+            } => SessionAuditEventKind::LeasePassed {
+                channel_id,
+                from_session_id,
+                to_session_id,
+                reason,
+            },
+            #[cfg(feature = "preview")]
+            Self::LeaseEnded {
+                channel_id,
+                lease_id,
+                end_reason,
+            } => SessionAuditEventKind::LeaseEnded {
+                channel_id,
+                lease_id,
+                end_reason,
+            },
+            Self::EgressDenied {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                host,
+                port,
+                reason,
+            } => SessionAuditEventKind::EgressDenied {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                host,
+                port,
+                reason,
+            },
+            Self::EgressSummary {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                destinations,
+                truncated,
+            } => SessionAuditEventKind::EgressSummary {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                destinations,
+                truncated,
+            },
+            Self::EgressAuditTruncated => SessionAuditEventKind::EgressAuditTruncated,
+            #[cfg(feature = "preview")]
+            Self::EnvironmentCreated {
+                environment_id,
+                generation,
+                template,
+            } => SessionAuditEventKind::EnvironmentCreated {
+                environment_id,
+                generation,
+                template,
+            },
+            #[cfg(feature = "preview")]
+            Self::EnvironmentFailed {
+                environment_id,
+                generation,
+                cause,
+            } => SessionAuditEventKind::EnvironmentFailed {
+                environment_id,
+                generation,
+                cause,
+            },
+            #[cfg(feature = "preview")]
+            Self::EnvironmentRemoved {
+                environment_id,
+                generation,
+                reason,
+                by_session_id,
+            } => SessionAuditEventKind::EnvironmentRemoved {
+                environment_id,
+                generation,
+                reason,
+                by_session_id,
+            },
+            #[cfg(feature = "preview")]
+            Self::EnvironmentDenied {
+                operation,
+                template,
+                environment_id,
+                reason,
+            } => SessionAuditEventKind::EnvironmentDenied {
+                operation,
+                template,
+                environment_id,
+                reason,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum KnownSessionAuditEventKindRef<'a> {
+    SessionOpened,
+    SessionClosed,
+    GrantAclPartial {
+        grant: &'a str,
+        skipped_hard_links: u64,
+        skipped_reparse_points: u64,
+        labelled: u64,
+    },
+    JobStarted {
+        job_id: &'a JobId,
+    },
+    JobFinished {
+        job_id: &'a JobId,
+        status: &'a JobStatusProto,
+    },
+    ApprovalRequested {
+        job_id: &'a JobId,
+        approval_id: &'a str,
+        summary: &'a str,
+    },
+    ApprovalResponded {
+        job_id: &'a JobId,
+        approval_id: &'a str,
+        decision: &'a ApprovalDecision,
+    },
+    #[cfg(feature = "preview")]
+    ChannelOpened {
+        channel_id: &'a ChannelId,
+        kind: &'a str,
+    },
+    #[cfg(feature = "preview")]
+    ChannelAttached {
+        channel_id: &'a ChannelId,
+        role: &'a ChannelRole,
+        attaching_session_id: &'a SessionId,
+    },
+    #[cfg(feature = "preview")]
+    ChannelDetached {
+        channel_id: &'a ChannelId,
+        role: &'a ChannelRole,
+        attaching_session_id: &'a SessionId,
+    },
+    #[cfg(feature = "preview")]
+    ChannelClosed {
+        channel_id: &'a ChannelId,
+        close_reason: &'a ChannelCloseReason,
+    },
+    #[cfg(feature = "preview")]
+    LeaseAcquired {
+        channel_id: &'a ChannelId,
+        lease_id: &'a LeaseId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: &'a Option<LeaseMode>,
+        origin: &'a LeaseOrigin,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: &'a Option<LeaseActor>,
+    },
+    #[cfg(feature = "preview")]
+    LeaseRequested {
+        channel_id: &'a ChannelId,
+        lease_id: &'a LeaseId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: &'a Option<LeaseActor>,
+    },
+    #[cfg(feature = "preview")]
+    LeaseTaken {
+        channel_id: &'a ChannelId,
+        lease_id: &'a LeaseId,
+        taker_session_id: &'a SessionId,
+        previous_holder_session_id: &'a SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: &'a Option<LeaseActor>,
+    },
+    #[cfg(feature = "preview")]
+    LeasePassed {
+        channel_id: &'a ChannelId,
+        from_session_id: &'a SessionId,
+        to_session_id: &'a SessionId,
+        reason: &'a LeasePassReason,
+    },
+    #[cfg(feature = "preview")]
+    LeaseEnded {
+        channel_id: &'a ChannelId,
+        lease_id: &'a LeaseId,
+        end_reason: &'a LeaseEndReason,
+    },
+    EgressDenied {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: &'a Option<JobId>,
+        #[cfg(feature = "preview")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: &'a Option<ChannelId>,
+        host: &'a str,
+        port: u16,
+        reason: &'a str,
+    },
+    EgressSummary {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: &'a Option<JobId>,
+        #[cfg(feature = "preview")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: &'a Option<ChannelId>,
+        destinations: &'a [EgressDestinationSummary],
+        truncated: bool,
+    },
+    EgressAuditTruncated,
+    #[cfg(feature = "preview")]
+    EnvironmentCreated {
+        environment_id: &'a crate::EnvironmentId,
+        generation: u64,
+        template: &'a str,
+    },
+    #[cfg(feature = "preview")]
+    EnvironmentFailed {
+        environment_id: &'a crate::EnvironmentId,
+        generation: u64,
+        cause: &'a str,
+    },
+    #[cfg(feature = "preview")]
+    EnvironmentRemoved {
+        environment_id: &'a crate::EnvironmentId,
+        generation: u64,
+        reason: &'a crate::EnvironmentRemoveReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_session_id: &'a Option<SessionId>,
+    },
+    #[cfg(feature = "preview")]
+    EnvironmentDenied {
+        operation: &'a crate::EnvironmentOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: &'a Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment_id: &'a Option<crate::EnvironmentId>,
+        reason: &'a str,
+    },
+}
+
+impl Serialize for SessionAuditEventKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::SessionOpened => {
+                KnownSessionAuditEventKindRef::SessionOpened.serialize(serializer)
+            }
+            Self::SessionClosed => {
+                KnownSessionAuditEventKindRef::SessionClosed.serialize(serializer)
+            }
+            Self::GrantAclPartial {
+                grant,
+                skipped_hard_links,
+                skipped_reparse_points,
+                labelled,
+            } => KnownSessionAuditEventKindRef::GrantAclPartial {
+                grant,
+                skipped_hard_links: *skipped_hard_links,
+                skipped_reparse_points: *skipped_reparse_points,
+                labelled: *labelled,
+            }
+            .serialize(serializer),
+            Self::JobStarted { job_id } => {
+                KnownSessionAuditEventKindRef::JobStarted { job_id }.serialize(serializer)
+            }
+            Self::JobFinished { job_id, status } => {
+                KnownSessionAuditEventKindRef::JobFinished { job_id, status }.serialize(serializer)
+            }
+            Self::ApprovalRequested {
+                job_id,
+                approval_id,
+                summary,
+            } => KnownSessionAuditEventKindRef::ApprovalRequested {
+                job_id,
+                approval_id,
+                summary,
+            }
+            .serialize(serializer),
+            Self::ApprovalResponded {
+                job_id,
+                approval_id,
+                decision,
+            } => KnownSessionAuditEventKindRef::ApprovalResponded {
+                job_id,
+                approval_id,
+                decision,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::ChannelOpened { channel_id, kind } => {
+                KnownSessionAuditEventKindRef::ChannelOpened { channel_id, kind }
+                    .serialize(serializer)
+            }
+            #[cfg(feature = "preview")]
+            Self::ChannelAttached {
+                channel_id,
+                role,
+                attaching_session_id,
+            } => KnownSessionAuditEventKindRef::ChannelAttached {
+                channel_id,
+                role,
+                attaching_session_id,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::ChannelDetached {
+                channel_id,
+                role,
+                attaching_session_id,
+            } => KnownSessionAuditEventKindRef::ChannelDetached {
+                channel_id,
+                role,
+                attaching_session_id,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::ChannelClosed {
+                channel_id,
+                close_reason,
+            } => KnownSessionAuditEventKindRef::ChannelClosed {
+                channel_id,
+                close_reason,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::LeaseAcquired {
+                channel_id,
+                lease_id,
+                mode,
+                origin,
+                actor,
+            } => KnownSessionAuditEventKindRef::LeaseAcquired {
+                channel_id,
+                lease_id,
+                mode,
+                origin,
+                actor,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::LeaseRequested {
+                channel_id,
+                lease_id,
+                actor,
+            } => KnownSessionAuditEventKindRef::LeaseRequested {
+                channel_id,
+                lease_id,
+                actor,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::LeaseTaken {
+                channel_id,
+                lease_id,
+                taker_session_id,
+                previous_holder_session_id,
+                actor,
+            } => KnownSessionAuditEventKindRef::LeaseTaken {
+                channel_id,
+                lease_id,
+                taker_session_id,
+                previous_holder_session_id,
+                actor,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::LeasePassed {
+                channel_id,
+                from_session_id,
+                to_session_id,
+                reason,
+            } => KnownSessionAuditEventKindRef::LeasePassed {
+                channel_id,
+                from_session_id,
+                to_session_id,
+                reason,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::LeaseEnded {
+                channel_id,
+                lease_id,
+                end_reason,
+            } => KnownSessionAuditEventKindRef::LeaseEnded {
+                channel_id,
+                lease_id,
+                end_reason,
+            }
+            .serialize(serializer),
+            Self::EgressDenied {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                host,
+                port,
+                reason,
+            } => KnownSessionAuditEventKindRef::EgressDenied {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                host,
+                port: *port,
+                reason,
+            }
+            .serialize(serializer),
+            Self::EgressSummary {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                destinations,
+                truncated,
+            } => KnownSessionAuditEventKindRef::EgressSummary {
+                job_id,
+                #[cfg(feature = "preview")]
+                channel_id,
+                destinations,
+                truncated: *truncated,
+            }
+            .serialize(serializer),
+            Self::EgressAuditTruncated => {
+                KnownSessionAuditEventKindRef::EgressAuditTruncated.serialize(serializer)
+            }
+            #[cfg(feature = "preview")]
+            Self::EnvironmentCreated {
+                environment_id,
+                generation,
+                template,
+            } => KnownSessionAuditEventKindRef::EnvironmentCreated {
+                environment_id,
+                generation: *generation,
+                template,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::EnvironmentFailed {
+                environment_id,
+                generation,
+                cause,
+            } => KnownSessionAuditEventKindRef::EnvironmentFailed {
+                environment_id,
+                generation: *generation,
+                cause,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::EnvironmentRemoved {
+                environment_id,
+                generation,
+                reason,
+                by_session_id,
+            } => KnownSessionAuditEventKindRef::EnvironmentRemoved {
+                environment_id,
+                generation: *generation,
+                reason,
+                by_session_id,
+            }
+            .serialize(serializer),
+            #[cfg(feature = "preview")]
+            Self::EnvironmentDenied {
+                operation,
+                template,
+                environment_id,
+                reason,
+            } => KnownSessionAuditEventKindRef::EnvironmentDenied {
+                operation,
+                template,
+                environment_id,
+                reason,
+            }
+            .serialize(serializer),
+            Self::Unknown { event, data } => {
+                use serde::ser::SerializeMap;
+                let extra_len = data
+                    .as_object()
+                    .map_or(0, |m| m.keys().filter(|k| k.as_str() != "event").count());
+                let mut map = serializer.serialize_map(Some(1 + extra_len))?;
+                map.serialize_entry("event", event)?;
+                if let Some(obj) = data.as_object() {
+                    for (k, v) in obj {
+                        if k != "event" {
+                            map.serialize_entry(k, v)?;
+                        }
+                    }
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionAuditEventKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut val = serde_json::Value::deserialize(deserializer)?;
+        if let Ok(known) = serde_json::from_value::<KnownSessionAuditEventKind>(val.clone()) {
+            return Ok(known.into_kind());
+        }
+        let obj = val.as_object_mut().ok_or_else(|| {
+            serde::de::Error::custom("expected JSON object for SessionAuditEventKind")
+        })?;
+        let event = obj
+            .remove("event")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .ok_or_else(|| serde::de::Error::missing_field("event"))?;
+        Ok(Self::Unknown { event, data: val })
+    }
 }
 
 #[cfg(test)]
@@ -1009,7 +1837,11 @@ mod tests {
         });
         let event: SessionAuditEvent = serde_json::from_value(value).unwrap();
         assert_eq!(event.ts_millis, 42);
-        assert_eq!(event.kind, SessionAuditEventKind::Unknown);
+        assert!(matches!(
+            &event.kind,
+            SessionAuditEventKind::Unknown { event: ev, data }
+            if ev == "future_unrecognized_event" && data["job_id"] == "j_9"
+        ));
 
         let response: SessionAuditResponse = serde_json::from_value(serde_json::json!({
             "events": [
@@ -1023,7 +1855,11 @@ mod tests {
             response.events[0].kind,
             SessionAuditEventKind::SessionOpened
         );
-        assert_eq!(response.events[1].kind, SessionAuditEventKind::Unknown);
+        assert!(matches!(
+            &response.events[1].kind,
+            SessionAuditEventKind::Unknown { event: ev, data }
+            if ev == "some_future_event" && data["detail"]["n"] == 1
+        ));
     }
 
     #[test]
@@ -1189,6 +2025,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "preview")]
     #[test]
     fn egress_audit_events_round_trip_serde() {
         let denied = SessionAuditEvent {
@@ -1239,6 +2076,7 @@ mod tests {
         assert_eq!(trunc, trunc_back);
     }
 
+    #[cfg(feature = "preview")]
     #[test]
     fn environment_audit_events_round_trip() {
         let events = [
@@ -1296,5 +2134,42 @@ mod tests {
             let back: SessionAuditEvent = serde_json::from_value(val).unwrap();
             assert_eq!(back, event);
         }
+    }
+
+    #[test]
+    fn unknown_session_audit_event_round_trips_serde() {
+        let raw = serde_json::json!({
+            "ts_millis": 1_700_000_000_999u64,
+            "event": "future_audit_event",
+            "foo": "bar",
+            "count": 42
+        });
+        let decoded: SessionAuditEvent = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(decoded.ts_millis, 1_700_000_000_999);
+        assert!(matches!(
+            &decoded.kind,
+            SessionAuditEventKind::Unknown { event, data }
+            if event == "future_audit_event" && data["foo"] == "bar" && data["count"] == 42
+        ));
+        let re_encoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(re_encoded, raw);
+    }
+
+    #[cfg(feature = "rkyv")]
+    #[test]
+    fn unknown_session_audit_event_round_trips_rkyv() {
+        let event = SessionAuditEvent {
+            ts_millis: 1_700_000_000_999,
+            kind: SessionAuditEventKind::Unknown {
+                event: "future_audit_event".into(),
+                data: serde_json::json!({"foo": "bar", "count": 42}),
+            },
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+        let archived =
+            rkyv::access::<ArchivedSessionAuditEvent, rkyv::rancor::Error>(&bytes).unwrap();
+        let back: SessionAuditEvent =
+            rkyv::deserialize::<SessionAuditEvent, rkyv::rancor::Error>(archived).unwrap();
+        assert_eq!(event, back);
     }
 }

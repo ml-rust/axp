@@ -221,6 +221,9 @@ pub struct DiscoveryDocument {
     pub protocol: String,
     /// AXP wire protocol version (matches [`crate::PROTOCOL_VERSION`]).
     pub protocol_version: String,
+    /// Supported AXP wire protocol versions in ascending order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_versions: Vec<String>,
     /// Public display title (defaults to `"AXP Runtime"`).
     pub title: String,
     /// Concise public summary of the endpoint.
@@ -251,6 +254,9 @@ pub struct LocalEndpointManifest {
     pub protocol: String,
     /// AXP wire protocol version (matches [`crate::PROTOCOL_VERSION`]).
     pub protocol_version: String,
+    /// Supported AXP wire protocol versions in ascending order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_versions: Vec<String>,
     /// Validated application identifier (ASCII `[A-Za-z0-9._-]`, 1..=64 bytes).
     pub app: String,
     /// OS process ID of the hosting runtime.
@@ -402,6 +408,7 @@ mod tests {
         let doc = DiscoveryDocument {
             protocol: "axp".into(),
             protocol_version: crate::PROTOCOL_VERSION.into(),
+            supported_versions: Vec::new(),
             title: "AXP Runtime".into(),
             summary: "Agent Execution Protocol endpoint.".into(),
             spec_url: "https://github.com/ml-rust/axp".into(),
@@ -438,6 +445,7 @@ mod tests {
         let m = LocalEndpointManifest {
             protocol: "axp".into(),
             protocol_version: crate::PROTOCOL_VERSION.into(),
+            supported_versions: Vec::new(),
             app: "acme".into(),
             pid: 4242,
             started_at_millis: 1_733_520_000_000,
