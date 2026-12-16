@@ -11,8 +11,9 @@ use redb::{Database, Durability, MultimapTableDefinition, ReadableTable, TableDe
 use super::records::{ChannelRecord, IdempotencyRecord, JobRecord, SessionRecord};
 use crate::{Error, Result};
 
-/// Version of the stored layout. A store with another version is refused.
-const SCHEMA_VERSION: u64 = 1;
+/// Version of the stored layout. Stores at version 1 migrate atomically to 2;
+/// stores with any other version are refused without modifying the database.
+const SCHEMA_VERSION: u64 = 2;
 
 const DB_FILE: &str = "axp-state.redb";
 const JOBS_DIR: &str = "jobs";
@@ -234,6 +235,70 @@ fn create_private_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn migrate_schema_if_needed(
+    db_path: &Path,
+    txn: &redb::WriteTransaction,
+    schema: Option<u64>,
+) -> Result<()> {
+    match schema {
+        None => {
+            let mut meta = txn.open_table(META).map_err(|e| db_err(db_path, e))?;
+            meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())
+                .map_err(|e| db_err(db_path, e))?;
+            Ok(())
+        }
+        Some(SCHEMA_VERSION) => Ok(()),
+        Some(1) => {
+            {
+                let sessions = txn.open_table(SESSIONS).map_err(|e| db_err(db_path, e))?;
+                for entry in sessions.iter().map_err(|e| db_err(db_path, e))? {
+                    let (_, v) = entry.map_err(|e| db_err(db_path, e))?;
+                    let _: SessionRecord = decode(db_path, v.value())?;
+                }
+            }
+            {
+                let jobs = txn.open_table(JOBS).map_err(|e| db_err(db_path, e))?;
+                for entry in jobs.iter().map_err(|e| db_err(db_path, e))? {
+                    let (_, v) = entry.map_err(|e| db_err(db_path, e))?;
+                    let _: JobRecord = decode(db_path, v.value())?;
+                }
+            }
+            {
+                let channels = txn.open_table(CHANNELS).map_err(|e| db_err(db_path, e))?;
+                for entry in channels.iter().map_err(|e| db_err(db_path, e))? {
+                    let (_, v) = entry.map_err(|e| db_err(db_path, e))?;
+                    let _: ChannelRecord = decode(db_path, v.value())?;
+                }
+            }
+            {
+                let idem = txn
+                    .open_table(IDEMPOTENCY)
+                    .map_err(|e| db_err(db_path, e))?;
+                for entry in idem.iter().map_err(|e| db_err(db_path, e))? {
+                    let (k, v) = entry.map_err(|e| db_err(db_path, e))?;
+                    if !k.value().contains('\0') {
+                        return Err(db_err(
+                            db_path,
+                            format!("malformed idempotency key: {:?}", k.value()),
+                        ));
+                    }
+                    let _: IdempotencyRecord = decode(db_path, v.value())?;
+                }
+            }
+            let mut meta = txn.open_table(META).map_err(|e| db_err(db_path, e))?;
+            meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())
+                .map_err(|e| db_err(db_path, e))?;
+            Ok(())
+        }
+        Some(other) => Err(db_err(
+            db_path,
+            format!(
+                "the store has schema version {other}; this runtime reads version {SCHEMA_VERSION}"
+            ),
+        )),
+    }
+}
+
 impl DurableStore {
     /// Open or create the store in `dir` for the host `host_id`.
     ///
@@ -254,6 +319,15 @@ impl DurableStore {
 
         let txn = db.begin_write().map_err(|e| db_err(&db_path, e))?;
         {
+            let schema = {
+                let meta = txn.open_table(META).map_err(|e| db_err(&db_path, e))?;
+                meta.get(META_SCHEMA)
+                    .map_err(|e| db_err(&db_path, e))?
+                    .map(|v| read_u64(&db_path, v.value()))
+                    .transpose()?
+            };
+            migrate_schema_if_needed(&db_path, &txn, schema)?;
+
             let mut meta = txn.open_table(META).map_err(|e| db_err(&db_path, e))?;
             txn.open_table(SESSIONS).map_err(|e| db_err(&db_path, e))?;
             txn.open_table(JOBS).map_err(|e| db_err(&db_path, e))?;
@@ -264,27 +338,6 @@ impl DurableStore {
             txn.open_table(CHANNELS).map_err(|e| db_err(&db_path, e))?;
             txn.open_multimap_table(SESSION_CHANNELS)
                 .map_err(|e| db_err(&db_path, e))?;
-
-            let schema = meta
-                .get(META_SCHEMA)
-                .map_err(|e| db_err(&db_path, e))?
-                .map(|v| read_u64(&db_path, v.value()))
-                .transpose()?;
-            match schema {
-                None => {
-                    meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())
-                        .map_err(|e| db_err(&db_path, e))?;
-                }
-                Some(SCHEMA_VERSION) => {}
-                Some(other) => {
-                    return Err(db_err(
-                        &db_path,
-                        format!(
-                            "the store has schema version {other}; this runtime reads version {SCHEMA_VERSION}"
-                        ),
-                    ));
-                }
-            }
 
             let stored_host = meta
                 .get(META_HOST_ID)
@@ -341,7 +394,15 @@ impl DurableStore {
 
         let txn = db.begin_write().map_err(|e| db_err(&db_path, e))?;
         {
-            let mut meta = txn.open_table(META).map_err(|e| db_err(&db_path, e))?;
+            let schema = {
+                let meta = txn.open_table(META).map_err(|e| db_err(&db_path, e))?;
+                meta.get(META_SCHEMA)
+                    .map_err(|e| db_err(&db_path, e))?
+                    .map(|v| read_u64(&db_path, v.value()))
+                    .transpose()?
+            };
+            migrate_schema_if_needed(&db_path, &txn, schema)?;
+
             txn.open_table(SESSIONS).map_err(|e| db_err(&db_path, e))?;
             txn.open_table(JOBS).map_err(|e| db_err(&db_path, e))?;
             txn.open_multimap_table(SESSION_JOBS)
@@ -351,27 +412,6 @@ impl DurableStore {
             txn.open_table(CHANNELS).map_err(|e| db_err(&db_path, e))?;
             txn.open_multimap_table(SESSION_CHANNELS)
                 .map_err(|e| db_err(&db_path, e))?;
-
-            let schema = meta
-                .get(META_SCHEMA)
-                .map_err(|e| db_err(&db_path, e))?
-                .map(|v| read_u64(&db_path, v.value()))
-                .transpose()?;
-            match schema {
-                None => {
-                    meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())
-                        .map_err(|e| db_err(&db_path, e))?;
-                }
-                Some(SCHEMA_VERSION) => {}
-                Some(other) => {
-                    return Err(db_err(
-                        &db_path,
-                        format!(
-                            "the store has schema version {other}; this runtime reads version {SCHEMA_VERSION}"
-                        ),
-                    ));
-                }
-            }
         }
         txn.commit().map_err(|e| db_err(&db_path, e))?;
         Ok(Self {
@@ -1429,5 +1469,85 @@ mod tests {
         );
         assert_eq!(record.down_seq, 7);
         assert_eq!(record.up_seq, 2);
+    }
+
+    #[test]
+    fn open_for_maintenance_migrates_v1_and_refuses_v0_or_v3_without_modifying_bytes() {
+        let dir = tempfile::tempdir().expect("dir");
+        {
+            let store = DurableStore::open(dir.path(), "h").expect("open");
+            store.put_session(&session("s_1")).expect("session");
+            store.admit_job(&job("j_1", "s_1", Some("k"))).expect("job");
+            store.put_channel(&channel("c_1", "s_1")).expect("channel");
+        }
+
+        let db_path = dir.path().join(DB_FILE);
+        {
+            let db = Database::open(&db_path).expect("open redb");
+            let txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = txn.open_table(META).expect("meta");
+                meta.insert(META_SCHEMA, 1u64.to_le_bytes().as_slice())
+                    .expect("set schema 1");
+            }
+            txn.commit().expect("commit");
+        }
+
+        {
+            let store = DurableStore::open_for_maintenance(dir.path()).expect("maintenance open");
+            let state = store.load().expect("load migrated");
+            assert_eq!(state.sessions.len(), 1);
+            assert_eq!(state.jobs.len(), 1);
+            assert_eq!(state.channels.len(), 1);
+            assert_eq!(state.idempotency.len(), 1);
+        }
+        {
+            let db = Database::open(&db_path).expect("open redb");
+            let txn = db.begin_read().expect("read");
+            let meta = txn.open_table(META).expect("meta");
+            let schema = read_u64(
+                &db_path,
+                meta.get(META_SCHEMA)
+                    .expect("get schema")
+                    .expect("schema present")
+                    .value(),
+            )
+            .expect("read u64");
+            assert_eq!(schema, 2);
+        }
+
+        for unsupported in [0u64, 3u64] {
+            {
+                let db = Database::open(&db_path).expect("open redb");
+                let txn = db.begin_write().expect("write");
+                {
+                    let mut meta = txn.open_table(META).expect("meta");
+                    meta.insert(META_SCHEMA, unsupported.to_le_bytes().as_slice())
+                        .expect("set unsupported schema");
+                }
+                txn.commit().expect("commit");
+            }
+            let before = std::fs::read(&db_path).expect("read bytes before");
+            let err = DurableStore::open(dir.path(), "h")
+                .expect_err("open must refuse unsupported schema");
+            assert!(
+                err.to_string()
+                    .contains(&format!("schema version {unsupported}")),
+                "unexpected error: {err}"
+            );
+            let err_maint = DurableStore::open_for_maintenance(dir.path())
+                .expect_err("maintenance open must refuse unsupported schema");
+            assert!(
+                err_maint
+                    .to_string()
+                    .contains(&format!("schema version {unsupported}")),
+                "unexpected maintenance error: {err_maint}"
+            );
+            let after = std::fs::read(&db_path).expect("read bytes after");
+            assert_eq!(
+                before, after,
+                "schema {unsupported} refusal altered DB bytes"
+            );
+        }
     }
 }

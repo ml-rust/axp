@@ -10,17 +10,32 @@ use std::time::Duration;
 
 use axp_core::durable::{DurableStore, SessionRecord};
 use axp_core::{
-    ArtifactStore, AxpRuntime, CapToken, CapabilitySet, Error, RestoredState, RuntimeCapability,
-    SessionOptions, TokenDigest, Workspace,
+    ArtifactStore, AxpRuntime, CapToken, CapabilitySet, Error, RestorePolicy, RestoredState,
+    RuntimeCapability, SessionOptions, TokenDigest, Workspace,
 };
-use axp_proto::{EnforcementTier, SessionId};
+use axp_proto::{EnforcementTier, NegotiatedProfile, SessionId};
 #[cfg(unix)]
 use axp_proto::{JobId, JobPayload, JobStartRequest, JobStatusProto};
+
+fn v02_options() -> SessionOptions {
+    SessionOptions {
+        protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+        ..SessionOptions::default()
+    }
+}
 
 const HOST_ID: &str = "durable-test-host";
 
 /// Run one host boot on `dir` and return what `body` returns.
 fn boot<T, F, Fut>(dir: &Path, body: F) -> T
+where
+    F: FnOnce(AxpRuntime, RestoredState) -> Fut,
+    Fut: Future<Output = T>,
+{
+    boot_with_policy(dir, RestorePolicy::default(), body)
+}
+
+fn boot_with_policy<T, F, Fut>(dir: &Path, policy: RestorePolicy, body: F) -> T
 where
     F: FnOnce(AxpRuntime, RestoredState) -> Fut,
     Fut: Future<Output = T>,
@@ -34,7 +49,9 @@ where
             ArtifactStore::on_disk(dir.join("artifacts"), 1 << 20).expect("artifact store");
         let runtime = AxpRuntime::new().with_artifacts(artifacts);
         let store = DurableStore::open(dir.join("state"), HOST_ID).expect("open durable store");
-        let restored = runtime.enable_durable(store).expect("enable durable state");
+        let restored = runtime
+            .enable_durable_with_reattach_and_policy(store, Duration::ZERO, 0, None, policy)
+            .expect("enable durable state");
         body(runtime, restored).await
     });
     tokio.shutdown_timeout(Duration::from_secs(10));
@@ -110,8 +127,8 @@ fn sessions_jobs_idempotency_artifacts_and_seq_survive_a_crash() {
 
     let first = boot(dir.path(), |runtime, restored| async move {
         assert!(restored.session_ids.is_empty());
-        let (sid, token) = spawn_session(&runtime, ws, SessionOptions::default());
-        let closed = spawn_session(&runtime, ws, SessionOptions::default());
+        let (sid, token) = spawn_session(&runtime, ws, v02_options());
+        let closed = spawn_session(&runtime, ws, v02_options());
         runtime.close_session(&closed.0).expect("close session");
         let (child_sid, _, child_token) = runtime
             .delegate_session(&sid, &[], None, None)
@@ -219,7 +236,7 @@ fn sessions_jobs_idempotency_artifacts_and_seq_survive_a_crash() {
             first.state_seq
         );
 
-        let (new_sid, _) = spawn_session(&runtime, ws, SessionOptions::default());
+        let (new_sid, _) = spawn_session(&runtime, ws, v02_options());
         let highest_old = [&first.sid, &first.closed.0, &first.child.0]
             .iter()
             .map(|s| number(s.as_str()))
@@ -245,7 +262,7 @@ fn graceful_shutdown_reports_running_jobs_interrupted() {
     let ws = ws_dir.path();
 
     let (sid, jid) = boot(dir.path(), |runtime, _| async move {
-        let (sid, _) = spawn_session(&runtime, ws, SessionOptions::default());
+        let (sid, _) = spawn_session(&runtime, ws, v02_options());
         let jid = runtime
             .start_job(&command(&sid, "sleep 30", None))
             .await
@@ -286,7 +303,7 @@ fn idle_and_non_durable_sessions_end_and_their_ids_never_repeat() {
             ws,
             SessionOptions {
                 idle_timeout: Some(Duration::from_millis(200)),
-                ..SessionOptions::default()
+                ..v02_options()
             },
         );
         let ephemeral = spawn_session(
@@ -294,7 +311,7 @@ fn idle_and_non_durable_sessions_end_and_their_ids_never_repeat() {
             ws,
             SessionOptions {
                 durable: false,
-                ..SessionOptions::default()
+                ..v02_options()
             },
         );
         (idle, ephemeral)
@@ -306,7 +323,7 @@ fn idle_and_non_durable_sessions_end_and_their_ids_never_repeat() {
         assert_eq!(restored.ended_sessions, 1, "the idle session ended");
         assert!(!runtime.sessions().authorize(&idle.0, &idle.1));
         assert!(!runtime.sessions().authorize(&ephemeral.0, &ephemeral.1));
-        let (sid, _) = spawn_session(&runtime, ws, SessionOptions::default());
+        let (sid, _) = spawn_session(&runtime, ws, v02_options());
         assert!(
             number(sid.as_str()) > number(ephemeral.0.as_str()),
             "a non-durable session's id was issued again"
@@ -509,7 +526,7 @@ fn open_session_rejects_grants_overlapping_state_dir() {
                 CapabilitySet::new(vec![RuntimeCapability::FsRead(
                     state_dir.join("keepers/j_1/key"),
                 )]),
-                SessionOptions::default(),
+                v02_options(),
             )
             .expect_err("open_session with state_dir grant must fail");
         assert!(
@@ -528,7 +545,7 @@ fn open_session_rejects_grants_overlapping_state_dir() {
                 Some(Workspace::new(&ws).expect("ws")),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::FsWrite(parent.clone())]),
-                SessionOptions::default(),
+                v02_options(),
             )
             .expect_err("open_session with parent-of-state_dir grant must fail");
         assert!(
@@ -594,6 +611,523 @@ fn enable_durable_ends_restored_session_with_grant_overlapping_state_dir() {
         assert!(
             !runtime.sessions().authorize(&legacy_sid, token.expose()),
             "legacy session must not be active after restore"
+        );
+    });
+}
+
+fn seeded_session(
+    id: &str,
+    parent_session_id: Option<SessionId>,
+    ws: &Path,
+    protocol_version: &str,
+    negotiated_profiles: std::collections::BTreeMap<String, NegotiatedProfile>,
+    capabilities: Vec<String>,
+) -> (SessionRecord, CapToken) {
+    let token = CapToken::generate().expect("token");
+    let now_ms = 1_700_000_000_000_u64;
+    let record = SessionRecord {
+        id: SessionId(id.to_owned()),
+        parent_session_id,
+        token_digest: TokenDigest::of(&token).as_hex().to_owned(),
+        workspace: Some(Workspace::new(ws).expect("ws").root().to_path_buf()),
+        tier: EnforcementTier::DevNone,
+        capabilities,
+        allow_in_process_providers: false,
+        protocol_version: protocol_version.to_owned(),
+        negotiated_profiles,
+        resources: Vec::new(),
+        opaque_workspace: false,
+        current_revision: None,
+        created_at_ms: now_ms,
+        expires_at_ms: None,
+        idle_timeout_ms: None,
+        last_activity_ms: now_ms,
+        max_egress_audit_events: 0,
+        bound_environment: None,
+        ephemeral_workspace: None,
+        ended: false,
+    };
+    (record, token)
+}
+
+#[test]
+fn v01_session_ends_on_restore_and_cascades_children() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (v01_parent, v01_token, v01_child, v01_child_token, ok_02, ok_02_token) =
+        boot(dir.path(), |runtime, _| async move {
+            let (v01_parent, v01_token) = spawn_session(
+                &runtime,
+                ws_path,
+                SessionOptions {
+                    protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
+                    ..SessionOptions::default()
+                },
+            );
+            let (v01_child, _, v01_child_token) = runtime
+                .delegate_session(&v01_parent, &[], None, None)
+                .expect("delegate 0.1.0 child");
+            #[cfg(unix)]
+            {
+                let jid = runtime
+                    .start_job(&command(&v01_parent, "echo v01-ended", None))
+                    .await
+                    .expect("start job on 0.1.0 session");
+                let _ = wait_status(&runtime, &v01_parent, &jid, |s| {
+                    matches!(s, JobStatusProto::Exited { .. })
+                })
+                .await;
+            }
+
+            let (ok_02, ok_02_token) = spawn_session(&runtime, ws_path, v02_options());
+            (
+                v01_parent,
+                v01_token,
+                v01_child,
+                v01_child_token.expose().to_owned(),
+                ok_02,
+                ok_02_token,
+            )
+        });
+
+    let (v1_child_rec, v1_child_token) = seeded_session(
+        "s_1001",
+        Some(v01_parent.clone()),
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_1_0,
+        Default::default(),
+        Vec::new(),
+    );
+    let v1_child = v1_child_rec.id.clone();
+    let v1_child_token = v1_child_token.expose().to_owned();
+    {
+        let store = DurableStore::open(dir.path().join("state"), HOST_ID).expect("reopen store");
+        store
+            .insert_session_for_test(&v1_child_rec)
+            .expect("seed 1.0.0 child");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(!restored.session_ids.contains(&v01_parent));
+        assert!(!restored.session_ids.contains(&v01_child));
+        assert!(!restored.session_ids.contains(&v1_child));
+        assert!(restored.session_ids.contains(&ok_02));
+        assert_eq!(restored.jobs, 0, "jobs of ended 0.1.0 session must end");
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &v01_parent && r == "unsupported_protocol_version"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &v01_child && r == "unsupported_protocol_version"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &v1_child && r == "parent_ended"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(!runtime.sessions().authorize(&v01_parent, &v01_token));
+        assert!(!runtime.sessions().authorize(&v01_child, &v01_child_token));
+        assert!(!runtime.sessions().authorize(&v1_child, &v1_child_token));
+        assert!(runtime.sessions().authorize(&ok_02, &ok_02_token));
+    });
+}
+
+#[test]
+fn unrecognised_v1_minor_session_ends_on_restore() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (future_rec, future_tok) = seeded_session(
+        "s_1990",
+        None,
+        ws_path,
+        "1.99.0",
+        Default::default(),
+        Vec::new(),
+    );
+    let (child_rec, child_tok) = seeded_session(
+        "s_1991",
+        Some(future_rec.id.clone()),
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_1_0,
+        Default::default(),
+        Vec::new(),
+    );
+    let (valid_rec, valid_tok) = seeded_session(
+        "s_1000",
+        None,
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_1_0,
+        Default::default(),
+        Vec::new(),
+    );
+
+    {
+        let store = DurableStore::open(dir.path().join("state"), HOST_ID).expect("open store");
+        store
+            .insert_session_for_test(&future_rec)
+            .expect("seed 1.99.0");
+        store
+            .insert_session_for_test(&child_rec)
+            .expect("seed child");
+        store
+            .insert_session_for_test(&valid_rec)
+            .expect("seed 1.0.0");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(!restored.session_ids.contains(&future_rec.id));
+        assert!(!restored.session_ids.contains(&child_rec.id));
+        assert!(restored.session_ids.contains(&valid_rec.id));
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &future_rec.id && r == "unsupported_protocol_version"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &child_rec.id && r == "parent_ended"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(
+            !runtime
+                .sessions()
+                .authorize(&future_rec.id, future_tok.expose())
+        );
+        assert!(
+            !runtime
+                .sessions()
+                .authorize(&child_rec.id, child_tok.expose())
+        );
+        assert!(
+            runtime
+                .sessions()
+                .authorize(&valid_rec.id, valid_tok.expose())
+        );
+    });
+}
+
+#[test]
+fn v02_session_ends_when_min_protocol_version_is_v1() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (v02_sid, v02_tok, v1_sid, v1_tok) = boot(dir.path(), |runtime, _| async move {
+        let (v02_sid, v02_tok) = spawn_session(&runtime, ws_path, v02_options());
+        let (v1_sid, v1_tok) = spawn_session(
+            &runtime,
+            ws_path,
+            SessionOptions {
+                protocol_version: axp_proto::PROTOCOL_VERSION_1_0.to_owned(),
+                ..SessionOptions::default()
+            },
+        );
+        (v02_sid, v02_tok, v1_sid, v1_tok)
+    });
+
+    let policy = RestorePolicy {
+        min_protocol_version: axp_proto::PROTOCOL_VERSION_1_0.to_owned(),
+        max_v1_minor: axp_proto::MAX_V1_MINOR,
+        allow_code_jobs: false,
+    };
+    boot_with_policy(dir.path(), policy, |runtime, restored| async move {
+        assert!(!restored.session_ids.contains(&v02_sid));
+        assert!(restored.session_ids.contains(&v1_sid));
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &v02_sid && r == "unsupported_protocol_version"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(!runtime.sessions().authorize(&v02_sid, &v02_tok));
+        assert!(runtime.sessions().authorize(&v1_sid, &v1_tok));
+    });
+}
+
+#[test]
+fn unsupported_preview_profile_version_ends_on_restore() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let mut bad_v1_profiles = std::collections::BTreeMap::new();
+    bad_v1_profiles.insert(
+        axp_proto::PROFILE_TERMINAL.to_owned(),
+        NegotiatedProfile::new("0.99"),
+    );
+    let (bad_v1, bad_v1_tok) = seeded_session(
+        "s_prev_v1",
+        None,
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_1_0,
+        bad_v1_profiles,
+        Vec::new(),
+    );
+
+    let mut bad_v02_profiles = std::collections::BTreeMap::new();
+    bad_v02_profiles.insert(
+        axp_proto::PROFILE_CODE.to_owned(),
+        NegotiatedProfile::new("0.1"),
+    );
+    let (bad_v02, bad_v02_tok) = seeded_session(
+        "s_prev_v02",
+        None,
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_0_2,
+        bad_v02_profiles,
+        Vec::new(),
+    );
+
+    let mut ok_v1_profiles = std::collections::BTreeMap::new();
+    ok_v1_profiles.insert(
+        axp_proto::PROFILE_TERMINAL.to_owned(),
+        NegotiatedProfile::new("0.1"),
+    );
+    let (ok_v1, ok_v1_tok) = seeded_session(
+        "s_prev_ok",
+        None,
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_1_0,
+        ok_v1_profiles,
+        Vec::new(),
+    );
+
+    {
+        let store = DurableStore::open(dir.path().join("state"), HOST_ID).expect("open store");
+        store.insert_session_for_test(&bad_v1).expect("seed bad_v1");
+        store
+            .insert_session_for_test(&bad_v02)
+            .expect("seed bad_v02");
+        store.insert_session_for_test(&ok_v1).expect("seed ok_v1");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(!restored.session_ids.contains(&bad_v1.id));
+        assert!(!restored.session_ids.contains(&bad_v02.id));
+        assert!(restored.session_ids.contains(&ok_v1.id));
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &bad_v1.id && r == "unsupported_preview_version"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &bad_v02.id && r == "unsupported_preview_version"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(
+            !runtime
+                .sessions()
+                .authorize(&bad_v1.id, bad_v1_tok.expose())
+        );
+        assert!(
+            !runtime
+                .sessions()
+                .authorize(&bad_v02.id, bad_v02_tok.expose())
+        );
+        assert!(runtime.sessions().authorize(&ok_v1.id, ok_v1_tok.expose()));
+    });
+}
+
+#[test]
+fn allow_code_jobs_false_strips_code_profile_and_member_while_keeping_session() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (v1_sid, v02_sid) = boot(dir.path(), |runtime, _| async move {
+        let mut v1_profiles = std::collections::BTreeMap::new();
+        v1_profiles.insert(
+            axp_proto::PROFILE_CORE.to_owned(),
+            NegotiatedProfile::new("1.0"),
+        );
+        v1_profiles.insert(
+            axp_proto::PROFILE_EXECUTION.to_owned(),
+            NegotiatedProfile::new("1.0")
+                .with_optional(vec!["command".to_owned(), "capability".to_owned()]),
+        );
+        v1_profiles.insert(
+            axp_proto::PROFILE_CODE.to_owned(),
+            NegotiatedProfile::new("0.1"),
+        );
+        let (v1_sid, _) = spawn_session(
+            &runtime,
+            ws_path,
+            SessionOptions {
+                protocol_version: axp_proto::PROTOCOL_VERSION_1_0.to_owned(),
+                negotiated_profiles: v1_profiles,
+                ..SessionOptions::default()
+            },
+        );
+
+        let mut v02_profiles = std::collections::BTreeMap::new();
+        v02_profiles.insert(
+            axp_proto::PROFILE_CORE.to_owned(),
+            NegotiatedProfile::new("0.2"),
+        );
+        v02_profiles.insert(
+            axp_proto::PROFILE_EXECUTION.to_owned(),
+            NegotiatedProfile::new("0.2").with_optional(vec![
+                "command".to_owned(),
+                "capability".to_owned(),
+                "code".to_owned(),
+            ]),
+        );
+        let (v02_sid, _) = spawn_session(
+            &runtime,
+            ws_path,
+            SessionOptions {
+                negotiated_profiles: v02_profiles,
+                ..v02_options()
+            },
+        );
+        (v1_sid, v02_sid)
+    });
+
+    let v1_sid_check = v1_sid.clone();
+    let v02_sid_check = v02_sid.clone();
+    boot_with_policy(
+        dir.path(),
+        RestorePolicy {
+            allow_code_jobs: false,
+            ..RestorePolicy::default()
+        },
+        |runtime, restored| async move {
+            assert_eq!(restored.ended_sessions, 0);
+            assert!(restored.session_ids.contains(&v1_sid_check));
+            assert!(restored.session_ids.contains(&v02_sid_check));
+
+            let v1_handle = runtime.sessions().get(&v1_sid_check).expect("v1 session");
+            let v1 = v1_handle.read().expect("read v1");
+            assert!(!v1.supports_code_jobs());
+            assert!(!v1.has_profile(axp_proto::PROFILE_CODE));
+            assert!(v1.has_profile(axp_proto::PROFILE_EXECUTION));
+            drop(v1);
+
+            let v02_handle = runtime
+                .sessions()
+                .get(&v02_sid_check)
+                .expect("v0.2 session");
+            let v02 = v02_handle.read().expect("read v0.2");
+            assert!(!v02.supports_code_jobs());
+            assert!(!v02.supports_execution_member("code"));
+            assert!(v02.supports_execution_member("command"));
+            assert!(v02.supports_execution_member("capability"));
+        },
+    );
+
+    boot_with_policy(
+        dir.path(),
+        RestorePolicy {
+            allow_code_jobs: true,
+            ..RestorePolicy::default()
+        },
+        |runtime, restored| async move {
+            assert_eq!(restored.ended_sessions, 0);
+            let v1_handle = runtime.sessions().get(&v1_sid).expect("v1 session");
+            assert!(v1_handle.read().expect("read v1").supports_code_jobs());
+            let v02_handle = runtime.sessions().get(&v02_sid).expect("v0.2 session");
+            assert!(v02_handle.read().expect("read v0.2").supports_code_jobs());
+        },
+    );
+}
+
+#[test]
+fn rebuild_parts_enforces_strict_grants_on_v1_and_permissive_on_v02() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (v02_bare, v02_tok) = seeded_session(
+        "s_v02_bare",
+        None,
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_0_2,
+        Default::default(),
+        vec!["read_file".to_owned()],
+    );
+    let (v1_strict, v1_strict_tok) = seeded_session(
+        "s_v1_strict",
+        None,
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_1_0,
+        Default::default(),
+        vec!["tool:read_file".to_owned()],
+    );
+    let (v1_bare, v1_bare_tok) = seeded_session(
+        "s_v1_bare",
+        None,
+        ws_path,
+        axp_proto::PROTOCOL_VERSION_1_0,
+        Default::default(),
+        vec!["read_file".to_owned()],
+    );
+
+    {
+        let store = DurableStore::open(dir.path().join("state"), HOST_ID).expect("open store");
+        store
+            .insert_session_for_test(&v02_bare)
+            .expect("seed v02 bare");
+        store
+            .insert_session_for_test(&v1_strict)
+            .expect("seed v1 strict");
+        store
+            .insert_session_for_test(&v1_bare)
+            .expect("seed v1 bare");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(restored.session_ids.contains(&v02_bare.id));
+        assert!(restored.session_ids.contains(&v1_strict.id));
+        assert!(!restored.session_ids.contains(&v1_bare.id));
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, r)| id == &v1_bare.id && r == "invalid_record"),
+            "{:?}",
+            restored.ended_session_reasons
+        );
+        assert!(runtime.sessions().authorize(&v02_bare.id, v02_tok.expose()));
+        assert!(
+            runtime
+                .sessions()
+                .authorize(&v1_strict.id, v1_strict_tok.expose())
+        );
+        assert!(
+            !runtime
+                .sessions()
+                .authorize(&v1_bare.id, v1_bare_tok.expose())
         );
     });
 }

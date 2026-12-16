@@ -125,7 +125,9 @@ pub use provider::{
     ResolvedCommand,
 };
 pub use registry::ProviderRegistry;
-pub use runtime::{AxpRuntime, DelegatedSession, MAX_STATE_READ_BATCH_URIS, RestoredState};
+pub use runtime::{
+    AxpRuntime, DelegatedSession, MAX_STATE_READ_BATCH_URIS, RestorePolicy, RestoredState,
+};
 pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS, Session,
