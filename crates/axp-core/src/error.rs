@@ -155,6 +155,44 @@ pub enum Error {
         source: axp_sandbox::SandboxError,
     },
 
+    /// A requested sandbox enforcement tier cannot be honored on this host.
+    #[error("tier `{tier:?}` unavailable: {reason}")]
+    TierUnavailable {
+        /// The requested enforcement tier.
+        tier: axp_proto::EnforcementTier,
+        /// Human-readable reason the tier is unavailable.
+        reason: String,
+    },
+
+    /// A capability grant verb was not recognized.
+    #[error("unknown capability grant: `{grant}`")]
+    UnknownGrant {
+        /// Wire representation of the unknown capability grant.
+        grant: String,
+        /// Optional RFC 6901 JSON Pointer to the failing grant.
+        field_path: Option<String>,
+    },
+
+    /// A capability grant had a recognized verb but invalid arguments or syntax.
+    #[error("invalid capability grant `{grant}`: {reason}")]
+    InvalidGrant {
+        /// Wire representation of the invalid capability grant.
+        grant: String,
+        /// Human-readable reason for the rejection.
+        reason: String,
+        /// Optional RFC 6901 JSON Pointer to the failing grant.
+        field_path: Option<String>,
+    },
+
+    /// An integer exceeded the IEEE-754 safe integer bound (`2^53 - 1`).
+    #[error("integer out of range at `{field_path}`: {value}")]
+    IntegerOutOfRange {
+        /// RFC 6901 JSON Pointer or field name.
+        field_path: String,
+        /// The out-of-range integer value.
+        value: u64,
+    },
+
     /// Applying the sandbox policy to the child process failed.
     #[error("sandbox apply failed: {source}")]
     SandboxApply {

@@ -425,7 +425,14 @@ impl EnvironmentTemplateConfig {
             }
         }
         for cap in &self.max_capabilities {
-            let parsed = RuntimeCapability::parse(cap)?;
+            let parsed = RuntimeCapability::parse_str_strict(&cap.0).map_err(|e| match e {
+                Error::UnknownGrant { grant, .. } => Error::InvalidParams {
+                    reason: format!(
+                        "unknown capability grant `{grant}`; tool grants must use `tool:<name>` form"
+                    ),
+                },
+                other => other,
+            })?;
             match &parsed {
                 RuntimeCapability::FsRead(_) | RuntimeCapability::FsWrite(_) => {}
                 RuntimeCapability::NetConnect(target) => {
@@ -810,7 +817,14 @@ pub fn check_reserved_path_by_identity(
 pub fn validate_create_grants(capabilities: &[Capability]) -> Result<Vec<RuntimeCapability>> {
     let mut parsed = Vec::with_capacity(capabilities.len());
     for wire in capabilities {
-        let cap = RuntimeCapability::parse(wire)?;
+        let cap = RuntimeCapability::parse_str_strict(&wire.0).map_err(|e| match e {
+            Error::UnknownGrant { grant, .. } => Error::InvalidParams {
+                reason: format!(
+                    "unknown capability grant `{grant}`; tool grants must use `tool:<name>` form"
+                ),
+            },
+            other => other,
+        })?;
         match &cap {
             RuntimeCapability::FsRead(_)
             | RuntimeCapability::FsReadWorkspace(_)

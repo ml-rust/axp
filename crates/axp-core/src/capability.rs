@@ -413,6 +413,77 @@ impl RuntimeCapability {
         Ok(RuntimeCapability::Tool(s.to_owned()))
     }
 
+    /// Parse a wire-format capability string under strict `1.x` / config rules.
+    ///
+    /// - Known verbs with invalid/missing/extra arguments return [`Error::InvalidGrant`].
+    /// - Unknown verbs or bare tool words (without `tool:`) return [`Error::UnknownGrant`].
+    pub fn parse_str_strict(s: &str) -> Result<Self> {
+        let invalid = |reason: String| Error::InvalidGrant {
+            grant: s.to_owned(),
+            reason,
+            field_path: None,
+        };
+
+        if s.is_empty() {
+            return Err(invalid("empty capability string".to_owned()));
+        }
+        if s.chars().any(char::is_whitespace) {
+            return Err(invalid(
+                "capability grant must not contain whitespace".to_owned(),
+            ));
+        }
+
+        const PARAM_VERBS: &[&str] = &[
+            "fs.read",
+            "fs.write",
+            "net.connect",
+            "artifact.read",
+            "channel.open",
+            "channel.control",
+            "channel.observe",
+            "channel.takeover",
+            "environment.create",
+            "environment.observe",
+            "environment.bind",
+            "environment.remove",
+        ];
+        for verb in PARAM_VERBS {
+            if s == *verb {
+                return Err(invalid(format!("`{verb}` requires parenthesized argument")));
+            }
+            if s.starts_with(verb) && s.as_bytes().get(verb.len()) == Some(&b'(') {
+                return Self::parse_str(s).map_err(|e| match e {
+                    Error::CapabilityParse { reason, .. } | Error::InvalidParams { reason } => {
+                        invalid(reason)
+                    }
+                    other => other,
+                });
+            }
+        }
+
+        const BARE_VERBS: &[&str] = &["proc.spawn", "pty.open"];
+        for verb in BARE_VERBS {
+            if s == *verb {
+                return Self::parse_str(s);
+            }
+            if s.starts_with(verb) && s.as_bytes().get(verb.len()) == Some(&b'(') {
+                return Err(invalid(format!("`{verb}` does not take arguments")));
+            }
+        }
+
+        if s.starts_with("tool:") {
+            return Self::parse_str(s).map_err(|e| match e {
+                Error::CapabilityParse { reason, .. } => invalid(reason),
+                other => other,
+            });
+        }
+
+        Err(Error::UnknownGrant {
+            grant: s.to_owned(),
+            field_path: None,
+        })
+    }
+
     /// Return the wire-format [`axp_proto::Capability`] for this capability.
     ///
     /// The result is the canonical string form as defined by `Display`.
@@ -599,6 +670,35 @@ impl CapabilitySet {
             .iter()
             .map(RuntimeCapability::parse)
             .collect::<Result<Vec<_>>>()?;
+        Ok(Self { grants })
+    }
+
+    /// Parse a slice of wire-format [`axp_proto::Capability`] values under
+    /// strict `1.x` rules, attaching `"{base_path}/{i}"` as `field_path` on error.
+    pub fn from_wire_strict_indexed(
+        wire: &[axp_proto::Capability],
+        base_path: &str,
+    ) -> Result<Self> {
+        let mut grants = Vec::with_capacity(wire.len());
+        for (i, cap) in wire.iter().enumerate() {
+            match RuntimeCapability::parse_str_strict(&cap.0) {
+                Ok(g) => grants.push(g),
+                Err(Error::UnknownGrant { grant, .. }) => {
+                    return Err(Error::UnknownGrant {
+                        grant,
+                        field_path: Some(format!("{base_path}/{i}")),
+                    });
+                }
+                Err(Error::InvalidGrant { grant, reason, .. }) => {
+                    return Err(Error::InvalidGrant {
+                        grant,
+                        reason,
+                        field_path: Some(format!("{base_path}/{i}")),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok(Self { grants })
     }
 
@@ -1704,6 +1804,27 @@ fn parse_net_connect(inner: &str, original: &str) -> Result<NetConnectTarget> {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+/// Check whether the host OS/sandbox can enforce `tier`.
+///
+/// `Container` and `DevNone` are always accepted here (`Container` is
+/// enforced via an environment container, `DevNone` is unconfined).
+pub fn host_can_run_tier(tier: axp_proto::EnforcementTier) -> std::result::Result<(), String> {
+    match tier {
+        axp_proto::EnforcementTier::Container | axp_proto::EnforcementTier::DevNone => Ok(()),
+        axp_proto::EnforcementTier::Unknown => Err("unknown enforcement tier".to_owned()),
+        other => {
+            let caps = axp_sandbox::probe_capabilities();
+            if caps.supports(other) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "host does not support enforcement tier `{other:?}`"
+                ))
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3340,5 +3461,105 @@ mod tests {
             assert!(!path_overlaps_reserved(&upper, &lower));
             assert!(!path_overlaps_reserved(&upper.join("child"), &lower));
         }
+    }
+
+    #[test]
+    fn parse_str_strict_accepts_valid_stable_and_preview_grants() {
+        assert!(RuntimeCapability::parse_str_strict("fs.read($workspace)").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("fs.write($workspace/out)").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("proc.spawn").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("net.connect(example.com:443)").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("tool:read_file").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("artifact.read(*)").is_ok());
+        let sha = "0123456789abcdef".repeat(4);
+        assert!(RuntimeCapability::parse_str_strict(&format!("artifact.read({sha})")).is_ok());
+        assert!(
+            RuntimeCapability::parse_str_strict(&format!("artifact.read(sha256:{sha})")).is_ok()
+        );
+        assert!(RuntimeCapability::parse_str_strict("pty.open").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("channel.open(*)").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("environment.create(alpine)").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("environment.observe(env_1)").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("environment.bind(env_1)").is_ok());
+        assert!(RuntimeCapability::parse_str_strict("environment.remove(env_1)").is_ok());
+    }
+
+    #[test]
+    fn parse_str_strict_rejects_unknown_and_bare_words_with_unknown_grant() {
+        for bad in [
+            "read_file",
+            "fs.red($workspace)",
+            "net.listen(80)",
+            "proc.kill",
+        ] {
+            assert!(
+                matches!(
+                    RuntimeCapability::parse_str_strict(bad),
+                    Err(Error::UnknownGrant { ref grant, field_path: None }) if grant == bad
+                ),
+                "expected UnknownGrant for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_str_strict_rejects_malformed_known_verbs_with_invalid_grant() {
+        for bad in [
+            "fs.read(/a",
+            "fs.read",
+            "proc.spawn(x)",
+            "pty.open(x)",
+            "tool:",
+            "artifact.read(UPPER)",
+            "artifact.read(0123abcdef)",
+            "fs.read($workspace/../etc)",
+            "fs.read(relative/path)",
+            "net.connect(https://example.com)",
+            "net.connect(example.com:99999)",
+            "environment.create",
+            "environment.create()",
+            "environment.observe()",
+            "environment.bind()",
+            "environment.remove()",
+            "channel.open()",
+            "channel.control()",
+            "channel.observe()",
+            "channel.takeover()",
+        ] {
+            assert!(
+                matches!(
+                    RuntimeCapability::parse_str_strict(bad),
+                    Err(Error::InvalidGrant { ref grant, field_path: None, .. }) if grant == bad
+                ),
+                "expected InvalidGrant for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_wire_strict_indexed_attaches_field_path() {
+        let wire = vec![
+            axp_proto::Capability("proc.spawn".to_owned()),
+            axp_proto::Capability("read_file".to_owned()),
+        ];
+        let err = CapabilitySet::from_wire_strict_indexed(&wire, "/capabilities").unwrap_err();
+        assert!(matches!(
+            err,
+            Error::UnknownGrant {
+                ref grant,
+                field_path: Some(ref fp),
+            } if grant == "read_file" && fp == "/capabilities/1"
+        ));
+
+        let wire2 = vec![axp_proto::Capability("fs.read".to_owned())];
+        let err2 = CapabilitySet::from_wire_strict_indexed(&wire2, "/grants").unwrap_err();
+        assert!(matches!(
+            err2,
+            Error::InvalidGrant {
+                ref grant,
+                field_path: Some(ref fp),
+                ..
+            } if grant == "fs.read" && fp == "/grants/0"
+        ));
     }
 }
