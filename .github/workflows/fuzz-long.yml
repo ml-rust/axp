@@ -1,0 +1,59 @@
+name: Fuzz Parsers (Long)
+
+on:
+  schedule:
+    - cron: '23 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: 'Fuzz duration in seconds per target'
+        required: false
+        default: '300'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz-long:
+    name: Fuzz Parsers Extended (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run fuzz targets
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds_per_target || '300' }}
+        run: |
+          set -euo pipefail
+          case "$SECONDS_PER_TARGET" in
+            ''|*[!0-9]*|0*)
+              echo "Invalid seconds_per_target: $SECONDS_PER_TARGET (must be a positive integer)" >&2
+              exit 1
+              ;;
+          esac
+          for target in \
+            egress_http_head \
+            egress_socks5 \
+            egress_tls_client_hello \
+            egress_grant_parse \
+            env_control_frame
+          do
+            echo "::group::Fuzz $target (${SECONDS_PER_TARGET}s)"
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- "-max_total_time=${SECONDS_PER_TARGET}"
+            echo "::endgroup::"
+          done
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-long-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
