@@ -5919,6 +5919,11 @@ mod tests {
     #[tokio::test]
     async fn kernel_lsm_confines_job_to_workspace() {
         if !axp_sandbox::landlock_available() {
+            if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+                panic!(
+                    "kernel_lsm_confines_job_to_workspace: Landlock unavailable with AXP_LINUX_SANDBOX_REQUIRED=1"
+                );
+            }
             eprintln!("skipping: Landlock unavailable");
             return;
         }

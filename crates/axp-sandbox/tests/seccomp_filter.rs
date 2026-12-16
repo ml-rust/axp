@@ -422,12 +422,36 @@ async fn run_kernel_lsm_probe(
     run_seccomp_probe(&policy, mode, expected_marker).await;
 }
 
+fn require_landlock(test_name: &str) -> bool {
+    if axp_sandbox::landlock_available() {
+        return true;
+    }
+    if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+        panic!("{test_name}: Landlock unavailable with AXP_LINUX_SANDBOX_REQUIRED=1");
+    }
+    eprintln!("skipping {test_name}: Landlock unavailable (KernelLsm needs it)");
+    false
+}
+
+#[cfg(target_os = "linux")]
+async fn require_egress(test_name: &str) -> bool {
+    if axp_sandbox::probe_egress(EnforcementTier::KernelLsm).await {
+        return true;
+    }
+    if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+        panic!("{test_name}: KernelLsm egress probe unavailable with AXP_LINUX_SANDBOX_REQUIRED=1");
+    }
+    eprintln!(
+        "skipping {test_name}: KernelLsm egress probe unavailable (Landlock or userns disabled)"
+    );
+    false
+}
+
 /// A child spawned under `KernelLsm` observes seccomp mode 2, `EPERM` on all
 /// baseline denied syscalls, and `EPERM` on x32-tagged syscalls on `x86_64`.
 #[tokio::test]
 async fn seccomp_filter_active_under_kernel_lsm() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+    if !require_landlock("seccomp_filter_active_under_kernel_lsm") {
         return;
     }
 
@@ -442,8 +466,7 @@ async fn seccomp_filter_active_under_kernel_lsm() {
 /// with `EPERM`, while keeping `AF_UNIX` `socketpair` allowed.
 #[tokio::test]
 async fn seccomp_denies_network_when_disallowed() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+    if !require_landlock("seccomp_denies_network_when_disallowed") {
         return;
     }
 
@@ -460,8 +483,7 @@ async fn seccomp_denies_network_when_disallowed() {
 async fn seccomp_allows_network_when_enabled() {
     #[cfg(target_os = "linux")]
     {
-        if !axp_sandbox::probe_egress(EnforcementTier::KernelLsm).await {
-            eprintln!("skipping: KernelLsm egress probe unavailable (Landlock or userns disabled)");
+        if !require_egress("seccomp_allows_network_when_enabled").await {
             return;
         }
         run_kernel_lsm_probe(true, true, "net_allow", "SECCOMP_PROBE_NET_ALLOW_OK").await;
@@ -472,8 +494,7 @@ async fn seccomp_allows_network_when_enabled() {
 /// `ENOSYS` for `clone3` and `EPERM` for `clone(SIGCHLD)`, and allows threads.
 #[tokio::test]
 async fn seccomp_denies_proc_spawn_but_allows_threads() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+    if !require_landlock("seccomp_denies_proc_spawn_but_allows_threads") {
         return;
     }
 
@@ -486,8 +507,7 @@ async fn seccomp_denies_proc_spawn_but_allows_threads() {
 /// `allow_proc_spawn == true` permits spawning child commands.
 #[tokio::test]
 async fn seccomp_allows_proc_spawn_when_enabled() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+    if !require_landlock("seccomp_allows_proc_spawn_when_enabled") {
         return;
     }
 
@@ -501,8 +521,7 @@ async fn seccomp_allows_proc_spawn_when_enabled() {
 /// when `allow_proc_spawn == true`.
 #[tokio::test]
 async fn seccomp_denies_namespace_clone_with_proc_spawn() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable (KernelLsm needs it)");
+    if !require_landlock("seccomp_denies_namespace_clone_with_proc_spawn") {
         return;
     }
 

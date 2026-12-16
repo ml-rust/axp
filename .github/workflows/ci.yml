@@ -153,6 +153,8 @@ jobs:
           AXP_VM_QEMU_MKE2FS=/tmp/axp-mke2fs-static \
             cargo nextest run -p axp-env-vm --test qemu_live --no-capture
       - name: Run tests
+        env:
+          AXP_LINUX_SANDBOX_REQUIRED: '1'
         run: cargo nextest run --workspace
       - name: Run tests (feature matrix)
         run: |

@@ -8,13 +8,23 @@ use std::fs;
 use axp_sandbox::{EnforcementTier, ResourceLimits, SandboxPolicy};
 use tempfile::tempdir;
 
+fn require_landlock(test_name: &str) -> bool {
+    if axp_sandbox::landlock_available() {
+        return true;
+    }
+    if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+        panic!("{test_name}: Landlock unavailable with AXP_LINUX_SANDBOX_REQUIRED=1");
+    }
+    eprintln!("skipping {test_name}: Landlock unavailable");
+    false
+}
+
 /// A child confined to a workspace must be denied reading a file OUTSIDE it,
 /// but allowed to read a file INSIDE it (positive control proves the baseline
 /// system allowlist lets `cat` and its loader run).
 #[tokio::test]
 async fn confines_child_to_workspace() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("confines_child_to_workspace") {
         return;
     }
 
@@ -113,8 +123,7 @@ async fn dev_none_does_not_confine() {
 /// `fs_read`-only and outside dirs.
 #[tokio::test]
 async fn fs_write_confines_writes_to_granted_dir() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("fs_write_confines_writes_to_granted_dir") {
         return;
     }
 
@@ -190,8 +199,7 @@ async fn fs_write_confines_writes_to_granted_dir() {
 /// and succeeds on a file in `fs_write`.
 #[tokio::test]
 async fn truncate_enforced_by_landlock() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("truncate_enforced_by_landlock") {
         return;
     }
 
@@ -253,8 +261,7 @@ async fn truncate_enforced_by_landlock() {
 /// Writing to `/dev/null` succeeds under `KernelLsm`.
 #[tokio::test]
 async fn dev_null_write_succeeds_under_kernel_lsm() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("dev_null_write_succeeds_under_kernel_lsm") {
         return;
     }
 
@@ -284,8 +291,7 @@ async fn dev_null_write_succeeds_under_kernel_lsm() {
 /// Reading `/proc/<parent_pid>/environ` fails while `/proc/cpuinfo` succeeds.
 #[tokio::test]
 async fn proc_is_narrowed_under_kernel_lsm() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("proc_is_narrowed_under_kernel_lsm") {
         return;
     }
 
@@ -368,8 +374,7 @@ async fn read_ulimits(nofile: Option<u64>, label: &str) -> Vec<String> {
 /// `ResourceLimits` enforces `core_bytes`, `nofile`, and clamps `u64::MAX`.
 #[tokio::test]
 async fn resource_limits_enforced_and_clamped() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("resource_limits_enforced_and_clamped") {
         return;
     }
 
@@ -555,8 +560,7 @@ fn setup_escape_fixture() -> EscapeFixture {
 /// read (`EACCES`).
 #[tokio::test]
 async fn symlink_inside_fs_write_to_outside_secret_fails_eacces() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("symlink_inside_fs_write_to_outside_secret_fails_eacces") {
         return;
     }
 
@@ -589,8 +593,7 @@ async fn symlink_inside_fs_write_to_outside_secret_fails_eacces() {
 /// `..` path traversal from `fs_write` to an outside file fails (`EACCES`).
 #[tokio::test]
 async fn dotdot_traversal_to_outside_file_fails_eacces() {
-    if !axp_sandbox::landlock_available() {
-        eprintln!("skipping: Landlock unavailable");
+    if !require_landlock("dotdot_traversal_to_outside_file_fails_eacces") {
         return;
     }
 

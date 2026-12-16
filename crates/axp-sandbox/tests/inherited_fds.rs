@@ -131,6 +131,11 @@ async fn dev_none_child_does_not_inherit_descriptors() {
 #[tokio::test]
 async fn kernel_lsm_child_does_not_inherit_descriptors() {
     if !axp_sandbox::landlock_available() {
+        if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+            panic!(
+                "kernel_lsm_child_does_not_inherit_descriptors: Landlock unavailable with AXP_LINUX_SANDBOX_REQUIRED=1"
+            );
+        }
         eprintln!("skipping: Landlock unavailable");
         return;
     }
