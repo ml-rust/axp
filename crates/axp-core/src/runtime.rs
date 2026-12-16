@@ -593,7 +593,8 @@ impl AxpRuntime {
             .filter(|r| r.kind == "environment")
             .collect();
         if !env_refs.is_empty() {
-            if options.protocol_version == axp_proto::PROTOCOL_VERSION
+            if (options.protocol_version == axp_proto::PROTOCOL_VERSION
+                || axp_proto::is_v1_version(&options.protocol_version))
                 && !options
                     .negotiated_profiles
                     .contains_key(axp_proto::PROFILE_ENVIRONMENT)
@@ -744,7 +745,7 @@ impl AxpRuntime {
                 guard.has_profile(axp_proto::PROFILE_TERMINAL),
                 guard.resources.clone(),
                 guard.opaque_workspace,
-                guard.is_v0_2(),
+                guard.is_v0_2_or_later(),
                 guard.durable,
             )
         };
@@ -1305,13 +1306,24 @@ impl AxpRuntime {
         session_id: &SessionId,
         prefix: Option<&str>,
     ) -> Result<StateListResponse> {
-        self.active_session(session_id)?;
-        let entries = self
+        let session = self.active_session(session_id)?;
+        let is_v1 = session.read().unwrap_or_else(|p| p.into_inner()).is_v1();
+        let entries: Vec<_> = self
             .state
             .list(prefix)
             .into_iter()
             .filter(|entry| self.can_access_channel_state(session_id, &entry.uri))
             .collect();
+        if is_v1 {
+            for entry in &entries {
+                if entry.revision > axp_proto::MAX_SAFE_INTEGER {
+                    return Err(Error::IntegerOutOfRange {
+                        field_path: "revision".to_owned(),
+                        value: entry.revision,
+                    });
+                }
+            }
+        }
         Ok(StateListResponse::new(entries))
     }
 
@@ -1360,24 +1372,32 @@ impl AxpRuntime {
 
     /// Read one host state entry by `uri` for an active session.
     pub fn read_state(&self, session_id: &SessionId, uri: &str) -> Result<StateReadResponse> {
-        self.active_session(session_id)?;
+        let session = self.active_session(session_id)?;
+        let is_v1 = session.read().unwrap_or_else(|p| p.into_inner()).is_v1();
         if !self.can_access_channel_state(session_id, uri) {
             return Err(Error::StateNotFound {
                 uri: uri.to_owned(),
             });
         }
-        if let Some(channel_id) = parse_lease_uri(uri) {
+        let entry = if let Some(channel_id) = parse_lease_uri(uri) {
             self.channels.check_lease_known(&channel_id)?;
-            return self
-                .channels
+            self.channels
                 .read_lease_state_entry(session_id, &channel_id)
                 .ok_or_else(|| Error::StateNotFound {
                     uri: uri.to_owned(),
-                });
+                })?
+        } else {
+            self.state.read(uri).ok_or_else(|| Error::StateNotFound {
+                uri: uri.to_owned(),
+            })?
+        };
+        if is_v1 && entry.revision > axp_proto::MAX_SAFE_INTEGER {
+            return Err(Error::IntegerOutOfRange {
+                field_path: "revision".to_owned(),
+                value: entry.revision,
+            });
         }
-        self.state.read(uri).ok_or_else(|| Error::StateNotFound {
-            uri: uri.to_owned(),
-        })
+        Ok(entry)
     }
 
     /// Read up to 50 host state entries by URI for an active session.
@@ -1386,7 +1406,8 @@ impl AxpRuntime {
         session_id: &SessionId,
         uris: &[String],
     ) -> Result<StateReadBatchResponse> {
-        self.active_session(session_id)?;
+        let session = self.active_session(session_id)?;
+        let is_v1 = session.read().unwrap_or_else(|p| p.into_inner()).is_v1();
         if uris.len() > MAX_STATE_READ_BATCH_URIS {
             return Err(Error::InvalidParams {
                 reason: format!(
@@ -1413,6 +1434,12 @@ impl AxpRuntime {
                     .read(uri)
                     .ok_or_else(|| Error::StateNotFound { uri: uri.clone() })?
             };
+            if is_v1 && entry.revision > axp_proto::MAX_SAFE_INTEGER {
+                return Err(Error::IntegerOutOfRange {
+                    field_path: "revision".to_owned(),
+                    value: entry.revision,
+                });
+            }
             entries.insert(uri.clone(), entry);
         }
         Ok(StateReadBatchResponse::new(entries))
@@ -2000,7 +2027,7 @@ impl AxpRuntime {
             let session = self.active_session(session_id)?;
             let guard = session.read().unwrap_or_else(|p| p.into_inner());
             (
-                guard.is_v0_2(),
+                guard.is_v0_2_or_later(),
                 guard.has_profile(axp_proto::PROFILE_CHANNEL),
                 guard.has_profile(axp_proto::PROFILE_TERMINAL),
                 guard.has_profile(axp_proto::PROFILE_LEASE),
