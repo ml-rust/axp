@@ -34,6 +34,7 @@ impl JobId {
 }
 
 /// Opaque channel identifier (e.g. "ch_1"). Treat the inner string as opaque.
+#[cfg(feature = "preview")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
@@ -42,6 +43,7 @@ impl JobId {
 )]
 pub struct ChannelId(pub String);
 
+#[cfg(feature = "preview")]
 impl ChannelId {
     /// Borrow the identifier as a string slice.
     pub fn as_str(&self) -> &str {
@@ -49,6 +51,7 @@ impl ChannelId {
     }
 }
 
+#[cfg(feature = "preview")]
 impl std::fmt::Display for ChannelId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -56,6 +59,7 @@ impl std::fmt::Display for ChannelId {
 }
 
 /// Opaque control-lease identifier (e.g. "l_1"). Treat the inner string as opaque.
+#[cfg(feature = "preview")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
@@ -64,6 +68,7 @@ impl std::fmt::Display for ChannelId {
 )]
 pub struct LeaseId(pub String);
 
+#[cfg(feature = "preview")]
 impl LeaseId {
     /// Borrow the identifier as a string slice.
     pub fn as_str(&self) -> &str {
@@ -71,6 +76,7 @@ impl LeaseId {
     }
 }
 
+#[cfg(feature = "preview")]
 impl std::fmt::Display for LeaseId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -78,6 +84,7 @@ impl std::fmt::Display for LeaseId {
 }
 
 /// Opaque environment identifier (e.g. "env_1"). Treat the inner string as opaque.
+#[cfg(feature = "preview")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
 #[cfg_attr(
@@ -86,6 +93,7 @@ impl std::fmt::Display for LeaseId {
 )]
 pub struct EnvironmentId(pub String);
 
+#[cfg(feature = "preview")]
 impl EnvironmentId {
     /// Borrow the identifier as a string slice.
     pub fn as_str(&self) -> &str {
@@ -93,6 +101,7 @@ impl EnvironmentId {
     }
 }
 
+#[cfg(feature = "preview")]
 impl std::fmt::Display for EnvironmentId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -133,6 +142,7 @@ mod tests {
         assert_eq!(id, id2);
     }
 
+    #[cfg(feature = "preview")]
     #[test]
     fn channel_id_serializes_as_bare_string() {
         let id = ChannelId("ch_1".into());
@@ -140,6 +150,7 @@ mod tests {
         assert_eq!(json, r#""ch_1""#);
     }
 
+    #[cfg(feature = "preview")]
     #[test]
     fn channel_id_round_trips() {
         let id = ChannelId("ch_1".into());

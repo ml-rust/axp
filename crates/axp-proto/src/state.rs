@@ -147,6 +147,7 @@ pub struct StateReadBatchResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum HostActor {
     /// A human user is actively interacting with the host application.
@@ -155,6 +156,9 @@ pub enum HostActor {
     Agent,
     /// Neither a human nor an agent is actively manipulating the host.
     Idle,
+    /// Unrecognized actor from a newer protocol version.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Cooperative host presence snapshot stored at [`HOST_PRESENCE_URI`].
@@ -183,12 +187,16 @@ pub struct HostPresence {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum StateChangeKind {
     /// A state URI was inserted or updated.
     Updated,
     /// A state URI was removed.
     Removed,
+    /// Unrecognized state change kind from a newer protocol version.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Monotonically sequenced state change notification emitted on `GET <base>/state/subscribe`.
@@ -404,5 +412,13 @@ mod tests {
             },
             secret,
         );
+    }
+
+    #[test]
+    fn unknown_host_actor_and_state_change_kind_deserialize_to_unknown() {
+        let actor: HostActor = serde_json::from_str(r#""copilot""#).unwrap();
+        assert_eq!(actor, HostActor::Unknown);
+        let kind: StateChangeKind = serde_json::from_str(r#""renamed""#).unwrap();
+        assert_eq!(kind, StateChangeKind::Unknown);
     }
 }

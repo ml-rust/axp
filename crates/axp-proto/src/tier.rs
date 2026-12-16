@@ -11,16 +11,20 @@ use serde::{Deserialize, Serialize};
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 #[serde(rename_all = "kebab-case")]
 pub enum EnforcementTier {
-    /// Kernel-enforced isolation via an LSM (Linux Landlock/seccomp, macOS Seatbelt).
+    /// Kernel-enforced isolation via an LSM (Linux Landlock/seccomp).
     KernelLsm,
     /// Container/namespace isolation.
     Container,
-    /// OS process-token / restricted-token isolation (e.g. Windows AppContainer).
+    /// OS process-token / restricted-token isolation (macOS Seatbelt, Windows AppContainer).
     ProcessToken,
     /// No enforcement — development only.
     DevNone,
+    /// Unrecognized enforcement tier from a newer protocol version.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]
@@ -64,5 +68,11 @@ mod tests {
             let decoded: EnforcementTier = serde_json::from_str(&json).unwrap();
             assert_eq!(variant, decoded);
         }
+    }
+
+    #[test]
+    fn unknown_tier_deserializes_to_unknown() {
+        let decoded: EnforcementTier = serde_json::from_str(r#""hypervisor-v2""#).unwrap();
+        assert_eq!(decoded, EnforcementTier::Unknown);
     }
 }
