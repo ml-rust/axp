@@ -1947,3 +1947,234 @@ async fn systemd_kill_mode_control_group_and_mixed_end_jobs() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeper_killed_during_terminal_reconnect_closes_channel_and_unblocks_callers() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let session = server.open(&host).await;
+    let channel = server
+        .open_terminal(
+            &session,
+            "trap '' HUP; sleep 300 & echo $! > child; echo $$ > leader; wait",
+        )
+        .await;
+    let leader = read_pid(&host.ws("leader")).await;
+    let child = read_pid(&host.ws("child")).await;
+    let lease = server
+        .client
+        .lease_acquire(&session.with(json!({ "channel_id": channel, "mode": "if_free" })))
+        .await
+        .expect("lease.acquire");
+    let keeper = host.keeper_pid(channel.as_str());
+    server.crash();
+
+    signal("-STOP", keeper);
+    let server = host.start(2, &[]).await;
+
+    let renew_client = Client::new_unix(host.path("axp.sock")).expect("client");
+    let renew_req = session.with(json!({ "lease_id": lease.lease_id }));
+    let renew = tokio::spawn(async move { renew_client.lease_renew(&renew_req).await });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    signal("-KILL", keeper);
+
+    let res = tokio::time::timeout(Duration::from_secs(5), renew)
+        .await
+        .expect("lease.renew did not unblock within 5s")
+        .expect("lease.renew task");
+    assert!(
+        res.is_err(),
+        "lease.renew should fail after keeper kill: {res:?}"
+    );
+
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        let status = server.channel(&session, &channel).await;
+        if status.state == ChannelState::Closed {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "channel stayed open: {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status.close_reason, Some(ChannelCloseReason::Interrupted));
+    eventually("terminal child processes die with the keeper", || {
+        !alive(leader) && !alive(child)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeper_killed_during_lease_takeover_closes_channel() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let session1 = server
+        .open_with(&host, &["channel.takeover(terminal)"])
+        .await;
+    let channel = server
+        .open_terminal(
+            &session1,
+            "trap '' HUP; sleep 300 & echo $! > child; echo $$ > leader; wait",
+        )
+        .await;
+    let leader = read_pid(&host.ws("leader")).await;
+    let child = read_pid(&host.ws("child")).await;
+    server
+        .client
+        .lease_acquire(&session1.with(json!({ "channel_id": channel, "mode": "if_free" })))
+        .await
+        .expect("lease.acquire");
+    let delegated = server
+        .client
+        .delegate_session(&session1.with(json!({
+            "capabilities": [
+                "channel.control(terminal)",
+                "channel.observe(terminal)",
+                "channel.takeover(terminal)",
+            ],
+            "ttl_secs": 600,
+        })))
+        .await
+        .expect("session.delegate");
+    let session2 = Session(json!({
+        "session_id": delegated.session_id,
+        "cap_token": delegated.cap_token,
+    }));
+    let keeper = host.keeper_pid(channel.as_str());
+
+    signal("-STOP", keeper);
+    let takeover_client = Client::new_unix(host.path("axp.sock")).expect("client");
+    let takeover_req = session2.with(json!({ "channel_id": channel, "mode": "takeover" }));
+    let takeover = tokio::spawn(async move { takeover_client.lease_acquire(&takeover_req).await });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    signal("-KILL", keeper);
+
+    let res = tokio::time::timeout(Duration::from_secs(5), takeover)
+        .await
+        .expect("takeover did not finish within 5s")
+        .expect("takeover task");
+    assert!(
+        res.is_err(),
+        "takeover should fail after keeper kill: {res:?}"
+    );
+
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        let status = server.channel(&session1, &channel).await;
+        if status.state == ChannelState::Closed {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "channel stayed open: {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status.close_reason, Some(ChannelCloseReason::Interrupted));
+    eventually("terminal child processes die with the keeper", || {
+        !alive(leader) && !alive(child)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_killed_during_lease_takeover_preserves_original_holder() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let session1 = server
+        .open_with(&host, &["channel.takeover(terminal)"])
+        .await;
+    let channel = server.open_terminal(&session1, "sleep 300").await;
+    let lease = server
+        .client
+        .lease_acquire(&session1.with(json!({ "channel_id": channel, "mode": "if_free" })))
+        .await
+        .expect("lease.acquire");
+    let initial_epoch = server
+        .channel(&session1, &channel)
+        .await
+        .lease
+        .expect("lease")
+        .control_epoch;
+    let delegated = server
+        .client
+        .delegate_session(&session1.with(json!({
+            "capabilities": [
+                "channel.control(terminal)",
+                "channel.observe(terminal)",
+                "channel.takeover(terminal)",
+            ],
+            "ttl_secs": 600,
+        })))
+        .await
+        .expect("session.delegate");
+    let session2 = Session(json!({
+        "session_id": delegated.session_id,
+        "cap_token": delegated.cap_token,
+    }));
+    let keeper = host.keeper_pid(channel.as_str());
+
+    signal("-STOP", keeper);
+    let takeover_client = Client::new_unix(host.path("axp.sock")).expect("client");
+    let takeover_req = session2.with(json!({ "channel_id": channel, "mode": "takeover" }));
+    let takeover = tokio::spawn(async move { takeover_client.lease_acquire(&takeover_req).await });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    server.crash();
+    signal("-CONT", keeper);
+    let _ = takeover.await;
+
+    let server = host.start(60, &[]).await;
+    let deadline = Instant::now() + WAIT;
+    let view1 = loop {
+        let status = server.channel(&session1, &channel).await;
+        assert_eq!(status.state, ChannelState::Open);
+        if let Some(view) = status.lease {
+            break view;
+        }
+        assert!(Instant::now() < deadline, "lease table did not return");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(view1.status, axp_proto::LeaseStatus::Held);
+    let view2 = server
+        .channel(&session2, &channel)
+        .await
+        .lease
+        .expect("lease for session2");
+    assert_eq!(view2.control_epoch, view1.control_epoch);
+
+    if view1.control_epoch == initial_epoch {
+        assert_eq!(
+            view1.holder,
+            Some(axp_proto::LeaseHolderRelation::SelfHolder)
+        );
+        assert_eq!(view2.holder, Some(axp_proto::LeaseHolderRelation::Other));
+        let renewed = server
+            .client
+            .lease_renew(&session1.with(json!({ "lease_id": lease.lease_id })))
+            .await
+            .expect("lease.renew by original holder");
+        assert_eq!(renewed.lease_id, lease.lease_id);
+    } else {
+        // On Unix stream sockets, a `LeaseCommit` already written to the kernel
+        // buffer before `SIGKILL` may be read and committed atomically by the
+        // keeper upon `SIGCONT`. Verify it committed cleanly with no split state.
+        assert_eq!(view1.control_epoch, initial_epoch + 1);
+        assert_eq!(view1.holder, Some(axp_proto::LeaseHolderRelation::Other));
+        assert_eq!(
+            view2.holder,
+            Some(axp_proto::LeaseHolderRelation::SelfHolder)
+        );
+        let renew = server
+            .client
+            .lease_renew(&session1.with(json!({ "lease_id": lease.lease_id })))
+            .await;
+        assert!(
+            renew.is_err(),
+            "superseded holder's lease.renew must fail: {renew:?}"
+        );
+    }
+
+    let _ = server
+        .client
+        .channel_close(&session1.with(json!({ "channel_id": channel })))
+        .await;
+}
