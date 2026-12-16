@@ -1605,11 +1605,21 @@ async fn rfc0006_05_oci_live_podman_isolation() {
     let c_sid = child["session_id"].as_str().unwrap();
     let c_tok = child["cap_token"].as_str().unwrap();
 
-    // Verify PID namespace isolation, RO/RW share enforcement, CapEff=0, NoNewPrivs=1
+    let host_ipc_ns = std::fs::read_link("/proc/self/ns/ipc")
+        .expect("host ipc ns")
+        .to_string_lossy()
+        .into_owned();
+
+    // Verify PID/IPC/network namespace isolation, seccomp, unshare denial, RO/RW shares, CapEff=0, NoNewPrivs=1
     let script = format!(
         "set -e; \
         grep -q 'NoNewPrivs:\\s*1' /proc/self/status; \
         grep -q 'CapEff:\\s*0000000000000000' /proc/self/status; \
+        grep -q 'Seccomp:[[:space:]]*2' /proc/self/status; \
+        test \"$(ls /sys/class/net | tr '\\n' ' ')\" = \"lo \"; \
+        command -v nc >/dev/null; \
+        if nc -z -w 1 1.1.1.1 80 2>/dev/null; then exit 1; fi; \
+        ipc_ns=$(readlink /proc/self/ns/ipc); test -n \"$ipc_ns\"; test \"$ipc_ns\" != \"{host_ipc_ns}\"; \
         test -f {ro_path}/hello.txt; \
         if touch {ro_path}/fail 2>/dev/null; then exit 1; fi; \
         echo ok > {rw_path}/out.txt; \
@@ -1628,10 +1638,45 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         )
         .await,
     );
-    assert!(job.get("job_id").is_some());
+    let job_id = job["job_id"]
+        .as_str()
+        .expect("job.start must return job_id");
 
-    // Wait briefly for command to finish and verify rw file on host
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Poll job.status until terminal (up to 15s) and verify clean exit before checking host output.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let final_status = loop {
+        let st = assert_rpc_ok(
+            &srv.rpc(
+                "job.status",
+                json!({
+                    "session_id": c_sid,
+                    "cap_token": c_tok,
+                    "job_id": job_id
+                }),
+            )
+            .await,
+        );
+        let state = st["status"]["status"].as_str().unwrap_or("");
+        if matches!(state, "exited" | "killed" | "failed" | "interrupted") {
+            break st;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {job_id} did not reach terminal state within 15s: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_status["status"]["status"].as_str(),
+        Some("exited"),
+        "expected exited job status: {final_status}"
+    );
+    assert_eq!(
+        final_status["status"]["code"].as_i64(),
+        Some(0),
+        "expected exit code 0: {final_status}"
+    );
+
     let out = std::fs::read_to_string(rw_dir.path().join("out.txt")).expect("read rw out.txt");
     assert_eq!(out.trim(), "ok");
 
