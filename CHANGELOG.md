@@ -10,53 +10,51 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `SECURITY.md` says how to report a vulnerability privately and which versions get fixes.
-- Each release has a checksum file, `SHA256SUMS-axp`, and a signed build record for the `axp` program of each platform. The README shows how to check a download.
+- Private vulnerability reporting. See [SECURITY.md](https://github.com/ml-rust/axp/blob/main/SECURITY.md).
+- Checksums (`SHA256SUMS-axp`) and signed build records for the release programs.
 
 ### Changed
 
-- Rust 1.88 or later is required. Earlier releases stated 1.85, but did not build with it.
-- `axp-env-oci`, `axp-env-vm`, `axp-env-vz` and `axp-env-hcs` no longer turn on the `codemode` feature of `axp-core`. An embedder that disables it now builds without `wasmtime`. Code that depends on `axp-core` with default features is not affected.
-- `wrap_async_fd`, `AsyncFdReader::new` and `AsyncFdWriter::new` in `axp_env_oci::sys_linux` use `axp_sandbox::OwnedAsyncFd` in place of `AsyncFd<OwnedFd>`. Create one with `OwnedAsyncFd::new`.
+- AXP requires Rust 1.88 or later.
+- The `axp-env-*` crates no longer enable the `codemode` feature of `axp-core`.
+- `wrap_async_fd`, `AsyncFdReader::new` and `AsyncFdWriter::new` in `axp-env-oci` use `axp_sandbox::OwnedAsyncFd`.
 
 ### Security
 
-- `code` jobs run on `wasmtime` 36.0.24. Every earlier release uses 34.0.2, which has known sandbox escapes: a crafted WebAssembly component can take over the server process on ARM64 hosts, such as Macs with Apple silicon (CVE-2026-115893). A second escape needs a very large function and concerns every host (CVE-2026-115889). A `code` job needs no special grant, so any client that can open a session can send one. Upgrade every server. Until then, give access only to clients that you trust with the server's own user account.
-- The Windows error that 0.10.1 fixed, where a `kernel-lsm` job ran with no confinement, is in 0.8.0, 0.9.0 and 0.10.0.
-- `tokio`, `url` and `rustix` are updated to versions without known vulnerabilities.
+- Fixed sandbox escapes in WebAssembly `code` jobs by updating `wasmtime` (CVE-2026-115893, CVE-2026-115889). All earlier releases are affected. Upgrade every server, and until then accept only clients that you trust with the server's user account.
+- Updated `tokio`, `url` and `rustix` to fix known vulnerabilities.
 
 ## [0.10.1] - 2026-12-16
 
 ### Changed
 
-- `JobRecord` gained `net_grants` and `LeaseTableSnapshot`, `StatusResp` and `LeaseCommit` gained input position fields. `TerminalKeeperCore::commit_lease` gained a parameter. Add them to struct literals and calls.
+- `JobRecord`, `LeaseTableSnapshot`, `StatusResp` and `LeaseCommit` have new fields, and `TerminalKeeperCore::commit_lease` has a new parameter.
 
 ### Fixed
 
-- A job whose in-process handler panics before it returns its future reports `failed`. Before, it stayed `running` until the session closed or the server stopped.
-- `job.start` with `wait_ms` responds on time when an in-process handler blocks without yielding. Before, the response came only after the handler ended.
-- A server and a keeper stay connected when a message close to 1 MiB arrives together with the next one. Before, the link closed.
-- A reattachable terminal stays open when another session takes control while input is queued. Before, the first input of the new holder could close the terminal with `error`. A terminal opened by 0.10.0 keeps the old behaviour until it closes.
-- A reattachable terminal keeps its queued input when a client reconnects or the server restarts, and control goes to no other session. Before, the input was dropped although the client received an `ack` for it. A terminal opened by 0.10.0 keeps the old behaviour until it closes.
-- A lease held by a session that expired while no server ran ends at the restart. Before, it blocked control until its TTL ran out.
-- A terminal that opens while its session closes ends with the session. Before, it could keep running with no owner.
-- A reattachable job or terminal on Linux and macOS ends when its keeper process dies, for example when the job kills it or the system runs out of memory. Before, it was reported as `interrupted` while its processes could keep running until the next server start. A process that left the process group of the job still survives.
-- After a restart, `channel.status` and `state.read` report the lease of a reattachable terminal only once its keeper answers. Before, a held lease could read as `free`, and `lease.renew` and `lease.release` could fail with `not_found` for it. These requests now wait up to 5 seconds. After that, `channel.status` omits `lease` and the others fail with `resource_unavailable` and `retryable: true`: send them again. `lease.acquire` and a terminal attach wait and fail the same way.
-- The server finishes a request whose client disconnects. Before, a disconnect during `channel.open` could leave a terminal that no session owned, and `session.close` could stop halfway. A `job.start` or MCP tool call whose client disconnects now runs on until it ends, is cancelled, or its session closes.
-- A reattachable Windows job that writes more than its log cap (64 MiB by default) ends and reports `failed` with `log buffer overflow`, as on Linux and macOS. Before, it kept running, lost its output silently, and reported `exited`.
-- A client can reconnect to a reattachable Windows terminal that retains more than 8 MiB of output. Before, the server lost its link to the terminal on each attempt. The default retention of 1 MiB is not affected.
-- A Windows host accepts `hcs` environment templates. Before, it refused a Linux `workdir` such as `/workspace`, which every template needs, with `environment_cwd_invalid`. Working directories and workspace subdirectories inside the guest now use guest paths, such as `/c/work/app` for `C:\work\app`.
-- A durable Windows host recovers a job log that a crash left incomplete. Before, the recovery failed with `Access is denied`.
-- `read_file` on Windows accepts an `fs.read` grant that covers the file. Before, it was denied in a session without implicit workspace read.
-- A process tree that ends in an environment with a shared egress proxy closes all its tunnels. Before, a tunnel that opened at that moment could stay open and delay the end of the job or terminal.
+- Reattachable terminals no longer close or lose queued input when control changes, a client reconnects or the server restarts. Terminals opened by 0.10.0 keep the old behaviour until they close.
+- A held terminal lease no longer reads as `free` right after a restart. Requests wait up to 5 seconds, then fail with `resource_unavailable` and `retryable: true`.
+- A lease whose session expired while the server was down no longer blocks the terminal.
+- Reattachable jobs and terminals on Linux and macOS end when their keeper process dies, except processes that left the job's process group.
+- A terminal that opens while its session closes no longer keeps running.
+- Large messages no longer break the connection between the server and a keeper.
+- A client that disconnects no longer interrupts its request halfway. A `job.start` or MCP tool call now runs to its end unless it is cancelled or its session closes.
+- `job.start` with `wait_ms` responds on time when an in-process handler blocks.
+- A job whose in-process handler panics reports `failed`.
+- Egress tunnels close when their job or terminal ends in an environment.
+- Windows: the server accepts `hcs` environment templates.
+- Windows: a reattachable job that exceeds its log limit fails with `log buffer overflow`.
+- Windows: clients can reconnect to terminals that retain more than 8 MiB of output.
+- Windows: job logs recover after a crash.
+- Windows: `read_file` accepts an `fs.read` grant for the file.
 
 ### Security
 
-- On Windows, a job or terminal under the `kernel-lsm` tier, or under `container` without an environment, fails. Before, a client with `proc.spawn` that asked for one of these tiers ran a job with no file or network confinement, also on a host that refuses `dev-none`. Upgrade every Windows host. Until then, give its bootstrap token only to clients that you trust with the server's own user account.
-- After a server restart, no session can take control of a reattached terminal before its keeper returns the lease table. Before, a session with `channel.control` could take control past a lease that another session held. Until you upgrade, start the server with `--reattach-window-secs 0` when sessions that do not trust each other share a terminal.
-- A job that starts with fewer `net.connect` grants than its session keeps its own grants after a server restart. Before, it got every `net.connect` grant of the session. A job started by 0.10.0 still gets the session's grants after a restart: cancel it before you upgrade, or open a session with only the grants that the job needs.
-- On Windows, a job or terminal fails with `resource_unavailable` when another directory replaced the session's workspace at the same path, as on Linux and macOS. Before, it ran in the new directory.
-- The egress proxy refuses a DNS name that resolves to an unassigned part of `2001::/23`, or to a `64:ff9b:1::/48` address that holds a private IPv4 address behind a prefix shorter than `/96`. Before, it treated both as public.
+- Windows: jobs and terminals under `kernel-lsm`, or under `container` without an environment, now fail. They ran with no confinement in 0.8.0 to 0.10.0. Upgrade every Windows host ([GHSA-2g63-6cm6-2w6w](https://github.com/ml-rust/axp/security/advisories/GHSA-2g63-6cm6-2w6w)).
+- Another session can no longer take control of a leased terminal right after a restart.
+- A job keeps its own `net.connect` grants after a restart, and no longer gets those of its session. Cancel jobs started by 0.10.0 before you upgrade if they use narrower grants.
+- Windows: a job or terminal fails when another directory replaced its workspace.
+- The egress proxy blocks more special-purpose IPv6 addresses.
 
 ## [0.10.0] - 2026-12-15
 
