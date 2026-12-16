@@ -234,6 +234,12 @@ jobs:
       - name: Run macOS reattach conformance
         if: matrix.os == 'macos-latest' && !cancelled()
         run: cargo nextest run --no-fail-fast -p axp-transport --test reattach_conformance --test env_reattach_conformance
+      - name: Run macOS egress conformance
+        if: matrix.os == 'macos-latest' && !cancelled()
+        run: cargo nextest run --no-fail-fast -p axp-transport --test egress_conformance
+      - name: Run macOS unsupported kernel-lsm refusal test
+        if: matrix.os == 'macos-latest' && !cancelled()
+        run: cargo nextest run --no-fail-fast -p axp-core -E 'test(kernel_lsm_on_non_linux_fails_job_start)'
       - name: Run Windows keeper restart tests
         if: matrix.os == 'windows-latest'
         run: cargo nextest run -p axp-cli --test reattach_windows --no-capture
