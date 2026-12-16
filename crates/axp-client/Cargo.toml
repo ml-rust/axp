@@ -12,7 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-axp-proto = { workspace = true }
+axp-proto = { workspace = true, features = ["preview"] }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

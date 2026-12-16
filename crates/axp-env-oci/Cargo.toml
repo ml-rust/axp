@@ -13,7 +13,7 @@ categories.workspace = true
 
 [dependencies]
 axp-core = { workspace = true }
-axp-proto = { workspace = true }
+axp-proto = { workspace = true, features = ["preview"] }
 axp-sandbox = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }

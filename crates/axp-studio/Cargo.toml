@@ -13,7 +13,7 @@ categories.workspace = true
 
 [dependencies]
 axp-core = { workspace = true }
-axp-proto = { workspace = true }
+axp-proto = { workspace = true, features = ["preview"] }
 axp-transport = { workspace = true }
 axum = { workspace = true }
 reqwest = { workspace = true }

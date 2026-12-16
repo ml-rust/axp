@@ -15,7 +15,7 @@ categories.workspace = true
 axp-core = { workspace = true }
 axp-env-agent = { workspace = true }
 axp-env-vm = { workspace = true }
-axp-proto = { workspace = true }
+axp-proto = { workspace = true, features = ["preview"] }
 getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

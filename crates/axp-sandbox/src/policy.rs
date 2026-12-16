@@ -343,6 +343,13 @@ impl SandboxPolicy {
                         .into(),
                 })
             }
+            _ => {
+                let _ = cmd;
+                Err(SandboxError::Unavailable {
+                    tier: self.tier,
+                    reason: "unrecognized enforcement tier".into(),
+                })
+            }
         }
     }
 
@@ -368,6 +375,10 @@ impl SandboxPolicy {
                 tier: self.tier,
                 reason: "container/microVM isolation is not yet implemented on this backend"
                     .into(),
+            }),
+            _ => Err(SandboxError::Unavailable {
+                tier: self.tier,
+                reason: "unrecognized enforcement tier".into(),
             }),
         }
     }

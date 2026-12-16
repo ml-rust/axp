@@ -709,7 +709,7 @@ async fn handle_tools_call(
                     structured_content: None,
                 });
             }
-            JobEventFrame::Progress { .. } | JobEventFrame::Artifact { .. } => {}
+            JobEventFrame::Progress { .. } | JobEventFrame::Artifact { .. } | _ => {}
         }
     }
 

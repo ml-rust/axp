@@ -38,6 +38,7 @@ impl SandboxCapabilities {
             EnforcementTier::Container => self.container,
             EnforcementTier::ProcessToken => self.process_token,
             EnforcementTier::DevNone => self.dev_none,
+            _ => false,
         }
     }
 }
@@ -245,7 +246,7 @@ pub async fn probe_egress(tier: EnforcementTier) -> bool {
                 false
             }
         }
-        EnforcementTier::Container | EnforcementTier::DevNone => false,
+        EnforcementTier::Container | EnforcementTier::DevNone | _ => false,
     }
 }
 

@@ -323,6 +323,7 @@ impl PreparedDiscovery {
         let doc = DiscoveryDocument {
             protocol: "axp".to_owned(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
+            supported_versions: Vec::new(),
             title: policy.title.clone(),
             summary: policy.summary.clone(),
             spec_url: AXP_SPEC_URL.to_owned(),

@@ -30,7 +30,7 @@ axp-env-oci = { workspace = true, optional = true }
 axp-env-vm = { workspace = true }
 axp-env-vz = { workspace = true, optional = true }
 axp-env-hcs = { workspace = true, optional = true }
-axp-proto = { workspace = true }
+axp-proto = { workspace = true, features = ["preview"] }
 axp-sandbox = { workspace = true }
 base64 = { workspace = true }
 axp-transport = { workspace = true, features = ["codemode"] }
