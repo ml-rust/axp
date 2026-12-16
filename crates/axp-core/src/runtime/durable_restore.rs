@@ -23,6 +23,27 @@ use crate::{
     Workspace,
 };
 
+/// Policy governing durable session restoration at startup (RFC 0010 §10).
+#[derive(Debug, Clone)]
+pub struct RestorePolicy {
+    /// Minimum accepted protocol version when restoring stored sessions.
+    pub min_protocol_version: String,
+    /// Highest `1.<minor>.0` protocol minor version supported by this runtime.
+    pub max_v1_minor: u32,
+    /// Whether `code` jobs (`axp.code` / `"code"` execution member) remain enabled.
+    pub allow_code_jobs: bool,
+}
+
+impl Default for RestorePolicy {
+    fn default() -> Self {
+        Self {
+            min_protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+            max_v1_minor: axp_proto::MAX_V1_MINOR,
+            allow_code_jobs: false,
+        }
+    }
+}
+
 /// What a durable runtime restored at startup.
 #[derive(Debug, Default, Clone)]
 pub struct RestoredState {
@@ -195,10 +216,15 @@ fn rebuild_parts(
         })?),
         None => None,
     };
+    let is_v1 = axp_proto::is_v1_version(&record.protocol_version);
     let mut grants = Vec::with_capacity(record.capabilities.len());
     for wire in &record.capabilities {
-        let cap = RuntimeCapability::parse(&Capability(wire.clone()))
-            .map_err(|e| format!("its grant `{wire}` no longer parses: {e}"))?;
+        let cap = if is_v1 {
+            RuntimeCapability::parse_str_strict(wire)
+        } else {
+            RuntimeCapability::parse(&Capability(wire.clone()))
+        }
+        .map_err(|e| format!("its grant `{wire}` no longer parses: {e}"))?;
         grants.push(cap);
     }
     let digest = TokenDigest::from_hex(record.token_digest.clone())
@@ -238,7 +264,13 @@ impl AxpRuntime {
     /// [`AxpRuntime::reap_expired_sessions`] to close expired sessions. Their
     /// tokens stop working at expiry either way.
     pub fn enable_durable(&self, store: DurableStore) -> Result<RestoredState> {
-        self.enable_durable_with_reattach(store, Duration::ZERO, 0, None)
+        self.enable_durable_with_reattach_and_policy(
+            store,
+            Duration::ZERO,
+            0,
+            None,
+            RestorePolicy::default(),
+        )
     }
 
     /// Turn on durable host state with optional keeper reattach support
@@ -254,6 +286,30 @@ impl AxpRuntime {
         reattach_window: Duration,
         max_keepers: usize,
         keeper_exe: Option<PathBuf>,
+    ) -> Result<RestoredState> {
+        self.enable_durable_with_reattach_and_policy(
+            store,
+            reattach_window,
+            max_keepers,
+            keeper_exe,
+            RestorePolicy::default(),
+        )
+    }
+
+    /// Turn on durable host state with optional keeper reattach support and
+    /// restore policy gating (RFC 0002 §5, RFC 0009 §12, RFC 0010 §10).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DurableState`] when durability is already on or the
+    /// store cannot be read or written.
+    pub fn enable_durable_with_reattach_and_policy(
+        &self,
+        store: DurableStore,
+        reattach_window: Duration,
+        max_keepers: usize,
+        keeper_exe: Option<PathBuf>,
+        policy: RestorePolicy,
     ) -> Result<RestoredState> {
         let store = Arc::new(store);
         if !self.artifacts.is_persistent() {
@@ -288,6 +344,10 @@ impl AxpRuntime {
         let mut restored = RestoredState::default();
 
         // Decide which sessions return. A child returns only with its parent.
+        let supported_versions = axp_proto::supported_versions_for_min(
+            &policy.min_protocol_version,
+            policy.max_v1_minor,
+        );
         let mut candidates: HashMap<SessionId, SessionRecord> = HashMap::new();
         let all_ids: Vec<SessionId> = stored.sessions.iter().map(|r| r.id.clone()).collect();
         let ephemeral: HashMap<SessionId, PathBuf> = stored
@@ -297,18 +357,49 @@ impl AxpRuntime {
             .collect();
         let mut ended_session_reasons: Vec<(SessionId, String)> = Vec::new();
         for record in stored.sessions {
-            match session_end_reason(&record, now_ms) {
-                Some((code, reason)) => {
-                    log_line(&format!(
-                        "session `{}` ends at restart: {reason}",
-                        record.id.as_str()
-                    ));
-                    ended_session_reasons.push((record.id, code.to_owned()));
-                }
-                None => {
-                    candidates.insert(record.id.clone(), record);
-                }
+            if let Some((code, reason)) = session_end_reason(&record, now_ms) {
+                log_line(&format!(
+                    "session `{}` ends at restart: {reason}",
+                    record.id.as_str()
+                ));
+                ended_session_reasons.push((record.id, code.to_owned()));
+                continue;
             }
+            if !supported_versions
+                .iter()
+                .any(|v| v == &record.protocol_version)
+            {
+                log_line(&format!(
+                    "session `{}` ends at restart: protocol version `{}` is not supported by policy (min `{}`)",
+                    record.id.as_str(),
+                    record.protocol_version,
+                    policy.min_protocol_version
+                ));
+                ended_session_reasons.push((record.id, "unsupported_protocol_version".to_owned()));
+                continue;
+            }
+            if let Some((bad_profile, bad_version)) =
+                record.negotiated_profiles.iter().find_map(|(name, prof)| {
+                    if axp_proto::is_preview_profile(name)
+                        && axp_proto::profile_version_for_protocol(name, &record.protocol_version)
+                            .as_deref()
+                            != Some(prof.version.as_str())
+                    {
+                        Some((name, &prof.version))
+                    } else {
+                        None
+                    }
+                })
+            {
+                log_line(&format!(
+                    "session `{}` ends at restart: preview profile `{bad_profile}` version `{bad_version}` is not supported for protocol `{}`",
+                    record.id.as_str(),
+                    record.protocol_version
+                ));
+                ended_session_reasons.push((record.id, "unsupported_preview_version".to_owned()));
+                continue;
+            }
+            candidates.insert(record.id.clone(), record);
         }
         let mut parts = HashMap::new();
         for (id, record) in &candidates {
@@ -497,10 +588,38 @@ impl AxpRuntime {
         for id in ended.iter().chain(live.iter()) {
             floors.see(IdKind::Session, id.as_str());
         }
-        for (id, record) in candidates {
+        for (id, mut record) in candidates {
             let Some((workspace, caps, digest)) = parts.remove(&id) else {
                 continue;
             };
+            if !policy.allow_code_jobs {
+                if axp_proto::is_v1_version(&record.protocol_version) {
+                    if record
+                        .negotiated_profiles
+                        .remove(axp_proto::PROFILE_CODE)
+                        .is_some()
+                    {
+                        log_line(&format!(
+                            "session `{}` keeps running without `{}` (`allow_code_jobs` is false)",
+                            id.as_str(),
+                            axp_proto::PROFILE_CODE
+                        ));
+                    }
+                } else if record.protocol_version == axp_proto::PROTOCOL_VERSION_0_2
+                    && let Some(exec_profile) = record
+                        .negotiated_profiles
+                        .get_mut(axp_proto::PROFILE_EXECUTION)
+                {
+                    let before = exec_profile.optional.len();
+                    exec_profile.optional.retain(|m| m != "code");
+                    if exec_profile.optional.len() != before {
+                        log_line(&format!(
+                            "session `{}` keeps running without `code` execution member (`allow_code_jobs` is false)",
+                            id.as_str()
+                        ));
+                    }
+                }
+            }
             if let Some(dir) = &record.ephemeral_workspace {
                 restored
                     .ephemeral_workspaces
@@ -955,7 +1074,10 @@ mod tests {
                 Some(Workspace::new(ws).expect("workspace")),
                 EnforcementTier::DevNone,
                 CapabilitySet::default(),
-                SessionOptions::default(),
+                SessionOptions {
+                    protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+                    ..SessionOptions::default()
+                },
             )
             .expect("open session")
             .0
@@ -1371,5 +1493,102 @@ mod tests {
         assert_eq!(restored.reattached_jobs, 0);
         let _ = keeper_proc.kill();
         let _ = keeper_proc.wait();
+    }
+
+    #[test]
+    fn v01_session_with_live_keeper_stops_keeper_on_restore() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let ws = tempfile::tempdir().expect("workspace");
+        let state_dir = dir.path().join("state");
+
+        let mut keeper_proc = {
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn dummy keeper")
+        };
+        let pg = axp_sandbox::process_group_identity(keeper_proc.id()).expect("pg identity");
+        let keeper_id = crate::keeper::records::KeeperIdentity {
+            pid: keeper_proc.id(),
+            start_time: pg.leader_start,
+            boot_id: pg.boot,
+        };
+
+        let sid = {
+            let artifacts =
+                ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifacts");
+            let runtime = AxpRuntime::new().with_artifacts(artifacts);
+            let store = DurableStore::open(&state_dir, "host").expect("store");
+            let _ = runtime.enable_durable(store).expect("enable");
+            let sid = runtime
+                .open_session(
+                    Some(Workspace::new(ws.path()).expect("workspace")),
+                    EnforcementTier::DevNone,
+                    CapabilitySet::default(),
+                    SessionOptions {
+                        protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
+                        ..SessionOptions::default()
+                    },
+                )
+                .expect("open 0.1.0 session")
+                .0;
+            let store = runtime.sessions().durable().expect("store").clone();
+
+            let keeper_dir = state_dir.join("keepers").join("j_905");
+            std::fs::create_dir_all(&keeper_dir).expect("keeper dir");
+            let key = crate::keeper::records::generate_keeper_key().expect("key");
+            crate::keeper::records::write_key_file(&keeper_dir, &key).expect("write key");
+            crate::keeper::records::write_identity_atomic(&keeper_dir, &keeper_id)
+                .expect("write identity");
+
+            let mut rec = job_record("j_905", &sid, ws.path());
+            rec.keeper = Some(crate::durable::KeeperRef {
+                dir: keeper_dir,
+                owner: "j_905".to_owned(),
+                key_sha256: crate::keeper::records::sha256_hex(&key),
+                pipe_name: None,
+                windows_profile: None,
+            });
+            store.admit_job(&rec).expect("admit");
+            sid
+        };
+
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        tokio.block_on(async {
+            let artifacts =
+                ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifacts");
+            let runtime = AxpRuntime::new().with_artifacts(artifacts);
+            let store = DurableStore::open(&state_dir, "host").expect("reopen");
+            let keeper_exe = std::env::current_exe().expect("current_exe");
+            let restored = runtime
+                .enable_durable_with_reattach(store, Duration::from_secs(30), 4, Some(keeper_exe))
+                .expect("enable with reattach");
+            assert!(!restored.session_ids.contains(&sid));
+            assert_eq!(restored.ended_sessions, 1);
+            assert!(
+                restored
+                    .ended_session_reasons
+                    .iter()
+                    .any(|(id, r)| id == &sid && r == "unsupported_protocol_version"),
+                "{:?}",
+                restored.ended_session_reasons
+            );
+            assert_eq!(restored.reattached_jobs, 0);
+            assert!(restored.reattached_owners.is_empty());
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(Some(_)) = keeper_proc.try_wait() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "keeper for ended 0.1.0 session was not stopped"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
     }
 }

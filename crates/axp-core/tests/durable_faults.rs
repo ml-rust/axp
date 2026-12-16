@@ -18,9 +18,18 @@ use axp_proto::{JobId, JobPayload, JobStartRequest, JobStatusProto};
 use redb::{Database, ReadableTable, TableDefinition};
 
 const HOST_ID: &str = "durable-fault-host";
+const META_SCHEMA: &str = "schema_version";
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
+const JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("jobs");
 const IDEMPOTENCY: TableDefinition<&str, &[u8]> = TableDefinition::new("idempotency");
+
+fn v02_options() -> SessionOptions {
+    SessionOptions {
+        protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+        ..SessionOptions::default()
+    }
+}
 
 fn boot<T, F, Fut>(dir: &Path, body: F) -> T
 where
@@ -142,7 +151,7 @@ fn corrupt_garbage_db_fails_open() {
     let ws = tempfile::tempdir().expect("workspace");
 
     boot(dir.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws.path(), SessionOptions::default());
+        spawn_session(&runtime, ws.path(), v02_options());
     });
 
     let path = db_path(dir.path());
@@ -158,7 +167,7 @@ fn truncated_midfile_db_fails_open() {
     let ws = tempfile::tempdir().expect("workspace");
 
     boot(dir.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws.path(), SessionOptions::default());
+        spawn_session(&runtime, ws.path(), v02_options());
     });
 
     let path = db_path(dir.path());
@@ -181,7 +190,7 @@ fn truncated_zero_byte_db_fails_open() {
     let ws = tempfile::tempdir().expect("workspace");
 
     boot(dir.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws.path(), SessionOptions::default());
+        spawn_session(&runtime, ws.path(), v02_options());
     });
 
     let path = db_path(dir.path());
@@ -205,7 +214,7 @@ fn corrupt_meta_counter_fails_open() {
     let ws = tempfile::tempdir().expect("workspace");
 
     boot(dir.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws.path(), SessionOptions::default());
+        spawn_session(&runtime, ws.path(), v02_options());
     });
 
     {
@@ -232,7 +241,7 @@ fn malformed_idempotency_key_fails_open() {
     let ws = tempfile::tempdir().expect("workspace");
 
     boot(dir.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws.path(), SessionOptions::default());
+        spawn_session(&runtime, ws.path(), v02_options());
     });
 
     {
@@ -259,7 +268,7 @@ fn invalid_json_in_sessions_table_fails_open() {
     let ws = tempfile::tempdir().expect("workspace");
 
     let (sid, token) = boot(dir.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws.path(), SessionOptions::default())
+        spawn_session(&runtime, ws.path(), v02_options())
     });
 
     {
@@ -304,8 +313,8 @@ fn tampered_unknown_grant_ends_session_and_cascades_children_without_restoring_w
 
     let (ok_sid, ok_token, bad_sid, bad_token, child_sid, child_token) =
         boot(dir.path(), |runtime, _| async move {
-            let (ok_sid, ok_token) = spawn_session(&runtime, ws_path, SessionOptions::default());
-            let (bad_sid, bad_token) = spawn_session(&runtime, ws_path, SessionOptions::default());
+            let (ok_sid, ok_token) = spawn_session(&runtime, ws_path, v02_options());
+            let (bad_sid, bad_token) = spawn_session(&runtime, ws_path, v02_options());
             let (child_sid, _, child_token) = runtime
                 .delegate_session(&bad_sid, &[], None, None)
                 .expect("delegate child session");
@@ -378,7 +387,7 @@ fn tampered_token_digest_ends_session() {
     let ws_path = ws.path();
 
     let (sid, token) = boot(dir.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws_path, SessionOptions::default())
+        spawn_session(&runtime, ws_path, v02_options())
     });
 
     {
@@ -418,7 +427,7 @@ fn corrupt_job_log_and_event_tails_recover_prefix() {
     let ws_path = ws.path();
 
     let (sid, job_id) = boot(dir.path(), |runtime, _| async move {
-        let (sid, _token) = spawn_session(&runtime, ws_path, SessionOptions::default());
+        let (sid, _token) = spawn_session(&runtime, ws_path, v02_options());
         let job_id = runtime
             .start_job(&command(&sid, "echo prefix-ok-line"))
             .await
@@ -493,7 +502,7 @@ fn read_only_state_dir_and_db_fail_cleanly() {
     let dir2 = tempfile::tempdir().expect("tempdir 2");
     let ws = tempfile::tempdir().expect("workspace");
     boot(dir2.path(), |runtime, _| async move {
-        spawn_session(&runtime, ws.path(), SessionOptions::default());
+        spawn_session(&runtime, ws.path(), v02_options());
     });
     let path = db_path(dir2.path());
     {
@@ -542,4 +551,164 @@ fn full_disk_write_failure_on_dev_full_does_not_corrupt_or_panic() {
         remaining.is_empty(),
         "failed artifact write must leave no partial files, found: {remaining:?}"
     );
+}
+
+#[test]
+fn v1_to_v2_atomic_migration_preserves_records_and_bumps_schema() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    #[cfg(unix)]
+    let (sid, token, child_sid, child_token, jid) = boot(dir.path(), |runtime, _| async move {
+        let (sid, token) = spawn_session(&runtime, ws_path, v02_options());
+        let (child_sid, _, child_token) = runtime
+            .delegate_session(&sid, &[], None, None)
+            .expect("delegate child");
+        let mut req = command(&sid, "echo v1-migrated-job");
+        req.idempotency_key = Some("v1-key".to_owned());
+        let jid = runtime.start_job(&req).await.expect("start job");
+        let status = wait_status(&runtime, &sid, &jid, |s| {
+            matches!(s, JobStatusProto::Exited { .. })
+        })
+        .await;
+        assert_eq!(status, JobStatusProto::Exited { code: 0 });
+        (sid, token, child_sid, child_token.expose().to_owned(), jid)
+    });
+    #[cfg(not(unix))]
+    let (sid, token, child_sid, child_token) = boot(dir.path(), |runtime, _| async move {
+        let (sid, token) = spawn_session(&runtime, ws_path, v02_options());
+        let (child_sid, _, child_token) = runtime
+            .delegate_session(&sid, &[], None, None)
+            .expect("delegate child");
+        (sid, token, child_sid, child_token.expose().to_owned())
+    });
+
+    // Stamp the database as schema v1 to simulate upgrading from 0.10.x.
+    let path = db_path(dir.path());
+    {
+        let db = Database::open(&path).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(META).expect("open meta");
+            meta.insert(META_SCHEMA, 1u64.to_le_bytes().as_slice())
+                .expect("write schema 1");
+        }
+        txn.commit().expect("commit");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(restored.session_ids.contains(&sid));
+        assert!(restored.session_ids.contains(&child_sid));
+        assert!(runtime.sessions().authorize(&sid, &token));
+        assert!(runtime.sessions().authorize(&child_sid, &child_token));
+        #[cfg(unix)]
+        {
+            assert_eq!(restored.jobs, 1);
+            let mut retry_req = command(&sid, "echo v1-migrated-job");
+            retry_req.idempotency_key = Some("v1-key".to_owned());
+            let retried = runtime
+                .start_job(&retry_req)
+                .await
+                .expect("idempotent retry across migration");
+            assert_eq!(retried, jid);
+        }
+    });
+
+    let db = Database::open(&path).expect("open redb after migration");
+    let txn = db.begin_read().expect("begin read");
+    let meta = txn.open_table(META).expect("open meta");
+    let raw = meta
+        .get("schema_version")
+        .expect("read schema")
+        .expect("schema present");
+    let version = u64::from_le_bytes(raw.value().try_into().expect("8-byte u64"));
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn corrupt_v1_record_aborts_migration_without_bumping_schema() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), v02_options());
+    });
+
+    let path = db_path(dir.path());
+    {
+        let db = Database::open(&path).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(META).expect("open meta");
+            meta.insert(META_SCHEMA, 1u64.to_le_bytes().as_slice())
+                .expect("write schema 1");
+            let mut jobs = txn.open_table(JOBS).expect("open jobs");
+            jobs.insert("j_corrupt", b"{not valid json".as_slice())
+                .expect("write corrupt job");
+        }
+        txn.commit().expect("commit");
+    }
+
+    let err =
+        try_enable_durable(dir.path()).expect_err("corrupt v1 record must abort migration cleanly");
+    assert!(matches!(err, Error::DurableState { .. }), "got {err:?}");
+
+    let db = Database::open(&path).expect("reopen redb after aborted migration");
+    let txn = db.begin_read().expect("begin read");
+    let meta = txn.open_table(META).expect("open meta");
+    let raw = meta
+        .get("schema_version")
+        .expect("read schema")
+        .expect("schema present");
+    let version = u64::from_le_bytes(raw.value().try_into().expect("8-byte u64"));
+    assert_eq!(
+        version, 1,
+        "failed migration must not bump schema_version from 1"
+    );
+}
+
+#[test]
+fn v3_downgrade_refusal_leaves_database_bytes_and_schema_untouched() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), v02_options());
+    });
+
+    let path = db_path(dir.path());
+    {
+        let db = Database::open(&path).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(META).expect("open meta");
+            meta.insert(META_SCHEMA, 3u64.to_le_bytes().as_slice())
+                .expect("write schema 3");
+        }
+        txn.commit().expect("commit");
+    }
+    let bytes_before = std::fs::read(&path).expect("read v3 db bytes");
+
+    let err = DurableStore::open(dir.path().join("state"), HOST_ID)
+        .expect_err("v3 database must be refused");
+    assert!(
+        matches!(&err, Error::DurableState { reason, .. } if reason.contains("schema version 3")),
+        "expected schema version 3 refusal, got {err:?}"
+    );
+    let bytes_after = std::fs::read(&path).expect("read db bytes after refusal");
+    assert_eq!(
+        bytes_before, bytes_after,
+        "downgrade refusal must not modify any database bytes"
+    );
+
+    let db = Database::open(&path).expect("open redb");
+    let txn = db.begin_read().expect("begin read");
+    let meta = txn.open_table(META).expect("open meta");
+    let raw = meta
+        .get("schema_version")
+        .expect("read schema")
+        .expect("schema present");
+    let version = u64::from_le_bytes(raw.value().try_into().expect("8-byte u64"));
+    assert_eq!(version, 3);
 }

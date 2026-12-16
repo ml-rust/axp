@@ -37,7 +37,7 @@ use crate::{
 
 mod durable_restore;
 
-pub use durable_restore::RestoredState;
+pub use durable_restore::{RestorePolicy, RestoredState};
 
 const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
 /// Maximum number of state URIs accepted by [`AxpRuntime::read_state_batch`].
