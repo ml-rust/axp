@@ -118,13 +118,19 @@ struct McpReadResourceResult {
 ///    minted as a 256-bit CSPRNG token on `initialize` when server defaults are configured).
 pub(crate) async fn mcp_handler(
     State(state): State<AppState>,
+    crate::router::PeerLocality(peer_local): crate::router::PeerLocality,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    crate::router::run_to_end(handle_mcp_post(state, headers, body)).await
+    crate::router::run_to_end(handle_mcp_post(state, headers, peer_local, body)).await
 }
 
-async fn handle_mcp_post(state: AppState, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn handle_mcp_post(
+    state: AppState,
+    headers: HeaderMap,
+    peer_local: bool,
+    body: axum::body::Bytes,
+) -> Response {
     if !accept_allows_json(&headers) {
         return (
             StatusCode::NOT_ACCEPTABLE,
@@ -160,7 +166,7 @@ async fn handle_mcp_post(state: AppState, headers: HeaderMap, body: axum::body::
             Err(status) => return artifact_error_response(status, UNAUTHORIZED, "unauthorized"),
         }
     } else {
-        if let Err(resp) = verify_mcp_bootstrap_auth(&state, &headers) {
+        if let Err(resp) = verify_mcp_bootstrap_auth(&state, &headers, peer_local) {
             return *resp;
         }
         if has_mcp_session {
@@ -302,12 +308,13 @@ async fn handle_mcp_post(state: AppState, headers: HeaderMap, body: axum::body::
 /// Axum handler for `DELETE <base>/mcp`: terminate an auto-opened MCP session.
 pub(crate) async fn mcp_delete_handler(
     State(state): State<AppState>,
+    crate::router::PeerLocality(peer_local): crate::router::PeerLocality,
     headers: HeaderMap,
 ) -> Response {
-    crate::router::run_to_end(handle_mcp_delete(state, headers)).await
+    crate::router::run_to_end(handle_mcp_delete(state, headers, peer_local)).await
 }
 
-async fn handle_mcp_delete(state: AppState, headers: HeaderMap) -> Response {
+async fn handle_mcp_delete(state: AppState, headers: HeaderMap, peer_local: bool) -> Response {
     if headers.contains_key("x-axp-session-id") {
         return artifact_error_response(
             StatusCode::BAD_REQUEST,
@@ -315,7 +322,7 @@ async fn handle_mcp_delete(state: AppState, headers: HeaderMap) -> Response {
             "DELETE /mcp manages Mcp-Session-Id sessions; use session.close for x-axp-session-id",
         );
     }
-    if let Err(resp) = verify_mcp_bootstrap_auth(&state, &headers) {
+    if let Err(resp) = verify_mcp_bootstrap_auth(&state, &headers, peer_local) {
         return *resp;
     }
     let Some(mcp_id) = extract_single_header(&headers, "mcp-session-id") else {
@@ -349,7 +356,11 @@ async fn handle_mcp_delete(state: AppState, headers: HeaderMap) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn verify_mcp_bootstrap_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>> {
+fn verify_mcp_bootstrap_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_local: bool,
+) -> Result<(), Box<Response>> {
     if let Some(expected) = &state.policy.bootstrap_token {
         let bearer = crate::router::extract_bearer_token(headers);
         if !bearer.is_some_and(|token| expected.verify(token)) {
@@ -361,11 +372,11 @@ fn verify_mcp_bootstrap_auth(state: &AppState, headers: &HeaderMap) -> Result<()
         }
         Ok(())
     } else if state.policy.allow_unauthenticated_mcp_auto_session {
-        let is_loopback = headers
+        let is_loopback_host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .is_some_and(is_loopback_host_header);
-        if !is_loopback {
+        if !peer_local || !is_loopback_host {
             return Err(Box::new(artifact_error_response(
                 StatusCode::UNAUTHORIZED,
                 UNAUTHORIZED,
@@ -1581,12 +1592,15 @@ mod tests {
         let state = AppState::with_registry(registry).with_policy(policy);
         let router = build_router(state.clone());
 
+        let loopback =
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000)));
         let init_resp = router
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/mcp")
+                    .extension(loopback)
                     .header(header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1631,6 +1645,7 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/mcp")
+                    .extension(loopback)
                     .header(header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("mcp-session-id", &mcp_sid)
@@ -1656,5 +1671,289 @@ mod tests {
         .expect("json");
         assert!(body.get("error").is_none(), "unexpected error: {body}");
         assert_eq!(body["result"]["isError"], false);
+    }
+
+    fn unauthenticated_mcp_auto_session_state() -> AppState {
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_allow_unauthenticated_mcp_auto_session(true)
+            .with_allowed_hosts(["evil.example"])
+            .with_default_workspace_empty()
+            .with_default_sandbox_tier(EnforcementTier::DevNone)
+            .with_default_capabilities(CapabilitySet::new(vec![]));
+        AppState::with_registry(builtin_registry()).with_policy(policy)
+    }
+
+    fn mcp_init_request(host: &str, peer: Option<std::net::SocketAddr>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(addr) = peer {
+            builder = builder.extension(axum::extract::ConnectInfo(addr));
+        }
+        builder
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {}
+                })
+                .to_string(),
+            ))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn mcp_unauthenticated_auto_session_enforces_local_peer_and_loopback_host() {
+        let state = unauthenticated_mcp_auto_session_state();
+        let router = build_router(state.clone());
+
+        let v4_loopback: std::net::SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let v6_loopback: std::net::SocketAddr = "[::1]:41002".parse().unwrap();
+        let v4_mapped_loopback: std::net::SocketAddr = "[::ffff:127.0.0.1]:41003".parse().unwrap();
+        let remote_v4: std::net::SocketAddr = "203.0.113.10:41004".parse().unwrap();
+        let remote_v6: std::net::SocketAddr = "[2001:db8::1]:41005".parse().unwrap();
+        let remote_v4_mapped: std::net::SocketAddr = "[::ffff:203.0.113.10]:41006".parse().unwrap();
+
+        // Loopback peers (IPv4, IPv6, IPv4-mapped loopback) with loopback Host are accepted.
+        let resp = router
+            .clone()
+            .oneshot(mcp_init_request("localhost", Some(v4_loopback)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mcp_sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("mcp-session-id header")
+            .to_owned();
+
+        let resp = router
+            .clone()
+            .oneshot(mcp_init_request("localhost", Some(v6_loopback)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = router
+            .clone()
+            .oneshot(mcp_init_request("localhost", Some(v4_mapped_loopback)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Remote peers with spoofed Host: localhost are refused.
+        for remote in [remote_v4, remote_v6, remote_v4_mapped] {
+            let resp = router
+                .clone()
+                .oneshot(mcp_init_request("localhost", Some(remote)))
+                .await
+                .expect("response");
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "remote peer {remote} must be refused"
+            );
+        }
+
+        // Missing peer address (no ConnectInfo) is refused.
+        let resp = router
+            .clone()
+            .oneshot(mcp_init_request("localhost", None))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Loopback peer with foreign Host (even if allowlisted for middleware) is refused.
+        let resp = router
+            .clone()
+            .oneshot(mcp_init_request("evil.example", Some(v4_loopback)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // DELETE /mcp from a remote peer or with no peer is refused and leaves the session intact.
+        for peer in [Some(remote_v4), None] {
+            let mut builder = Request::builder()
+                .method(Method::DELETE)
+                .uri("/mcp")
+                .header(header::HOST, "localhost")
+                .header("mcp-session-id", &mcp_sid);
+            if let Some(addr) = peer {
+                builder = builder.extension(axum::extract::ConnectInfo(addr));
+            }
+            let resp = router
+                .clone()
+                .oneshot(builder.body(Body::empty()).expect("delete request"))
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(
+                state
+                    .mcp_sessions
+                    .read()
+                    .expect("mcp_sessions lock")
+                    .contains_key(&mcp_sid),
+                "refused DELETE must not remove MCP session"
+            );
+        }
+
+        // DELETE /mcp from a loopback peer succeeds.
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/mcp")
+                    .extension(axum::extract::ConnectInfo(v4_loopback))
+                    .header(header::HOST, "localhost")
+                    .header("mcp-session-id", &mcp_sid)
+                    .body(Body::empty())
+                    .expect("delete request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn mcp_unauthenticated_auto_session_accepts_tcp_loopback_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let state = unauthenticated_mcp_auto_session_state();
+        let server = tokio::spawn(async move {
+            crate::serve_with_shutdown(listener, state, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })
+        .to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect loopback");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 over TCP loopback, got: {resp}"
+        );
+        assert!(
+            resp.to_ascii_lowercase().contains("\rmcp-session-id:")
+                || resp.to_ascii_lowercase().contains("\nmcp-session-id:"),
+            "expected mcp-session-id header, got: {resp}"
+        );
+
+        let _ = tx.send(());
+        server
+            .await
+            .expect("server join")
+            .expect("serve_with_shutdown ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_unauthenticated_auto_session_accepts_unix_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("axp-mcp.sock");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_path = sock_path.clone();
+        let state = unauthenticated_mcp_auto_session_state();
+        let server = tokio::spawn(async move {
+            crate::serve_unix_with_shutdown(&server_path, state, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut stream = loop {
+            match tokio::net::UnixStream::connect(&sock_path).await {
+                Ok(s) => break s,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("failed to connect to UDS: {err}"),
+            }
+        };
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })
+        .to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 over UDS, got: {resp}"
+        );
+        let mcp_sid = resp
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_owned())
+            })
+            .expect("mcp-session-id header over UDS");
+
+        let mut del_stream = tokio::net::UnixStream::connect(&sock_path)
+            .await
+            .expect("connect UDS for DELETE");
+        let del_req = format!(
+            "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {mcp_sid}\r\nConnection: close\r\n\r\n"
+        );
+        del_stream
+            .write_all(del_req.as_bytes())
+            .await
+            .expect("write delete");
+        let mut del_buf = Vec::new();
+        del_stream
+            .read_to_end(&mut del_buf)
+            .await
+            .expect("read delete");
+        let del_resp = String::from_utf8_lossy(&del_buf);
+        assert!(
+            del_resp.starts_with("HTTP/1.1 204 No Content"),
+            "expected HTTP 204 for DELETE over UDS, got: {del_resp}"
+        );
+
+        let _ = tx.send(());
+        server
+            .await
+            .expect("server join")
+            .expect("serve_unix_with_shutdown ok");
     }
 }

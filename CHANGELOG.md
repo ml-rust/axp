@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security
+
+- Unauthenticated MCP auto-session mode now requires a loopback TCP peer or Unix socket in addition to a loopback `Host` header; do not enable it behind a local reverse proxy.
+
 ## [0.10.2] - 2026-12-16
 
 ### Added
