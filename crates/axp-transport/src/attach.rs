@@ -11,7 +11,8 @@
 //! `from_offset`.
 
 use axum::{
-    extract::{Query, State},
+    body::Bytes,
+    extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -39,38 +40,9 @@ const _: fn() = || {
 
 // ── Query params ────────────────────────────────────────────────────────────────
 
-/// Query parameters for `GET /job/attach`.
-///
-/// `from_offset` is the fallback resume point; the `Last-Event-ID` header, when
-/// present and parseable, overrides it (resuming from `id + 1`).
-#[derive(Debug, Deserialize)]
-pub(crate) struct AttachParams {
-    /// Session that owns the job (must match the job's owner).
-    #[serde(default)]
-    session_id: Option<String>,
-    /// Deprecated query-param capability token; always rejected with 401 Unauthorized.
-    #[serde(default)]
-    cap_token: Option<String>,
-    /// Single-use, short-lived attach ticket from `job.attach_ticket`.
-    #[serde(default)]
-    ticket: Option<String>,
-    /// Job to attach to.
-    job_id: String,
-    /// Resume from this sequence number. Defaults to `0` (from the beginning).
-    #[serde(default)]
-    from_offset: u64,
-    /// Optional stream format (`"structured"` emits `JobEventFrame`; default emits `LogEventFrame`).
-    #[serde(default)]
-    format: Option<String>,
-}
-
 /// JSON body for `POST /job/attach`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct AttachPostBody {
-    #[serde(default)]
-    session_id: Option<axp_proto::SessionId>,
-    #[serde(default)]
-    cap_token: Option<String>,
     job_id: axp_proto::JobId,
     #[serde(default)]
     from_offset: u64,
@@ -97,6 +69,12 @@ impl From<axp_core::Error> for AttachError {
 impl From<TransportError> for AttachError {
     fn from(e: TransportError) -> Self {
         AttachError(e)
+    }
+}
+
+impl From<crate::strict_validate::StrictValidationError> for AttachError {
+    fn from(e: crate::strict_validate::StrictValidationError) -> Self {
+        Self(e.into())
     }
 }
 
@@ -141,29 +119,87 @@ fn sse_json_event<T: serde::Serialize>(seq: u64, frame: &T) -> Option<Event> {
 ///
 /// Returns [`AttachError`] (mapped to an HTTP status) when the job is unknown or
 /// not owned by the session.
+pub(crate) fn parse_raw_query(raw: &str) -> Result<Vec<(String, String)>, TransportError> {
+    let mut pairs = Vec::new();
+    if raw.is_empty() {
+        return Ok(pairs);
+    }
+    for part in raw.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (part, ""),
+        };
+        pairs.push((percent_decode_query(k)?, percent_decode_query(v)?));
+    }
+    Ok(pairs)
+}
+
+fn percent_decode_query(input: &str) -> Result<String, TransportError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(TransportError::InvalidParams(
+                        "invalid percent-encoding in query".into(),
+                    ));
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16).ok_or_else(|| {
+                    TransportError::InvalidParams("invalid percent-encoding".into())
+                })?;
+                let lo = (bytes[i + 2] as char).to_digit(16).ok_or_else(|| {
+                    TransportError::InvalidParams("invalid percent-encoding".into())
+                })?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| TransportError::InvalidParams("invalid UTF-8 in query".into()))
+}
+
+fn query_get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
 pub(crate) async fn attach_sse(
     State(state): State<AppState>,
-    Query(params): Query<AttachParams>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, AttachError> {
-    if params.cap_token.is_some() {
+    let pairs = parse_raw_query(raw_query.as_deref().unwrap_or(""))?;
+    if query_get(&pairs, "cap_token").is_some() {
         return Err(AttachError::from(TransportError::Unauthorized));
     }
 
-    // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
-    let from_offset = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|id| id.saturating_add(1))
-        .unwrap_or(params.from_offset);
+    let query_session_id = query_get(&pairs, "session_id").map(str::to_owned);
+    let ticket = query_get(&pairs, "ticket").map(str::to_owned);
+    let job_id_str = query_get(&pairs, "job_id").unwrap_or("");
 
-    let req = if let Some(ticket) = params.ticket {
+    let (session_id, cap_token) = if let Some(ticket) = ticket {
         if headers.contains_key(header::AUTHORIZATION) {
             return Err(AttachError::from(TransportError::Unauthorized));
         }
         let expected_session = match (
-            params.session_id,
+            query_session_id,
             crate::router::extract_session_id_header(&headers),
         ) {
             (Some(query_sid), _) => Some(axp_proto::SessionId(query_sid)),
@@ -174,13 +210,12 @@ pub(crate) async fn attach_sse(
             (None, None) => None,
         };
         let target = axp_proto::AttachTicketTarget::Job {
-            job_id: axp_proto::JobId(params.job_id.clone()),
+            job_id: axp_proto::JobId(job_id_str.to_owned()),
         };
-        let session_id = state
+        let sid = state
             .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
             .ok_or_else(|| AttachError::from(TransportError::Unauthorized))?;
-        axp_proto::JobAttachRequest::new(session_id, "", axp_proto::JobId(params.job_id))
-            .with_from_offset(from_offset)
+        (sid, String::new())
     } else {
         let cap_token = match crate::router::extract_bearer_token(&headers) {
             Some(bearer) => bearer.to_owned(),
@@ -195,7 +230,7 @@ pub(crate) async fn attach_sse(
         };
 
         let session_id = match (
-            params.session_id,
+            query_session_id,
             crate::router::extract_session_id_header(&headers),
         ) {
             (Some(query_sid), _) => query_sid,
@@ -210,33 +245,75 @@ pub(crate) async fn attach_sse(
             }
         };
 
-        let req = axp_proto::JobAttachRequest::new(
-            axp_proto::SessionId(session_id),
-            cap_token,
-            axp_proto::JobId(params.job_id),
-        )
-        .with_from_offset(from_offset);
-
-        // Authenticate BEFORE touching the engine. Unknown session and bad token are
-        // rejected identically (UNAUTHORIZED) — no existence oracle.
-        if !state.sessions.authorize(&req.session_id, &req.cap_token) {
+        let sid = axp_proto::SessionId(session_id);
+        if !state.sessions.authorize(&sid, &cap_token) {
             return Err(AttachError::from(TransportError::Unauthorized));
         }
-        req
+        (sid, cap_token)
     };
 
-    stream_attach(&state, &req, params.format.as_deref())
+    let (has_execution_profile, is_v1) = state
+        .sessions
+        .get(&session_id)
+        .map(|handle| {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            (
+                guard.has_profile(axp_proto::PROFILE_EXECUTION),
+                guard.is_v1(),
+            )
+        })
+        .unwrap_or((false, false));
+    if !has_execution_profile {
+        return Err(AttachError::from(axp_core::Error::NotImplemented(
+            "profile not negotiated",
+        )));
+    }
+
+    if is_v1 {
+        crate::strict_validate::validate_job_attach_query_v1(&pairs)?;
+    }
+
+    let job_id = query_get(&pairs, "job_id")
+        .map(str::to_owned)
+        .ok_or_else(|| AttachError::from(TransportError::InvalidParams("missing job_id".into())))?;
+    let query_from_offset = match query_get(&pairs, "from_offset") {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            AttachError::from(TransportError::InvalidParams("invalid from_offset".into()))
+        })?,
+        None => 0,
+    };
+    let format = query_get(&pairs, "format").map(str::to_owned);
+
+    // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
+    let from_offset = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|id| id.saturating_add(1))
+        .unwrap_or(query_from_offset);
+
+    let req = axp_proto::JobAttachRequest::new(session_id, cap_token, axp_proto::JobId(job_id))
+        .with_from_offset(from_offset);
+
+    stream_attach(&state, &req, format.as_deref(), is_v1)
 }
 
 /// Axum handler for `POST /job/attach`.
 pub(crate) async fn attach_sse_post(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<AttachPostBody>,
+    body: Bytes,
 ) -> Result<Response, AttachError> {
+    let val: serde_json::Value = crate::codec::from_slice(&body)
+        .map_err(|e| AttachError::from(TransportError::InvalidParams(e)))?;
+
+    let body_cap_token = val
+        .get("cap_token")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     let cap_token = match (
         crate::router::extract_bearer_token(&headers),
-        body.cap_token,
+        body_cap_token,
     ) {
         (Some(bearer), _) => bearer.to_owned(),
         (None, Some(body_token)) => body_token,
@@ -250,9 +327,13 @@ pub(crate) async fn attach_sse_post(
         }
     };
 
+    let body_session_id = val
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| axp_proto::SessionId(s.to_owned()));
     let session_id = match (
         crate::router::extract_session_id_header(&headers),
-        body.session_id,
+        body_session_id,
     ) {
         (Some(header_sid), _) => axp_proto::SessionId(header_sid.to_owned()),
         (None, Some(body_sid)) => body_sid,
@@ -266,6 +347,34 @@ pub(crate) async fn attach_sse_post(
         }
     };
 
+    if !state.sessions.authorize(&session_id, &cap_token) {
+        return Err(AttachError::from(TransportError::Unauthorized));
+    }
+
+    let (has_execution_profile, is_v1) = state
+        .sessions
+        .get(&session_id)
+        .map(|handle| {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            (
+                guard.has_profile(axp_proto::PROFILE_EXECUTION),
+                guard.is_v1(),
+            )
+        })
+        .unwrap_or((false, false));
+    if !has_execution_profile {
+        return Err(AttachError::from(axp_core::Error::NotImplemented(
+            "profile not negotiated",
+        )));
+    }
+
+    if is_v1 {
+        crate::strict_validate::validate_job_attach_body_v1(&val)?;
+    }
+
+    let body: AttachPostBody = serde_json::from_value(val)
+        .map_err(|e| AttachError::from(TransportError::InvalidParams(e.to_string())))?;
+
     let from_offset = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
@@ -276,29 +385,18 @@ pub(crate) async fn attach_sse_post(
     let req = axp_proto::JobAttachRequest::new(session_id, cap_token, body.job_id)
         .with_from_offset(from_offset);
 
-    if !state.sessions.authorize(&req.session_id, &req.cap_token) {
-        return Err(AttachError::from(TransportError::Unauthorized));
-    }
-
-    stream_attach(&state, &req, body.format.as_deref())
+    stream_attach(&state, &req, body.format.as_deref(), is_v1)
 }
 
 fn stream_attach(
     state: &AppState,
     req: &axp_proto::JobAttachRequest,
     format: Option<&str>,
+    is_v1: bool,
 ) -> Result<Response, AttachError> {
-    let has_execution_profile = state.sessions.get(&req.session_id).is_some_and(|handle| {
-        let guard = handle.read().unwrap_or_else(|p| p.into_inner());
-        guard.has_profile(axp_proto::PROFILE_EXECUTION)
-    });
-    if !has_execution_profile {
-        return Err(AttachError::from(axp_core::Error::NotImplemented(
-            "profile not negotiated",
-        )));
-    }
+    let effective_format = if is_v1 { Some("structured") } else { format };
 
-    match format {
+    match effective_format {
         None | Some("log") => {
             let mut stream = state.engine.attach(req)?;
             let body = async_stream::stream! {

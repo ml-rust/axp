@@ -255,7 +255,7 @@ impl Default for ServerPolicy {
             allow_unauthenticated_mcp_auto_session: false,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             host_id: "local".to_owned(),
-            min_protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
+            min_protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
             enabled_profiles: axp_proto::SUPPORTED_PROFILES
                 .iter()
                 .filter(|profile| **profile != axp_proto::PROFILE_ENVIRONMENT)
@@ -911,6 +911,16 @@ impl ServerPolicy {
     /// grant in `default_capabilities` or `max_capabilities`, and verifies that
     /// `egress_private_hosts` entries are valid strict DNS names or IP literals.
     pub fn validate_startup(&self) -> Result<(), String> {
+        if !axp_proto::validate_min_protocol_version(
+            &self.min_protocol_version,
+            axp_proto::MAX_V1_MINOR,
+        ) {
+            return Err(format!(
+                "invalid min_protocol_version '{}': expected \"0.2.0\" or \"1.<m>.0\" with m <= {}",
+                self.min_protocol_version,
+                axp_proto::MAX_V1_MINOR,
+            ));
+        }
         self.validate_state_dir()?;
         for (field_name, raw_caps) in [
             (
@@ -1234,15 +1244,9 @@ impl AppState {
             self.engine = self.runtime.engine().clone();
         }
         let restore_policy = axp_core::RestorePolicy {
-            min_protocol_version: if self.policy.min_protocol_version
-                == axp_proto::PROTOCOL_VERSION_0_1
-            {
-                axp_proto::PROTOCOL_VERSION_0_2.to_owned()
-            } else {
-                self.policy.min_protocol_version.clone()
-            },
+            min_protocol_version: self.policy.min_protocol_version.clone(),
             max_v1_minor: axp_proto::MAX_V1_MINOR,
-            allow_code_jobs: cfg!(feature = "codemode"),
+            allow_code_jobs: self.policy.allow_code_jobs,
         };
         let (reattach_window, max_keepers, keeper_exe) = if !self.policy.reattach_window.is_zero() {
             let exe = axp_core::keeper::validate_reattach_startup(dir)?;
@@ -1882,7 +1886,7 @@ mod tests {
     fn server_policy_v0_2_defaults_and_builders() {
         let default_policy = ServerPolicy::default();
         assert_eq!(default_policy.host_id, "local");
-        assert_eq!(default_policy.min_protocol_version, "0.1.0");
+        assert_eq!(default_policy.min_protocol_version, "0.2.0");
         assert_eq!(
             default_policy.enabled_profiles,
             vec![

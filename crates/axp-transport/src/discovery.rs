@@ -304,7 +304,7 @@ impl PreparedDiscovery {
         let channel_attach = endpoints.channel_attach.clone();
         let mut quickstart = vec![
             format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"0.2.0\",\"resources\":[{{\"kind\":\"workspace\",\"id\":\"<path>\"}}],\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
+                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"1.0.0\",\"resources\":[{{\"kind\":\"workspace\",\"id\":\"<path>\"}}],\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
             ),
             format!(
                 "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
@@ -321,17 +321,10 @@ impl PreparedDiscovery {
                 "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
             ));
         }
-        let supported_versions = if policy.min_protocol_version == axp_proto::PROTOCOL_VERSION_0_1 {
-            vec![
-                axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
-                axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
-            ]
-        } else {
-            axp_proto::supported_versions_for_min(
-                &policy.min_protocol_version,
-                axp_proto::MAX_V1_MINOR,
-            )
-        };
+        let supported_versions = axp_proto::supported_versions_for_min(
+            &policy.min_protocol_version,
+            axp_proto::MAX_V1_MINOR,
+        );
         let doc = DiscoveryDocument::new(
             "axp",
             PROTOCOL_VERSION,

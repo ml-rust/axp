@@ -20,8 +20,8 @@ use crate::{
     discovery::PreparedDiscovery,
     handlers,
     jsonrpc::{
-        INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccessResponse,
-        METHOD_NOT_FOUND, parse_raw_envelope,
+        INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND,
+        parse_raw_envelope,
     },
     state::AppState,
 };
@@ -658,32 +658,6 @@ pub(crate) fn extract_session_id_header(headers: &HeaderMap) -> Option<&str> {
     Some(raw)
 }
 
-/// Build the JSON-RPC response for a typed handler result, echoing the raw request id.
-fn direct_rpc_response<R: serde::Serialize>(
-    id: Option<&serde_json::value::RawValue>,
-    res: Result<R, crate::TransportError>,
-) -> Response {
-    match res {
-        Ok(result) => {
-            let envelope = JsonRpcSuccessResponse {
-                jsonrpc: "2.0",
-                id: crate::jsonrpc::BorrowedRpcId::from_raw(id),
-                result: &result,
-            };
-            crate::codec::json_response(StatusCode::OK, &envelope)
-        }
-        Err(te) => {
-            let id = id
-                .and_then(|r| serde_json::from_str(r.get()).ok())
-                .unwrap_or(serde_json::Value::Null);
-            crate::codec::json_response(
-                StatusCode::OK,
-                &JsonRpcResponse::error(id, te.to_jsonrpc_error()),
-            )
-        }
-    }
-}
-
 /// Run `work` to its end, even when the caller goes away.
 ///
 /// axum drops a handler when its client disconnects. A start, an open or a
@@ -724,40 +698,6 @@ async fn rpc_handler(
 
     let bearer = extract_bearer_token(&headers);
     let session_header = extract_session_id_header(&headers);
-
-    match parsed.method.as_ref() {
-        "axp.index" => {
-            let res = match handlers::parse_index_raw(parsed.params, bearer, session_header) {
-                Ok(req) => handlers::index_typed(&state, req).await,
-                Err(err) => Err(err),
-            };
-            return direct_rpc_response(parsed.id, res);
-        }
-        "axp.describe" => {
-            let res = match handlers::parse_describe_raw(parsed.params, bearer, session_header) {
-                Ok(req) => handlers::describe_typed(&state, req).await,
-                Err(err) => Err(err),
-            };
-            return direct_rpc_response(parsed.id, res);
-        }
-        "state.read" => {
-            let res = match handlers::parse_state_read_raw(parsed.params, bearer, session_header) {
-                Ok(req) => handlers::state_read_typed(&state, req).await,
-                Err(err) => Err(err),
-            };
-            return direct_rpc_response(parsed.id, res);
-        }
-        "job.start" => {
-            let res = match handlers::parse_job_start_raw(parsed.params, bearer, session_header) {
-                Ok(req) => {
-                    run_to_end(async move { handlers::job_start_typed(&state, req).await }).await
-                }
-                Err(err) => Err(err),
-            };
-            return direct_rpc_response(parsed.id, res);
-        }
-        _ => {}
-    }
 
     let id = parsed
         .id
@@ -1348,7 +1288,8 @@ mod tests {
             "id": 1,
             "method": "session.open",
             "params": {
-                "workspace": dir.path().to_string_lossy(),
+                "protocol_version": "1.0.0",
+                "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
                 "sandbox_tier": "dev-none",
                 "capabilities": []
             }
@@ -1631,10 +1572,7 @@ mod tests {
                 .expect("bytes"),
         )
         .expect("json");
-        assert_eq!(
-            dup_hdr_json["error"]["code"],
-            crate::jsonrpc::INVALID_PARAMS
-        );
+        assert_eq!(dup_hdr_json["error"]["code"], crate::jsonrpc::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -2118,7 +2056,8 @@ mod tests {
             "id": 1,
             "method": "session.open",
             "params": {
-                "workspace": dir.path().to_string_lossy(),
+                "protocol_version": "1.0.0",
+                "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
                 "sandbox_tier": "dev-none",
                 "capabilities": []
             }

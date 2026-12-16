@@ -228,6 +228,7 @@ pub(crate) fn is_valid_raw_id(id: &serde_json::value::RawValue) -> bool {
 /// Avoids `serde_json::value::RawValue`'s private serializer token so both
 /// `serde_json` and `--features sonic` (`sonic-rs`) emit identical JSON with
 /// zero allocation for null, numeric, and unescaped string IDs.
+#[cfg(test)]
 pub(crate) enum BorrowedRpcId<'a> {
     Null,
     Int(i64),
@@ -236,6 +237,7 @@ pub(crate) enum BorrowedRpcId<'a> {
     Str(std::borrow::Cow<'a, str>),
 }
 
+#[cfg(test)]
 impl<'a> BorrowedRpcId<'a> {
     pub(crate) fn from_raw(raw: Option<&'a serde_json::value::RawValue>) -> Self {
         let Some(raw) = raw else {
@@ -268,6 +270,7 @@ impl<'a> BorrowedRpcId<'a> {
     }
 }
 
+#[cfg(test)]
 impl Serialize for BorrowedRpcId<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -285,6 +288,7 @@ impl Serialize for BorrowedRpcId<'_> {
 
 /// Zero-`Value` outbound JSON-RPC 2.0 success response borrowing the result.
 #[derive(Serialize)]
+#[cfg(test)]
 pub(crate) struct JsonRpcSuccessResponse<'a, R: Serialize> {
     pub jsonrpc: &'static str,
     pub id: BorrowedRpcId<'a>,

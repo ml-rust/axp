@@ -188,7 +188,8 @@ async fn open_session(client: &reqwest::Client, base: &str, workspace: &str) -> 
         base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
             "capabilities": ["proc.spawn"],
         }),
@@ -289,7 +290,8 @@ async fn end_to_end_session_job_attach_status() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
             "capabilities": ["proc.spawn"],
         }),
@@ -506,7 +508,11 @@ async fn attach_resume_past_end_yields_no_frames() {
 #[cfg(feature = "codemode")]
 #[tokio::test(flavor = "multi_thread")]
 async fn code_payload_wasm_component_runs_over_http_without_proc_spawn() {
-    let (base, dir) = spawn_server().await;
+    let policy = axp_transport::ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_allow_code_jobs(true);
+    let base = spawn_server_with(axp_transport::AppState::new().with_policy(policy)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
     let client = reqwest::Client::new();
     let workspace = dir.path().to_str().expect("workspace path utf-8");
 
@@ -515,7 +521,8 @@ async fn code_payload_wasm_component_runs_over_http_without_proc_spawn() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
             "capabilities": [],
         }),
@@ -641,7 +648,8 @@ async fn capability_invocation_over_http_runs_and_streams() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
             "capabilities": ["tool:say_hi"],
         }),
@@ -767,7 +775,8 @@ async fn mcp_tool_invocation_over_http_runs_with_narrow_tool_grant() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
             "capabilities": ["tool:mcp_search"],
         }),
@@ -904,9 +913,10 @@ async fn read_file_capability_reads_file_contents_over_http() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
-            "capabilities": ["tool:read_file"],
+            "capabilities": ["tool:read_file", "fs.read($workspace)"],
         }),
     )
     .await;
@@ -1016,7 +1026,8 @@ async fn capability_invocation_without_grant_is_denied_over_http() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
             "capabilities": [],
         }),
@@ -1203,8 +1214,8 @@ async fn index_without_cap_token_field_errors() {
         .expect("error.code must be an integer");
     assert_eq!(
         code,
-        axp_transport::INVALID_PARAMS,
-        "missing cap_token must yield INVALID_PARAMS, got code: {code} in: {resp}"
+        axp_transport::UNAUTHORIZED,
+        "missing cap_token must yield UNAUTHORIZED, got code: {code} in: {resp}"
     );
 }
 
@@ -1391,7 +1402,8 @@ async fn dev_none_is_rejected_when_disallowed_by_server_policy() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": dir.path().to_string_lossy(),
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
             "sandbox_tier": "dev-none",
             "capabilities": [],
         }),
@@ -1419,7 +1431,8 @@ async fn allowed_workspace_roots_rejects_outside_and_allows_inside() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": outside_dir.path().to_string_lossy(),
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": outside_dir.path().to_string_lossy() }],
             "sandbox_tier": "dev-none",
             "capabilities": [],
         }),
@@ -1436,7 +1449,8 @@ async fn allowed_workspace_roots_rejects_outside_and_allows_inside() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": inside_dir.path().to_string_lossy(),
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": inside_dir.path().to_string_lossy() }],
             "sandbox_tier": "dev-none",
             "capabilities": [],
         }),
@@ -1459,7 +1473,8 @@ async fn bootstrap_token_gates_session_open() {
     let dir = tempfile::tempdir().expect("tempdir");
 
     let params = serde_json::json!({
-        "workspace": dir.path().to_string_lossy(),
+        "protocol_version": "0.2.0",
+        "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
         "sandbox_tier": "dev-none",
         "capabilities": [],
     });
@@ -1870,7 +1885,8 @@ async fn structured_attach_and_job_respond_over_http() {
         &base,
         "session.open",
         serde_json::json!({
-            "workspace": workspace,
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": workspace }],
             "sandbox_tier": "dev-none",
             "capabilities": ["tool:hitl_step", "artifact.read(*)"],
         }),

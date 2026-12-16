@@ -879,7 +879,7 @@ async fn rfc0006_03_binding_invariant_and_grants() {
                 "session_id": owner_sid,
                 "cap_token": owner_tok,
                 "template": "tpl_1",
-                "capabilities": ["proc.spawn(/bin/sh)"]
+                "capabilities": ["tool:read_file"]
             }),
         )
         .await;

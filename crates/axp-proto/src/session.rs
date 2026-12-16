@@ -2294,7 +2294,7 @@ mod tests {
 
         assert_eq!(
             req.protocol_version.as_deref(),
-            Some(crate::PROTOCOL_VERSION)
+            Some(crate::PROTOCOL_VERSION_0_2)
         );
         assert_eq!(req.sandbox_tier, Some(EnforcementTier::DevNone));
         assert_eq!(
