@@ -1690,7 +1690,7 @@ fi
     assert!(!dev_env.contains("HTTP_PROXY=http://axp:"));
     assert!(!dev_env.contains("ALL_PROXY=socks5h://axp:"));
 
-    // 0.1.0 sandboxed session with net.connect receives proxy env vars
+    // 0.1.0 is refused with unsupported_protocol_version under RFC 0010
     let v01_open = srv
         .rpc(
             "session.open",
@@ -1702,28 +1702,11 @@ fi
             }),
         )
         .await;
-    assert!(v01_open.get("error").is_none(), "0.1.0 open: {v01_open}");
-    let v01_sid = v01_open["result"]["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let v01_tok = v01_open["result"]["cap_token"].as_str().unwrap().to_owned();
-    let v01_job = srv
-        .rpc(
-            "job.start",
-            json!({
-                "session_id": v01_sid,
-                "cap_token": v01_tok,
-                "kind": "command",
-                "command": "env > v01_env.txt",
-            }),
-        )
-        .await;
-    let v01_jid = v01_job["result"]["job_id"].as_str().unwrap().to_owned();
-    srv.wait_job_terminal(&v01_sid, &v01_tok, &v01_jid).await;
-    let v01_env = std::fs::read_to_string(srv.workspace.path().join("v01_env.txt"))
-        .expect("read v01_env.txt");
-    assert!(v01_env.contains("HTTP_PROXY=http://axp:"));
+    assert_eq!(
+        v01_open["error"]["data"]["details"]["reason"].as_str(),
+        Some("unsupported_protocol_version"),
+        "0.1.0 should be refused: {v01_open}"
+    );
 
     // Closing a session with a running proxied tree emits EgressDenied -> EgressSummary -> SessionClosed
     if has_python3 {

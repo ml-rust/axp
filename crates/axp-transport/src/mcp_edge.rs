@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     TransportError,
-    handlers::{artifact_error_response, open_session_with_durability, require_header_session},
+    handlers::{
+        artifact_error_response, artifact_error_response_with_detail, open_session_with_durability,
+        require_header_session,
+    },
     jsonrpc::{
         DENIED, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
         METHOD_NOT_FOUND, NOT_FOUND, PARSE_ERROR, UNAUTHORIZED,
@@ -539,7 +542,16 @@ async fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), 
         }
     }
 
-    let open_req = SessionOpenRequest::v0_2();
+    let mut open_req = SessionOpenRequest::v1_0();
+    let mut profiles = std::collections::BTreeMap::new();
+    for profile in state.policy.effective_enabled_profiles() {
+        if axp_proto::is_stable_profile(&profile) {
+            profiles.insert(profile, vec!["1.0".to_owned()]);
+        }
+    }
+    if !profiles.is_empty() {
+        open_req.profiles = Some(profiles);
+    }
     // An MCP session lives with its MCP connection, which a restart ends.
     let opened = open_session_with_durability(state, &open_req, false)
         .await
@@ -553,7 +565,12 @@ async fn open_mcp_auto_session(state: &AppState) -> Result<(SessionId, String), 
                 crate::jsonrpc::NOT_IMPLEMENTED => StatusCode::NOT_IMPLEMENTED,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            Box::new(artifact_error_response(status, rpc.code, &rpc.message))
+            Box::new(artifact_error_response_with_detail(
+                status,
+                rpc.code,
+                &rpc.message,
+                Some(err.to_error_detail()),
+            ))
         })?;
 
     // Mint a 256-bit CSPRNG Mcp-Session-Id (never expose monotonic s_N IDs).
@@ -1617,7 +1634,7 @@ mod tests {
         {
             let session = state.sessions.get(&axp_sid).expect("session");
             let guard = session.read().expect("session lock");
-            assert!(guard.is_v0_2());
+            assert!(guard.is_v1());
             assert!(guard.workspace.is_none());
             assert!(guard.resources.is_empty());
         }

@@ -497,7 +497,7 @@ impl Session {
 
     /// Returns `true` when this session uses protocol version `0.2.0`.
     pub fn is_v0_2(&self) -> bool {
-        self.protocol_version == axp_proto::PROTOCOL_VERSION
+        self.protocol_version == axp_proto::PROTOCOL_VERSION_0_2
     }
 
     /// Returns `true` when this session uses a `1.x` protocol version.

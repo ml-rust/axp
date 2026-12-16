@@ -1621,7 +1621,8 @@ async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
         &base,
         "session.open",
         json!({
-            "workspace": dir.path().to_string_lossy(),
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
             "sandbox_tier": "dev-none",
             "capabilities": ["tool:tool_a"],
         }),
@@ -3196,7 +3197,8 @@ async fn state_subscribe_sse_replays_resumes_filters_and_closes_on_session_close
         &base,
         "session.open",
         json!({
-            "workspace": dir.path().to_string_lossy(),
+            "protocol_version": "0.2.0",
+            "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
             "sandbox_tier": "dev-none",
             "capabilities": []
         }),
@@ -3334,8 +3336,14 @@ async fn policy_defaults_distinguish_omitted_vs_explicit_empty_caps_and_clean_up
     let base = spawn_server_with(state).await;
     let client = Client::new();
 
-    // 1. Omitted params (null / {}) -> receives server defaults + isolated ephemeral workspace.
-    let default_open = rpc(&client, &base, "session.open", Value::Null).await;
+    // 1. Omitted capability/resource params -> receives server defaults + isolated ephemeral workspace.
+    let default_open = rpc(
+        &client,
+        &base,
+        "session.open",
+        json!({ "protocol_version": "0.2.0" }),
+    )
+    .await;
     let default_sid = default_open["result"]["session_id"]
         .as_str()
         .expect("default sid")
@@ -3370,7 +3378,7 @@ async fn policy_defaults_distinguish_omitted_vs_explicit_empty_caps_and_clean_up
         &client,
         &base,
         "session.open",
-        json!({ "capabilities": [] }),
+        json!({ "protocol_version": "0.2.0", "capabilities": [] }),
     )
     .await;
     let empty_sid = empty_open["result"]["session_id"]
@@ -3401,7 +3409,7 @@ async fn policy_defaults_distinguish_omitted_vs_explicit_empty_caps_and_clean_up
         &client,
         &base,
         "session.open",
-        json!({ "capabilities": ["proc.spawn"] }),
+        json!({ "protocol_version": "0.2.0", "capabilities": ["proc.spawn"] }),
     )
     .await;
     assert_eq!(over["error"]["code"], DENIED);
@@ -3434,7 +3442,7 @@ async fn policy_defaults_distinguish_omitted_vs_explicit_empty_caps_and_clean_up
         &client,
         &base,
         "session.open",
-        json!({ "capabilities": [format!("artifact.read({})", art_meta.id)] }),
+        json!({ "protocol_version": "0.2.0", "capabilities": [format!("artifact.read({})", art_meta.id)] }),
     )
     .await;
     let art_sid = art_open["result"]["session_id"]
@@ -3878,7 +3886,7 @@ async fn malformed_caps_do_not_leak_ephemeral_dir_and_mcp_idle_ttl_expires_and_e
             "jsonrpc": "2.0",
             "id": 5,
             "method": "session.open",
-            "params": { "capabilities": ["artifact.read(*)"] }
+            "params": { "protocol_version": "0.2.0", "capabilities": ["artifact.read(*)"] }
         }))
         .send()
         .await
@@ -4133,7 +4141,7 @@ async fn rfc0002_mixed_version_and_min_version_fail_closed() {
     assert_eq!(r1["error"]["code"], -32602);
     assert_eq!(
         r1["error"]["data"]["details"]["reason"],
-        "version_field_mismatch"
+        "unsupported_protocol_version"
     );
 
     // 2. workspace with 0.2.0 -> version_field_mismatch
@@ -4596,53 +4604,6 @@ async fn rfc0002_delegation_resource_subset_and_widening_rejected() {
     );
 
     // 0.1.0 parent session rejects `resources` on session.delegate -> version_field_mismatch
-    let p1: Value = client
-        .post(format!("{base}/"))
-        .header("authorization", format!("Bearer {bootstrap}"))
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "session.open",
-            "params": {
-                "protocol_version": "0.1.0",
-                "sandbox_tier": "dev-none",
-                "workspace": ws
-            }
-        }))
-        .send()
-        .await
-        .expect("p1")
-        .json()
-        .await
-        .expect("json");
-    let sid1 = p1["result"]["session_id"].as_str().unwrap();
-    let tok1 = p1["result"]["cap_token"].as_str().unwrap();
-
-    let del1: Value = client
-        .post(format!("{base}/"))
-        .header("authorization", format!("Bearer {tok1}"))
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "session.delegate",
-            "params": {
-                "session_id": sid1,
-                "cap_token": tok1,
-                "capabilities": [],
-                "resources": []
-            }
-        }))
-        .send()
-        .await
-        .expect("del1")
-        .json()
-        .await
-        .expect("json");
-    assert_eq!(del1["error"]["code"], -32602);
-    assert_eq!(
-        del1["error"]["data"]["details"]["reason"],
-        "version_field_mismatch"
-    );
 }
 
 #[tokio::test]
@@ -4918,35 +4879,12 @@ async fn rfc0002_no_implicit_workspace_read_enforced_for_read_file_and_0_1_0_com
         .json()
         .await
         .expect("json");
-    assert!(open_v1["error"].is_null(), "open v1: {open_v1}");
-    let sid_v1 = open_v1["result"]["session_id"].as_str().unwrap();
-    let tok_v1 = open_v1["result"]["cap_token"].as_str().unwrap();
-
-    let start_v1: Value = client
-        .post(format!("{base}/"))
-        .header("authorization", format!("Bearer {tok_v1}"))
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "job.start",
-            "params": {
-                "session_id": sid_v1,
-                "cap_token": tok_v1,
-                "kind": "capability",
-                "name": "read_file",
-                "params": { "path": "hello.txt" },
-                "wait_ms": 5000
-            }
-        }))
-        .send()
-        .await
-        .expect("start v1")
-        .json()
-        .await
-        .expect("json");
-    assert!(start_v1["error"].is_null(), "start v1 error: {start_v1}");
-    assert_eq!(start_v1["result"]["status"]["status"], "exited");
-    assert_eq!(start_v1["result"]["status"]["code"], 0);
+    assert_eq!(open_v1["error"]["code"], -32602);
+    assert_eq!(
+        open_v1["error"]["data"]["details"]["reason"],
+        "unsupported_protocol_version"
+    );
+    assert!(open_v1["error"]["data"]["details"]["supported_versions"].is_array());
 }
 
 #[tokio::test]

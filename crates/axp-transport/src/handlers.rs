@@ -21,11 +21,11 @@ use axp_proto::{
     JobPayload, JobRespondRequest, JobStartRequest, JobStatusRequest, LeaseAcquireRequest,
     LeaseReleaseRequest, LeaseRenewRequest, NegotiatedProfile, PROFILE_ARTIFACT, PROFILE_CHANNEL,
     PROFILE_CORE, PROFILE_EXECUTION, PROFILE_LEASE, PROFILE_STATE, PROFILE_TERMINAL,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_0_1, ResourceRef, SUPPORTED_FEATURES, SUPPORTED_PROFILES,
-    SUPPORTED_PROTOCOL_VERSIONS, SessionAuditEvent, SessionAuditEventKind, SessionAuditRequest,
-    SessionAuditResponse, SessionCloseRequest, SessionCloseResponse, SessionDelegateRequest,
-    SessionDelegateResponse, SessionId, SessionLifecycle, SessionOpenRequest, SessionOpenResponse,
-    StateListRequest, StateReadBatchRequest, StateReadRequest, profile_version,
+    PROTOCOL_VERSION_0_1, ResourceRef, SUPPORTED_PROFILES, SessionAuditEvent,
+    SessionAuditEventKind, SessionAuditRequest, SessionAuditResponse, SessionCloseRequest,
+    SessionCloseResponse, SessionDelegateRequest, SessionDelegateResponse, SessionId,
+    SessionLifecycle, SessionOpenRequest, SessionOpenResponse, StateListRequest,
+    StateReadBatchRequest, StateReadRequest,
 };
 use axum::{
     body::Body,
@@ -90,23 +90,37 @@ fn require_session_profile(
     Ok(())
 }
 
-fn require_v0_2_session_profile(
+fn authorize_raw_session(
     state: &AppState,
-    session_id: &SessionId,
-    profile: &str,
-) -> Result<(), TransportError> {
-    let session = state
-        .sessions
-        .get(session_id)
+    params: &serde_json::Value,
+    required_profile: Option<&str>,
+) -> Result<(SessionId, bool), TransportError> {
+    let session_id = params
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| SessionId(s.to_owned()))
         .ok_or(TransportError::Unauthorized)?;
-    let guard = session.read().unwrap_or_else(|p| p.into_inner());
-    if guard.is_closing() || guard.is_expired() {
+    let cap_token = params
+        .get("cap_token")
+        .and_then(|v| v.as_str())
+        .ok_or(TransportError::Unauthorized)?;
+    let (is_v1, is_closing_or_expired, has_profile) = state
+        .sessions
+        .authorize_and_read(&session_id, cap_token, |guard| {
+            (
+                guard.is_v1(),
+                guard.is_closing() || guard.is_expired(),
+                required_profile.is_none_or(|p| guard.has_profile(p)),
+            )
+        })
+        .ok_or(TransportError::Unauthorized)?;
+    if is_closing_or_expired {
         return Err(TransportError::Unauthorized);
     }
-    if !guard.is_v0_2() || !guard.has_profile(profile) {
+    if !has_profile {
         return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
     }
-    Ok(())
+    Ok((session_id, is_v1))
 }
 
 fn authenticated_session_capabilities(
@@ -147,51 +161,28 @@ fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn parse_semver_tuple(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = version.split('.');
-    let major = parts
-        .next()
-        .filter(|p| is_ascii_digits(p))?
-        .parse::<u64>()
-        .ok()?;
-    let minor = parts
-        .next()
-        .filter(|p| is_ascii_digits(p))?
-        .parse::<u64>()
-        .ok()?;
-    let patch = parts
-        .next()
-        .filter(|p| is_ascii_digits(p))?
-        .parse::<u64>()
-        .ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
-}
-
-fn validate_effective_protocol_version(
-    effective: &str,
+fn negotiate_or_refuse_protocol_version(
+    requested: &str,
     min_version: &str,
-) -> Result<(), TransportError> {
-    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&effective) {
-        return Err(axp_core::Error::UnsupportedProtocolVersion {
-            version: effective.to_owned(),
-        }
-        .into());
+) -> Result<String, TransportError> {
+    if !axp_proto::validate_min_protocol_version(min_version, axp_proto::MAX_V1_MINOR) {
+        return Err(TransportError::Internal(
+            "invalid server min_protocol_version configuration".into(),
+        ));
     }
-    let min = parse_semver_tuple(min_version).ok_or_else(|| {
-        TransportError::Internal("invalid server min_protocol_version configuration".into())
-    })?;
-    if let Some(eff) = parse_semver_tuple(effective)
-        && eff < min
+    if let Some(negotiated) =
+        axp_proto::negotiate_protocol_version(requested, min_version, axp_proto::MAX_V1_MINOR)
     {
-        return Err(axp_core::Error::UnsupportedProtocolVersion {
-            version: effective.to_owned(),
-        }
-        .into());
+        return Ok(negotiated);
     }
-    Ok(())
+    let supported_versions =
+        axp_proto::supported_versions_for_min(min_version, axp_proto::MAX_V1_MINOR);
+    Err(TransportError::StrictValidation {
+        field_path: "/protocol_version".to_owned(),
+        reason: "unsupported_protocol_version",
+        message: format!("unsupported protocol_version `{requested}`"),
+        supported_versions: Some(supported_versions),
+    })
 }
 
 fn check_mixed_version_fields_raw(
@@ -202,28 +193,12 @@ fn check_mixed_version_fields_raw(
         return Ok(());
     };
     let has_key = |key: &str| obj.get(key).is_some_and(|v| !v.is_null());
-    if effective_version == PROTOCOL_VERSION {
-        for field in ["workspace", "features"] {
-            if has_key(field) {
-                return Err(axp_core::Error::VersionFieldMismatch {
-                    reason: format!("`{field}` is not valid under protocol {PROTOCOL_VERSION}"),
-                }
-                .into());
+    for field in ["workspace", "features"] {
+        if has_key(field) {
+            return Err(axp_core::Error::VersionFieldMismatch {
+                reason: format!("`{field}` is not valid under protocol {effective_version}"),
             }
-        }
-    } else {
-        for field in [
-            "resources",
-            "profiles",
-            "required_profiles",
-            "required_guarantees",
-        ] {
-            if has_key(field) {
-                return Err(axp_core::Error::VersionFieldMismatch {
-                    reason: format!("`{field}` is not valid under protocol {PROTOCOL_VERSION_0_1}"),
-                }
-                .into());
-            }
+            .into());
         }
     }
     Ok(())
@@ -236,9 +211,9 @@ fn is_valid_profile_version(version: &str) -> bool {
     is_ascii_digits(major) && is_ascii_digits(minor)
 }
 
-fn execution_optional_members() -> Vec<String> {
+fn execution_optional_members(policy: &crate::ServerPolicy, is_v1: bool) -> Vec<String> {
     let mut optional = vec!["command".to_owned(), "capability".to_owned()];
-    if cfg!(feature = "codemode") {
+    if !is_v1 && policy.allow_code_jobs && cfg!(feature = "codemode") {
         optional.push("code".to_owned());
     }
     optional
@@ -246,9 +221,11 @@ fn execution_optional_members() -> Vec<String> {
 
 fn negotiate_profiles(
     policy: &crate::ServerPolicy,
+    protocol_version: &str,
     requested: Option<&BTreeMap<String, Vec<String>>>,
     required: Option<&[String]>,
 ) -> Result<BTreeMap<String, NegotiatedProfile>, TransportError> {
+    let is_v1 = axp_proto::is_v1_version(protocol_version);
     if let Some(map) = requested {
         for (name, versions) in map {
             for version in versions {
@@ -270,7 +247,14 @@ fn negotiate_profiles(
         }
     }
 
-    let core_version = profile_version(PROFILE_CORE).unwrap_or("0.2");
+    let core_version = axp_proto::profile_version_for_protocol(PROFILE_CORE, protocol_version)
+        .unwrap_or_else(|| {
+            if is_v1 {
+                "1.0".to_owned()
+            } else {
+                "0.2".to_owned()
+            }
+        });
     let mut negotiated = BTreeMap::new();
     negotiated.insert(
         PROFILE_CORE.to_owned(),
@@ -285,18 +269,28 @@ fn negotiate_profiles(
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
 
-    let supported_version = |name: &str| -> Option<&'static str> {
-        if let Some(version) = profile_version(name) {
+    let supported_version = |name: &str| -> Option<String> {
+        if let Some(version) = axp_proto::profile_version_for_protocol(name, protocol_version) {
             Some(version)
         } else if is_vendor_profile(name) {
-            Some("0.2")
+            Some(if is_v1 {
+                "1.0".to_owned()
+            } else {
+                "0.2".to_owned()
+            })
         } else {
             None
         }
     };
 
+    let code_enabled = is_v1 && policy.allow_code_jobs && cfg!(feature = "codemode");
+
     let insert_supported = |negotiated: &mut BTreeMap<String, NegotiatedProfile>, name: &str| {
-        if name == PROFILE_CORE || (!SUPPORTED_PROFILES.contains(&name) && !is_vendor_profile(name))
+        if name == PROFILE_CORE
+            || (name == axp_proto::PROFILE_CODE && !code_enabled)
+            || (!SUPPORTED_PROFILES.contains(&name)
+                && name != axp_proto::PROFILE_CODE
+                && !is_vendor_profile(name))
         {
             return;
         }
@@ -304,7 +298,7 @@ fn negotiate_profiles(
             return;
         };
         let optional = if name == PROFILE_EXECUTION {
-            execution_optional_members()
+            execution_optional_members(policy, is_v1)
         } else if name == PROFILE_TERMINAL {
             vec!["snapshot".to_owned()]
         } else if name == axp_proto::PROFILE_ENVIRONMENT {
@@ -326,33 +320,57 @@ fn negotiate_profiles(
     match requested {
         None => {
             for name in &effective_profiles {
+                if name == axp_proto::PROFILE_CODE {
+                    continue;
+                }
+                if is_v1 && !axp_proto::is_stable_profile(name) {
+                    continue;
+                }
                 insert_supported(&mut negotiated, name);
             }
-            if (negotiated.contains_key(PROFILE_TERMINAL) || negotiated.contains_key(PROFILE_LEASE))
+            if !is_v1
+                && (negotiated.contains_key(PROFILE_TERMINAL)
+                    || negotiated.contains_key(PROFILE_LEASE))
                 && !negotiated.contains_key(PROFILE_CHANNEL)
             {
                 insert_supported(&mut negotiated, PROFILE_CHANNEL);
             }
         }
         Some(map) => {
-            if let Some(versions) = map.get(PROFILE_CORE)
-                && !versions.iter().any(|v| v == core_version)
-            {
-                return Err(axp_core::Error::ProfileUnavailable {
-                    missing: vec![PROFILE_CORE.to_owned()],
+            if let Some(versions) = map.get(PROFILE_CORE) {
+                let core_ok = if is_v1 {
+                    axp_proto::matches_stable_profile_request(versions)
+                } else {
+                    versions.iter().any(|v| v == "0.2")
+                };
+                if !core_ok {
+                    return Err(axp_core::Error::ProfileUnavailable {
+                        missing: vec![PROFILE_CORE.to_owned()],
+                    }
+                    .into());
                 }
-                .into());
             }
             for (name, versions) in map {
                 if name == PROFILE_CORE {
                     continue;
                 }
-                let enabled = effective_profiles.iter().any(|p| p == name);
-                let matches_version = supported_version(name)
-                    .is_some_and(|expected| versions.iter().any(|v| v == expected));
+                if name == axp_proto::PROFILE_CODE && !code_enabled {
+                    continue;
+                }
+                let enabled = effective_profiles.iter().any(|p| p == name)
+                    || (name == axp_proto::PROFILE_CODE && code_enabled);
+                let matches_version = if is_v1 && axp_proto::is_stable_profile(name) {
+                    axp_proto::matches_stable_profile_request(versions)
+                } else {
+                    supported_version(name)
+                        .is_some_and(|expected| versions.iter().any(|v| v == &expected))
+                };
                 if enabled && matches_version {
                     insert_supported(&mut negotiated, name);
                 }
+            }
+            if is_v1 && !negotiated.contains_key(PROFILE_EXECUTION) {
+                negotiated.remove(axp_proto::PROFILE_CODE);
             }
             if negotiated.contains_key(PROFILE_TERMINAL)
                 && !negotiated.contains_key(PROFILE_CHANNEL)
@@ -394,20 +412,6 @@ fn negotiate_profiles(
     }
 
     Ok(negotiated)
-}
-
-fn negotiate_features(requested: &[String]) -> Vec<String> {
-    if requested.is_empty() {
-        return SUPPORTED_FEATURES
-            .iter()
-            .map(|feature| (*feature).to_owned())
-            .collect();
-    }
-    SUPPORTED_FEATURES
-        .iter()
-        .filter(|feature| requested.iter().any(|req| req == *feature))
-        .map(|feature| (*feature).to_owned())
-        .collect()
 }
 
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
@@ -653,13 +657,29 @@ pub(crate) async fn session_open(
     } else {
         params
     };
-    let req = parse_params::<SessionOpenRequest>(normalized_params.clone())?;
-    let effective_version = req
-        .protocol_version
-        .as_deref()
+    let requested_version = normalized_params
+        .get("protocol_version")
+        .and_then(|v| v.as_str())
         .unwrap_or(PROTOCOL_VERSION_0_1);
-    validate_effective_protocol_version(effective_version, &state.policy.min_protocol_version)?;
-    check_mixed_version_fields_raw(effective_version, &normalized_params)?;
+    let negotiated_version = negotiate_or_refuse_protocol_version(
+        requested_version,
+        &state.policy.min_protocol_version,
+    )?;
+    if axp_proto::is_v1_version(&negotiated_version) {
+        let supported_versions = axp_proto::supported_versions_for_min(
+            &state.policy.min_protocol_version,
+            axp_proto::MAX_V1_MINOR,
+        );
+        crate::strict_validate::validate_rpc_params_v1(
+            "session.open",
+            &normalized_params,
+            Some(&supported_versions),
+        )?;
+    } else {
+        check_mixed_version_fields_raw(&negotiated_version, &normalized_params)?;
+    }
+    let mut req = parse_params::<SessionOpenRequest>(normalized_params)?;
+    req.protocol_version = Some(negotiated_version);
     let resp = open_session_with_policy(state, &req).await?;
     to_value(&resp)
 }
@@ -685,30 +705,22 @@ pub(crate) async fn open_session_with_durability(
         .protocol_version
         .as_deref()
         .unwrap_or(PROTOCOL_VERSION_0_1);
-    validate_effective_protocol_version(effective_version, &state.policy.min_protocol_version)?;
+    let negotiated_version = negotiate_or_refuse_protocol_version(
+        effective_version,
+        &state.policy.min_protocol_version,
+    )?;
+    let is_v1 = axp_proto::is_v1_version(&negotiated_version);
 
-    let is_v0_2 = effective_version == PROTOCOL_VERSION;
-    if is_v0_2 {
-        if req.workspace.is_some() || !req.features.is_empty() {
-            return Err(axp_core::Error::VersionFieldMismatch {
-                reason: format!(
-                    "`workspace` and `features` are not valid under protocol {PROTOCOL_VERSION}"
-                ),
-            }
-            .into());
-        }
-    } else if req.resources.is_some()
-        || req.profiles.is_some()
-        || req.required_profiles.is_some()
-        || req.required_guarantees.is_some()
-    {
+    if req.workspace.is_some() || !req.features.is_empty() {
         return Err(axp_core::Error::VersionFieldMismatch {
-            reason: format!("v0.2 fields are not valid under protocol {PROTOCOL_VERSION_0_1}"),
+            reason: format!(
+                "`workspace` and `features` are not valid under protocol {negotiated_version}"
+            ),
         }
         .into());
     }
 
-    let env_default_tier = if req.sandbox_tier.is_none() && is_v0_2 {
+    let env_default_tier = if req.sandbox_tier.is_none() {
         req.resources
             .as_deref()
             .and_then(|rs| rs.iter().find(|r| r.kind == "environment"))
@@ -767,15 +779,22 @@ pub(crate) async fn open_session_with_durability(
         Ok(())
     };
 
-    if is_v0_2 {
+    {
         let negotiated_profiles = negotiate_profiles(
             &state.policy,
+            &negotiated_version,
             req.profiles.as_ref(),
             req.required_profiles.as_deref(),
         )?;
 
         let caps = match &req.capabilities {
-            Some(wire_caps) => CapabilitySet::from_wire(wire_caps)?,
+            Some(wire_caps) => {
+                if is_v1 {
+                    CapabilitySet::from_wire_strict_indexed(wire_caps, "/capabilities")?
+                } else {
+                    CapabilitySet::from_wire(wire_caps)?
+                }
+            }
             None => state
                 .policy
                 .default_capabilities
@@ -792,6 +811,36 @@ pub(crate) async fn open_session_with_durability(
         {
             return Err(axp_core::Error::GrantUnimplemented {
                 grant: "pty.open".to_owned(),
+            }
+            .into());
+        }
+        if !negotiated_profiles.contains_key(axp_proto::PROFILE_CHANNEL)
+            && let Some(grant) = caps.grants().iter().find_map(|g| match g {
+                axp_core::RuntimeCapability::ChannelOpen { .. } => Some("channel.open"),
+                axp_core::RuntimeCapability::ChannelControl { .. } => Some("channel.control"),
+                axp_core::RuntimeCapability::ChannelObserve { .. } => Some("channel.observe"),
+                axp_core::RuntimeCapability::ChannelTakeover { .. } => Some("channel.takeover"),
+                _ => None,
+            })
+        {
+            return Err(axp_core::Error::GrantUnimplemented {
+                grant: grant.to_owned(),
+            }
+            .into());
+        }
+        if !negotiated_profiles.contains_key(axp_proto::PROFILE_ENVIRONMENT)
+            && let Some(grant) = caps.grants().iter().find_map(|g| match g {
+                axp_core::RuntimeCapability::EnvironmentCreate { .. } => Some("environment.create"),
+                axp_core::RuntimeCapability::EnvironmentObserve { .. } => {
+                    Some("environment.observe")
+                }
+                axp_core::RuntimeCapability::EnvironmentBind { .. } => Some("environment.bind"),
+                axp_core::RuntimeCapability::EnvironmentRemove { .. } => Some("environment.remove"),
+                _ => None,
+            })
+        {
+            return Err(axp_core::Error::GrantUnimplemented {
+                grant: grant.to_owned(),
             }
             .into());
         }
@@ -1061,6 +1110,21 @@ pub(crate) async fn open_session_with_durability(
             )?;
         }
 
+        if is_v1
+            && (req.sandbox_tier.is_some()
+                || resolved_caps
+                    .grants()
+                    .iter()
+                    .any(|g| matches!(g, axp_core::RuntimeCapability::ProcSpawn)))
+            && let Err(reason) = axp_core::host_can_run_tier(sandbox_tier)
+        {
+            return Err(axp_core::Error::TierUnavailable {
+                tier: sandbox_tier,
+                reason,
+            }
+            .into());
+        }
+
         let grants = axp_core::evaluate_grants_with_context(
             &resolved_caps,
             sandbox_tier,
@@ -1088,7 +1152,7 @@ pub(crate) async fn open_session_with_durability(
             .session_idle_timeout
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let resp = SessionOpenResponse::new(id.clone(), sandbox_tier, cap_token.expose())
-            .with_protocol_version(PROTOCOL_VERSION)
+            .with_protocol_version(negotiated_version.clone())
             .with_host_id(state.policy.host_id.clone())
             .with_resources(resources.clone())
             .with_profiles(negotiated_profiles.clone())
@@ -1102,7 +1166,7 @@ pub(crate) async fn open_session_with_durability(
             cap_token,
             axp_core::SessionOptions {
                 allow_in_process_providers: state.policy.allow_in_process_providers,
-                protocol_version: PROTOCOL_VERSION.to_owned(),
+                protocol_version: negotiated_version,
                 negotiated_profiles,
                 resources,
                 opaque_workspace,
@@ -1116,105 +1180,8 @@ pub(crate) async fn open_session_with_durability(
             },
         )?;
         finish_session_sandbox(state, &id, &mut ephemeral_guard).await?;
-        return Ok(resp);
+        Ok(resp)
     }
-
-    // Validate capabilities and ceiling BEFORE creating any ephemeral directory on disk.
-    let caps = match &req.capabilities {
-        Some(wire_caps) => CapabilitySet::from_wire(wire_caps)?,
-        None => state
-            .policy
-            .default_capabilities
-            .clone()
-            .unwrap_or_default(),
-    };
-    if let Some(max_caps) = &state.policy.max_capabilities {
-        for grant in caps.grants() {
-            if !max_caps.permits(grant) {
-                return Err(TransportError::PolicyDenied(format!(
-                    "capability `{grant}` exceeds server policy ceiling"
-                )));
-            }
-        }
-    }
-
-    if sandbox_tier != EnforcementTier::DevNone
-        && let Some(first_net_grant) = caps
-            .grants()
-            .iter()
-            .find(|g| matches!(g, axp_core::RuntimeCapability::NetConnect(_)))
-    {
-        caps.validate_strict_net_connect()?;
-        match state.runtime.egress_availability(sandbox_tier).await {
-            axp_core::EgressAvailability::Available => {}
-            axp_core::EgressAvailability::BackendUnavailable => {
-                return Err(axp_core::Error::grant_unenforced_with_cause(
-                    first_net_grant.to_string(),
-                    "egress_backend_unavailable",
-                )
-                .into());
-            }
-            axp_core::EgressAvailability::DescriptorLimit => {
-                return Err(axp_core::Error::grant_unenforced_with_cause(
-                    first_net_grant.to_string(),
-                    "egress_limit",
-                )
-                .into());
-            }
-        }
-    }
-
-    let (workspace, mut ephemeral_guard) = match &req.workspace {
-        Some(raw) => (Workspace::new(raw)?, EphemeralDirGuard(None)),
-        None => match &state.policy.default_workspace {
-            Some(crate::DefaultWorkspace::Shared(root)) => {
-                (Workspace::new(root)?, EphemeralDirGuard(None))
-            }
-            Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
-                let dir_path = create_ephemeral_session_dir(root)?;
-                let guard = EphemeralDirGuard(Some(dir_path.clone()));
-                let ws = Workspace::new(&dir_path)?;
-                (ws, guard)
-            }
-            Some(crate::DefaultWorkspace::Empty) => {
-                return Err(axp_core::Error::WorkspaceRequired.into());
-            }
-            None => return Err(TransportError::InvalidParams("missing workspace".into())),
-        },
-    };
-
-    check_workspace_roots(&workspace)?;
-    if let Some(state_dir) = effective_state_dir {
-        axp_core::check_grants_against_state_dir(&caps, Some(&workspace), false, state_dir)?;
-    }
-
-    let negotiated_features = negotiate_features(&req.features);
-    let id = state.next_session_id()?;
-    let cap_token = axp_core::CapToken::generate()?;
-    let resp = SessionOpenResponse::new(id.clone(), sandbox_tier, cap_token.expose())
-        .with_protocol_version(PROTOCOL_VERSION_0_1)
-        .with_features(negotiated_features);
-    state.sessions.open_with_options(
-        id.clone(),
-        Some(workspace),
-        sandbox_tier,
-        caps,
-        cap_token,
-        axp_core::SessionOptions {
-            allow_in_process_providers: state.policy.allow_in_process_providers,
-            protocol_version: PROTOCOL_VERSION_0_1.to_owned(),
-            negotiated_profiles: BTreeMap::new(),
-            resources: Vec::new(),
-            opaque_workspace: false,
-            idle_timeout: state.policy.session_idle_timeout,
-            max_egress_audit_events: state.policy.max_egress_audit_events,
-            bound_environment: None,
-            ephemeral_workspace: stored_ephemeral_dir(&ephemeral_guard),
-            durable,
-        },
-    )?;
-    finish_session_sandbox(state, &id, &mut ephemeral_guard).await?;
-    Ok(resp)
 }
 
 /// The per-session directory a durable host stores with the session, so the
@@ -1296,8 +1263,11 @@ pub(crate) async fn session_delegate(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, None)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("session.delegate", &params, None)?;
+    }
     let req = parse_params::<SessionDelegateRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
     let delegated = state
         .runtime
         .delegate_session_with_resources(
@@ -1320,14 +1290,14 @@ pub(crate) async fn session_delegate(
             .await;
         return Err(err.into());
     }
-    let is_v0_2 = delegated.is_v0_2;
+    let is_v0_2_or_later = delegated.is_v0_2;
     let mut resp = SessionDelegateResponse::new(
         delegated.session_id,
         delegated.granted_tier,
         delegated.cap_token.expose(),
     );
-    resp.resources = is_v0_2.then_some(delegated.resources);
-    resp.grants = is_v0_2.then_some(delegated.grants);
+    resp.resources = is_v0_2_or_later.then_some(delegated.resources);
+    resp.grants = is_v0_2_or_later.then_some(delegated.grants);
     to_value(&resp)
 }
 
@@ -1341,8 +1311,11 @@ pub(crate) async fn session_close(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, None)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("session.close", &params, None)?;
+    }
     let req = parse_params::<SessionCloseRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
     state
         .runtime
         .close_session_async(&req.session_id)
@@ -1363,8 +1336,11 @@ pub(crate) async fn session_audit(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, None)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("session.audit", &params, None)?;
+    }
     let req = parse_params::<SessionAuditRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
     let events = {
         let session = state
             .sessions
@@ -1379,213 +1355,6 @@ pub(crate) async fn session_audit(
     };
     let resp = SessionAuditResponse::new(events);
     to_value(&resp)
-}
-
-#[derive(Default)]
-enum OptionalAuthField<T> {
-    #[default]
-    Missing,
-    Null,
-    Value(T),
-}
-
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for OptionalAuthField<T> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match Option::<T>::deserialize(deserializer)? {
-            Some(v) => Ok(Self::Value(v)),
-            None => Ok(Self::Null),
-        }
-    }
-}
-
-fn resolve_session_id(
-    from_params: OptionalAuthField<SessionId>,
-    session_header: Option<&str>,
-) -> Result<SessionId, TransportError> {
-    match from_params {
-        OptionalAuthField::Value(id) => Ok(id),
-        OptionalAuthField::Null => Err(TransportError::InvalidParams(
-            "field `session_id` must not be null".into(),
-        )),
-        OptionalAuthField::Missing => session_header
-            .map(|s| SessionId(s.to_owned()))
-            .ok_or_else(|| TransportError::InvalidParams("missing field `session_id`".into())),
-    }
-}
-
-fn resolve_cap_token(
-    from_params: OptionalAuthField<String>,
-    bearer: Option<&str>,
-) -> Result<String, TransportError> {
-    match from_params {
-        OptionalAuthField::Value(tok) => Ok(tok),
-        OptionalAuthField::Null => Err(TransportError::InvalidParams(
-            "field `cap_token` must not be null".into(),
-        )),
-        OptionalAuthField::Missing => bearer
-            .map(str::to_owned)
-            .ok_or_else(|| TransportError::InvalidParams("missing field `cap_token`".into())),
-    }
-}
-
-fn effective_raw_params_bytes(
-    params: Option<&serde_json::value::RawValue>,
-    has_header_auth: bool,
-) -> &[u8] {
-    match params {
-        Some(raw) => {
-            let trimmed = raw.get().trim_ascii_start();
-            if has_header_auth && trimmed == "null" {
-                b"{}"
-            } else {
-                raw.get().as_bytes()
-            }
-        }
-        None if has_header_auth => b"{}",
-        None => b"null",
-    }
-}
-
-pub(crate) fn parse_index_raw(
-    params: Option<&serde_json::value::RawValue>,
-    bearer: Option<&str>,
-    session_header: Option<&str>,
-) -> Result<IndexRequest, TransportError> {
-    let has_header_auth = bearer.is_some() || session_header.is_some();
-    let bytes = effective_raw_params_bytes(params, has_header_auth);
-    if !has_header_auth {
-        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
-    }
-    #[derive(serde::Deserialize)]
-    struct IndexParamsOptionalAuth {
-        #[serde(default)]
-        session_id: OptionalAuthField<SessionId>,
-        #[serde(default)]
-        cap_token: OptionalAuthField<String>,
-        #[serde(default)]
-        namespace: Option<String>,
-        #[serde(default)]
-        query: Option<String>,
-        #[serde(default)]
-        limit: Option<usize>,
-        #[serde(default)]
-        cursor: Option<String>,
-    }
-    let p: IndexParamsOptionalAuth =
-        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    let mut req = IndexRequest::new(
-        resolve_session_id(p.session_id, session_header)?,
-        resolve_cap_token(p.cap_token, bearer)?,
-    );
-    req.namespace = p.namespace;
-    req.query = p.query;
-    req.limit = p.limit;
-    req.cursor = p.cursor;
-    Ok(req)
-}
-
-pub(crate) fn parse_state_read_raw(
-    params: Option<&serde_json::value::RawValue>,
-    bearer: Option<&str>,
-    session_header: Option<&str>,
-) -> Result<StateReadRequest, TransportError> {
-    let has_header_auth = bearer.is_some() || session_header.is_some();
-    let bytes = effective_raw_params_bytes(params, has_header_auth);
-    if !has_header_auth {
-        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
-    }
-    #[derive(serde::Deserialize)]
-    struct StateReadParamsOptionalAuth {
-        #[serde(default)]
-        session_id: OptionalAuthField<SessionId>,
-        #[serde(default)]
-        cap_token: OptionalAuthField<String>,
-        uri: String,
-    }
-    let p: StateReadParamsOptionalAuth =
-        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    Ok(StateReadRequest::new(
-        resolve_session_id(p.session_id, session_header)?,
-        resolve_cap_token(p.cap_token, bearer)?,
-        p.uri,
-    ))
-}
-
-pub(crate) fn parse_describe_raw(
-    params: Option<&serde_json::value::RawValue>,
-    bearer: Option<&str>,
-    session_header: Option<&str>,
-) -> Result<DescribeRequest, TransportError> {
-    let has_header_auth = bearer.is_some() || session_header.is_some();
-    let bytes = effective_raw_params_bytes(params, has_header_auth);
-    if !has_header_auth {
-        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
-    }
-    #[derive(serde::Deserialize)]
-    struct DescribeParamsOptionalAuth {
-        #[serde(default)]
-        session_id: OptionalAuthField<SessionId>,
-        #[serde(default)]
-        cap_token: OptionalAuthField<String>,
-        name: String,
-    }
-    let p: DescribeParamsOptionalAuth =
-        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    Ok(DescribeRequest::new(
-        resolve_session_id(p.session_id, session_header)?,
-        resolve_cap_token(p.cap_token, bearer)?,
-        p.name,
-    ))
-}
-
-pub(crate) fn parse_job_start_raw(
-    params: Option<&serde_json::value::RawValue>,
-    bearer: Option<&str>,
-    session_header: Option<&str>,
-) -> Result<JobStartRequest, TransportError> {
-    let has_header_auth = bearer.is_some() || session_header.is_some();
-    let bytes = effective_raw_params_bytes(params, has_header_auth);
-    if !has_header_auth {
-        return crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams);
-    }
-    #[derive(serde::Deserialize)]
-    struct JobStartParamsOptionalAuth {
-        #[serde(default)]
-        session_id: OptionalAuthField<SessionId>,
-        #[serde(default)]
-        cap_token: OptionalAuthField<String>,
-        #[serde(flatten)]
-        payload: JobPayload,
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        capabilities: Vec<axp_proto::Capability>,
-        #[serde(default)]
-        idempotency_key: Option<String>,
-        #[serde(default)]
-        dry_run: bool,
-        #[serde(default)]
-        expected_revision: Option<String>,
-        #[serde(default)]
-        wait_ms: Option<u64>,
-    }
-    let p: JobStartParamsOptionalAuth =
-        crate::codec::from_slice(bytes).map_err(TransportError::InvalidParams)?;
-    let mut req = JobStartRequest::new(
-        resolve_session_id(p.session_id, session_header)?,
-        resolve_cap_token(p.cap_token, bearer)?,
-        p.payload,
-    )
-    .with_capabilities(p.capabilities)
-    .with_dry_run(p.dry_run);
-    req.cwd = p.cwd;
-    req.idempotency_key = p.idempotency_key;
-    req.expected_revision = p.expected_revision;
-    req.wait_ms = p.wait_ms;
-    Ok(req)
 }
 
 /// Handle `axp.index`: return the capability catalog for a session.
@@ -1614,6 +1383,10 @@ pub(crate) async fn index(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, None)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("axp.index", &params, None)?;
+    }
     let req = parse_params::<IndexRequest>(params)?;
     let resp = index_typed(state, req).await?;
     to_value(&resp)
@@ -1624,9 +1397,11 @@ pub(crate) async fn state_list(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("state.list", &params, None)?;
+    }
     let req = parse_params::<StateListRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
     let resp = state
         .runtime
         .list_state(&req.session_id, req.prefix.as_deref())
@@ -1651,6 +1426,10 @@ pub(crate) async fn state_read(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("state.read", &params, None)?;
+    }
     let req = parse_params::<StateReadRequest>(params)?;
     let resp = state_read_typed(state, req).await?;
     to_value(&resp)
@@ -1661,9 +1440,11 @@ pub(crate) async fn state_read_batch(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("state.read_batch", &params, None)?;
+    }
     let req = parse_params::<StateReadBatchRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_STATE)?;
     let resp = state
         .runtime
         .read_state_batch_when_known(&req.session_id, &req.uris)
@@ -1691,6 +1472,10 @@ pub(crate) async fn describe(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, None)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("axp.describe", &params, None)?;
+    }
     let req = parse_params::<DescribeRequest>(params)?;
     let detail = describe_typed(state, req).await?;
     to_value(&detail)
@@ -1706,8 +1491,11 @@ pub(crate) async fn describe_batch(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, None)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("axp.describe_batch", &params, None)?;
+    }
     let req = parse_params::<DescribeBatchRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
     let resp = state
         .runtime
         .describe_batch(&req.session_id, &req.names)
@@ -1736,7 +1524,11 @@ pub(crate) async fn job_start_typed(
         .authorize_and_read(&req.session_id, &req.cap_token, |guard| {
             (
                 guard.has_profile(PROFILE_EXECUTION),
-                guard.supports_execution_member(member),
+                if member == "code" {
+                    guard.supports_code_jobs()
+                } else {
+                    guard.supports_execution_member(member)
+                },
             )
         })
         .ok_or(TransportError::Unauthorized)?;
@@ -1757,6 +1549,31 @@ pub(crate) async fn job_start(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (session_id, is_v1) = authorize_raw_session(state, &params, None)?;
+    let raw_kind = params.get("kind").and_then(|v| v.as_str());
+    let (has_execution, supports_code) = state
+        .sessions
+        .get(&session_id)
+        .map(|handle| {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            (
+                guard.has_profile(PROFILE_EXECUTION),
+                guard.supports_code_jobs(),
+            )
+        })
+        .ok_or(TransportError::Unauthorized)?;
+    if raw_kind == Some("code") {
+        if !supports_code {
+            return Err(
+                axp_core::Error::NotImplemented("execution payload kind not enabled").into(),
+            );
+        }
+    } else if !has_execution {
+        return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
+    }
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("job.start", &params, None)?;
+    }
     let req = parse_params::<JobStartRequest>(params)?;
     let resp = job_start_typed(state, req).await?;
     to_value(&resp)
@@ -1772,9 +1589,11 @@ pub(crate) async fn job_status(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_EXECUTION))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("job.status", &params, None)?;
+    }
     let req = parse_params::<JobStatusRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.status(&req)?;
     to_value(&resp)
 }
@@ -1784,8 +1603,21 @@ pub(crate) async fn job_attach_ticket(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (session_id, is_v1) = authorize_raw_session(state, &params, None)?;
+    match params
+        .get("target")
+        .and_then(|t| t.get("kind"))
+        .and_then(|v| v.as_str())
+    {
+        Some("job") => require_session_profile(state, &session_id, PROFILE_EXECUTION)?,
+        Some("state_subscribe") => require_session_profile(state, &session_id, PROFILE_STATE)?,
+        Some("channel") => require_session_profile(state, &session_id, PROFILE_CHANNEL)?,
+        _ => {}
+    }
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("job.attach_ticket", &params, None)?;
+    }
     let req = parse_params::<axp_proto::JobAttachTicketRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
     match &req.target {
         axp_proto::AttachTicketTarget::Job { job_id } => {
             require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
@@ -1826,9 +1658,11 @@ pub(crate) async fn job_cancel(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_EXECUTION))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("job.cancel", &params, None)?;
+    }
     let req = parse_params::<JobCancelRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.cancel(&req)?;
     to_value(&resp)
 }
@@ -1838,9 +1672,11 @@ pub(crate) async fn job_respond(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_EXECUTION))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("job.respond", &params, None)?;
+    }
     let req = parse_params::<JobRespondRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_EXECUTION)?;
     let resp = state.engine.respond(&req)?;
     to_value(&resp)
 }
@@ -1852,9 +1688,11 @@ pub(crate) async fn channel_open(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("channel.open", &params, None)?;
+    }
     let req = parse_params::<ChannelOpenRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
     let mut resp = state
         .runtime
         .open_channel(
@@ -1876,9 +1714,11 @@ pub(crate) async fn channel_status(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("channel.status", &params, None)?;
+    }
     let req = parse_params::<ChannelStatusRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
     let resp = state
         .runtime
         .channel_status_when_known(&req.session_id, &req.channel_id)
@@ -1892,9 +1732,11 @@ pub(crate) async fn channel_list(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("channel.list", &params, None)?;
+    }
     let req = parse_params::<ChannelListRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
     let resp = state
         .runtime
         .list_channels(&req.session_id, req.kind.as_deref())
@@ -1907,9 +1749,11 @@ pub(crate) async fn channel_close(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("channel.close", &params, None)?;
+    }
     let req = parse_params::<ChannelCloseRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
     let resp = state
         .runtime
         .close_channel(&req.session_id, &req.channel_id)
@@ -1923,9 +1767,12 @@ pub(crate) async fn channel_attach_ticket(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("channel.attach_ticket", &params, None)?;
+    }
     let req = parse_params::<ChannelAttachTicketRequest>(params)?;
     let caps = authenticated_session_capabilities(state, &req.session_id, &req.cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_CHANNEL)?;
 
     let channel = state
         .runtime
@@ -1984,13 +1831,11 @@ pub(crate) async fn lease_acquire(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_LEASE))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("lease.acquire", &params, None)?;
+    }
     let req = parse_params::<LeaseAcquireRequest>(params)?;
-    let cap_token = req
-        .cap_token
-        .as_deref()
-        .ok_or(TransportError::Unauthorized)?;
-    require_authorized_session(state, &req.session_id, cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_LEASE)?;
     let resp = state
         .runtime
         .lease_acquire(
@@ -2011,13 +1856,11 @@ pub(crate) async fn lease_renew(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_LEASE))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("lease.renew", &params, None)?;
+    }
     let req = parse_params::<LeaseRenewRequest>(params)?;
-    let cap_token = req
-        .cap_token
-        .as_deref()
-        .ok_or(TransportError::Unauthorized)?;
-    require_authorized_session(state, &req.session_id, cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_LEASE)?;
     let resp = state
         .runtime
         .lease_renew(&req.session_id, &req.lease_id, req.ttl_ms)
@@ -2031,13 +1874,11 @@ pub(crate) async fn lease_release(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_LEASE))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("lease.release", &params, None)?;
+    }
     let req = parse_params::<LeaseReleaseRequest>(params)?;
-    let cap_token = req
-        .cap_token
-        .as_deref()
-        .ok_or(TransportError::Unauthorized)?;
-    require_authorized_session(state, &req.session_id, cap_token)?;
-    require_session_profile(state, &req.session_id, PROFILE_LEASE)?;
     let resp = state
         .runtime
         .lease_release(&req.session_id, &req.lease_id, req.restore)
@@ -2081,10 +1922,13 @@ pub(crate) async fn environment_create(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (session_id, is_v1) =
+        authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
+    require_environment_create_member(state, &session_id)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("environment.create", &params, None)?;
+    }
     let req = parse_params::<axp_proto::EnvironmentCreateRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
-    require_environment_create_member(state, &req.session_id)?;
     let resp = state
         .runtime
         .environments()
@@ -2104,9 +1948,11 @@ pub(crate) async fn environment_status(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("environment.status", &params, None)?;
+    }
     let req = parse_params::<axp_proto::EnvironmentStatusRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
     let resp = state
         .runtime
         .environments()
@@ -2120,9 +1966,11 @@ pub(crate) async fn environment_list(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (_, is_v1) = authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("environment.list", &params, None)?;
+    }
     let req = parse_params::<axp_proto::EnvironmentListRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
     let allow_create = has_environment_create_member(state, &req.session_id)?;
     let mut resp = state.runtime.environments().list(&req.session_id).await?;
     if !allow_create {
@@ -2136,10 +1984,13 @@ pub(crate) async fn environment_remove(
     state: &AppState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
+    let (session_id, is_v1) =
+        authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
+    require_environment_create_member(state, &session_id)?;
+    if is_v1 {
+        crate::strict_validate::validate_rpc_params_v1("environment.remove", &params, None)?;
+    }
     let req = parse_params::<axp_proto::EnvironmentRemoveRequest>(params)?;
-    require_authorized_session(state, &req.session_id, &req.cap_token)?;
-    require_v0_2_session_profile(state, &req.session_id, axp_proto::PROFILE_ENVIRONMENT)?;
-    require_environment_create_member(state, &req.session_id)?;
     let resp = state
         .runtime
         .environments()
@@ -2488,11 +2339,14 @@ pub(crate) async fn get_artifact(
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
-    use axp_proto::SessionId;
+    use axp_proto::{
+        PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_LEASE,
+        PROFILE_STATE, PROFILE_TERMINAL, SessionId,
+    };
     use serde_json::{Value, json};
 
     use crate::{
-        AppState,
+        AppState, TransportError,
         jsonrpc::{
             INVALID_PARAMS, INVALID_REQUEST, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND,
             NOT_FOUND, UNAUTHORIZED,
@@ -2530,7 +2384,8 @@ mod tests {
             state,
             "session.open",
             json!({
-                "workspace": ws,
+                "protocol_version": "1.0.0",
+                "resources": [{ "kind": "workspace", "id": ws }],
                 "sandbox_tier": "dev-none",
                 "capabilities": capabilities
             }),
@@ -2558,7 +2413,8 @@ mod tests {
             &state,
             "session.open",
             json!({
-                "workspace": dir.path().to_string_lossy(),
+                "protocol_version": "1.0.0",
+                "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
                 "sandbox_tier": "dev-none",
                 "capabilities": ["proc.spawn"]
             }),
@@ -2984,10 +2840,12 @@ mod tests {
     async fn job_start_malformed_params_returns_invalid_params() {
         let state =
             AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session(&state, &dir).await;
         let v = call(
             &state,
             "job.start",
-            json!({ "session_id": "s_1" /* missing kind */ }),
+            json!({ "session_id": sid.0, "cap_token": token /* missing kind */ }),
         )
         .await;
         assert_eq!(
@@ -3026,52 +2884,51 @@ mod tests {
             AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
         let dir = tempfile::tempdir().expect("tempdir");
 
-        let default_open = call(
+        let omitted_open = call(
             &state,
             "session.open",
             json!({
-                "workspace": dir.path().to_string_lossy(),
+                "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
                 "sandbox_tier": "dev-none",
                 "capabilities": []
             }),
         )
         .await;
-        assert_eq!(default_open["result"]["protocol_version"], "0.1.0");
+        assert_eq!(omitted_open["error"]["code"], INVALID_PARAMS);
         assert_eq!(
-            default_open["result"]["features"],
-            json!(axp_proto::SUPPORTED_FEATURES)
+            omitted_open["error"]["data"]["details"]["reason"],
+            "unsupported_protocol_version"
         );
 
-        let subset_open = call(
+        let v1_open = call(
             &state,
             "session.open",
             json!({
-                "workspace": dir.path().to_string_lossy(),
+                "protocol_version": "1.0.0",
+                "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
                 "sandbox_tier": "dev-none",
-                "capabilities": [],
-                "protocol_version": "0.1.0",
-                "features": ["state", "unknown-feature", "delegation", "state"]
+                "capabilities": []
             }),
         )
         .await;
-        assert_eq!(subset_open["result"]["protocol_version"], "0.1.0");
-        assert_eq!(
-            subset_open["result"]["features"],
-            json!(["delegation", "state"])
-        );
+        assert_eq!(v1_open["result"]["protocol_version"], "1.0.0");
 
         let bad_major = call(
             &state,
             "session.open",
             json!({
-                "workspace": dir.path().to_string_lossy(),
+                "resources": [{ "kind": "workspace", "id": dir.path().to_string_lossy() }],
                 "sandbox_tier": "dev-none",
                 "capabilities": [],
-                "protocol_version": "1.0.0"
+                "protocol_version": "2.0.0"
             }),
         )
         .await;
         assert_eq!(bad_major["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            bad_major["error"]["data"]["details"]["reason"],
+            "unsupported_protocol_version"
+        );
     }
 
     #[tokio::test]
@@ -3872,7 +3729,7 @@ mod tests {
             "version_field_mismatch"
         );
 
-        // Explicit empty resources array under omitted (0.1.0) version must fail with version_field_mismatch.
+        // Omitted protocol_version (treated as 0.1.0) must fail with unsupported_protocol_version.
         let resources_in_v0_1 = call(
             &state,
             "session.open",
@@ -3885,10 +3742,10 @@ mod tests {
         assert_eq!(resources_in_v0_1["error"]["code"], INVALID_PARAMS);
         assert_eq!(
             resources_in_v0_1["error"]["data"]["details"]["reason"],
-            "version_field_mismatch"
+            "unsupported_protocol_version"
         );
 
-        // DefaultWorkspace::Empty on 0.1.0 fails with workspace_required.
+        // Explicit 0.1.0 fails with unsupported_protocol_version.
         let empty_in_v0_1 = call(
             &state,
             "session.open",
@@ -3901,7 +3758,7 @@ mod tests {
         assert_eq!(empty_in_v0_1["error"]["code"], INVALID_PARAMS);
         assert_eq!(
             empty_in_v0_1["error"]["data"]["details"]["reason"],
-            "workspace_required"
+            "unsupported_protocol_version"
         );
 
         // DefaultWorkspace::Empty on 0.2.0 succeeds with empty resources.
@@ -4100,7 +3957,8 @@ mod tests {
         // 1. Omitted `profiles`: channel/terminal negotiate at 0.1 with snapshot optional;
         //    core/execution/state/artifact negotiate at 0.2.
         let default_policy = crate::ServerPolicy::default();
-        let omitted = super::negotiate_profiles(&default_policy, None, None).expect("omitted");
+        let omitted =
+            super::negotiate_profiles(&default_policy, "0.2.0", None, None).expect("omitted");
         assert_eq!(omitted["axp.core"].version, "0.2");
         assert_eq!(omitted["axp.execution"].version, "0.2");
         assert_eq!(omitted["axp.state"].version, "0.2");
@@ -4112,23 +3970,28 @@ mod tests {
         // 2. Omitted `profiles` with only `axp.terminal` enabled still ensures `axp.channel` is added.
         let term_only_policy =
             crate::ServerPolicy::default().with_enabled_profiles(["axp.core", "axp.terminal"]);
-        let auto_ch =
-            super::negotiate_profiles(&term_only_policy, None, None).expect("auto channel");
+        let auto_ch = super::negotiate_profiles(&term_only_policy, "0.2.0", None, None)
+            .expect("auto channel");
         assert_eq!(auto_ch["axp.channel"].version, "0.1");
         assert_eq!(auto_ch["axp.terminal"].version, "0.1");
 
         // 3. Explicit `profiles` requesting `axp.terminal` (optional) without `axp.channel` drops `axp.terminal`.
         let req_term_only = BTreeMap::from([(PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()])]);
-        let dropped = super::negotiate_profiles(&default_policy, Some(&req_term_only), None)
-            .expect("optional drop");
+        let dropped =
+            super::negotiate_profiles(&default_policy, "0.2.0", Some(&req_term_only), None)
+                .expect("optional drop");
         assert!(!dropped.contains_key(PROFILE_TERMINAL));
         assert!(!dropped.contains_key(PROFILE_CHANNEL));
 
         // 4. Explicit `profiles` requesting `axp.terminal` as required without `axp.channel` fails with missing axp.channel.
         let required_term = vec![PROFILE_TERMINAL.to_owned()];
-        let err =
-            super::negotiate_profiles(&default_policy, Some(&req_term_only), Some(&required_term))
-                .expect_err("required terminal without channel must fail");
+        let err = super::negotiate_profiles(
+            &default_policy,
+            "0.2.0",
+            Some(&req_term_only),
+            Some(&required_term),
+        )
+        .expect_err("required terminal without channel must fail");
         let rpc_err = err.to_jsonrpc_error();
         assert_eq!(rpc_err.code, INVALID_PARAMS);
         assert_eq!(
@@ -4145,7 +4008,7 @@ mod tests {
             (PROFILE_CHANNEL.to_owned(), vec!["0.2".to_owned()]),
             (PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()]),
         ]);
-        let wrong_res = super::negotiate_profiles(&default_policy, Some(&wrong_ver), None)
+        let wrong_res = super::negotiate_profiles(&default_policy, "0.2.0", Some(&wrong_ver), None)
             .expect("wrong version");
         assert!(!wrong_res.contains_key(PROFILE_CHANNEL));
         assert!(!wrong_res.contains_key(PROFILE_TERMINAL));
@@ -4155,8 +4018,9 @@ mod tests {
             (PROFILE_CHANNEL.to_owned(), vec!["0.1".to_owned()]),
             (PROFILE_TERMINAL.to_owned(), vec!["0.1".to_owned()]),
         ]);
-        let ok = super::negotiate_profiles(&default_policy, Some(&both), Some(&required_term))
-            .expect("both negotiate");
+        let ok =
+            super::negotiate_profiles(&default_policy, "0.2.0", Some(&both), Some(&required_term))
+                .expect("both negotiate");
         assert_eq!(ok["axp.channel"].version, "0.1");
         assert_eq!(ok["axp.terminal"].version, "0.1");
         assert_eq!(ok["axp.terminal"].optional, vec!["snapshot"]);
@@ -4171,21 +4035,23 @@ mod tests {
         let default_policy = crate::ServerPolicy::default();
 
         // 1. Omitted `profiles` includes `axp.lease` at "0.1".
-        let omitted = super::negotiate_profiles(&default_policy, None, None).expect("omitted");
+        let omitted =
+            super::negotiate_profiles(&default_policy, "0.2.0", None, None).expect("omitted");
         assert_eq!(omitted[PROFILE_LEASE].version, "0.1");
 
         // 2. Omitted `profiles` with only `axp.lease` enabled auto-adds `axp.channel`.
         let lease_only_policy =
             crate::ServerPolicy::default().with_enabled_profiles(["axp.core", PROFILE_LEASE]);
-        let auto_ch =
-            super::negotiate_profiles(&lease_only_policy, None, None).expect("auto channel");
+        let auto_ch = super::negotiate_profiles(&lease_only_policy, "0.2.0", None, None)
+            .expect("auto channel");
         assert_eq!(auto_ch[PROFILE_CHANNEL].version, "0.1");
         assert_eq!(auto_ch[PROFILE_LEASE].version, "0.1");
 
         // 3. Explicit `profiles` requesting `axp.lease` (optional) without `axp.channel` drops `axp.lease`.
         let req_lease_only = BTreeMap::from([(PROFILE_LEASE.to_owned(), vec!["0.1".to_owned()])]);
-        let dropped = super::negotiate_profiles(&default_policy, Some(&req_lease_only), None)
-            .expect("optional drop");
+        let dropped =
+            super::negotiate_profiles(&default_policy, "0.2.0", Some(&req_lease_only), None)
+                .expect("optional drop");
         assert!(!dropped.contains_key(PROFILE_LEASE));
         assert!(!dropped.contains_key(PROFILE_CHANNEL));
 
@@ -4193,6 +4059,7 @@ mod tests {
         let required_lease = vec![PROFILE_LEASE.to_owned()];
         let err = super::negotiate_profiles(
             &default_policy,
+            "0.2.0",
             Some(&req_lease_only),
             Some(&required_lease),
         )
@@ -4213,8 +4080,9 @@ mod tests {
             (PROFILE_CHANNEL.to_owned(), vec!["0.1".to_owned()]),
             (PROFILE_LEASE.to_owned(), vec!["0.1".to_owned()]),
         ]);
-        let ok = super::negotiate_profiles(&default_policy, Some(&both), Some(&required_lease))
-            .expect("both negotiate");
+        let ok =
+            super::negotiate_profiles(&default_policy, "0.2.0", Some(&both), Some(&required_lease))
+                .expect("both negotiate");
         assert_eq!(ok[PROFILE_CHANNEL].version, "0.1");
         assert_eq!(ok[PROFILE_LEASE].version, "0.1");
     }
@@ -4517,7 +4385,8 @@ mod tests {
             &state,
             "session.open",
             json!({
-                "workspace": sibling.to_string_lossy(),
+                "protocol_version": "1.0.0",
+                "resources": [{ "kind": "workspace", "id": sibling.to_string_lossy() }],
                 "sandbox_tier": "dev-none",
             }),
         )
@@ -4596,7 +4465,8 @@ mod tests {
             &state,
             "session.open",
             json!({
-                "workspace": ws.to_string_lossy(),
+                "protocol_version": "1.0.0",
+                "resources": [{ "kind": "workspace", "id": ws.to_string_lossy() }],
                 "sandbox_tier": "dev-none",
                 "capabilities": [
                     format!("fs.read({})", keeper_key.display()),
@@ -4615,17 +4485,42 @@ mod tests {
     }
 
     #[test]
-    fn explicit_null_auth_fields_do_not_fall_back_to_headers() {
-        let raw_null_session =
-            serde_json::value::RawValue::from_string(r#"{"session_id":null}"#.to_owned()).unwrap();
-        let err = super::parse_index_raw(Some(&raw_null_session), Some("tok"), Some("sess"))
-            .expect_err("explicit null session_id must return InvalidParams");
-        assert_eq!(err.to_jsonrpc_error().code, crate::jsonrpc::INVALID_PARAMS);
+    fn negotiate_profiles_v1_0_omitted_returns_stable_only() {
+        let policy = crate::ServerPolicy::default();
+        let omitted = super::negotiate_profiles(&policy, "1.0.0", None, None).expect("v1.0.0");
+        assert_eq!(omitted.get(PROFILE_CORE).unwrap().version, "1.0");
+        assert_eq!(omitted.get(PROFILE_EXECUTION).unwrap().version, "1.0");
+        assert_eq!(
+            omitted.get(PROFILE_EXECUTION).unwrap().optional,
+            vec!["command".to_owned(), "capability".to_owned()]
+        );
+        assert!(omitted.contains_key(PROFILE_STATE));
+        assert!(omitted.contains_key(PROFILE_ARTIFACT));
+        assert!(!omitted.contains_key(PROFILE_CHANNEL));
+        assert!(!omitted.contains_key(PROFILE_TERMINAL));
+        assert!(!omitted.contains_key(PROFILE_LEASE));
+        assert!(!omitted.contains_key(axp_proto::PROFILE_CODE));
+    }
 
-        let raw_null_cap =
-            serde_json::value::RawValue::from_string(r#"{"cap_token":null}"#.to_owned()).unwrap();
-        let err = super::parse_index_raw(Some(&raw_null_cap), Some("tok"), Some("sess"))
-            .expect_err("explicit null cap_token must return InvalidParams");
-        assert_eq!(err.to_jsonrpc_error().code, crate::jsonrpc::INVALID_PARAMS);
+    #[test]
+    fn negotiate_or_refuse_protocol_version_refuses_0_1_0_with_supported_versions() {
+        let err = super::negotiate_or_refuse_protocol_version("0.1.0", "0.2.0")
+            .expect_err("0.1.0 must be refused");
+        match err {
+            TransportError::StrictValidation {
+                field_path,
+                reason,
+                supported_versions,
+                ..
+            } => {
+                assert_eq!(field_path, "/protocol_version");
+                assert_eq!(reason, "unsupported_protocol_version");
+                assert_eq!(
+                    supported_versions,
+                    Some(vec!["0.2.0".to_owned(), "1.0.0".to_owned()])
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

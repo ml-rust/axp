@@ -5,7 +5,8 @@
 //! clients may send `Last-Event-ID` (resuming strictly at `id + 1`) or `from_seq`.
 
 use axum::{
-    extract::{Query, State},
+    body::Bytes,
+    extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -21,25 +22,7 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct StateSubscribeParams {
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    cap_token: Option<String>,
-    #[serde(default)]
-    ticket: Option<String>,
-    #[serde(default)]
-    prefix: Option<String>,
-    #[serde(default)]
-    from_seq: u64,
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct StateSubscribePostBody {
-    #[serde(default)]
-    session_id: Option<axp_proto::SessionId>,
-    #[serde(default)]
-    cap_token: Option<String>,
     #[serde(default)]
     prefix: Option<String>,
     #[serde(default)]
@@ -57,6 +40,12 @@ impl From<axp_core::Error> for SubscribeError {
 impl From<TransportError> for SubscribeError {
     fn from(e: TransportError) -> Self {
         Self(e)
+    }
+}
+
+impl From<crate::strict_validate::StrictValidationError> for SubscribeError {
+    fn from(e: crate::strict_validate::StrictValidationError) -> Self {
+        Self(e.into())
     }
 }
 
@@ -82,21 +71,34 @@ impl IntoResponse for SubscribeError {
 }
 
 /// Axum handler for `GET <base>/state/subscribe`.
+fn query_get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
 pub(crate) async fn state_subscribe_sse(
     State(state): State<AppState>,
-    Query(params): Query<StateSubscribeParams>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, SubscribeError> {
-    if params.cap_token.is_some() {
+    let pairs = crate::attach::parse_raw_query(raw_query.as_deref().unwrap_or(""))?;
+    if query_get(&pairs, "cap_token").is_some() {
         return Err(SubscribeError::from(TransportError::Unauthorized));
     }
 
-    let sid = if let Some(ticket) = params.ticket {
+    let query_session_id = query_get(&pairs, "session_id").map(str::to_owned);
+    let ticket = query_get(&pairs, "ticket").map(str::to_owned);
+    let prefix = query_get(&pairs, "prefix").map(str::to_owned);
+
+    let sid = if let Some(ticket) = ticket {
         if headers.contains_key(header::AUTHORIZATION) {
             return Err(SubscribeError::from(TransportError::Unauthorized));
         }
         let expected_session = match (
-            params.session_id,
+            query_session_id,
             crate::router::extract_session_id_header(&headers),
         ) {
             (Some(query_sid), _) => Some(axp_proto::SessionId(query_sid)),
@@ -107,7 +109,7 @@ pub(crate) async fn state_subscribe_sse(
             (None, None) => None,
         };
         let target = axp_proto::AttachTicketTarget::StateSubscribe {
-            prefix: params.prefix.clone(),
+            prefix: prefix.clone(),
         };
         state
             .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
@@ -126,7 +128,7 @@ pub(crate) async fn state_subscribe_sse(
         };
 
         let session_id = match (
-            params.session_id,
+            query_session_id,
             crate::router::extract_session_id_header(&headers),
         ) {
             (Some(query_sid), _) => query_sid,
@@ -148,25 +150,57 @@ pub(crate) async fn state_subscribe_sse(
         sid
     };
 
+    let (has_state_profile, is_v1) = state
+        .sessions
+        .get(&sid)
+        .map(|handle| {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            (guard.has_profile(axp_proto::PROFILE_STATE), guard.is_v1())
+        })
+        .unwrap_or((false, false));
+    if !has_state_profile {
+        return Err(SubscribeError::from(axp_core::Error::NotImplemented(
+            "profile not negotiated",
+        )));
+    }
+
+    if is_v1 {
+        crate::strict_validate::validate_state_subscribe_query_v1(&pairs)?;
+    }
+
+    let query_from_seq = match query_get(&pairs, "from_seq") {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            SubscribeError::from(TransportError::InvalidParams("invalid from_seq".into()))
+        })?,
+        None => 0,
+    };
+
     let from_seq = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .map(|id| id.saturating_add(1))
-        .unwrap_or(params.from_seq);
+        .unwrap_or(query_from_seq);
 
-    stream_state_subscribe(&state, sid, params.prefix, from_seq)
+    stream_state_subscribe(&state, sid, prefix, from_seq)
 }
 
 /// Axum handler for `POST <base>/state/subscribe`.
 pub(crate) async fn state_subscribe_sse_post(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<StateSubscribePostBody>,
+    body: Bytes,
 ) -> Result<Response, SubscribeError> {
+    let val: serde_json::Value = crate::codec::from_slice(&body)
+        .map_err(|e| SubscribeError::from(TransportError::InvalidParams(e)))?;
+
+    let body_cap_token = val
+        .get("cap_token")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     let cap_token = match (
         crate::router::extract_bearer_token(&headers),
-        body.cap_token,
+        body_cap_token,
     ) {
         (Some(bearer), _) => bearer.to_owned(),
         (None, Some(body_token)) => body_token,
@@ -180,9 +214,13 @@ pub(crate) async fn state_subscribe_sse_post(
         }
     };
 
+    let body_session_id = val
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| axp_proto::SessionId(s.to_owned()));
     let sid = match (
         crate::router::extract_session_id_header(&headers),
-        body.session_id,
+        body_session_id,
     ) {
         (Some(header_sid), _) => axp_proto::SessionId(header_sid.to_owned()),
         (None, Some(body_sid)) => body_sid,
@@ -199,6 +237,27 @@ pub(crate) async fn state_subscribe_sse_post(
     if !state.sessions.authorize(&sid, &cap_token) {
         return Err(SubscribeError::from(TransportError::Unauthorized));
     }
+
+    let (has_state_profile, is_v1) = state
+        .sessions
+        .get(&sid)
+        .map(|handle| {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            (guard.has_profile(axp_proto::PROFILE_STATE), guard.is_v1())
+        })
+        .unwrap_or((false, false));
+    if !has_state_profile {
+        return Err(SubscribeError::from(axp_core::Error::NotImplemented(
+            "profile not negotiated",
+        )));
+    }
+
+    if is_v1 {
+        crate::strict_validate::validate_state_subscribe_body_v1(&val)?;
+    }
+
+    let body: StateSubscribePostBody = serde_json::from_value(val)
+        .map_err(|e| SubscribeError::from(TransportError::InvalidParams(e.to_string())))?;
 
     let from_seq = headers
         .get("last-event-id")

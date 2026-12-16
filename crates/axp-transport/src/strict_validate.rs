@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Table-driven strict RFC 0010 §4 raw JSON and query parameter validator.
 //!
 //! Validates incoming JSON-RPC `params` and HTTP `job/attach` / `state/subscribe`

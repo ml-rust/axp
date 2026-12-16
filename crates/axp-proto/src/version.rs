@@ -1,7 +1,7 @@
 //! Protocol version and supported feature identifiers for the AXP wire format.
 
 /// The current AXP protocol version string.
-pub const PROTOCOL_VERSION: &str = "0.2.0";
+pub const PROTOCOL_VERSION: &str = "1.0.0";
 
 /// The AXP v0.1 protocol version string.
 pub const PROTOCOL_VERSION_0_1: &str = "0.1.0";
@@ -19,7 +19,7 @@ pub const MAX_V1_MINOR: u32 = 0;
 pub const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
 
 /// All AXP protocol versions supported by this crate.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["0.1.0", "0.2.0"];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["0.2.0", "1.0.0"];
 
 /// Supported v0.1 protocol feature identifiers advertised during `session.open`.
 pub const SUPPORTED_FEATURES: &[&str] = &[
@@ -233,10 +233,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn protocol_version_is_v0_2_0() {
-        assert_eq!(PROTOCOL_VERSION, "0.2.0");
+    fn protocol_version_is_v1_0_0() {
+        assert_eq!(PROTOCOL_VERSION, "1.0.0");
         assert_eq!(PROTOCOL_VERSION_0_1, "0.1.0");
-        assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, &["0.1.0", "0.2.0"]);
+        assert_eq!(PROTOCOL_VERSION_0_2, "0.2.0");
+        assert_eq!(PROTOCOL_VERSION_1_0, "1.0.0");
+        assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, &["0.2.0", "1.0.0"]);
     }
 
     #[test]

@@ -61,7 +61,7 @@ pub use capability::{
     BoundEnvironmentContext, CapabilitySet, EgressAvailability, NetConnectHost, NetConnectTarget,
     RuntimeCapability, check_grants_against_state_dir, evaluate_grants,
     evaluate_grants_with_context, evaluate_grants_with_egress, expand_channel_capabilities,
-    is_valid_environment_token, path_overlaps_reserved, wire_capability_for,
+    host_can_run_tier, is_valid_environment_token, path_overlaps_reserved, wire_capability_for,
 };
 pub use channel::{
     AttachmentCommand, CHANNEL_STATE_URI_PREFIX, Channel, ChannelAttachment, ChannelCloseHook,

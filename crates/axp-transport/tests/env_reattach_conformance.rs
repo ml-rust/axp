@@ -596,11 +596,13 @@ impl Server {
                     "capabilities": capabilities,
                     "resources": [{ "kind": "environment", "id": ENV_ID }],
                     "profiles": {
-                        "axp.execution": ["0.2"],
+                        "axp.execution": ["1.0"],
+                        "axp.state": ["1.0"],
+                        "axp.artifact": ["1.0"],
                         "axp.channel": ["0.1"],
                         "axp.terminal": ["0.1"],
+                        "axp.lease": ["0.1"],
                         "axp.environment": ["0.1"],
-                        "axp.state": ["0.2"],
                     },
                 }),
             )

@@ -518,6 +518,11 @@ fn decode_sse_chunk(raw_json: &str) -> String {
     let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
         return raw_json.to_owned();
     };
+    if let Some(s) = v.get("data").and_then(Value::as_str)
+        && let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s)
+    {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
     if let Some(arr) = v.get("data").and_then(Value::as_array) {
         let bytes: Vec<u8> = arr
             .iter()
@@ -776,26 +781,12 @@ async fn rfc0009_03_job_reattach_across_restart_and_last_event_id_resume() {
             .await
             .expect("GET /job/attach full");
         assert_eq!(full_attach.status(), 200);
-        let decode_chunk = |raw_json: &str| -> String {
-            let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
-                return raw_json.to_owned();
-            };
-            if let Some(arr) = v.get("data").and_then(Value::as_array) {
-                let bytes: Vec<u8> = arr
-                    .iter()
-                    .filter_map(|n| n.as_u64().and_then(|u| u8::try_from(u).ok()))
-                    .collect();
-                return String::from_utf8_lossy(&bytes).into_owned();
-            }
-            raw_json.to_owned()
-        };
-
         let full_text = full_attach.text().await.expect("full SSE text");
         let full_events = parse_sse_events(&full_text);
         let alpha_id = full_events
             .iter()
             .find_map(|(id, data)| {
-                decode_chunk(data)
+                decode_sse_chunk(data)
                     .contains("alpha")
                     .then_some(*id)
                     .flatten()
@@ -817,7 +808,7 @@ async fn rfc0009_03_job_reattach_across_restart_and_last_event_id_resume() {
         let resumed_body = resumed_attach.text().await.expect("resumed SSE text");
         let resumed_decoded: String = parse_sse_events(&resumed_body)
             .into_iter()
-            .map(|(_, data)| decode_chunk(&data))
+            .map(|(_, data)| decode_sse_chunk(&data))
             .collect();
         assert!(
             !resumed_decoded.contains("alpha"),
@@ -1089,10 +1080,11 @@ async fn rfc0009_05_terminal_and_lease_reattach_across_restart() {
                         "channel.observe(terminal)",
                     ],
                     "profiles": {
+                        "axp.execution": ["1.0"],
+                        "axp.state": ["1.0"],
                         "axp.channel": ["0.1"],
                         "axp.terminal": ["0.1"],
                         "axp.lease": ["0.1"],
-                        "axp.state": ["0.2"],
                     },
                 }),
             )
