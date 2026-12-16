@@ -37,4 +37,4 @@ These are known limits:
 - An operating system sandbox shares the host kernel, so it does not stop a kernel exploit.
 - A sandbox does not stop prompt injection. It limits what an injected agent can do.
 
-The [architecture document](docs/AXP-ARCHITECTURE.md#7-security-model-zero-trust-local-execution) describes the security model.
+The [architecture document](docs/AXP-ARCHITECTURE.md#7-security-model-zero-trust-local-execution) describes the security model, and the [threat model](docs/THREAT-MODEL.md) maps guarantees to CI test coverage and known gaps.
