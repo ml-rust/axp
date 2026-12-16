@@ -321,6 +321,17 @@ impl PreparedDiscovery {
                 "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
             ));
         }
+        let supported_versions = if policy.min_protocol_version == axp_proto::PROTOCOL_VERSION_0_1 {
+            vec![
+                axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
+                axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+            ]
+        } else {
+            axp_proto::supported_versions_for_min(
+                &policy.min_protocol_version,
+                axp_proto::MAX_V1_MINOR,
+            )
+        };
         let doc = DiscoveryDocument::new(
             "axp",
             PROTOCOL_VERSION,
@@ -330,7 +341,8 @@ impl PreparedDiscovery {
             AXP_DOCS_URL,
             endpoints,
             quickstart,
-        );
+        )
+        .with_supported_versions(supported_versions);
 
         let json_bytes = Bytes::from(
             serde_json::to_vec(&doc).expect("DiscoveryDocument JSON serialization is infallible"),

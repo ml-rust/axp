@@ -18,6 +18,7 @@ mod mcp_edge;
 mod router;
 mod state;
 mod state_subscribe;
+pub(crate) mod strict_validate;
 
 pub use axp_core::WindowsAppContainerMode;
 pub use discovery::{
