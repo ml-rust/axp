@@ -86,6 +86,8 @@ A CAD host with no directory opens a session with `"resources": []` and runs cap
 
 ### 1. Protocol version and compatibility policy
 
+> **Protocol `1.x`:** [RFC 0010](0010-v1-scope-and-compatibility.md) replaces the compatibility policy and the version of internal bridges. This section stays in force for `0.2.0`.
+
 - **Version:** `axp_proto::PROTOCOL_VERSION` becomes `"0.2.0"`. The protocol version is independent of crate versions. Release `0.3.0` ships protocol `0.2.0`.
 - **Previous version:** a `0.2.0` server also accepts `protocol_version: "0.1.0"` requests and answers them in the `0.1.0` shape. An omitted `protocol_version` means `"0.1.0"`. A host may disable `"0.1.0"` through server policy (for example `min_protocol_version: "0.2.0"`) when legacy implicit workspace-read semantics are undesired.
 - **Strict version matching:** a `0.2.0` server accepts only enabled versions from `{"0.1.0", "0.2.0"}`. Any other value fails with `invalid_params` (`-32602`), reason `unsupported_protocol_version`.
@@ -142,6 +144,8 @@ pub struct ResourceRef {
 - **Conformance:** the suite tests that delegation cannot widen resources or grants.
 
 ### 3. Profiles
+
+> **Protocol `1.x`:** [RFC 0010](0010-v1-scope-and-compatibility.md) replaces the profile versions, the meaning of an omitted `profiles`, the `code` member and the check order. This section stays in force for `0.2.0`.
 
 A profile is a named, versioned contract: a fixed set of methods, frames and fields.
 

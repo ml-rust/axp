@@ -52,3 +52,4 @@ or internal refactors that don't change observable behavior. Send those as a nor
 | [0007](0007-windows-process-token.md) | Windows Process-Token Sandbox | Accepted |
 | [0008](0008-vm-environments.md) | VM Environments on macOS and Windows | Accepted |
 | [0009](0009-reattach-running.md) | Running Process Trees Across a Host Restart | Accepted |
+| [0010](0010-v1-scope-and-compatibility.md) | v1 Scope and Compatibility Policy | Accepted |

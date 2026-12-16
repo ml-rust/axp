@@ -134,6 +134,8 @@ An agent that only needs the current screen reads it as host state:
 
 ### 1. Profiles and versioning
 
+> **Protocol `1.x`:** [RFC 0010](0010-v1-scope-and-compatibility.md) replaces the meaning of an omitted `profiles`. This section stays in force for `0.2.0`.
+
 | Profile | Version | Contents |
 | --- | --- | --- |
 | `axp.channel` | `0.1` | `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, `<base>/channel/attach`, the `ws` binding, channel grants and guarantees |
