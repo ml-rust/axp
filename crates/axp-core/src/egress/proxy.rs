@@ -924,7 +924,7 @@ impl EgressProxyHandle {
 
 impl Drop for EgressProxyHandle {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        self.trigger_shutdown();
         #[cfg(unix)]
         if let Some(path) = self.unix_socket_path.take() {
             let _ = std::fs::remove_file(path);
