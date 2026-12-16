@@ -24,6 +24,7 @@ use crate::{Error, Result, rpc};
 
 /// Initial handshake metadata sent by the server on channel attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChannelHello {
     /// The attached channel identifier.
     pub channel_id: ChannelId,
@@ -48,6 +49,29 @@ pub struct ChannelHello {
 }
 
 impl ChannelHello {
+    /// Construct a [`ChannelHello`] from the required handshake fields.
+    #[must_use]
+    pub fn new(
+        channel_id: ChannelId,
+        role: ChannelRole,
+        down_next_seq: u64,
+        up_next_seq: u64,
+        limits: ChannelLimits,
+    ) -> Self {
+        Self {
+            channel_id,
+            role,
+            down_next_seq,
+            up_next_seq,
+            limits,
+            control_epoch: None,
+            prior_epoch_end_seq: None,
+            prior_epoch_unknown: None,
+            lease_id: None,
+            pending: None,
+        }
+    }
+
     /// Settle an unacknowledged upstream sequence number from a prior control epoch
     /// using [`Self::prior_epoch_end_seq`] and [`Self::prior_epoch_unknown`] (RFC 0004 §4).
     pub fn settle_prior_up_seq(&self, seq: u64) -> Option<UpFrameSettlement> {
@@ -527,7 +551,7 @@ fn map_ws_error(err: WsError) -> Error {
         }
         return Error::HttpStatus(response.status().as_u16());
     }
-    Error::WebSocket(Box::new(err))
+    Error::from_tungstenite(err)
 }
 
 #[cfg(test)]

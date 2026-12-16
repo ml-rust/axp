@@ -38,12 +38,13 @@ pub(crate) async fn call<T, R>(
     base_url: &reqwest::Url,
     method: &'static str,
     params: &T,
+    timeout: Option<std::time::Duration>,
 ) -> Result<R>
 where
     T: Serialize + ?Sized,
     R: DeserializeOwned,
 {
-    call_with_bearer(http, base_url, method, params, None).await
+    call_with_bearer(http, base_url, method, params, None, timeout).await
 }
 
 pub(crate) async fn call_with_bearer<P, R>(
@@ -52,6 +53,7 @@ pub(crate) async fn call_with_bearer<P, R>(
     method: &'static str,
     params: &P,
     bearer: Option<&str>,
+    timeout: Option<std::time::Duration>,
 ) -> Result<R>
 where
     P: Serialize + ?Sized,
@@ -65,16 +67,16 @@ where
     };
     let mut request = http
         .post(base_url.clone())
-        .timeout(DEFAULT_RPC_TIMEOUT)
+        .timeout(timeout.unwrap_or(DEFAULT_RPC_TIMEOUT))
         .json(&body);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
     }
-    let response = request.send().await?;
+    let response = request.send().await.map_err(Error::from_reqwest)?;
     if !response.status().is_success() {
         return Err(Error::HttpStatus(response.status().as_u16()));
     }
-    let bytes = response.bytes().await?;
+    let bytes = response.bytes().await.map_err(Error::from_reqwest)?;
     let rpc: RpcResponse<R> = serde_json::from_slice(&bytes)?;
     decode_rpc_response(rpc)
 }
