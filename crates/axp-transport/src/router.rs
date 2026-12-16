@@ -1270,6 +1270,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn middleware_enforces_max_request_body_bytes() {
+        use tower::ServiceExt;
+
+        let router = build_router(
+            AppState::new()
+                .with_policy(crate::ServerPolicy::default().with_max_request_body_bytes(64)),
+        );
+
+        let oversized = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{{"pad":"{}"}}}}"#,
+            "a".repeat(32)
+        );
+        assert!(oversized.len() > 64);
+
+        let too_large_root = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized.clone()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(too_large_root.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let valid_body = r#"{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{}}"#;
+        assert!(valid_body.len() <= 64);
+
+        let ok_root = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(ok_root.status(), StatusCode::OK);
+
+        let too_large_mcp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(too_large_mcp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
     async fn rpc_handler_extracts_case_insensitive_bearer_for_session_open() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
