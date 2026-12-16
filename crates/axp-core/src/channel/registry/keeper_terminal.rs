@@ -1226,8 +1226,9 @@ impl ChannelRegistry {
             None
         };
 
-        if let Some(commit) = pending_reattach_lease_commit.as_ref() {
-            let _ = send_control_async(
+        let mut link_closed = false;
+        if let Some(commit) = pending_reattach_lease_commit.as_ref()
+            && send_control_async(
                 &mut stream,
                 &KeeperControl::LeaseCommit {
                     table_json: commit.table_json.clone(),
@@ -1235,20 +1236,30 @@ impl ChannelRegistry {
                     input: Some(commit.input),
                 },
             )
-            .await;
+            .await
+            .is_err()
+        {
+            link_closed = true;
         }
-        let _ =
-            send_control_async(&mut stream, &KeeperControl::TerminalFetch { from_seq: 0 }).await;
-        let _ = send_control_async(&mut stream, &KeeperControl::TerminalScreenReq).await;
+        if !link_closed
+            && send_control_async(&mut stream, &KeeperControl::TerminalFetch { from_seq: 0 })
+                .await
+                .is_err()
+        {
+            link_closed = true;
+        }
+        if !link_closed
+            && send_control_async(&mut stream, &KeeperControl::TerminalScreenReq)
+                .await
+                .is_err()
+        {
+            link_closed = true;
+        }
 
         let mut got_screen = false;
         let mut got_lease_commit = pending_reattach_lease_commit.is_none();
         let mut exited_info: Option<(KeeperExitReason, Option<i32>, Option<i32>)> = None;
-        let mut link_closed = false;
-        loop {
-            if got_screen && got_lease_commit {
-                break;
-            }
+        while !link_closed && !(got_screen && got_lease_commit) {
             match tokio::time::timeout(
                 Duration::from_secs(5),
                 recv_control_buffered(&mut stream, &mut read_buf),
@@ -1301,6 +1312,9 @@ impl ChannelRegistry {
                 Err(_) => break,
             }
         }
+        if exited_info.is_none() && !got_lease_commit {
+            link_closed = true;
+        }
 
         // A keeper whose tree ended before the restart sends `Exited` once its
         // retained frames are confirmed. The pump below waits for it.
@@ -1340,6 +1354,8 @@ impl ChannelRegistry {
                 map_keeper_exit_to_channel_close(reason, exit_code, signal);
             channel.transition_closed(close_reason, detail);
             channel.mark_source_finished();
+            channel.lease_table_returned();
+            drop(lease_gate);
             let _ = std::fs::remove_file(&spawn_log_path);
             return;
         }
