@@ -379,13 +379,13 @@ mod tests {
 
     #[test]
     fn sse_data_lines_decode_frames() {
-        let frame = LogEventFrame {
-            job_id: JobId("j_1".to_owned()),
-            seq: 0,
-            stream: LogStreamProto::Stdout,
-            data: b"hello\n".to_vec(),
-            ts_millis: 10,
-        };
+        let frame = LogEventFrame::new(
+            JobId("j_1".to_owned()),
+            0,
+            LogStreamProto::Stdout,
+            b"hello\n".to_vec(),
+            10,
+        );
         let body = format!(
             "id:0\ndata:{}\n\n",
             serde_json::to_string(&frame).expect("json")
@@ -396,13 +396,13 @@ mod tests {
 
     #[test]
     fn sse_multiple_data_lines_decode_one_frame() {
-        let frame = LogEventFrame {
-            job_id: JobId("j_2".to_owned()),
-            seq: 2,
-            stream: LogStreamProto::Stderr,
-            data: b"hello\nworld\n".to_vec(),
-            ts_millis: 12,
-        };
+        let frame = LogEventFrame::new(
+            JobId("j_2".to_owned()),
+            2,
+            LogStreamProto::Stderr,
+            b"hello\nworld\n".to_vec(),
+            12,
+        );
         let json = serde_json::to_string(&frame).expect("json");
         let split = json.find(',').expect("comma") + 1;
         let body = format!("id:2\ndata:{}\ndata:{}\n\n", &json[..split], &json[split..]);
@@ -414,13 +414,13 @@ mod tests {
 
     #[test]
     fn sse_decoder_handles_split_utf8_and_crlf_boundaries() {
-        let frame = LogEventFrame {
-            job_id: JobId("héllo".to_owned()),
-            seq: 7,
-            stream: LogStreamProto::Stdout,
-            data: b"hello\n".to_vec(),
-            ts_millis: 11,
-        };
+        let frame = LogEventFrame::new(
+            JobId("héllo".to_owned()),
+            7,
+            LogStreamProto::Stdout,
+            b"hello\n".to_vec(),
+            11,
+        );
         let body =
             "id:7\r\ndata:{\"job_id\":\"héllo\",\"seq\":7,\"stream\":\"stdout\",\"data\":[104,101,108,108,111,10],\"ts_millis\":11}\r\n\r\n"
                 .to_owned();
@@ -441,13 +441,13 @@ mod tests {
 
     #[test]
     fn sse_data_strips_single_optional_leading_space() {
-        let frame = LogEventFrame {
-            job_id: JobId("j_space".to_owned()),
-            seq: 4,
-            stream: LogStreamProto::Stdout,
-            data: b"ok\n".to_vec(),
-            ts_millis: 21,
-        };
+        let frame = LogEventFrame::new(
+            JobId("j_space".to_owned()),
+            4,
+            LogStreamProto::Stdout,
+            b"ok\n".to_vec(),
+            21,
+        );
         let json = serde_json::to_string(&frame).expect("json");
         let split = json.find(',').expect("comma") + 1;
         let body = format!(
@@ -461,27 +461,27 @@ mod tests {
 
     #[test]
     fn sse_decoder_handles_bare_cr_and_split_cr_lf() {
-        let frame0 = LogEventFrame {
-            job_id: JobId("j_cr".to_owned()),
-            seq: 0,
-            stream: LogStreamProto::Stdout,
-            data: b"zero\n".to_vec(),
-            ts_millis: 1,
-        };
-        let frame1 = LogEventFrame {
-            job_id: JobId("j_cr".to_owned()),
-            seq: 1,
-            stream: LogStreamProto::Stdout,
-            data: b"one\n".to_vec(),
-            ts_millis: 2,
-        };
-        let frame2 = LogEventFrame {
-            job_id: JobId("j_cr".to_owned()),
-            seq: 2,
-            stream: LogStreamProto::Stderr,
-            data: b"two\n".to_vec(),
-            ts_millis: 3,
-        };
+        let frame0 = LogEventFrame::new(
+            JobId("j_cr".to_owned()),
+            0,
+            LogStreamProto::Stdout,
+            b"zero\n".to_vec(),
+            1,
+        );
+        let frame1 = LogEventFrame::new(
+            JobId("j_cr".to_owned()),
+            1,
+            LogStreamProto::Stdout,
+            b"one\n".to_vec(),
+            2,
+        );
+        let frame2 = LogEventFrame::new(
+            JobId("j_cr".to_owned()),
+            2,
+            LogStreamProto::Stderr,
+            b"two\n".to_vec(),
+            3,
+        );
 
         let bare_cr = format!(
             "id:0\rdata:{}\r\rid:1\rdata:{}\r\r",
@@ -563,13 +563,13 @@ mod tests {
 
     #[test]
     fn sse_decoder_recovers_after_decode_error() {
-        let valid = LogEventFrame {
-            job_id: JobId("j_recover".to_owned()),
-            seq: 1,
-            stream: LogStreamProto::Stdout,
-            data: b"ok\n".to_vec(),
-            ts_millis: 9,
-        };
+        let valid = LogEventFrame::new(
+            JobId("j_recover".to_owned()),
+            1,
+            LogStreamProto::Stdout,
+            b"ok\n".to_vec(),
+            9,
+        );
         let valid_sse = format!(
             "id:1\ndata: {}\n\n",
             serde_json::to_string(&valid).expect("json")

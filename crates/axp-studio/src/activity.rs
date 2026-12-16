@@ -521,16 +521,17 @@ impl<A: StudioActor, S: Clone + Default> ActivityBus<A, S> {
                 (HostActor::Idle, false, None)
             }
         };
-        HostPresence {
+        let mut presence = HostPresence::new(
             actor,
             busy,
-            updated_at_millis: if guard.last_event_ms == 0 {
+            if guard.last_event_ms == 0 {
                 now_ms
             } else {
                 guard.last_event_ms
             },
-            reason,
-        }
+        );
+        presence.reason = reason;
+        presence
     }
 
     /// Stores the latest window geometry and mirrors it into the UI tree.
@@ -680,11 +681,7 @@ where
         ];
         all.into_iter()
             .filter(|(uri, _)| prefix.is_none_or(|p| uri.starts_with(p)))
-            .map(|(uri, revision)| StateSummary {
-                uri: uri.to_owned(),
-                content_type: JSON_CONTENT_TYPE.to_owned(),
-                revision,
-            })
+            .map(|(uri, revision)| StateSummary::new(uri, JSON_CONTENT_TYPE, revision))
             .collect()
     }
 
@@ -737,12 +734,7 @@ where
             }
             _ => return None,
         };
-        Some(StateEntry {
-            uri: uri.to_owned(),
-            content_type: JSON_CONTENT_TYPE.to_owned(),
-            revision,
-            value,
-        })
+        Some(StateEntry::new(uri, JSON_CONTENT_TYPE, revision, value))
     }
 }
 

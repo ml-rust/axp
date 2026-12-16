@@ -1410,10 +1410,7 @@ impl AppState {
             },
         );
 
-        Ok(JobAttachTicketResponse {
-            ticket: raw_ticket,
-            expires_at_millis,
-        })
+        Ok(JobAttachTicketResponse::new(raw_ticket, expires_at_millis))
     }
 
     /// Atomically redeem a single-use SSE attach ticket.

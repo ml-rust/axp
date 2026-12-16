@@ -1469,13 +1469,10 @@ impl JobEngine {
                 }
                 JobStatus::Failed {
                     reason: "job timed out".into(),
-                    detail: Some(axp_proto::ErrorDetail {
-                        kind: axp_proto::ErrorKind::Timeout,
-                        retryable: true,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: None,
-                    }),
+                    detail: Some(
+                        axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
+                            .with_retryable(true),
+                    ),
                 }
             }
             InProcessGuardOutcome::SemaphoreClosed => JobStatus::Failed {
@@ -1564,13 +1561,7 @@ impl JobEngine {
                 let _ = run.await;
                 JobStatus::Failed {
                     reason: "job timed out".into(),
-                    detail: Some(axp_proto::ErrorDetail {
-                        kind: axp_proto::ErrorKind::Timeout,
-                        retryable: true,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: None,
-                    }),
+                    detail: Some(axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)),
                 }
             }
 
@@ -1751,13 +1742,9 @@ impl JobEngine {
         } else if timed_out {
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(axp_proto::ErrorDetail {
-                    kind: axp_proto::ErrorKind::Timeout,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                }),
+                detail: Some(
+                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true),
+                ),
             }
         } else if cancelled {
             JobStatus::Killed
@@ -1773,13 +1760,10 @@ impl JobEngine {
                 },
                 Err(_) => JobStatus::Failed {
                     reason: "timed out waiting for child exit".into(),
-                    detail: Some(axp_proto::ErrorDetail {
-                        kind: axp_proto::ErrorKind::Timeout,
-                        retryable: true,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: None,
-                    }),
+                    detail: Some(
+                        axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
+                            .with_retryable(true),
+                    ),
                 },
             }
         };
@@ -1993,9 +1977,9 @@ impl JobEngine {
         // Ownership check first: unknown or wrong-session → JobNotFound.
         self.lookup_owned(&req.session_id, &req.job_id)?;
         match self.kill_job(&req.job_id) {
-            Ok(()) => Ok(JobCancelResponse { ok: true }),
+            Ok(()) => Ok(JobCancelResponse::new(true)),
             // Already signalled or finished — owned, but nothing new to cancel.
-            Err(Error::JobNotFound(_)) => Ok(JobCancelResponse { ok: false }),
+            Err(Error::JobNotFound(_)) => Ok(JobCancelResponse::new(false)),
             Err(e) => Err(e),
         }
     }
@@ -2098,15 +2082,15 @@ impl JobEngine {
         let reattach_enabled = !self.reattach_window().is_zero();
         let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
         let j = handle.read().unwrap_or_else(|p| p.into_inner());
-        Ok(axp_proto::JobStatusResponse {
-            job_id: req.job_id.clone(),
-            status: j.status.clone().into(),
-            seq: j
-                .replay_log
+        let mut resp = axp_proto::JobStatusResponse::new(
+            req.job_id.clone(),
+            j.status.clone().into(),
+            j.replay_log
                 .next_seq()
                 .max(j.next_event_seq.saturating_sub(1)),
-            reattachable: reattach_enabled.then_some(j.reattachable),
-        })
+        );
+        resp.reattachable = reattach_enabled.then_some(j.reattachable);
+        Ok(resp)
     }
 
     /// The inline response for a job that ended or waits for approval.
@@ -2133,24 +2117,22 @@ impl JobEngine {
                     byte_len,
                     ..
                 } => {
-                    artifacts.push(ArtifactRef {
-                        artifact_id: artifact_id.clone(),
-                        media_type: media_type.clone(),
-                        byte_len: *byte_len,
-                        filename: None,
-                    });
+                    artifacts.push(ArtifactRef::new(
+                        artifact_id.clone(),
+                        media_type.clone(),
+                        *byte_len,
+                    ));
                 }
                 _ => {}
             }
         }
-        JobStartResponse {
-            job_id: job_id.clone(),
-            status: Some(job.status.clone().into()),
-            result,
-            revision,
-            undo_token,
-            artifacts,
-        }
+        let mut resp = JobStartResponse::new(job_id.clone())
+            .with_status(job.status.clone().into())
+            .with_artifacts(artifacts);
+        resp.result = result;
+        resp.revision = revision;
+        resp.undo_token = undo_token;
+        resp
     }
 
     /// Wait up to `wait_ms` (clamped to 30,000 ms) for `job_id` to reach a terminal state
@@ -2193,14 +2175,7 @@ impl JobEngine {
             }
 
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Ok(JobStartResponse {
-                    job_id: job_id.clone(),
-                    status: None,
-                    result: None,
-                    revision: None,
-                    undo_token: None,
-                    artifacts: Vec::new(),
-                });
+                return Ok(JobStartResponse::new(job_id.clone()));
             }
         }
     }
@@ -2348,7 +2323,7 @@ impl JobEngine {
             });
         }
 
-        Ok(JobRespondResponse { ok: true })
+        Ok(JobRespondResponse::new(true))
     }
 }
 
@@ -2429,13 +2404,13 @@ fn event_to_frame(job_id: &JobId, ev: &LogEvent) -> axp_proto::LogEventFrame {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    axp_proto::LogEventFrame {
-        job_id: job_id.clone(),
-        seq: ev.seq,
-        stream: stream_to_proto(ev.stream),
-        data: ev.data.to_vec(),
+    axp_proto::LogEventFrame::new(
+        job_id.clone(),
+        ev.seq,
+        stream_to_proto(ev.stream),
+        ev.data.to_vec(),
         ts_millis,
-    }
+    )
 }
 
 /// Maximum number of log frames staged per lock acquisition in [`JobLogStream::next`].
@@ -3708,13 +3683,8 @@ async fn drive_resolved_command(
 
 #[allow(dead_code)]
 pub(crate) fn cpu_time_limit_error_detail() -> axp_proto::ErrorDetail {
-    axp_proto::ErrorDetail {
-        kind: axp_proto::ErrorKind::Timeout,
-        retryable: false,
-        retry_after_ms: None,
-        field_path: None,
-        details: Some(serde_json::json!({ "reason": "cpu_time_limit" })),
-    }
+    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
+        .with_details(serde_json::json!({ "reason": "cpu_time_limit" }))
 }
 
 /// A process tree that [`JobEngine::spawn_windows_tree`] started. The tree owns
@@ -4242,13 +4212,10 @@ impl JobEngine {
             } else if timed_out {
                 JobStatus::Failed {
                     reason: "job timed out".to_owned(),
-                    detail: Some(axp_proto::ErrorDetail {
-                        kind: axp_proto::ErrorKind::Timeout,
-                        retryable: true,
-                        retry_after_ms: None,
-                        field_path: None,
-                        details: None,
-                    }),
+                    detail: Some(
+                        axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
+                            .with_retryable(true),
+                    ),
                 }
             } else if cancelled {
                 JobStatus::Killed
@@ -4519,22 +4486,16 @@ mod tests {
     }
 
     fn command_req(session_id: &SessionId, command: &str) -> JobStartRequest {
-        JobStartRequest {
-            session_id: session_id.clone(),
-            // The engine never reads `cap_token` (authentication is enforced at
-            // the transport layer); a placeholder keeps these unit tests focused
-            // on engine behavior.
-            cap_token: "ct_test".into(),
-            payload: JobPayload::Command {
+        // The engine never reads `cap_token` (authentication is enforced at
+        // the transport layer); a placeholder keeps these unit tests focused
+        // on engine behavior.
+        JobStartRequest::new(
+            session_id.clone(),
+            "ct_test",
+            JobPayload::Command {
                 command: command.into(),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        }
+        )
     }
 
     #[cfg(feature = "codemode")]
@@ -4639,17 +4600,11 @@ mod tests {
     }
 
     fn code_req(session_id: &SessionId, code: String, lang: Option<String>) -> JobStartRequest {
-        JobStartRequest {
-            session_id: session_id.clone(),
-            cap_token: "ct_test".into(),
-            payload: JobPayload::Code { code, lang },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        }
+        JobStartRequest::new(
+            session_id.clone(),
+            "ct_test",
+            JobPayload::Code { code, lang },
+        )
     }
 
     /// Poll a job's status until it reaches a terminal state, with a bounded
@@ -4878,11 +4833,8 @@ mod tests {
             Some("wasm-component".into()),
         );
         let id = h.engine.start(&req).await.expect("start");
-        let cancel_req = axp_proto::JobCancelRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: id.clone(),
-        };
+        let cancel_req =
+            axp_proto::JobCancelRequest::new(h.session_id.clone(), "ct_test", id.clone());
 
         let resp = h.engine.cancel(&cancel_req).expect("cancel");
         assert!(
@@ -4992,20 +4944,14 @@ mod tests {
     }
 
     fn capability_req(session_id: &SessionId, name: &str) -> JobStartRequest {
-        JobStartRequest {
-            session_id: session_id.clone(),
-            cap_token: "ct_test".into(),
-            payload: JobPayload::Capability {
+        JobStartRequest::new(
+            session_id.clone(),
+            "ct_test",
+            JobPayload::Capability {
                 name: name.into(),
                 params: serde_json::json!({}),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        }
+        )
     }
 
     #[cfg(feature = "codemode")]
@@ -5050,11 +4996,8 @@ mod tests {
         )]));
         let req = capability_code_req(&h.session_id, "sleepy", "{}");
         let id = h.engine.start(&req).await.expect("start");
-        let cancel_req = axp_proto::JobCancelRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: id.clone(),
-        };
+        let cancel_req =
+            axp_proto::JobCancelRequest::new(h.session_id.clone(), "ct_test", id.clone());
 
         let resp = h.engine.cancel(&cancel_req).expect("cancel");
         assert!(
@@ -5163,11 +5106,8 @@ mod tests {
         let req = command_req(&h.session_id, "sleep 30");
         let id = h.engine.start(&req).await.expect("start");
         // Cancel immediately so the test stays fast.
-        let cancel_req = axp_proto::JobCancelRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: id.clone(),
-        };
+        let cancel_req =
+            axp_proto::JobCancelRequest::new(h.session_id.clone(), "ct_test", id.clone());
         let resp = h.engine.cancel(&cancel_req).expect("cancel");
         assert!(resp.ok, "cancel should return ok=true for a running job");
         let status = poll_terminal(&h.engine, &id).await;
@@ -5182,11 +5122,8 @@ mod tests {
         let id = h.engine.start(&req).await.expect("start");
         // Allow the shell time to spawn the background grandchild holding stdout.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let cancel_req = axp_proto::JobCancelRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: id.clone(),
-        };
+        let cancel_req =
+            axp_proto::JobCancelRequest::new(h.session_id.clone(), "ct_test", id.clone());
         let resp = h.engine.cancel(&cancel_req).expect("cancel");
         assert!(resp.ok, "cancel should return ok=true for a running job");
         let status = poll_terminal(&h.engine, &id).await;
@@ -5414,20 +5351,15 @@ mod tests {
         ]));
 
         // Attenuate job to `tool:read_file` only -> outside path must be denied.
-        let mut denied_req = JobStartRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            payload: JobPayload::Capability {
+        let mut denied_req = JobStartRequest::new(
+            h.session_id.clone(),
+            "ct_test",
+            JobPayload::Capability {
                 name: "read_file".into(),
                 params: serde_json::json!({ "path": secret_canon.to_string_lossy() }),
             },
-            cwd: None,
-            capabilities: vec![Capability("tool:read_file".into())],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        )
+        .with_capabilities(vec![Capability("tool:read_file".into())]);
         assert!(matches!(
             h.engine.start(&denied_req).await,
             Err(Error::CapabilityDenied { ref required }) if required.starts_with("fs.read(")
@@ -5487,20 +5419,14 @@ mod tests {
         );
         assert!(policy.allow_proc_spawn);
 
-        let req = JobStartRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            payload: JobPayload::Capability {
+        let req = JobStartRequest::new(
+            h.session_id.clone(),
+            "ct_test",
+            JobPayload::Capability {
                 name: "read_file".into(),
                 params: serde_json::json!({ "path": "-n" }),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let id = h.engine.start(&req).await.expect("start");
         let status = poll_terminal(&h.engine, &id).await;
         assert_eq!(status, JobStatus::Exited { code: 0 });
@@ -5548,20 +5474,12 @@ mod tests {
     use axp_proto::{JobAttachRequest, JobStatusProto, JobStatusRequest, LogStreamProto};
 
     fn attach_req(session_id: &SessionId, job_id: &JobId, from_offset: u64) -> JobAttachRequest {
-        JobAttachRequest {
-            session_id: session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: job_id.clone(),
-            from_offset,
-        }
+        JobAttachRequest::new(session_id.clone(), "ct_test", job_id.clone())
+            .with_from_offset(from_offset)
     }
 
     fn status_req(session_id: &SessionId, job_id: &JobId) -> JobStatusRequest {
-        JobStatusRequest {
-            session_id: session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: job_id.clone(),
-        }
+        JobStatusRequest::new(session_id.clone(), "ct_test", job_id.clone())
     }
 
     /// Concatenate the stdout bytes across a slice of collected frames.
@@ -5736,11 +5654,7 @@ mod tests {
 
         // Use a completely different session id — ownership check must reject it.
         let wrong = SessionId("s_wrong".into());
-        let cancel_req = axp_proto::JobCancelRequest {
-            session_id: wrong,
-            cap_token: "ct_test".into(),
-            job_id: id.clone(),
-        };
+        let cancel_req = axp_proto::JobCancelRequest::new(wrong, "ct_test", id.clone());
         let result = h.engine.cancel(&cancel_req);
         assert!(
             matches!(result, Err(Error::JobNotFound(_))),
@@ -5748,11 +5662,8 @@ mod tests {
         );
 
         // Clean up: cancel the real job so the tokio task doesn't linger.
-        let real_req = axp_proto::JobCancelRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: id.clone(),
-        };
+        let real_req =
+            axp_proto::JobCancelRequest::new(h.session_id.clone(), "ct_test", id.clone());
         let _ = h.engine.cancel(&real_req);
         poll_terminal(&h.engine, &id).await;
     }
@@ -5765,11 +5676,8 @@ mod tests {
         poll_terminal(&h.engine, &id).await;
 
         // Job is finished — cancel should return ok=false (owned but already done).
-        let cancel_req = axp_proto::JobCancelRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            job_id: id.clone(),
-        };
+        let cancel_req =
+            axp_proto::JobCancelRequest::new(h.session_id.clone(), "ct_test", id.clone());
         let resp = h
             .engine
             .cancel(&cancel_req)
@@ -6098,13 +6006,9 @@ mod tests {
             status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(axp_proto::ErrorDetail {
-                    kind: axp_proto::ErrorKind::Timeout,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                }),
+                detail: Some(
+                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
+                ),
             }
         );
     }
@@ -6125,13 +6029,9 @@ mod tests {
             status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(axp_proto::ErrorDetail {
-                    kind: axp_proto::ErrorKind::Timeout,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                }),
+                detail: Some(
+                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
+                ),
             }
         );
     }
@@ -6151,13 +6051,9 @@ mod tests {
             status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(axp_proto::ErrorDetail {
-                    kind: axp_proto::ErrorKind::Timeout,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                }),
+                detail: Some(
+                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
+                ),
             }
         );
     }
@@ -6255,11 +6151,11 @@ mod tests {
         }
         let status = h
             .engine
-            .status(&axp_proto::JobStatusRequest {
-                session_id: h.session_id.clone(),
-                cap_token: "ct_test".into(),
-                job_id: keyed.clone(),
-            })
+            .status(&axp_proto::JobStatusRequest::new(
+                h.session_id.clone(),
+                "ct_test",
+                keyed.clone(),
+            ))
             .expect("status");
         assert!(
             matches!(status.status, JobStatusProto::Exited { code: 0 }),
@@ -6572,20 +6468,14 @@ mod tests {
             true,
             provider,
         );
-        let req = JobStartRequest {
-            session_id: h.session_id.clone(),
-            cap_token: "ct_test".into(),
-            payload: JobPayload::Capability {
+        let req = JobStartRequest::new(
+            h.session_id.clone(),
+            "ct_test",
+            JobPayload::Capability {
                 name: "mesh_solve".into(),
                 params: serde_json::json!({ "mesh": { "elements": [1, 0] } }),
             },
-            cwd: None,
-            capabilities: vec![],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        };
+        );
         let err = h.engine.start(&req).await.unwrap_err();
         assert!(
             matches!(err, Error::SchemaValidation { ref field_path, .. } if field_path == "/mesh/elements/1"),
@@ -6696,11 +6586,11 @@ mod tests {
 
         let cancel_resp = h
             .engine
-            .cancel(&JobCancelRequest {
-                session_id: h.session_id.clone(),
-                cap_token: "ct_test".into(),
-                job_id: id.clone(),
-            })
+            .cancel(&JobCancelRequest::new(
+                h.session_id.clone(),
+                "ct_test",
+                id.clone(),
+            ))
             .expect("cancel");
         assert!(cancel_resp.ok);
         let status = poll_terminal(&h.engine, &id).await;
@@ -6741,13 +6631,9 @@ mod tests {
             timeout_status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(axp_proto::ErrorDetail {
-                    kind: axp_proto::ErrorKind::Timeout,
-                    retryable: true,
-                    retry_after_ms: None,
-                    field_path: None,
-                    details: None,
-                }),
+                detail: Some(
+                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
+                ),
             }
         );
     }
@@ -7323,20 +7209,14 @@ mod tests {
             )
             .expect("open denied session");
 
-        let req_denied = JobStartRequest {
-            session_id: sid_denied,
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let req_denied = JobStartRequest::new(
+            sid_denied,
+            String::new(),
+            JobPayload::Capability {
                 name: "read_file".to_owned(),
                 params: serde_json::json!({ "path": "hello.txt" }),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            dry_run: false,
-            wait_ms: None,
-            idempotency_key: None,
-            expected_revision: None,
-        };
+        );
         let err = engine
             .start(&req_denied)
             .await
@@ -7362,20 +7242,14 @@ mod tests {
             )
             .expect("open allowed session");
 
-        let req_allowed = JobStartRequest {
-            session_id: sid_allowed,
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        let req_allowed = JobStartRequest::new(
+            sid_allowed,
+            String::new(),
+            JobPayload::Capability {
                 name: "read_file".to_owned(),
                 params: serde_json::json!({ "path": "hello.txt" }),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            dry_run: false,
-            wait_ms: None,
-            idempotency_key: None,
-            expected_revision: None,
-        };
+        );
         engine
             .start(&req_allowed)
             .await

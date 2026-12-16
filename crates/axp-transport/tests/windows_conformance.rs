@@ -52,13 +52,8 @@ fn rfc0007_01_server_policy_and_error_wire_shapes() {
     assert_eq!(wire["skipped_reparse_points"], 1);
     assert_eq!(wire["labelled"], 42);
 
-    let timeout_detail = ErrorDetail {
-        kind: ErrorKind::Timeout,
-        retryable: false,
-        retry_after_ms: None,
-        field_path: None,
-        details: Some(json!({ "reason": "cpu_time_limit" })),
-    };
+    let timeout_detail =
+        ErrorDetail::new(ErrorKind::Timeout).with_details(json!({ "reason": "cpu_time_limit" }));
     let timeout_wire: Value =
         serde_json::to_value(&timeout_detail).expect("serialize timeout ErrorDetail");
     assert_eq!(timeout_wire["kind"], "timeout");

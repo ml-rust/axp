@@ -279,11 +279,11 @@ impl StateProvider for TerminalScreenStore {
             .filter_map(|(id, entry)| {
                 let uri = screen_uri(id);
                 if prefix.is_none_or(|p| uri.starts_with(p)) {
-                    Some(StateSummary {
+                    Some(StateSummary::new(
                         uri,
-                        content_type: SNAPSHOT_CONTENT_TYPE.to_owned(),
-                        revision: entry.revision,
-                    })
+                        SNAPSHOT_CONTENT_TYPE.to_owned(),
+                        entry.revision,
+                    ))
                 } else {
                     None
                 }
@@ -325,12 +325,12 @@ impl StateProvider for TerminalScreenStore {
             (snapshot, entry.revision)
         };
         let value = serde_json::to_value(snapshot).ok()?;
-        Some(StateEntry {
-            uri: uri.to_owned(),
-            content_type: SNAPSHOT_CONTENT_TYPE.to_owned(),
+        Some(StateEntry::new(
+            uri.to_owned(),
+            SNAPSHOT_CONTENT_TYPE.to_owned(),
             revision,
             value,
-        })
+        ))
     }
 }
 
@@ -449,32 +449,20 @@ mod tests {
         let mut profiles = BTreeMap::new();
         profiles.insert(
             axp_proto::PROFILE_CORE.to_owned(),
-            NegotiatedProfile {
-                version: "0.2".to_owned(),
-                optional: Vec::new(),
-            },
+            NegotiatedProfile::new("0.2"),
         );
         profiles.insert(
             axp_proto::PROFILE_CHANNEL.to_owned(),
-            NegotiatedProfile {
-                version: "0.1".to_owned(),
-                optional: Vec::new(),
-            },
+            NegotiatedProfile::new("0.1"),
         );
         profiles.insert(
             axp_proto::PROFILE_TERMINAL.to_owned(),
-            NegotiatedProfile {
-                version: "0.1".to_owned(),
-                optional: vec!["snapshot".to_owned()],
-            },
+            NegotiatedProfile::new("0.1").with_optional(vec!["snapshot".to_owned()]),
         );
         if include_state {
             profiles.insert(
                 axp_proto::PROFILE_STATE.to_owned(),
-                NegotiatedProfile {
-                    version: "0.2".to_owned(),
-                    optional: Vec::new(),
-                },
+                NegotiatedProfile::new("0.2"),
             );
         }
         SessionOptions {

@@ -256,13 +256,15 @@ impl AuditTracker {
             let mut list: Vec<EgressDestinationSummary> = st
                 .destinations
                 .iter()
-                .map(|((host, port), stats)| EgressDestinationSummary {
-                    host: host.clone(),
-                    port: *port,
-                    allowed: stats.allowed,
-                    denied: stats.denied,
-                    bytes_up: stats.bytes_up,
-                    bytes_down: stats.bytes_down,
+                .map(|((host, port), stats)| {
+                    EgressDestinationSummary::new(
+                        host.clone(),
+                        *port,
+                        stats.allowed,
+                        stats.denied,
+                        stats.bytes_up,
+                        stats.bytes_down,
+                    )
                 })
                 .collect();
             list.sort_by(|a, b| {

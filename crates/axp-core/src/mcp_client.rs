@@ -339,11 +339,13 @@ impl Provider for McpStdioClientProvider {
     fn describe(&self, local_name: &str) -> Result<CapabilityDetail> {
         self.tools
             .get(local_name)
-            .map(|tool| CapabilityDetail {
-                signature: format!("{}(input: object): string", tool.name),
-                schema: tool.schema.clone(),
-                output_schema: None,
-                annotations: tool.annotations,
+            .map(|tool| {
+                let mut detail = CapabilityDetail::new(
+                    format!("{}(input: object): string", tool.name),
+                    tool.schema.clone(),
+                );
+                detail.annotations = tool.annotations;
+                detail
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),
@@ -460,11 +462,11 @@ async fn discover_tools(
                 }),
                 Some(s) => s,
             };
-            let annotations = tool.annotations.map(|ann| CapabilityAnnotations {
-                read_only: ann.read_only_hint,
-                destructive: ann.destructive_hint,
-                idempotent: ann.idempotent_hint,
-                requires_approval: false,
+            let annotations = tool.annotations.map(|ann| {
+                CapabilityAnnotations::new()
+                    .with_read_only(ann.read_only_hint)
+                    .with_destructive(ann.destructive_hint)
+                    .with_idempotent(ann.idempotent_hint)
             });
 
             match tools.entry(tool.name.clone()) {
@@ -835,20 +837,14 @@ done
                 .expect("open denied session");
 
             let denied_err = runtime
-                .start_job(&JobStartRequest {
-                    session_id: denied_sid,
-                    cap_token: String::new(),
-                    payload: JobPayload::Capability {
+                .start_job(&JobStartRequest::new(
+                    denied_sid,
+                    String::new(),
+                    JobPayload::Capability {
                         name: "echo_tool".into(),
                         params: json!({"msg": "hi"}),
                     },
-                    cwd: None,
-                    capabilities: Vec::new(),
-                    idempotency_key: None,
-                    dry_run: false,
-                    expected_revision: None,
-                    wait_ms: None,
-                })
+                ))
                 .await
                 .expect_err("in-process MCP call must be denied when opt-in is false");
             assert!(matches!(denied_err, Error::CapabilityDenied { .. }));
@@ -882,20 +878,14 @@ done
             );
 
             let job_id = runtime
-                .start_job(&JobStartRequest {
-                    session_id: sid.clone(),
-                    cap_token: String::new(),
-                    payload: JobPayload::Capability {
+                .start_job(&JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
                         name: "echo_tool".into(),
                         params: json!({"msg": "hello"}),
                     },
-                    cwd: None,
-                    capabilities: Vec::new(),
-                    idempotency_key: None,
-                    dry_run: false,
-                    expected_revision: None,
-                    wait_ms: None,
-                })
+                ))
                 .await
                 .expect("start echo_tool");
 
@@ -918,20 +908,14 @@ done
             assert_eq!(terminal_status, Some(JobStatusProto::Exited { code: 0 }));
 
             let fail_job_id = runtime
-                .start_job(&JobStartRequest {
-                    session_id: sid.clone(),
-                    cap_token: String::new(),
-                    payload: JobPayload::Capability {
+                .start_job(&JobStartRequest::new(
+                    sid.clone(),
+                    String::new(),
+                    JobPayload::Capability {
                         name: "fail_tool".into(),
                         params: json!({}),
                     },
-                    cwd: None,
-                    capabilities: Vec::new(),
-                    idempotency_key: None,
-                    dry_run: false,
-                    expected_revision: None,
-                    wait_ms: None,
-                })
+                ))
                 .await
                 .expect("start fail_tool");
 

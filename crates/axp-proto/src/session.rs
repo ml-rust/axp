@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct ResourceRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -24,6 +25,21 @@ pub struct ResourceRef {
 }
 
 impl ResourceRef {
+    #[must_use]
+    pub fn new(kind: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            host: None,
+            kind: kind.into(),
+            id: id.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
+        self
+    }
+
     /// Convenience constructor for a local workspace resource reference.
     #[must_use]
     pub fn workspace(id: impl Into<String>) -> Self {
@@ -52,10 +68,27 @@ impl ResourceRef {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct NegotiatedProfile {
     pub version: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional: Vec<String>,
+}
+
+impl NegotiatedProfile {
+    #[must_use]
+    pub fn new(version: impl Into<String>) -> Self {
+        Self {
+            version: version.into(),
+            optional: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_optional(mut self, optional: Vec<String>) -> Self {
+        self.optional = optional;
+        self
+    }
 }
 
 /// Enforcement mechanism backing a capability grant (v0.2+).
@@ -84,11 +117,29 @@ pub enum EnforcedBy {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct GrantReport {
     pub grant: Capability,
     pub enforced_by: EnforcedBy,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guarantees: Vec<String>,
+}
+
+impl GrantReport {
+    #[must_use]
+    pub fn new(grant: Capability, enforced_by: EnforcedBy) -> Self {
+        Self {
+            grant,
+            enforced_by,
+            guarantees: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_guarantees(mut self, guarantees: Vec<String>) -> Self {
+        self.guarantees = guarantees;
+        self
+    }
 }
 
 /// Session lifecycle metadata reported on `session.open` (v0.2+).
@@ -98,12 +149,38 @@ pub struct GrantReport {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionLifecycle {
     pub durable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reattach_running: Option<bool>,
+}
+
+impl SessionLifecycle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_durable(mut self, durable: bool) -> Self {
+        self.durable = durable;
+        self
+    }
+
+    #[must_use]
+    pub fn with_idle_timeout_ms(mut self, idle_timeout_ms: u64) -> Self {
+        self.idle_timeout_ms = Some(idle_timeout_ms);
+        self
+    }
+
+    #[must_use]
+    pub fn with_reattach_running(mut self, reattach_running: bool) -> Self {
+        self.reattach_running = Some(reattach_running);
+        self
+    }
 }
 
 /// `session.open` request: open an isolated session over a workspace at a declared tier.
@@ -113,6 +190,7 @@ pub struct SessionLifecycle {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionOpenRequest {
     /// Filesystem path to the isolated workspace root; when omitted, uses server default if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,6 +264,27 @@ impl SessionOpenRequest {
         }
     }
 
+    /// Sets `workspace`.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
+
+    /// Sets `protocol_version`.
+    #[must_use]
+    pub fn with_protocol_version(mut self, protocol_version: impl Into<String>) -> Self {
+        self.protocol_version = Some(protocol_version.into());
+        self
+    }
+
+    /// Sets `features`.
+    #[must_use]
+    pub fn with_features(mut self, features: Vec<String>) -> Self {
+        self.features = features;
+        self
+    }
+
     /// Sets `sandbox_tier`.
     #[must_use]
     pub fn with_sandbox_tier(mut self, tier: EnforcementTier) -> Self {
@@ -243,6 +342,7 @@ impl SessionOpenRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionOpenResponse {
     /// The assigned session identifier.
     pub session_id: SessionId,
@@ -273,6 +373,70 @@ pub struct SessionOpenResponse {
     pub lifecycle: Option<SessionLifecycle>,
 }
 
+impl SessionOpenResponse {
+    #[must_use]
+    pub fn new(
+        session_id: SessionId,
+        granted_tier: EnforcementTier,
+        cap_token: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id,
+            granted_tier,
+            cap_token: cap_token.into(),
+            protocol_version: None,
+            features: Vec::new(),
+            host_id: None,
+            resources: None,
+            profiles: None,
+            grants: None,
+            lifecycle: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_protocol_version(mut self, protocol_version: impl Into<String>) -> Self {
+        self.protocol_version = Some(protocol_version.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_features(mut self, features: Vec<String>) -> Self {
+        self.features = features;
+        self
+    }
+
+    #[must_use]
+    pub fn with_host_id(mut self, host_id: impl Into<String>) -> Self {
+        self.host_id = Some(host_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_resources(mut self, resources: Vec<ResourceRef>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: BTreeMap<String, NegotiatedProfile>) -> Self {
+        self.profiles = Some(profiles);
+        self
+    }
+
+    #[must_use]
+    pub fn with_grants(mut self, grants: Vec<GrantReport>) -> Self {
+        self.grants = Some(grants);
+        self
+    }
+
+    #[must_use]
+    pub fn with_lifecycle(mut self, lifecycle: SessionLifecycle) -> Self {
+        self.lifecycle = Some(lifecycle);
+        self
+    }
+}
+
 impl std::fmt::Debug for SessionOpenResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionOpenResponse")
@@ -297,6 +461,7 @@ impl std::fmt::Debug for SessionOpenResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionDelegateRequest {
     /// Parent session identifier to delegate from.
     pub session_id: SessionId,
@@ -317,6 +482,36 @@ pub struct SessionDelegateRequest {
 }
 
 impl SessionDelegateRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            capabilities: Vec::new(),
+            ttl_secs: None,
+            allow_in_process_providers: None,
+            resources: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.ttl_secs = Some(ttl_secs);
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_in_process_providers(mut self, allow: bool) -> Self {
+        self.allow_in_process_providers = Some(allow);
+        self
+    }
+
     /// Sets `resources` for attenuated child delegation.
     #[must_use]
     pub fn with_resources(mut self, resources: Vec<ResourceRef>) -> Self {
@@ -348,6 +543,7 @@ impl std::fmt::Debug for SessionDelegateRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionDelegateResponse {
     /// The assigned child session identifier.
     pub session_id: SessionId,
@@ -361,6 +557,35 @@ pub struct SessionDelegateResponse {
     /// Optional v0.2 grant enforcement reports for the child session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<Vec<GrantReport>>,
+}
+
+impl SessionDelegateResponse {
+    #[must_use]
+    pub fn new(
+        session_id: SessionId,
+        granted_tier: EnforcementTier,
+        cap_token: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id,
+            granted_tier,
+            cap_token: cap_token.into(),
+            resources: None,
+            grants: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_resources(mut self, resources: Vec<ResourceRef>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    #[must_use]
+    pub fn with_grants(mut self, grants: Vec<GrantReport>) -> Self {
+        self.grants = Some(grants);
+        self
+    }
 }
 
 impl std::fmt::Debug for SessionDelegateResponse {
@@ -382,11 +607,22 @@ impl std::fmt::Debug for SessionDelegateResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionCloseRequest {
     /// The session to close.
     pub session_id: SessionId,
     /// Opaque capability token proving authority over the session.
     pub cap_token: String,
+}
+
+impl SessionCloseRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SessionCloseRequest {
@@ -405,9 +641,17 @@ impl std::fmt::Debug for SessionCloseRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionCloseResponse {
     /// True when the session was closed.
     pub ok: bool,
+}
+
+impl SessionCloseResponse {
+    #[must_use]
+    pub fn new(ok: bool) -> Self {
+        Self { ok }
+    }
 }
 
 /// `session.audit` request: read audit events for a live session.
@@ -417,11 +661,22 @@ pub struct SessionCloseResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionAuditRequest {
     /// The live session to read audit events from.
     pub session_id: SessionId,
     /// Opaque capability token proving authority over the session.
     pub cap_token: String,
+}
+
+impl SessionAuditRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SessionAuditRequest {
@@ -440,9 +695,17 @@ impl std::fmt::Debug for SessionAuditRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionAuditResponse {
     /// Ordered audit events recorded for the live session.
     pub events: Vec<SessionAuditEvent>,
+}
+
+impl SessionAuditResponse {
+    #[must_use]
+    pub fn new(events: Vec<SessionAuditEvent>) -> Self {
+        Self { events }
+    }
 }
 
 /// A serializable audit event recorded for a session.
@@ -452,12 +715,20 @@ pub struct SessionAuditResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct SessionAuditEvent {
     /// Milliseconds since the Unix epoch when the event was recorded.
     pub ts_millis: u64,
     /// Event-specific payload.
     #[serde(flatten)]
     pub kind: SessionAuditEventKind,
+}
+
+impl SessionAuditEvent {
+    #[must_use]
+    pub fn new(ts_millis: u64, kind: SessionAuditEventKind) -> Self {
+        Self { ts_millis, kind }
+    }
 }
 
 /// Per-destination egress traffic summary recorded in [`SessionAuditEventKind::EgressSummary`].
@@ -467,6 +738,7 @@ pub struct SessionAuditEvent {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct EgressDestinationSummary {
     /// Destination hostname or IP literal.
     pub host: String,
@@ -480,6 +752,27 @@ pub struct EgressDestinationSummary {
     pub bytes_up: u64,
     /// Total bytes received downstream from this destination.
     pub bytes_down: u64,
+}
+
+impl EgressDestinationSummary {
+    #[must_use]
+    pub fn new(
+        host: impl Into<String>,
+        port: u16,
+        allowed: u64,
+        denied: u64,
+        bytes_up: u64,
+        bytes_down: u64,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            allowed,
+            denied,
+            bytes_up,
+            bytes_down,
+        }
+    }
 }
 
 #[cfg(feature = "rkyv")]

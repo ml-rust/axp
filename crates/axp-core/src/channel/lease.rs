@@ -478,11 +478,11 @@ impl StateProvider for LeaseStateProvider {
                 }
                 let uri = lease_uri(ch.id());
                 if prefix.is_none_or(|p| uri.starts_with(p)) {
-                    Some(StateSummary {
+                    Some(StateSummary::new(
                         uri,
-                        content_type: LEASE_STATE_CONTENT_TYPE.to_owned(),
+                        LEASE_STATE_CONTENT_TYPE.to_owned(),
                         revision,
-                    })
+                    ))
                 } else {
                     None
                 }

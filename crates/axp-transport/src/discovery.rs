@@ -216,15 +216,16 @@ impl BasePath {
         mcp_enabled: bool,
         channel_enabled: bool,
     ) -> DiscoveryEndpoints {
-        DiscoveryEndpoints {
-            rpc: self.rpc_path().to_owned(),
-            attach: self.attach_path(),
-            artifacts: self.artifacts_path(),
-            artifact: self.artifact_item_path(),
-            state_subscribe: Some(self.state_subscribe_path()),
-            channel_attach: channel_enabled.then(|| self.channel_attach_path()),
-            mcp: mcp_enabled.then(|| self.mcp_path()),
-        }
+        let mut endpoints = DiscoveryEndpoints::new(
+            self.rpc_path(),
+            self.attach_path(),
+            self.artifacts_path(),
+            self.artifact_item_path(),
+        )
+        .with_state_subscribe(self.state_subscribe_path());
+        endpoints.channel_attach = channel_enabled.then(|| self.channel_attach_path());
+        endpoints.mcp = mcp_enabled.then(|| self.mcp_path());
+        endpoints
     }
 }
 
@@ -320,17 +321,16 @@ impl PreparedDiscovery {
                 "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
             ));
         }
-        let doc = DiscoveryDocument {
-            protocol: "axp".to_owned(),
-            protocol_version: PROTOCOL_VERSION.to_owned(),
-            supported_versions: Vec::new(),
-            title: policy.title.clone(),
-            summary: policy.summary.clone(),
-            spec_url: AXP_SPEC_URL.to_owned(),
-            docs_url: AXP_DOCS_URL.to_owned(),
+        let doc = DiscoveryDocument::new(
+            "axp",
+            PROTOCOL_VERSION,
+            policy.title.clone(),
+            policy.summary.clone(),
+            AXP_SPEC_URL,
+            AXP_DOCS_URL,
             endpoints,
             quickstart,
-        };
+        );
 
         let json_bytes = Bytes::from(
             serde_json::to_vec(&doc).expect("DiscoveryDocument JSON serialization is infallible"),

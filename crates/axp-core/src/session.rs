@@ -1584,17 +1584,11 @@ mod tests {
         let mut profiles = BTreeMap::new();
         profiles.insert(
             axp_proto::PROFILE_CORE.to_owned(),
-            NegotiatedProfile {
-                version: "0.2".to_owned(),
-                optional: Vec::new(),
-            },
+            NegotiatedProfile::new("0.2"),
         );
         profiles.insert(
             axp_proto::PROFILE_EXECUTION.to_owned(),
-            NegotiatedProfile {
-                version: "0.2".to_owned(),
-                optional: vec!["capability".to_owned()],
-            },
+            NegotiatedProfile::new("0.2").with_optional(vec!["capability".to_owned()]),
         );
         let handle = store
             .open_with_options(

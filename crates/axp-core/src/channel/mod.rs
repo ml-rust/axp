@@ -1173,12 +1173,12 @@ impl Channel {
         }
         let view = st.lease.project_view(viewer);
         let value = serde_json::to_value(&view).ok()?;
-        Some(StateEntry {
-            uri: lease_uri(&self.channel_id),
-            content_type: LEASE_STATE_CONTENT_TYPE.to_owned(),
-            revision: st.lease.state_revision,
+        Some(StateEntry::new(
+            lease_uri(&self.channel_id),
+            LEASE_STATE_CONTENT_TYPE.to_owned(),
+            st.lease.state_revision,
             value,
-        })
+        ))
     }
 
     fn remove_in_flight_seq_locked(st: &mut ChannelStateInner, seq: u64) {

@@ -49,6 +49,7 @@ fn is_false(value: &bool) -> bool {
 /// `Eq` is absent because the embedded [`JobPayload`] contains `serde_json::Value` via
 /// the `Capability` variant, which is `PartialEq` but not `Eq`.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct JobStartRequest {
     /// The session this job runs within.
     pub session_id: SessionId,
@@ -77,6 +78,59 @@ pub struct JobStartRequest {
     pub wait_ms: Option<u64>,
 }
 
+impl JobStartRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>, payload: JobPayload) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            payload,
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    #[must_use]
+    pub fn with_idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(idempotency_key.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    #[must_use]
+    pub fn with_expected_revision(mut self, expected_revision: impl Into<String>) -> Self {
+        self.expected_revision = Some(expected_revision.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_wait_ms(mut self, wait_ms: u64) -> Self {
+        self.wait_ms = Some(wait_ms);
+        self
+    }
+}
+
 impl std::fmt::Debug for JobStartRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JobStartRequest")
@@ -100,6 +154,7 @@ impl std::fmt::Debug for JobStartRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct ArtifactMeta {
     /// Content-addressed lowercase 64-character SHA-256 hex digest.
     pub id: String,
@@ -112,6 +167,24 @@ pub struct ArtifactMeta {
     pub filename: Option<String>,
 }
 
+impl ArtifactMeta {
+    #[must_use]
+    pub fn new(id: impl Into<String>, media_type: impl Into<String>, byte_len: u64) -> Self {
+        Self {
+            id: id.into(),
+            media_type: media_type.into(),
+            byte_len,
+            filename: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_filename(mut self, filename: impl Into<String>) -> Self {
+        self.filename = Some(filename.into());
+        self
+    }
+}
+
 /// Compact reference to an artifact produced during job execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -119,6 +192,7 @@ pub struct ArtifactMeta {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct ArtifactRef {
     /// Content-addressed lowercase SHA-256 hex digest.
     pub artifact_id: String,
@@ -131,9 +205,32 @@ pub struct ArtifactRef {
     pub filename: Option<String>,
 }
 
+impl ArtifactRef {
+    #[must_use]
+    pub fn new(
+        artifact_id: impl Into<String>,
+        media_type: impl Into<String>,
+        byte_len: u64,
+    ) -> Self {
+        Self {
+            artifact_id: artifact_id.into(),
+            media_type: media_type.into(),
+            byte_len,
+            filename: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_filename(mut self, filename: impl Into<String>) -> Self {
+        self.filename = Some(filename.into());
+        self
+    }
+}
+
 /// `job.start` response. Streaming logs/exit follow out-of-band keyed by this id,
 /// or inline fields are populated when `wait_ms` completes in time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct JobStartResponse {
     /// The identifier assigned to the newly started job.
     pub job_id: JobId,
@@ -152,6 +249,50 @@ pub struct JobStartResponse {
     /// Artifacts emitted before synchronous completion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactRef>,
+}
+
+impl JobStartResponse {
+    #[must_use]
+    pub fn new(job_id: JobId) -> Self {
+        Self {
+            job_id,
+            status: None,
+            result: None,
+            revision: None,
+            undo_token: None,
+            artifacts: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_status(mut self, status: JobStatusProto) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    #[must_use]
+    pub fn with_result(mut self, result: serde_json::Value) -> Self {
+        self.result = Some(result);
+        self
+    }
+
+    #[must_use]
+    pub fn with_revision(mut self, revision: impl Into<String>) -> Self {
+        self.revision = Some(revision.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_undo_token(mut self, undo_token: impl Into<String>) -> Self {
+        self.undo_token = Some(undo_token.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_artifacts(mut self, artifacts: Vec<ArtifactRef>) -> Self {
+        self.artifacts = artifacts;
+        self
+    }
 }
 
 /// Wire-format job status. Internally tagged on `status`.
@@ -210,6 +351,7 @@ pub enum LogStreamProto {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct LogEventFrame {
     /// The job this frame belongs to.
     pub job_id: JobId,
@@ -223,6 +365,25 @@ pub struct LogEventFrame {
     pub ts_millis: u64,
 }
 
+impl LogEventFrame {
+    #[must_use]
+    pub fn new(
+        job_id: JobId,
+        seq: u64,
+        stream: LogStreamProto,
+        data: Vec<u8>,
+        ts_millis: u64,
+    ) -> Self {
+        Self {
+            job_id,
+            seq,
+            stream,
+            data,
+            ts_millis,
+        }
+    }
+}
+
 /// `job.attach` request: reattach to a job's log stream from a given offset.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -230,6 +391,7 @@ pub struct LogEventFrame {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobAttachRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -240,6 +402,24 @@ pub struct JobAttachRequest {
     /// Resume from this sequence number (0 = from the beginning). `Last-Event-ID` semantics.
     #[serde(default)]
     pub from_offset: u64,
+}
+
+impl JobAttachRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>, job_id: JobId) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            job_id,
+            from_offset: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn with_from_offset(mut self, from_offset: u64) -> Self {
+        self.from_offset = from_offset;
+        self
+    }
 }
 
 impl std::fmt::Debug for JobAttachRequest {
@@ -291,6 +471,7 @@ pub enum AttachTicketTarget {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobAttachTicketRequest {
     /// The session the caller is operating within.
     pub session_id: SessionId,
@@ -300,6 +481,23 @@ pub struct JobAttachTicketRequest {
     /// Target stream (`job` or `state_subscribe`).
     #[serde(flatten)]
     pub target: AttachTicketTarget,
+}
+
+impl JobAttachTicketRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, target: AttachTicketTarget) -> Self {
+        Self {
+            session_id,
+            cap_token: String::new(),
+            target,
+        }
+    }
+
+    #[must_use]
+    pub fn with_cap_token(mut self, cap_token: impl Into<String>) -> Self {
+        self.cap_token = cap_token.into();
+        self
+    }
 }
 
 impl std::fmt::Debug for JobAttachTicketRequest {
@@ -319,11 +517,22 @@ impl std::fmt::Debug for JobAttachTicketRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobAttachTicketResponse {
     /// Opaque single-use ticket to pass as `?ticket=...` on `GET /job/attach` or `GET /state/subscribe`.
     pub ticket: String,
     /// Unix epoch timestamp in milliseconds when the ticket expires.
     pub expires_at_millis: u64,
+}
+
+impl JobAttachTicketResponse {
+    #[must_use]
+    pub fn new(ticket: impl Into<String>, expires_at_millis: u64) -> Self {
+        Self {
+            ticket: ticket.into(),
+            expires_at_millis,
+        }
+    }
 }
 
 impl std::fmt::Debug for JobAttachTicketResponse {
@@ -342,6 +551,7 @@ impl std::fmt::Debug for JobAttachTicketResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobStatusRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -349,6 +559,17 @@ pub struct JobStatusRequest {
     pub cap_token: String,
     /// The job to report on.
     pub job_id: JobId,
+}
+
+impl JobStatusRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>, job_id: JobId) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            job_id,
+        }
+    }
 }
 
 impl std::fmt::Debug for JobStatusRequest {
@@ -368,6 +589,7 @@ impl std::fmt::Debug for JobStatusRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobStatusResponse {
     /// The job this status describes.
     pub job_id: JobId,
@@ -380,6 +602,24 @@ pub struct JobStatusResponse {
     pub reattachable: Option<bool>,
 }
 
+impl JobStatusResponse {
+    #[must_use]
+    pub fn new(job_id: JobId, status: JobStatusProto, seq: u64) -> Self {
+        Self {
+            job_id,
+            status,
+            seq,
+            reattachable: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_reattachable(mut self, reattachable: bool) -> Self {
+        self.reattachable = Some(reattachable);
+        self
+    }
+}
+
 /// `job.cancel` request.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "rkyv", allow(unsafe_code))]
@@ -387,6 +627,7 @@ pub struct JobStatusResponse {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobCancelRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -394,6 +635,17 @@ pub struct JobCancelRequest {
     pub cap_token: String,
     /// The job to cancel.
     pub job_id: JobId,
+}
+
+impl JobCancelRequest {
+    #[must_use]
+    pub fn new(session_id: SessionId, cap_token: impl Into<String>, job_id: JobId) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            job_id,
+        }
+    }
 }
 
 impl std::fmt::Debug for JobCancelRequest {
@@ -413,9 +665,17 @@ impl std::fmt::Debug for JobCancelRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobCancelResponse {
     /// True if a running job was signalled; false if it was already finished.
     pub ok: bool,
+}
+
+impl JobCancelResponse {
+    #[must_use]
+    pub fn new(ok: bool) -> Self {
+        Self { ok }
+    }
 }
 
 /// Human or host decision for a pending approval prompt.
@@ -435,6 +695,7 @@ pub enum ApprovalDecision {
 
 /// `job.respond` request: resolve a pending approval prompt for a paused job.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct JobRespondRequest {
     /// The session the caller is operating within (must own the job).
     pub session_id: SessionId,
@@ -449,6 +710,32 @@ pub struct JobRespondRequest {
     /// Optional structured input matching the prompt's `input_schema`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
+}
+
+impl JobRespondRequest {
+    #[must_use]
+    pub fn new(
+        session_id: SessionId,
+        cap_token: impl Into<String>,
+        job_id: JobId,
+        approval_id: impl Into<String>,
+        decision: ApprovalDecision,
+    ) -> Self {
+        Self {
+            session_id,
+            cap_token: cap_token.into(),
+            job_id,
+            approval_id: approval_id.into(),
+            decision,
+            input: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_input(mut self, input: serde_json::Value) -> Self {
+        self.input = Some(input);
+        self
+    }
 }
 
 impl std::fmt::Debug for JobRespondRequest {
@@ -471,9 +758,17 @@ impl std::fmt::Debug for JobRespondRequest {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct JobRespondResponse {
     /// True when the pending approval prompt was resolved.
     pub ok: bool,
+}
+
+impl JobRespondResponse {
+    #[must_use]
+    pub fn new(ok: bool) -> Self {
+        Self { ok }
+    }
 }
 
 /// High-level error classification carried by [`ErrorDetail`].
@@ -576,6 +871,7 @@ pub(crate) mod rkyv_json_opt {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
+#[non_exhaustive]
 pub struct ErrorDetail {
     /// Machine-readable error classification.
     pub kind: ErrorKind,
@@ -592,6 +888,43 @@ pub struct ErrorDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "rkyv", rkyv(with = rkyv_json_opt::JsonOpt))]
     pub details: Option<serde_json::Value>,
+}
+
+impl ErrorDetail {
+    #[must_use]
+    pub fn new(kind: ErrorKind) -> Self {
+        Self {
+            kind,
+            retryable: false,
+            retry_after_ms: None,
+            field_path: None,
+            details: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    #[must_use]
+    pub fn with_retry_after_ms(mut self, retry_after_ms: u64) -> Self {
+        self.retry_after_ms = Some(retry_after_ms);
+        self
+    }
+
+    #[must_use]
+    pub fn with_field_path(mut self, field_path: impl Into<String>) -> Self {
+        self.field_path = Some(field_path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
+    }
 }
 
 /// Structured union frame streamed over `GET /job/attach?format=structured`

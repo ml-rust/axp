@@ -543,12 +543,7 @@ impl Provider for NativeProvider {
     fn describe(&self, local_name: &str) -> Result<axp_proto::CapabilityDetail> {
         self.descriptors
             .get(local_name)
-            .map(|d| axp_proto::CapabilityDetail {
-                signature: d.signature.clone(),
-                schema: d.schema.clone(),
-                output_schema: None,
-                annotations: None,
-            })
+            .map(|d| axp_proto::CapabilityDetail::new(d.signature.clone(), d.schema.clone()))
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),
             })
@@ -726,11 +721,12 @@ impl Provider for InProcessProvider {
     fn describe(&self, local_name: &str) -> Result<axp_proto::CapabilityDetail> {
         self.capabilities
             .get(local_name)
-            .map(|cap| axp_proto::CapabilityDetail {
-                signature: cap.signature.clone(),
-                schema: cap.schema.clone(),
-                output_schema: cap.output_schema.clone(),
-                annotations: cap.annotations,
+            .map(|cap| {
+                let mut detail =
+                    axp_proto::CapabilityDetail::new(cap.signature.clone(), cap.schema.clone());
+                detail.output_schema = cap.output_schema.clone();
+                detail.annotations = cap.annotations;
+                detail
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),
@@ -1083,12 +1079,9 @@ mod tests {
             "required": ["converged"],
             "additionalProperties": false
         });
-        let annotations = axp_proto::CapabilityAnnotations {
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            requires_approval: true,
-        };
+        let annotations = axp_proto::CapabilityAnnotations::new()
+            .with_destructive(true)
+            .with_requires_approval(true);
 
         let provider = InProcessProvider::builder("sim")
             .capability(

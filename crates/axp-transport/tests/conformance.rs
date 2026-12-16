@@ -734,20 +734,14 @@ async fn zero_existence_oracle_across_runtime_and_http() {
 
     for cap_name in ["ungranted_tool", "unknown_tool"] {
         let rt_err = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid_a.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
+            .start_job(&JobStartRequest::new(
+                sid_a.clone(),
+                "",
+                JobPayload::Capability {
                     name: cap_name.to_owned(),
                     params: json!({}),
                 },
-                cwd: None,
-                capabilities: Vec::new(),
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            ))
             .await
             .expect_err("ungranted/unknown tool must fail");
         assert!(matches!(
@@ -1371,20 +1365,17 @@ async fn job_level_capability_attenuation_runtime_and_http() {
     ];
     for cap in &widen_caps {
         let rt_err = runtime
-            .start_job(&JobStartRequest {
-                session_id: s1_id.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
-                    name: "tool_a".to_owned(),
-                    params: json!({}),
-                },
-                cwd: None,
-                capabilities: vec![Capability(cap.clone())],
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            .start_job(
+                &JobStartRequest::new(
+                    s1_id.clone(),
+                    "",
+                    JobPayload::Capability {
+                        name: "tool_a".to_owned(),
+                        params: json!({}),
+                    },
+                )
+                .with_capabilities(vec![Capability(cap.clone())]),
+            )
             .await
             .expect_err("runtime widening must fail");
         assert!(
@@ -1414,20 +1405,17 @@ async fn job_level_capability_attenuation_runtime_and_http() {
 
     // 3B. Narrowing to ["tool:tool_a"] via AxpRuntime::start_job.
     let rt_a_jid = runtime
-        .start_job(&JobStartRequest {
-            session_id: s2_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
-                name: "tool_a".to_owned(),
-                params: json!({}),
-            },
-            cwd: None,
-            capabilities: vec![Capability("tool:tool_a".into())],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        .start_job(
+            &JobStartRequest::new(
+                s2_id.clone(),
+                "",
+                JobPayload::Capability {
+                    name: "tool_a".to_owned(),
+                    params: json!({}),
+                },
+            )
+            .with_capabilities(vec![Capability("tool:tool_a".into())]),
+        )
         .await
         .expect("runtime narrowed tool_a succeeds");
     assert_eq!(
@@ -1436,38 +1424,32 @@ async fn job_level_capability_attenuation_runtime_and_http() {
     );
 
     let rt_b_denied = runtime
-        .start_job(&JobStartRequest {
-            session_id: s2_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
-                name: "tool_b".to_owned(),
-                params: json!({}),
-            },
-            cwd: None,
-            capabilities: vec![Capability("tool:tool_a".into())],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        .start_job(
+            &JobStartRequest::new(
+                s2_id.clone(),
+                "",
+                JobPayload::Capability {
+                    name: "tool_b".to_owned(),
+                    params: json!({}),
+                },
+            )
+            .with_capabilities(vec![Capability("tool:tool_a".into())]),
+        )
         .await
         .expect_err("narrowed tool_b must fail");
     assert!(matches!(rt_b_denied, CoreError::CapabilityDenied { .. }));
 
     let rt_cmd_denied = runtime
-        .start_job(&JobStartRequest {
-            session_id: s2_id.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Command {
-                command: "echo denied".to_owned(),
-            },
-            cwd: None,
-            capabilities: vec![Capability("tool:tool_a".into())],
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        .start_job(
+            &JobStartRequest::new(
+                s2_id.clone(),
+                "",
+                JobPayload::Command {
+                    command: "echo denied".to_owned(),
+                },
+            )
+            .with_capabilities(vec![Capability("tool:tool_a".into())]),
+        )
         .await
         .expect_err("narrowed command must fail");
     assert!(matches!(rt_cmd_denied, CoreError::CapabilityDenied { .. }));
@@ -2146,20 +2128,14 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
     {
         let note = json!({"case": idx, "source": "runtime"});
         let jid = runtime
-            .start_job(&JobStartRequest {
-                session_id: sid.clone(),
-                cap_token: String::new(),
-                payload: JobPayload::Capability {
+            .start_job(&JobStartRequest::new(
+                sid.clone(),
+                "",
+                JobPayload::Capability {
                     name: "approval_gate".to_owned(),
                     params: json!({}),
                 },
-                cwd: None,
-                capabilities: Vec::new(),
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            })
+            ))
             .await
             .expect("runtime start_job");
 
@@ -2509,55 +2485,37 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
         .expect("open runtime session");
 
     let rt_cmd_jid = runtime
-        .start_job(&JobStartRequest {
-            session_id: rt_sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Command {
+        .start_job(&JobStartRequest::new(
+            rt_sid.clone(),
+            "",
+            JobPayload::Command {
                 command: "sleep 30".to_owned(),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .expect("start runtime command job");
 
     let rt_hold_jid = runtime
-        .start_job(&JobStartRequest {
-            session_id: rt_sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        .start_job(&JobStartRequest::new(
+            rt_sid.clone(),
+            "",
+            JobPayload::Capability {
                 name: "wait_hold".to_owned(),
                 params: json!({}),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .expect("start runtime wait_hold job");
 
     let rt_apr_jid = runtime
-        .start_job(&JobStartRequest {
-            session_id: rt_sid.clone(),
-            cap_token: String::new(),
-            payload: JobPayload::Capability {
+        .start_job(&JobStartRequest::new(
+            rt_sid.clone(),
+            "",
+            JobPayload::Capability {
                 name: "pause_approval".to_owned(),
                 params: json!({}),
             },
-            cwd: None,
-            capabilities: Vec::new(),
-            idempotency_key: None,
-            dry_run: false,
-            expected_revision: None,
-            wait_ms: None,
-        })
+        ))
         .await
         .expect("start runtime pause_approval job");
 
@@ -3194,11 +3152,7 @@ struct LazySceneProvider {
 
 impl axp_core::StateProvider for LazySceneProvider {
     fn list(&self, prefix: Option<&str>) -> Vec<axp_proto::StateSummary> {
-        let s = axp_proto::StateSummary {
-            uri: "state://scene/viewport".into(),
-            content_type: "application/json".into(),
-            revision: 4,
-        };
+        let s = axp_proto::StateSummary::new("state://scene/viewport", "application/json", 4);
         if prefix.is_none_or(|p| s.uri.starts_with(p)) {
             vec![s]
         } else {
@@ -3211,12 +3165,12 @@ impl axp_core::StateProvider for LazySceneProvider {
             return None;
         }
         let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-        Some(axp_proto::StateEntry {
-            uri: uri.to_owned(),
-            content_type: "application/json".into(),
-            revision: 4,
-            value: json!({ "materialized_reads": n }),
-        })
+        Some(axp_proto::StateEntry::new(
+            uri,
+            "application/json",
+            4,
+            json!({ "materialized_reads": n }),
+        ))
     }
 }
 

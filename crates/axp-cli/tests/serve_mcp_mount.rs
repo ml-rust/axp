@@ -40,14 +40,10 @@ async fn serve_mcp_mount_is_visible_in_runtime_discovery() {
     .await;
 
     let index = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("index");
     assert!(
@@ -60,11 +56,11 @@ async fn serve_mcp_mount_is_visible_in_runtime_discovery() {
     );
 
     let detail = client
-        .describe(&DescribeRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            name: "search".to_owned(),
-        })
+        .describe(&DescribeRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            "search",
+        ))
         .await
         .expect("describe mounted MCP tool");
     assert_eq!(detail.signature, "search(input: object): string");
@@ -77,10 +73,10 @@ async fn serve_mcp_mount_is_visible_in_runtime_discovery() {
     );
 
     let closed = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close session");
     assert!(closed.ok);
@@ -140,14 +136,10 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
     .await;
 
     let index = client
-        .index(&IndexRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            namespace: None,
-            query: None,
-            limit: None,
-            cursor: None,
-        })
+        .index(&IndexRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+        ))
         .await
         .expect("index");
     assert!(
@@ -168,11 +160,11 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
     );
 
     let search = client
-        .describe(&DescribeRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            name: "search".to_owned(),
-        })
+        .describe(&DescribeRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            "search",
+        ))
         .await
         .expect("describe search MCP tool");
     assert_eq!(search.signature, "search(input: object): string");
@@ -185,11 +177,11 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
     );
 
     let lookup = client
-        .describe(&DescribeRequest {
-            session_id: session.session_id.clone(),
-            cap_token: session.cap_token.clone(),
-            name: "lookup".to_owned(),
-        })
+        .describe(&DescribeRequest::new(
+            session.session_id.clone(),
+            session.cap_token.clone(),
+            "lookup",
+        ))
         .await
         .expect("describe lookup MCP tool");
     assert_eq!(lookup.signature, "lookup(input: object): string");
@@ -205,10 +197,10 @@ async fn serve_mcp_config_tools_are_visible_in_runtime_discovery() {
     );
 
     let closed = client
-        .close_session(&SessionCloseRequest {
-            session_id: session.session_id,
-            cap_token: session.cap_token,
-        })
+        .close_session(&SessionCloseRequest::new(
+            session.session_id,
+            session.cap_token,
+        ))
         .await
         .expect("close session");
     assert!(closed.ok);

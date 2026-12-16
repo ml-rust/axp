@@ -105,11 +105,11 @@ impl Provider for McpToolProvider {
     fn describe(&self, local_name: &str) -> Result<axp_proto::CapabilityDetail> {
         self.tools
             .get(local_name)
-            .map(|tool| axp_proto::CapabilityDetail {
-                signature: mcp_tool_signature(&tool.name),
-                schema: tool.schema.clone(),
-                output_schema: None,
-                annotations: None,
+            .map(|tool| {
+                axp_proto::CapabilityDetail::new(
+                    mcp_tool_signature(&tool.name),
+                    tool.schema.clone(),
+                )
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),

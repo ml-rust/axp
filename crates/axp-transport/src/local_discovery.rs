@@ -146,17 +146,10 @@ impl LocalEndpointGuard {
         let started_at_millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let manifest = LocalEndpointManifest {
-            protocol: "axp".to_owned(),
-            protocol_version: PROTOCOL_VERSION.to_owned(),
-            supported_versions: Vec::new(),
-            app: app.to_owned(),
-            pid,
-            started_at_millis,
-            url,
-            bootstrap_token,
-            title,
-        };
+        let mut manifest =
+            LocalEndpointManifest::new("axp", PROTOCOL_VERSION, app, pid, started_at_millis, url);
+        manifest.bootstrap_token = bootstrap_token;
+        manifest.title = title;
         let bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -480,17 +473,14 @@ mod tests {
 
         // Plant a stale dead positive i32 PID manifest.
         let stale_pid = i32::MAX as u32;
-        let stale_manifest = LocalEndpointManifest {
-            protocol: "axp".into(),
-            protocol_version: PROTOCOL_VERSION.into(),
-            supported_versions: Vec::new(),
-            app: "acme".into(),
-            pid: stale_pid,
-            started_at_millis: 1,
-            url: "http://127.0.0.1:1/".into(),
-            bootstrap_token: None,
-            title: None,
-        };
+        let stale_manifest = LocalEndpointManifest::new(
+            "axp",
+            PROTOCOL_VERSION,
+            "acme",
+            stale_pid,
+            1,
+            "http://127.0.0.1:1/",
+        );
         let stale_path = app_dir.join(format!("{stale_pid}.json"));
         fs::write(
             &stale_path,

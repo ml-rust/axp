@@ -159,16 +159,12 @@ impl ProviderRegistry {
         let mut entries: Vec<axp_proto::IndexEntry> = self
             .catalog
             .iter()
-            .map(|(exposed_name, entry)| axp_proto::IndexEntry {
-                name: exposed_name.clone(),
-                desc: entry.desc.clone(),
+            .map(|(exposed_name, entry)| {
+                axp_proto::IndexEntry::new(exposed_name.clone(), entry.desc.clone())
             })
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(axp_proto::IndexResponse {
-            entries,
-            next_cursor: None,
-        })
+        Ok(axp_proto::IndexResponse::new(entries))
     }
 
     /// Returns the capability catalog visible to a session with `capabilities`.
@@ -267,16 +263,14 @@ impl ProviderRegistry {
             .into_iter()
             .skip(start)
             .take(end.saturating_sub(start))
-            .map(|(_, exposed_name, entry)| axp_proto::IndexEntry {
-                name: exposed_name.clone(),
-                desc: entry.desc.clone(),
+            .map(|(_, exposed_name, entry)| {
+                axp_proto::IndexEntry::new(exposed_name.clone(), entry.desc.clone())
             })
             .collect();
 
-        Ok(axp_proto::IndexResponse {
-            entries,
-            next_cursor,
-        })
+        let mut resp = axp_proto::IndexResponse::new(entries);
+        resp.next_cursor = next_cursor;
+        Ok(resp)
     }
 
     /// Returns full detail for the capability identified by its **exposed** catalog name.

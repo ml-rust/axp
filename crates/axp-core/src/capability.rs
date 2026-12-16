@@ -1261,11 +1261,7 @@ pub fn evaluate_grants_with_context(
                 vec!["environment.remove_gate".to_owned()],
             ),
         };
-        reports.push(axp_proto::GrantReport {
-            grant: wire,
-            enforced_by,
-            guarantees,
-        });
+        reports.push(axp_proto::GrantReport::new(wire, enforced_by).with_guarantees(guarantees));
     }
 
     if !required_guarantees.is_empty() {

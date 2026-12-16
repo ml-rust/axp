@@ -184,13 +184,12 @@ mod tests {
     fn failed_with_detail_round_trips() {
         let orig = JobStatus::Failed {
             reason: "timed out".into(),
-            detail: Some(axp_proto::ErrorDetail {
-                kind: axp_proto::ErrorKind::Timeout,
-                retryable: true,
-                retry_after_ms: Some(500),
-                field_path: None,
-                details: Some(serde_json::json!({ "limit_ms": 1000 })),
-            }),
+            detail: Some(
+                axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
+                    .with_retryable(true)
+                    .with_retry_after_ms(500)
+                    .with_details(serde_json::json!({ "limit_ms": 1000 })),
+            ),
         };
         assert_eq!(round_trip(orig.clone()), orig);
     }
