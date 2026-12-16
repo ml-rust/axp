@@ -130,8 +130,48 @@ fn decode<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T
     serde_json::from_slice(bytes).map_err(|e| db_err(path, format!("cannot decode a record: {e}")))
 }
 
-fn read_u64(bytes: &[u8]) -> u64 {
-    <[u8; 8]>::try_from(bytes).map_or(0, u64::from_le_bytes)
+fn read_u64(path: &Path, bytes: &[u8]) -> Result<u64> {
+    <[u8; 8]>::try_from(bytes)
+        .map(u64::from_le_bytes)
+        .map_err(|_| {
+            db_err(
+                path,
+                format!(
+                    "corrupt metadata counter length: expected 8 bytes, got {}",
+                    bytes.len()
+                ),
+            )
+        })
+}
+
+fn check_not_truncated_db(db_path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(db_path) {
+        if meta.file_type().is_symlink() {
+            return Err(db_err(db_path, "database path must not be a symlink"));
+        }
+        if meta.len() == 0 {
+            return Err(db_err(db_path, "database file is truncated (0 bytes)"));
+        }
+    }
+    Ok(())
+}
+
+fn open_redb_catching_panic<F>(db_path: &Path, f: F) -> Result<Database>
+where
+    F: FnOnce() -> std::result::Result<Database, redb::DatabaseError>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(db)) => Ok(db),
+        Ok(Err(err @ redb::DatabaseError::DatabaseAlreadyOpen)) => Err(db_err(
+            db_path,
+            format!(
+                "cannot acquire store lock on `{}`: another server holds it ({err})",
+                db_path.display()
+            ),
+        )),
+        Ok(Err(err)) => Err(db_err(db_path, err)),
+        Err(_) => Err(db_err(db_path, "database file is corrupt")),
+    }
 }
 
 /// Whether `id` is safe as a file name: ASCII letters, digits, `_` and `-`.
@@ -208,8 +248,9 @@ impl DurableStore {
         create_private_dir(&dir.join(JOBS_DIR))?;
         create_private_dir(&dir.join(SPAWN_DIR))?;
         let db_path = dir.join(DB_FILE);
+        check_not_truncated_db(&db_path)?;
         create_private_file(&db_path)?;
-        let db = Database::create(&db_path).map_err(|e| db_err(&db_path, e))?;
+        let db = open_redb_catching_panic(&db_path, || Database::create(&db_path))?;
 
         let txn = db.begin_write().map_err(|e| db_err(&db_path, e))?;
         {
@@ -227,7 +268,8 @@ impl DurableStore {
             let schema = meta
                 .get(META_SCHEMA)
                 .map_err(|e| db_err(&db_path, e))?
-                .map(|v| read_u64(v.value()));
+                .map(|v| read_u64(&db_path, v.value()))
+                .transpose()?;
             match schema {
                 None => {
                     meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())
@@ -290,20 +332,12 @@ impl DurableStore {
                 format!("state directory `{}` is not initialized", dir.display()),
             ));
         }
+        check_not_truncated_db(&db_path)?;
         create_private_dir(&dir)?;
         create_private_dir(&dir.join(JOBS_DIR))?;
         create_private_dir(&dir.join(SPAWN_DIR))?;
         create_private_file(&db_path)?;
-        let db = Database::create(&db_path).map_err(|e| match e {
-            redb::DatabaseError::DatabaseAlreadyOpen => db_err(
-                &db_path,
-                format!(
-                    "cannot acquire store lock on `{}`: another server holds it ({e})",
-                    db_path.display()
-                ),
-            ),
-            other => db_err(&db_path, other),
-        })?;
+        let db = open_redb_catching_panic(&db_path, || Database::open(&db_path))?;
 
         let txn = db.begin_write().map_err(|e| db_err(&db_path, e))?;
         {
@@ -321,7 +355,8 @@ impl DurableStore {
             let schema = meta
                 .get(META_SCHEMA)
                 .map_err(|e| db_err(&db_path, e))?
-                .map(|v| read_u64(v.value()));
+                .map(|v| read_u64(&db_path, v.value()))
+                .transpose()?;
             match schema {
                 None => {
                     meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())
@@ -1065,10 +1100,9 @@ impl DurableStore {
         let txn = self.db.begin_read().map_err(|e| db_err(&path, e))?;
         let meta = txn.open_table(META).map_err(|e| db_err(&path, e))?;
         let counter = |key: &str| -> Result<u64> {
-            Ok(meta
-                .get(key)
+            meta.get(key)
                 .map_err(|e| db_err(&path, e))?
-                .map_or(0, |v| read_u64(v.value())))
+                .map_or(Ok(0), |v| read_u64(&path, v.value()))
         };
         let mut id_floors = [0; 4];
         for kind in IdKind::ALL {
@@ -1094,7 +1128,10 @@ impl DurableStore {
         for entry in idem.iter().map_err(|e| db_err(&path, e))? {
             let (k, v) = entry.map_err(|e| db_err(&path, e))?;
             let Some((sid, key)) = k.value().split_once('\0') else {
-                continue;
+                return Err(db_err(
+                    &path,
+                    format!("malformed idempotency key: {:?}", k.value()),
+                ));
             };
             state.idempotency.push((
                 SessionId(sid.to_owned()),
@@ -1120,7 +1157,7 @@ fn raise_counter(
     let current = meta
         .get(key)
         .map_err(|e| db_err(path, e))?
-        .map_or(0, |v| read_u64(v.value()));
+        .map_or(Ok(0), |v| read_u64(path, v.value()))?;
     if value > current {
         meta.insert(key, value.to_le_bytes().as_slice())
             .map_err(|e| db_err(path, e))?;
