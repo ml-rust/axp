@@ -768,7 +768,7 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
                     final_status = Some(status);
                     break;
                 }
-                JobEventFrame::Progress { .. } => {}
+                JobEventFrame::Progress { .. } | _ => {}
             }
         }
     }

@@ -2406,6 +2406,7 @@ pub(crate) fn request_fingerprint(req: &JobStartRequest) -> String {
             name,
             params: CanonicalValue::from_json(params),
         },
+        _ => CanonicalPayload::Command { command: "" },
     };
     let canonical = CanonicalJobRequest {
         payload,

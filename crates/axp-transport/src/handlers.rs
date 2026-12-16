@@ -1750,6 +1750,7 @@ pub(crate) async fn job_start_typed(
         JobPayload::Command { .. } => "command",
         JobPayload::Code { .. } => "code",
         JobPayload::Capability { .. } => "capability",
+        _ => "unknown",
     };
     let (has_profile, supports_member) = state
         .sessions
@@ -1821,6 +1822,11 @@ pub(crate) async fn job_attach_ticket(
         axp_proto::AttachTicketTarget::Channel { .. } => {
             return Err(TransportError::InvalidParams(
                 "use channel.attach_ticket for channel attachments".to_string(),
+            ));
+        }
+        _ => {
+            return Err(TransportError::InvalidParams(
+                "unsupported attach ticket target".to_string(),
             ));
         }
     }

@@ -149,6 +149,7 @@ impl LocalEndpointGuard {
         let manifest = LocalEndpointManifest {
             protocol: "axp".to_owned(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
+            supported_versions: Vec::new(),
             app: app.to_owned(),
             pid,
             started_at_millis,
@@ -482,6 +483,7 @@ mod tests {
         let stale_manifest = LocalEndpointManifest {
             protocol: "axp".into(),
             protocol_version: PROTOCOL_VERSION.into(),
+            supported_versions: Vec::new(),
             app: "acme".into(),
             pid: stale_pid,
             started_at_millis: 1,

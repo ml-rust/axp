@@ -694,7 +694,7 @@ impl Client {
                     resp.status = Some(status);
                     return Ok(resp);
                 }
-                JobEventFrame::Log { .. } | JobEventFrame::Progress { .. } => {}
+                JobEventFrame::Log { .. } | JobEventFrame::Progress { .. } | _ => {}
             }
         }
 

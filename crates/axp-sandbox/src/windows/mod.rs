@@ -377,7 +377,7 @@ impl WindowsSandboxPlan {
                 true
             }
             EnforcementTier::DevNone => false,
-            EnforcementTier::KernelLsm | EnforcementTier::Container => {
+            EnforcementTier::KernelLsm | EnforcementTier::Container | _ => {
                 return Err(SandboxError::Unavailable {
                     tier: policy.tier,
                     reason: format!(

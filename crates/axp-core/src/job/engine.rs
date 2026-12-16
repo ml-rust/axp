@@ -982,6 +982,7 @@ impl JobEngine {
                     }
                 }
             }
+            _ => return Err(Error::NotImplemented("unsupported job payload kind")),
         };
 
         // On Windows every arm above returns: process jobs start through
