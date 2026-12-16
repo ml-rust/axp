@@ -79,6 +79,33 @@ impl TransportError {
                 CoreError::SchemaValidation { field_path, .. } => {
                     ErrorDetail::new(ErrorKind::InvalidParams).with_field_path(field_path.clone())
                 }
+                CoreError::UnknownGrant { field_path, .. } => {
+                    let mut detail = ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "unknown_grant" }));
+                    if let Some(fp) = field_path {
+                        detail = detail.with_field_path(fp.clone());
+                    }
+                    detail
+                }
+                CoreError::InvalidGrant { field_path, .. } => {
+                    let mut detail = ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_details(serde_json::json!({ "reason": "invalid_grant" }));
+                    if let Some(fp) = field_path {
+                        detail = detail.with_field_path(fp.clone());
+                    }
+                    detail
+                }
+                CoreError::TierUnavailable { tier, .. } => ErrorDetail::new(ErrorKind::Forbidden)
+                    .with_details(serde_json::json!({
+                        "reason": "tier_unavailable",
+                        "tier": serde_json::to_value(tier)
+                            .unwrap_or_else(|_| serde_json::Value::String("unknown".to_owned())),
+                    })),
+                CoreError::IntegerOutOfRange { field_path, .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams)
+                        .with_field_path(field_path.clone())
+                        .with_details(serde_json::json!({ "reason": "integer_out_of_range" }))
+                }
                 CoreError::UnsupportedProtocolVersion { .. } => ErrorDetail::new(
                     ErrorKind::InvalidParams,
                 )
@@ -365,7 +392,12 @@ impl TransportError {
                 | CoreError::LeaseNotHeld { .. }
                 | CoreError::EnvironmentNotReady { .. } => CONFLICT,
 
-                CoreError::DelegationWidens { .. }
+                CoreError::UnknownGrant { .. }
+                | CoreError::InvalidGrant { .. }
+                | CoreError::IntegerOutOfRange { .. } => INVALID_PARAMS,
+
+                CoreError::TierUnavailable { .. }
+                | CoreError::DelegationWidens { .. }
                 | CoreError::GrantUnenforced { .. }
                 | CoreError::GrantUnimplemented { .. }
                 | CoreError::GuaranteeUnavailable { .. }
@@ -1133,5 +1165,75 @@ mod tests {
                 rpc.message
             );
         }
+    }
+
+    #[test]
+    fn v1_error_variants_map_code_kind_field_path_and_details() {
+        use axp_core::Error as CoreError;
+        use axp_proto::{EnforcementTier, ErrorKind};
+
+        let tier_lsm = TransportError::Runtime(CoreError::TierUnavailable {
+            tier: EnforcementTier::KernelLsm,
+            reason: "no landlock".to_owned(),
+        });
+        assert_eq!(tier_lsm.to_jsonrpc_error().code, DENIED);
+        let d_lsm = tier_lsm.to_error_detail();
+        assert_eq!(d_lsm.kind, ErrorKind::Forbidden);
+        assert_eq!(
+            d_lsm.details,
+            Some(serde_json::json!({ "reason": "tier_unavailable", "tier": "kernel-lsm" }))
+        );
+
+        let tier_pt = TransportError::Runtime(CoreError::TierUnavailable {
+            tier: EnforcementTier::ProcessToken,
+            reason: "no appcontainer".to_owned(),
+        });
+        assert_eq!(tier_pt.to_jsonrpc_error().code, DENIED);
+        let d_pt = tier_pt.to_error_detail();
+        assert_eq!(d_pt.kind, ErrorKind::Forbidden);
+        assert_eq!(
+            d_pt.details,
+            Some(serde_json::json!({ "reason": "tier_unavailable", "tier": "process-token" }))
+        );
+
+        let unknown = TransportError::Runtime(CoreError::UnknownGrant {
+            grant: "read_file".to_owned(),
+            field_path: Some("/capabilities/1".to_owned()),
+        });
+        assert_eq!(unknown.to_jsonrpc_error().code, INVALID_PARAMS);
+        let d_unknown = unknown.to_error_detail();
+        assert_eq!(d_unknown.kind, ErrorKind::InvalidParams);
+        assert_eq!(d_unknown.field_path.as_deref(), Some("/capabilities/1"));
+        assert_eq!(
+            d_unknown.details,
+            Some(serde_json::json!({ "reason": "unknown_grant" }))
+        );
+
+        let invalid = TransportError::Runtime(CoreError::InvalidGrant {
+            grant: "fs.read".to_owned(),
+            reason: "missing arg".to_owned(),
+            field_path: Some("/grants/0".to_owned()),
+        });
+        assert_eq!(invalid.to_jsonrpc_error().code, INVALID_PARAMS);
+        let d_invalid = invalid.to_error_detail();
+        assert_eq!(d_invalid.kind, ErrorKind::InvalidParams);
+        assert_eq!(d_invalid.field_path.as_deref(), Some("/grants/0"));
+        assert_eq!(
+            d_invalid.details,
+            Some(serde_json::json!({ "reason": "invalid_grant" }))
+        );
+
+        let oor = TransportError::Runtime(CoreError::IntegerOutOfRange {
+            field_path: "revision".to_owned(),
+            value: axp_proto::MAX_SAFE_INTEGER + 1,
+        });
+        assert_eq!(oor.to_jsonrpc_error().code, INVALID_PARAMS);
+        let d_oor = oor.to_error_detail();
+        assert_eq!(d_oor.kind, ErrorKind::InvalidParams);
+        assert_eq!(d_oor.field_path.as_deref(), Some("revision"));
+        assert_eq!(
+            d_oor.details,
+            Some(serde_json::json!({ "reason": "integer_out_of_range" }))
+        );
     }
 }
