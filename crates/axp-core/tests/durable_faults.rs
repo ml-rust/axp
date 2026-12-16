@@ -1,0 +1,551 @@
+//! Fault-injection and corruption tests for durable host state (RFC 0002 §5).
+
+use std::fs::OpenOptions;
+use std::future::Future;
+#[cfg(unix)]
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axp_core::durable::{DurableStore, SessionRecord};
+use axp_core::{
+    ArtifactStore, AxpRuntime, CapabilitySet, Error, RestoredState, RuntimeCapability,
+    SessionOptions, Workspace,
+};
+use axp_proto::{EnforcementTier, SessionId};
+#[cfg(unix)]
+use axp_proto::{JobId, JobPayload, JobStartRequest, JobStatusProto};
+use redb::{Database, ReadableTable, TableDefinition};
+
+const HOST_ID: &str = "durable-fault-host";
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
+const IDEMPOTENCY: TableDefinition<&str, &[u8]> = TableDefinition::new("idempotency");
+
+fn boot<T, F, Fut>(dir: &Path, body: F) -> T
+where
+    F: FnOnce(AxpRuntime, RestoredState) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let out = tokio.block_on(async {
+        let artifacts =
+            ArtifactStore::on_disk(dir.join("artifacts"), 1 << 20).expect("artifact store");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        let store = DurableStore::open(dir.join("state"), HOST_ID).expect("open durable store");
+        let restored = runtime.enable_durable(store).expect("enable durable state");
+        body(runtime, restored).await
+    });
+    tokio.shutdown_timeout(Duration::from_secs(10));
+    out
+}
+
+fn try_enable_durable(dir: &Path) -> axp_core::Result<RestoredState> {
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let out = tokio.block_on(async {
+        let artifacts =
+            ArtifactStore::on_disk(dir.join("artifacts"), 1 << 20).expect("artifact store");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        let store = DurableStore::open(dir.join("state"), HOST_ID)?;
+        runtime.enable_durable(store)
+    });
+    tokio.shutdown_timeout(Duration::from_secs(10));
+    out
+}
+
+fn spawn_session(runtime: &AxpRuntime, ws: &Path, options: SessionOptions) -> (SessionId, String) {
+    let (sid, token) = runtime
+        .open_session(
+            Some(Workspace::new(ws).expect("workspace")),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+            options,
+        )
+        .expect("open session");
+    (sid, token.expose().to_owned())
+}
+
+#[cfg(unix)]
+fn command(sid: &SessionId, command: &str) -> JobStartRequest {
+    JobStartRequest {
+        session_id: sid.clone(),
+        cap_token: String::new(),
+        payload: JobPayload::Command {
+            command: command.to_owned(),
+        },
+        cwd: None,
+        capabilities: Vec::new(),
+        idempotency_key: None,
+        dry_run: false,
+        expected_revision: None,
+        wait_ms: None,
+    }
+}
+
+#[cfg(unix)]
+async fn wait_status(
+    runtime: &AxpRuntime,
+    sid: &SessionId,
+    jid: &JobId,
+    done: impl Fn(&JobStatusProto) -> bool,
+) -> JobStatusProto {
+    for _ in 0..400 {
+        let status = runtime.job_status(sid, jid).expect("job.status").status;
+        if done(&status) {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("job {} did not reach the expected status", jid.as_str());
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    dir.join("state").join("axp-state.redb")
+}
+
+#[cfg(unix)]
+fn is_root(probe_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(probe_path).is_ok_and(|m| m.uid() == 0)
+}
+
+#[cfg(unix)]
+struct ModeGuard {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl ModeGuard {
+    fn set(path: PathBuf, temp_mode: u32, restore_mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(temp_mode))
+            .expect("set temporary permissions");
+        Self {
+            path,
+            mode: restore_mode,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[test]
+fn corrupt_garbage_db_fails_open() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), SessionOptions::default());
+    });
+
+    let path = db_path(dir.path());
+    std::fs::write(&path, vec![0xDE_u8; 4096]).expect("overwrite db with garbage");
+
+    let err = try_enable_durable(dir.path()).expect_err("garbage db must fail open");
+    assert!(matches!(err, Error::DurableState { .. }), "got {err:?}");
+}
+
+#[test]
+fn truncated_midfile_db_fails_open() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), SessionOptions::default());
+    });
+
+    let path = db_path(dir.path());
+    let len = std::fs::metadata(&path).expect("db metadata").len();
+    assert!(len > 128, "expected non-trivial db length, got {len}");
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open db for truncate")
+        .set_len(len / 2)
+        .expect("truncate db to half");
+
+    let err = try_enable_durable(dir.path()).expect_err("mid-file truncated db must fail open");
+    assert!(matches!(err, Error::DurableState { .. }), "got {err:?}");
+}
+
+#[test]
+fn truncated_zero_byte_db_fails_open() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), SessionOptions::default());
+    });
+
+    let path = db_path(dir.path());
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open db for zero-byte truncate")
+        .set_len(0)
+        .expect("truncate db to 0 bytes");
+
+    let err = try_enable_durable(dir.path()).expect_err("0-byte db must fail open");
+    assert!(
+        matches!(&err, Error::DurableState { reason, .. } if reason.contains("0 bytes")),
+        "expected 0-byte truncation DurableState error, got {err:?}"
+    );
+}
+
+#[test]
+fn corrupt_meta_counter_fails_open() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), SessionOptions::default());
+    });
+
+    {
+        let db = Database::open(db_path(dir.path())).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(META).expect("open meta");
+            meta.insert("session_id_floor", [1u8, 2, 3].as_slice())
+                .expect("write corrupt counter");
+        }
+        txn.commit().expect("commit");
+    }
+
+    let err = try_enable_durable(dir.path()).expect_err("corrupt meta counter must fail open");
+    assert!(
+        matches!(&err, Error::DurableState { reason, .. } if reason.contains("corrupt metadata counter")),
+        "expected corrupt metadata counter error, got {err:?}"
+    );
+}
+
+#[test]
+fn malformed_idempotency_key_fails_open() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), SessionOptions::default());
+    });
+
+    {
+        let db = Database::open(db_path(dir.path())).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut idem = txn.open_table(IDEMPOTENCY).expect("open idempotency");
+            idem.insert("missing-nul-separator", b"{}".as_slice())
+                .expect("write malformed idempotency key");
+        }
+        txn.commit().expect("commit");
+    }
+
+    let err = try_enable_durable(dir.path()).expect_err("malformed idempotency key must fail open");
+    assert!(
+        matches!(&err, Error::DurableState { reason, .. } if reason.contains("malformed idempotency key")),
+        "expected malformed idempotency key error, got {err:?}"
+    );
+}
+
+#[test]
+fn invalid_json_in_sessions_table_fails_open() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+
+    let (sid, token) = boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), SessionOptions::default())
+    });
+
+    {
+        let db = Database::open(db_path(dir.path())).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut sessions = txn.open_table(SESSIONS).expect("open sessions");
+            sessions
+                .insert(sid.as_str(), b"{not valid json".as_slice())
+                .expect("write invalid json");
+        }
+        txn.commit().expect("commit");
+    }
+
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    tokio.block_on(async {
+        let artifacts =
+            ArtifactStore::on_disk(dir.path().join("artifacts"), 1 << 20).expect("artifact store");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        let store =
+            DurableStore::open(dir.path().join("state"), HOST_ID).expect("open durable store");
+        let err = runtime
+            .enable_durable(store)
+            .expect_err("invalid session JSON must fail enable_durable");
+        assert!(matches!(err, Error::DurableState { .. }), "got {err:?}");
+        assert!(
+            !runtime.sessions().authorize(&sid, &token),
+            "no sessions may be restored when enable_durable fails"
+        );
+    });
+    tokio.shutdown_timeout(Duration::from_secs(10));
+}
+
+#[test]
+fn tampered_unknown_grant_ends_session_and_cascades_children_without_restoring_wrong_grant() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (ok_sid, ok_token, bad_sid, bad_token, child_sid, child_token) =
+        boot(dir.path(), |runtime, _| async move {
+            let (ok_sid, ok_token) = spawn_session(&runtime, ws_path, SessionOptions::default());
+            let (bad_sid, bad_token) = spawn_session(&runtime, ws_path, SessionOptions::default());
+            let (child_sid, _, child_token) = runtime
+                .delegate_session(&bad_sid, &[], None, None)
+                .expect("delegate child session");
+            (
+                ok_sid,
+                ok_token,
+                bad_sid,
+                bad_token,
+                child_sid,
+                child_token.expose().to_owned(),
+            )
+        });
+
+    {
+        let db = Database::open(db_path(dir.path())).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut sessions = txn.open_table(SESSIONS).expect("open sessions");
+            let raw = {
+                let guard = sessions
+                    .get(bad_sid.as_str())
+                    .expect("read bad session")
+                    .expect("bad session present");
+                guard.value().to_vec()
+            };
+            let mut record: SessionRecord =
+                serde_json::from_slice(&raw).expect("decode bad session");
+            record.capabilities.push("fs.read()".to_owned());
+            let encoded = serde_json::to_vec(&record).expect("encode bad session");
+            sessions
+                .insert(bad_sid.as_str(), encoded.as_slice())
+                .expect("write tampered session");
+        }
+        txn.commit().expect("commit");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(restored.session_ids.contains(&ok_sid));
+        assert!(!restored.session_ids.contains(&bad_sid));
+        assert!(!restored.session_ids.contains(&child_sid));
+        assert_eq!(restored.ended_sessions, 2);
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, reason)| id == &bad_sid && reason == "invalid_record"),
+            "expected bad session invalid_record reason: {:?}",
+            restored.ended_session_reasons
+        );
+        assert!(
+            restored
+                .ended_session_reasons
+                .iter()
+                .any(|(id, reason)| id == &child_sid && reason == "parent_ended"),
+            "expected child session parent_ended reason: {:?}",
+            restored.ended_session_reasons
+        );
+
+        let sessions = runtime.sessions();
+        assert!(sessions.authorize(&ok_sid, &ok_token));
+        assert!(!sessions.authorize(&bad_sid, &bad_token));
+        assert!(!sessions.authorize(&child_sid, &child_token));
+    });
+}
+
+#[test]
+fn tampered_token_digest_ends_session() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (sid, token) = boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws_path, SessionOptions::default())
+    });
+
+    {
+        let db = Database::open(db_path(dir.path())).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut sessions = txn.open_table(SESSIONS).expect("open sessions");
+            let raw = {
+                let guard = sessions
+                    .get(sid.as_str())
+                    .expect("read session")
+                    .expect("session present");
+                guard.value().to_vec()
+            };
+            let mut record: SessionRecord = serde_json::from_slice(&raw).expect("decode session");
+            record.token_digest = "not-valid-hex".to_owned();
+            let encoded = serde_json::to_vec(&record).expect("encode session");
+            sessions
+                .insert(sid.as_str(), encoded.as_slice())
+                .expect("write tampered digest");
+        }
+        txn.commit().expect("commit");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(!restored.session_ids.contains(&sid));
+        assert_eq!(restored.ended_sessions, 1);
+        assert!(!runtime.sessions().authorize(&sid, &token));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_job_log_and_event_tails_recover_prefix() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (sid, job_id) = boot(dir.path(), |runtime, _| async move {
+        let (sid, _token) = spawn_session(&runtime, ws_path, SessionOptions::default());
+        let job_id = runtime
+            .start_job(&command(&sid, "echo prefix-ok-line"))
+            .await
+            .expect("start job");
+        let status = wait_status(&runtime, &sid, &job_id, |s| {
+            matches!(s, JobStatusProto::Exited { .. })
+        })
+        .await;
+        assert_eq!(status, JobStatusProto::Exited { code: 0 });
+        (sid, job_id)
+    });
+
+    let jobs_dir = dir.path().join("state").join("jobs");
+    let log_path = jobs_dir.join(format!("{}.log", job_id.as_str()));
+    let events_path = jobs_dir.join(format!("{}.events", job_id.as_str()));
+
+    OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .expect("open job log")
+        .write_all(b"\xff\xfe\xfdpartial-torn-log-frame")
+        .expect("append torn log tail");
+    OpenOptions::new()
+        .append(true)
+        .open(&events_path)
+        .expect("open job events")
+        .write_all(b"deadbeef {\"truncated\":\n")
+        .expect("append torn event tail");
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert_eq!(restored.jobs, 1);
+        let status = runtime
+            .job_status(&sid, &job_id)
+            .expect("recovered job status")
+            .status;
+        assert_eq!(status, JobStatusProto::Exited { code: 0 });
+
+        let mut logs = runtime
+            .attach_job(&sid, &job_id, 0)
+            .expect("attach recovered job log");
+        let mut output = Vec::new();
+        while let Some(frame) = logs.next().await {
+            output.extend_from_slice(&frame.data);
+        }
+        assert!(
+            String::from_utf8_lossy(&output).contains("prefix-ok-line"),
+            "expected valid prefix in recovered log, got: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_state_dir_and_db_fail_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    if is_root(dir.path()) {
+        return;
+    }
+
+    // 1. Fresh state dir under a read-only parent directory (0o500).
+    let ro_parent = dir.path().join("ro_parent");
+    std::fs::create_dir_all(&ro_parent).expect("create ro_parent");
+    {
+        let _guard = ModeGuard::set(ro_parent.clone(), 0o500, 0o700);
+        let err = DurableStore::open(ro_parent.join("state"), HOST_ID)
+            .expect_err("opening store inside read-only directory must fail");
+        assert!(matches!(err, Error::DurableState { .. }), "got {err:?}");
+    }
+
+    // 2. Existing axp-state.redb set read-only (0o400).
+    let dir2 = tempfile::tempdir().expect("tempdir 2");
+    let ws = tempfile::tempdir().expect("workspace");
+    boot(dir2.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws.path(), SessionOptions::default());
+    });
+    let path = db_path(dir2.path());
+    {
+        let _guard = ModeGuard::set(path, 0o400, 0o600);
+        let err = try_enable_durable(dir2.path())
+            .expect_err("opening read-only axp-state.redb must fail");
+        assert!(matches!(err, Error::DurableState { .. }), "got {err:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_disk_write_failure_on_dev_full_does_not_corrupt_or_panic() {
+    if OpenOptions::new().write(true).open("/dev/full").is_ok() {
+        let err = axp_core::FileJobReplayLog::open("/dev/full")
+            .expect_err("writing replay log header to /dev/full must fail with ENOSPC");
+        assert!(
+            matches!(
+                &err,
+                Error::ReplayLogIo { source, .. }
+                    if source.kind() == std::io::ErrorKind::StorageFull
+                        || source.raw_os_error() == Some(28)
+            ),
+            "expected ENOSPC ReplayLogIo, got {err:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    if is_root(dir.path()) {
+        return;
+    }
+    let art_dir = dir.path().join("artifacts");
+    let store = ArtifactStore::on_disk(&art_dir, 1 << 20).expect("open disk artifact store");
+    {
+        let _guard = ModeGuard::set(art_dir.clone(), 0o500, 0o700);
+        let err = store
+            .put("text/plain", bytes::Bytes::from_static(b"must-not-write"))
+            .expect_err("writing artifact to read-only dir must fail");
+        assert!(matches!(err, Error::InvalidWorkspace { .. }), "got {err:?}");
+    }
+    assert!(store.is_empty(), "failed put must not index an artifact");
+    let remaining: Vec<_> = std::fs::read_dir(&art_dir)
+        .expect("read artifact dir")
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "failed artifact write must leave no partial files, found: {remaining:?}"
+    );
+}
