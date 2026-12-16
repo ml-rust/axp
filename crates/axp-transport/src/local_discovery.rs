@@ -113,9 +113,34 @@ impl LocalEndpointGuard {
         bootstrap_token: Option<String>,
         title: Option<String>,
     ) -> io::Result<Self> {
+        Self::publish_with_versions(app, addr, base_path, bootstrap_token, title, Vec::new())
+    }
+
+    /// Publish a local endpoint manifest in [`default_local_run_dir`] with explicit
+    /// `supported_versions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name or non-loopback `addr`,
+    /// or an underlying filesystem error.
+    pub fn publish_with_versions(
+        app: &str,
+        addr: SocketAddr,
+        base_path: &BasePath,
+        bootstrap_token: Option<String>,
+        title: Option<String>,
+        supported_versions: Vec<String>,
+    ) -> io::Result<Self> {
         let run_dir = default_local_run_dir()?;
         let url = loopback_url(addr, base_path)?;
-        Self::publish_in(&run_dir, app, url, bootstrap_token, title)
+        Self::publish_in_with_versions(
+            &run_dir,
+            app,
+            url,
+            bootstrap_token,
+            title,
+            supported_versions,
+        )
     }
 
     /// Publish a local endpoint manifest inside an explicit `run_dir` (useful for tests or
@@ -132,6 +157,24 @@ impl LocalEndpointGuard {
         bootstrap_token: Option<String>,
         title: Option<String>,
     ) -> io::Result<Self> {
+        Self::publish_in_with_versions(run_dir, app, url, bootstrap_token, title, Vec::new())
+    }
+
+    /// Publish a local endpoint manifest inside an explicit `run_dir` with explicit
+    /// `supported_versions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name or non-loopback `url`,
+    /// or an underlying filesystem error.
+    pub fn publish_in_with_versions(
+        run_dir: &Path,
+        app: &str,
+        url: impl Into<String>,
+        bootstrap_token: Option<String>,
+        title: Option<String>,
+        supported_versions: Vec<String>,
+    ) -> io::Result<Self> {
         validate_local_app_name(app)
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
         let url = url.into();
@@ -147,7 +190,8 @@ impl LocalEndpointGuard {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let mut manifest =
-            LocalEndpointManifest::new("axp", PROTOCOL_VERSION, app, pid, started_at_millis, url);
+            LocalEndpointManifest::new("axp", PROTOCOL_VERSION, app, pid, started_at_millis, url)
+                .with_supported_versions(supported_versions);
         manifest.bootstrap_token = bootstrap_token;
         manifest.title = title;
         let bytes = serde_json::to_vec_pretty(&manifest)

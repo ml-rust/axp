@@ -48,6 +48,17 @@ pub struct ServerPolicy {
     /// Whether `session.open` allows the unsandboxed `dev-none` tier (defaults to `false`; fail closed).
     pub allow_dev_none: bool,
 
+    /// Whether `job.start` with `kind: "code"` is enabled on `1.x` sessions (defaults to `false`; fail closed).
+    pub allow_code_jobs: bool,
+
+    /// Raw wire strings passed via `with_default_capabilities_wire` for strict startup validation.
+    #[doc(hidden)]
+    pub raw_default_capabilities: Option<Vec<String>>,
+
+    /// Raw wire strings passed via `with_max_capabilities_wire` for strict startup validation.
+    #[doc(hidden)]
+    pub raw_max_capabilities: Option<Vec<String>>,
+
     /// Maximum number of filesystem objects walked when applying Windows AppContainer ACLs.
     pub max_grant_walk_objects: usize,
 
@@ -218,6 +229,9 @@ impl Default for ServerPolicy {
     fn default() -> Self {
         Self {
             allow_dev_none: false,
+            allow_code_jobs: false,
+            raw_default_capabilities: None,
+            raw_max_capabilities: None,
             max_grant_walk_objects: 1_000_000,
             windows_appcontainer_mode: axp_core::WindowsAppContainerMode::Auto,
             allowed_workspace_roots: Vec::new(),
@@ -289,6 +303,12 @@ impl ServerPolicy {
     /// Set whether `dev-none` sessions are allowed.
     pub fn with_allow_dev_none(mut self, allow: bool) -> Self {
         self.allow_dev_none = allow;
+        self
+    }
+
+    /// Set whether `kind: "code"` jobs are enabled on `1.x` sessions.
+    pub fn with_allow_code_jobs(mut self, allow: bool) -> Self {
+        self.allow_code_jobs = allow;
         self
     }
 
@@ -583,12 +603,32 @@ impl ServerPolicy {
         self.max_request_body_bytes = bytes;
         self
     }
-    /// Parse wire-format capability strings and configure default session capabilities.
+    /// Parse wire-format capability strings strictly and configure default session capabilities.
     pub fn with_default_capabilities_wire(
         mut self,
         caps: &[axp_proto::Capability],
     ) -> Result<Self, TransportError> {
+        for cap in caps {
+            validate_strict_capability_wire("default_capabilities", &cap.0)
+                .map_err(TransportError::InvalidParams)?;
+        }
+        self.raw_default_capabilities = Some(caps.iter().map(|c| c.0.clone()).collect());
         self.default_capabilities = Some(CapabilitySet::from_wire(caps)?);
+        Ok(self)
+    }
+
+    /// Parse wire-format capability strings strictly and configure the maximum capability ceiling.
+    pub fn with_max_capabilities_wire(
+        mut self,
+        capabilities: impl IntoIterator<Item = axp_proto::Capability>,
+    ) -> Result<Self, String> {
+        let wire: Vec<axp_proto::Capability> = capabilities.into_iter().collect();
+        for cap in &wire {
+            validate_strict_capability_wire("max_capabilities", &cap.0)?;
+        }
+        let set = CapabilitySet::from_wire(&wire).map_err(|e| e.to_string())?;
+        self.raw_max_capabilities = Some(wire.into_iter().map(|c| c.0).collect());
+        self.max_capabilities = Some(set);
         Ok(self)
     }
 
@@ -872,6 +912,19 @@ impl ServerPolicy {
     /// `egress_private_hosts` entries are valid strict DNS names or IP literals.
     pub fn validate_startup(&self) -> Result<(), String> {
         self.validate_state_dir()?;
+        for (field_name, raw_caps) in [
+            (
+                "default_capabilities",
+                self.raw_default_capabilities.as_deref(),
+            ),
+            ("max_capabilities", self.raw_max_capabilities.as_deref()),
+        ] {
+            if let Some(caps) = raw_caps {
+                for raw in caps {
+                    validate_strict_capability_wire(field_name, raw)?;
+                }
+            }
+        }
         // Sandboxed tiers are always permitted by ServerPolicy (dev-none is opt-in).
         for (field_name, cap_set) in [
             ("default_capabilities", self.default_capabilities.as_ref()),
@@ -923,6 +976,14 @@ impl ServerPolicy {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+fn validate_strict_capability_wire(setting: &str, raw: &str) -> Result<(), String> {
+    RuntimeCapability::parse_str_strict(raw).map(|_| ()).map_err(|e| {
+        format!(
+            "{setting} contains invalid capability `{raw}`: {e}; use `tool:<name>` for tool grants"
+        )
+    })
 }
 
 /// Resolve `path` through its deepest existing ancestor, so a symlink in
@@ -2091,6 +2152,36 @@ mod tests {
             vec![std::path::PathBuf::from("/etc/axp")]
         );
         assert!(policy.reserved_executable_dir.is_some());
+    }
+
+    #[test]
+    fn server_policy_allow_code_jobs_and_strict_wire_capabilities() {
+        let default_policy = ServerPolicy::default();
+        assert!(!default_policy.allow_code_jobs);
+        assert!(default_policy.with_allow_code_jobs(true).allow_code_jobs);
+
+        let err = ServerPolicy::default()
+            .with_default_capabilities_wire(&[axp_proto::Capability("read_file".to_owned())])
+            .expect_err("bare tool word must fail strict default_capabilities_wire");
+        let msg = err.to_string();
+        assert!(msg.contains("default_capabilities"));
+        assert!(msg.contains("read_file"));
+        assert!(msg.contains("tool:<name>"));
+
+        let max_err = ServerPolicy::default()
+            .with_max_capabilities_wire([axp_proto::Capability("read_file".to_owned())])
+            .expect_err("bare tool word must fail strict max_capabilities_wire");
+        assert!(max_err.contains("max_capabilities"));
+        assert!(max_err.contains("read_file"));
+        assert!(max_err.contains("tool:<name>"));
+
+        ServerPolicy::default()
+            .with_default_capabilities_wire(&[axp_proto::Capability("tool:read_file".to_owned())])
+            .expect("strict tool:<name> default capability must succeed")
+            .with_max_capabilities_wire([axp_proto::Capability("tool:read_file".to_owned())])
+            .expect("strict tool:<name> max capability must succeed")
+            .validate_startup()
+            .expect("strict wire capabilities must pass startup validation");
     }
 
     #[test]

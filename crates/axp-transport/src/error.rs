@@ -40,6 +40,15 @@ pub enum TransportError {
     /// An unexpected internal error occurred in the transport layer.
     #[error("internal error: {0}")]
     Internal(String),
+
+    /// Strict `1.x` wire-level parameter or query validation failed.
+    #[error("{message}")]
+    StrictValidation {
+        field_path: String,
+        reason: &'static str,
+        message: String,
+        supported_versions: Option<Vec<String>>,
+    },
 }
 
 impl TransportError {
@@ -55,6 +64,33 @@ impl TransportError {
             TransportError::Unauthorized => ErrorDetail::new(ErrorKind::Unauthorized),
             TransportError::PolicyDenied(_) => ErrorDetail::new(ErrorKind::Forbidden),
             TransportError::Internal(_) => ErrorDetail::new(ErrorKind::Internal),
+            TransportError::StrictValidation {
+                field_path,
+                reason,
+                supported_versions,
+                ..
+            } => {
+                let mut details = serde_json::Map::new();
+                details.insert(
+                    "reason".to_owned(),
+                    serde_json::Value::String((*reason).to_owned()),
+                );
+                if let Some(versions) = supported_versions {
+                    details.insert(
+                        "supported_versions".to_owned(),
+                        serde_json::Value::Array(
+                            versions
+                                .iter()
+                                .map(|v| serde_json::Value::String(v.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
+                ErrorDetail::new(ErrorKind::InvalidParams)
+                    .with_retryable(false)
+                    .with_field_path(field_path.clone())
+                    .with_details(serde_json::Value::Object(details))
+            }
             TransportError::Runtime(core_err) => match core_err {
                 CoreError::SessionNotFound(_)
                 | CoreError::JobNotFound(_)
@@ -333,6 +369,8 @@ impl TransportError {
             TransportError::PolicyDenied(_) => DENIED,
 
             TransportError::Internal(_) => INTERNAL_ERROR,
+
+            TransportError::StrictValidation { .. } => INVALID_PARAMS,
 
             TransportError::Runtime(core_err) => match core_err {
                 CoreError::SessionNotFound(_)
