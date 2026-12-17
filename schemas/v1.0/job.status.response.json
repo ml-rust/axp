@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/job.status.response.json",
+  "title": "AXP v1.0 job.status Response",
+  "type": "object",
+  "required": ["job_id", "status", "seq"],
+  "properties": {
+    "job_id": { "$ref": "common.json#/$defs/job_id" },
+    "status": { "$ref": "common.json#/$defs/job_status" },
+    "seq": { "$ref": "common.json#/$defs/safe_u64" },
+    "reattachable": { "type": "boolean" }
+  },
+  "additionalProperties": true
+}

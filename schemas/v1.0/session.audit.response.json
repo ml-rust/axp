@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/session.audit.response.json",
+  "title": "AXP v1.0 session.audit Response",
+  "type": "object",
+  "required": ["events"],
+  "properties": {
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["ts_millis", "event"],
+        "properties": {
+          "ts_millis": { "$ref": "common.json#/$defs/safe_u64" },
+          "event": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/job.cancel.request.json",
+  "title": "AXP v1.0 job.cancel Request",
+  "type": "object",
+  "required": ["session_id", "cap_token", "job_id"],
+  "properties": {
+    "session_id": { "$ref": "common.json#/$defs/session_id" },
+    "cap_token": { "type": "string", "minLength": 1 },
+    "job_id": { "$ref": "common.json#/$defs/job_id" }
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false
+}

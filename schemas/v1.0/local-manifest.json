@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/local-manifest.json",
+  "title": "AXP v1.0 LocalEndpointManifest",
+  "type": "object",
+  "required": [
+    "protocol",
+    "protocol_version",
+    "app",
+    "pid",
+    "started_at_millis",
+    "url"
+  ],
+  "properties": {
+    "protocol": { "type": "string", "const": "axp" },
+    "protocol_version": { "type": "string" },
+    "supported_versions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "app": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "pid": { "$ref": "common.json#/$defs/safe_u64" },
+    "started_at_millis": { "$ref": "common.json#/$defs/safe_u64" },
+    "url": { "type": "string", "minLength": 1 },
+    "bootstrap_token": { "type": ["string", "null"] },
+    "title": { "type": ["string", "null"] }
+  },
+  "additionalProperties": true
+}

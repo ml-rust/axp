@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/session.open.response.json",
+  "title": "AXP v1.0 session.open Response",
+  "type": "object",
+  "required": ["session_id", "granted_tier", "cap_token"],
+  "properties": {
+    "session_id": { "$ref": "common.json#/$defs/session_id" },
+    "granted_tier": { "$ref": "common.json#/$defs/sandbox_tier" },
+    "cap_token": { "type": "string", "minLength": 1 },
+    "protocol_version": { "type": ["string", "null"] },
+    "host_id": { "type": ["string", "null"] },
+    "resources": {
+      "type": "array",
+      "items": { "$ref": "common.json#/$defs/resource_ref" }
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": { "$ref": "common.json#/$defs/negotiated_profile" }
+    },
+    "grants": {
+      "type": "array",
+      "items": { "$ref": "common.json#/$defs/grant_report" }
+    },
+    "lifecycle": { "$ref": "common.json#/$defs/session_lifecycle" }
+  },
+  "additionalProperties": true
+}

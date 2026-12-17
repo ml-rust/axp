@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/state.list.response.json",
+  "title": "AXP v1.0 state.list Response",
+  "type": "object",
+  "required": ["entries"],
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["uri", "content_type", "revision"],
+        "properties": {
+          "uri": { "type": "string" },
+          "content_type": { "type": "string" },
+          "revision": { "$ref": "common.json#/$defs/safe_u64" }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/axp.describe_batch.response.json",
+  "title": "AXP v1.0 axp.describe_batch Response",
+  "type": "object",
+  "required": ["capabilities"],
+  "properties": {
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": { "$ref": "axp.describe.response.json" }
+    }
+  },
+  "additionalProperties": true
+}

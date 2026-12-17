@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/job.event.json",
+  "title": "AXP v1.0 JobEventFrame",
+  "type": "object",
+  "required": ["kind", "job_id", "seq", "ts_millis"],
+  "properties": {
+    "kind": { "type": "string" },
+    "job_id": { "$ref": "common.json#/$defs/job_id" },
+    "seq": { "$ref": "common.json#/$defs/safe_u64" },
+    "ts_millis": { "$ref": "common.json#/$defs/safe_u64" },
+    "stream": {
+      "type": "string",
+      "enum": ["stdout", "stderr"]
+    },
+    "data": { "type": "string" },
+    "percent": { "type": "number" },
+    "message": { "type": "string" },
+    "metrics": {},
+    "value": {},
+    "revision": { "type": ["string", "null"] },
+    "undo_token": { "type": ["string", "null"] },
+    "artifact_id": { "type": "string" },
+    "media_type": { "type": "string" },
+    "byte_len": { "$ref": "common.json#/$defs/safe_u64" },
+    "inline_base64": { "type": ["string", "null"] },
+    "approval_id": { "type": "string" },
+    "summary": { "type": "string" },
+    "impact": { "type": "string" },
+    "input_schema": { "type": ["object", "null"] },
+    "status": { "$ref": "common.json#/$defs/job_status" }
+  },
+  "additionalProperties": true
+}

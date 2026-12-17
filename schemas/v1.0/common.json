@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/common.json",
+  "title": "AXP v1.0 Common Definitions",
+  "$defs": {
+    "safe_u64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "job_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sandbox_tier": {
+      "type": "string",
+      "enum": ["kernel-lsm", "process-token", "container", "dev-none"]
+    },
+    "resource_ref": {
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "host": { "type": ["string", "null"] },
+        "kind": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 }
+      },
+      "patternProperties": {
+        "^x-": {}
+      },
+      "additionalProperties": false
+    },
+    "negotiated_profile": {
+      "type": "object",
+      "required": ["version"],
+      "properties": {
+        "version": { "type": "string" },
+        "optional": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "enforced_by": {
+      "type": "string",
+      "enum": ["runtime", "os", "provider", "none", "unknown"]
+    },
+    "grant_report": {
+      "type": "object",
+      "required": ["grant", "enforced_by"],
+      "properties": {
+        "grant": { "type": "string" },
+        "enforced_by": { "$ref": "#/$defs/enforced_by" },
+        "guarantees": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "session_lifecycle": {
+      "type": "object",
+      "required": ["durable"],
+      "properties": {
+        "durable": { "type": "boolean" },
+        "idle_timeout_ms": { "$ref": "#/$defs/safe_u64" },
+        "reattach_running": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "artifact_meta": {
+      "type": "object",
+      "required": ["id", "media_type", "byte_len"],
+      "properties": {
+        "id": { "type": "string" },
+        "media_type": { "type": "string" },
+        "byte_len": { "$ref": "#/$defs/safe_u64" },
+        "filename": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "artifact_ref": {
+      "type": "object",
+      "required": ["artifact_id", "media_type", "byte_len"],
+      "properties": {
+        "artifact_id": { "type": "string" },
+        "media_type": { "type": "string" },
+        "byte_len": { "$ref": "#/$defs/safe_u64" },
+        "filename": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "error_kind": {
+      "type": "string",
+      "enum": [
+        "invalid_params",
+        "unauthorized",
+        "forbidden",
+        "conflict",
+        "timeout",
+        "rate_limited",
+        "internal",
+        "unknown"
+      ]
+    },
+    "error_detail": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/error_kind" },
+        "retryable": { "type": "boolean" },
+        "retry_after_ms": { "$ref": "#/$defs/safe_u64" },
+        "field_path": { "type": ["string", "null"] },
+        "details": {}
+      },
+      "additionalProperties": true
+    },
+    "job_status": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["pending", "running", "awaiting_approval", "exited", "killed", "failed", "interrupted"]
+        },
+        "approval_id": { "type": "string" },
+        "summary": { "type": "string" },
+        "code": { "type": "integer" },
+        "reason": { "type": "string" },
+        "detail": { "$ref": "#/$defs/error_detail" }
+      },
+      "additionalProperties": true
+    },
+    "host_presence": {
+      "type": "object",
+      "required": ["actor", "busy", "updated_at_millis"],
+      "properties": {
+        "actor": {
+          "type": "string",
+          "enum": ["human", "agent", "idle", "unknown"]
+        },
+        "busy": { "type": "boolean" },
+        "updated_at_millis": { "$ref": "#/$defs/safe_u64" },
+        "reason": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    }
+  }
+}

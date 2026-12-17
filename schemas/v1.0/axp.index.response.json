@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/axp.index.response.json",
+  "title": "AXP v1.0 axp.index Response",
+  "type": "object",
+  "required": ["entries"],
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "desc"],
+        "properties": {
+          "name": { "type": "string" },
+          "desc": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "next_cursor": { "type": ["string", "null"] }
+  },
+  "additionalProperties": true
+}
