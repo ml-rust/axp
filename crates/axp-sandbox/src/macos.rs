@@ -129,13 +129,7 @@ pub(crate) mod hook_report {
     pub(crate) const STAGE_APPLIED: u32 = 3;
 
     /// Resource names, indexed in the order the hook applies limits.
-    const RLIMIT_NAMES: [&str; 5] = [
-        "RLIMIT_CPU",
-        "RLIMIT_NOFILE",
-        "RLIMIT_FSIZE",
-        "RLIMIT_CORE",
-        "RLIMIT_DATA",
-    ];
+    const RLIMIT_NAMES: [&str; 4] = ["RLIMIT_CPU", "RLIMIT_NOFILE", "RLIMIT_FSIZE", "RLIMIT_CORE"];
 
     /// What the hook reported.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,19 +448,21 @@ mod imp {
 
     /// Resolve and clamp resource limits in the parent before fork so
     /// `setrlimit` never fails with `EPERM` on constrained hosts.
+    ///
+    /// `data_bytes` is not applied. macOS compares `RLIMIT_DATA` with the address space that a
+    /// process has reserved, which is far above any useful limit, and answers `EINVAL`.
     // `libc::rlim_t` is `u64` on 64-bit targets (where casts are no-ops).
     #[allow(clippy::unnecessary_cast)]
     fn resolve_rlimits(
         limits: ResourceLimits,
-    ) -> Result<[Option<(libc::c_int, libc::rlimit)>; 5], SandboxError> {
-        let specs: [(libc::c_int, Option<u64>); 5] = [
+    ) -> Result<[Option<(libc::c_int, libc::rlimit)>; 4], SandboxError> {
+        let specs: [(libc::c_int, Option<u64>); 4] = [
             (libc::RLIMIT_CPU, limits.cpu_secs),
             (libc::RLIMIT_NOFILE, limits.nofile),
             (libc::RLIMIT_FSIZE, limits.fsize_bytes),
             (libc::RLIMIT_CORE, limits.core_bytes),
-            (libc::RLIMIT_DATA, limits.data_bytes),
         ];
-        let mut resolved: [Option<(libc::c_int, libc::rlimit)>; 5] = [None; 5];
+        let mut resolved: [Option<(libc::c_int, libc::rlimit)>; 4] = [None; 4];
         for (idx, (res, opt_val)) in specs.into_iter().enumerate() {
             let Some(val) = opt_val else {
                 continue;

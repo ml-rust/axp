@@ -227,7 +227,7 @@ Each session declares a sandbox tier. A job stops with an error when the host ca
 | Tier | Enforcement | Platforms |
 | ---- | ----------- | --------- |
 | `kernel-lsm` | Landlock limits file access, `rlimit` caps resources, and seccomp-bpf blocks `ptrace`, `process_vm_readv`, `process_vm_writev` and io_uring calls. | Linux with Landlock. Other systems stop job start with an error. |
-| `process-token` | Seatbelt (`sandbox_init`) and `rlimit` (best effort) on macOS; AppContainer/LPAC, Win32 Job Object, and ConPTY on Windows. | macOS and Windows. Linux stops job start with an error. |
+| `process-token` | Seatbelt (`sandbox_init`) and `rlimit` on macOS, without a memory limit; AppContainer/LPAC, Win32 Job Object, and ConPTY on Windows. | macOS and Windows. Linux stops job start with an error. |
 | `dev-none` | None (Win32 Job Object process-tree teardown on Windows). | All systems. Requires `--allow-dev-none`. |
 | `container` | OCI container or VM isolation via `axp-env-oci`, `axp-env-vz`, or `axp-env-hcs` (when bound to an `environment` resource). | Linux (`env-oci`), macOS (`env-vz`), Windows (`env-hcs`). A session with no bound environment opens when no grant needs an enforcer. Its `command` jobs stop with `environment_required`. |
 
