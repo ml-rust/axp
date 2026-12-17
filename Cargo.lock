@@ -199,6 +199,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "axp-conformance"
+version = "0.10.2"
+dependencies = [
+ "axp-proto",
+ "axp-transport",
+ "base64 0.22.1",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "axp-core"
 version = "0.10.2"
 dependencies = [

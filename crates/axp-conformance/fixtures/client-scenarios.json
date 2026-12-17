@@ -1,0 +1,291 @@
+{
+  "schema_version": "1.0.0",
+  "spec": "rfcs/0010-v1-scope-and-compatibility.md",
+  "description": "Replay fixtures for independent second-language AXP 1.x clients covering version negotiation, 0.2.0 fallback, unknown event frame skipping, strict 0.2.0 grant validation, and required_profiles enforcement.",
+  "scenarios": [
+    {
+      "id": "discovery_negotiation",
+      "rfc_section": "RFC 0010 §1",
+      "description": "Client selects the highest mutually supported protocol version from GET discovery, refusing unadvertised pre-1.0 versions without blindly copying protocol_version.",
+      "steps": [
+        {
+          "name": "v1_server_selects_highest_implemented_version",
+          "discovery_response": {
+            "status": 200,
+            "headers": {
+              "axp-protocol-version": "1.2.0"
+            },
+            "body": {
+              "protocol": "axp",
+              "protocol_version": "1.2.0",
+              "supported_versions": ["0.2.0", "1.0.0", "1.1.0", "1.2.0"],
+              "endpoints": {
+                "rpc": "/",
+                "attach": "/job/attach",
+                "artifacts": "/artifacts",
+                "artifact": "/artifacts/{id}"
+              }
+            }
+          },
+          "client_implemented_versions": ["0.2.0", "1.0.0"],
+          "expected": {
+            "outcome": "select",
+            "selected_version": "1.0.0"
+          }
+        },
+        {
+          "name": "pre_v1_server_with_0_2_0_only_when_supported_versions_absent",
+          "discovery_response": {
+            "status": 200,
+            "body": {
+              "protocol": "axp",
+              "protocol_version": "0.2.0",
+              "endpoints": {
+                "rpc": "/",
+                "attach": "/job/attach",
+                "artifacts": "/artifacts",
+                "artifact": "/artifacts/{id}"
+              }
+            }
+          },
+          "client_implemented_versions": ["0.2.0", "1.0.0"],
+          "expected": {
+            "outcome": "select",
+            "selected_version": "0.2.0"
+          }
+        },
+        {
+          "name": "pre_v1_server_without_supported_versions_and_non_0_2_0_is_refused",
+          "discovery_response": {
+            "status": 200,
+            "body": {
+              "protocol": "axp",
+              "protocol_version": "0.1.0",
+              "endpoints": {
+                "rpc": "/",
+                "attach": "/job/attach",
+                "artifacts": "/artifacts",
+                "artifact": "/artifacts/{id}"
+              }
+            }
+          },
+          "client_implemented_versions": ["0.2.0", "1.0.0"],
+          "expected": {
+            "outcome": "error",
+            "reason": "unsupported_protocol_version"
+          }
+        }
+      ]
+    },
+    {
+      "id": "v0_2_fallback",
+      "rfc_section": "RFC 0010 §1, §2",
+      "description": "When skipping discovery, a 1.0.0 open failing with unsupported_protocol_version and NO details.supported_versions falls back once to 0.2.0 with stable profile versions translated to 0.2. When details.supported_versions IS present without 1.x, no silent fallback occurs unless 0.2.0 was explicitly acceptable.",
+      "steps": [
+        {
+          "name": "fallback_once_on_pre_v1_error_without_supported_versions",
+          "client_request": {
+            "resources": [{ "kind": "workspace", "id": "/tmp/ws" }],
+            "sandbox_tier": "dev-none",
+            "capabilities": ["tool:read_file"],
+            "profiles": { "axp.core": ["1.0"], "axp.execution": ["1.0"] },
+            "required_profiles": ["axp.core", "axp.execution"]
+          },
+          "exchange": [
+            {
+              "expected_wire_request": {
+                "method": "session.open",
+                "params": {
+                  "protocol_version": "1.0.0",
+                  "resources": [{ "kind": "workspace", "id": "/tmp/ws" }],
+                  "sandbox_tier": "dev-none",
+                  "capabilities": ["tool:read_file"],
+                  "profiles": { "axp.core": ["1.0"], "axp.execution": ["1.0"] },
+                  "required_profiles": ["axp.core", "axp.execution"]
+                }
+              },
+              "server_response": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                  "code": -32602,
+                  "message": "unsupported protocol_version",
+                  "data": {
+                    "kind": "invalid_params",
+                    "retryable": false,
+                    "details": { "reason": "unsupported_protocol_version" }
+                  }
+                }
+              }
+            },
+            {
+              "expected_wire_request": {
+                "method": "session.open",
+                "params": {
+                  "protocol_version": "0.2.0",
+                  "resources": [{ "kind": "workspace", "id": "/tmp/ws" }],
+                  "sandbox_tier": "dev-none",
+                  "capabilities": ["tool:read_file"],
+                  "profiles": { "axp.core": ["0.2"], "axp.execution": ["0.2"] },
+                  "required_profiles": ["axp.core", "axp.execution"]
+                }
+              },
+              "server_response": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                  "session_id": "s_fb",
+                  "granted_tier": "dev-none",
+                  "cap_token": "ct_fb",
+                  "protocol_version": "0.2.0",
+                  "profiles": {
+                    "axp.core": { "version": "0.2" },
+                    "axp.execution": { "version": "0.2" }
+                  }
+                }
+              }
+            }
+          ],
+          "expected": {
+            "outcome": "success",
+            "session_protocol_version": "0.2.0",
+            "attach_format_on_session": "structured"
+          }
+        }
+      ]
+    },
+    {
+      "id": "job_event_unknown_skipping_with_seq",
+      "rfc_section": "RFC 0010 §5",
+      "description": "Structured job event SSE stream must skip unknown event kinds from newer servers while advancing the client's monotonic seq cursor for Last-Event-ID resumption.",
+      "steps": [
+        {
+          "name": "skip_unknown_frames_and_advance_last_seq",
+          "sse_stream_chunks": [
+            "id: 1\ndata: {\"kind\":\"x-vendor.metric\",\"job_id\":\"j_1\",\"seq\":1,\"ts_millis\":100,\"cpu\":0.5}\n\n",
+            "id: 2\ndata: {\"kind\":\"progress\",\"job_id\":\"j_1\",\"seq\":2,\"ts_millis\":200,\"percent\":50.0,\"message\":\"halfway\"}\n\n",
+            "id: 3\ndata: {\"kind\":\"future_notice\",\"job_id\":\"j_1\",\"seq\":3,\"ts_millis\":300,\"note\":\"v1.2\"}\n\n"
+          ],
+          "expected": {
+            "delivered_events": [
+              { "kind": "progress", "seq": 2 }
+            ],
+            "skipped_kinds": ["x-vendor.metric", "future_notice"],
+            "final_last_seq": 3,
+            "resume_last_event_id": "3"
+          }
+        }
+      ]
+    },
+    {
+      "id": "strict_v0_2_grant_rejection",
+      "rfc_section": "RFC 0010 §1, §4",
+      "description": "Because a 0.2.0 server treats unknown bare capability strings as tool names and ignores unknown fields, a 1.x client targeting 0.2.0 MUST strictly validate capability grants and frozen 0.2.0 request fields client-side before sending.",
+      "steps": [
+        {
+          "name": "reject_bare_tool_word_before_network_send",
+          "target_protocol_version": "0.2.0",
+          "caller_request": {
+            "method": "session.open",
+            "params": {
+              "protocol_version": "0.2.0",
+              "resources": [{ "kind": "workspace", "id": "/tmp/ws" }],
+              "sandbox_tier": "dev-none",
+              "capabilities": ["read_file"]
+            }
+          },
+          "expected": {
+            "outcome": "client_error",
+            "network_requests_sent": 0,
+            "reason": "unknown_grant",
+            "field_path": "/capabilities/0"
+          }
+        },
+        {
+          "name": "reject_bare_tool_word_before_v0_2_fallback_retry",
+          "caller_request": {
+            "method": "session.open",
+            "params": {
+              "resources": [{ "kind": "workspace", "id": "/tmp/ws" }],
+              "sandbox_tier": "dev-none",
+              "capabilities": ["read_file"]
+            }
+          },
+          "first_server_response": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+              "code": -32602,
+              "message": "unsupported protocol_version",
+              "data": {
+                "kind": "invalid_params",
+                "retryable": false,
+                "details": { "reason": "unsupported_protocol_version" }
+              }
+            }
+          },
+          "expected": {
+            "outcome": "client_error",
+            "network_requests_sent": 1,
+            "reason": "unknown_grant",
+            "field_path": "/capabilities/0"
+          }
+        },
+        {
+          "name": "accept_prefixed_tool_grant_on_0_2_0",
+          "target_protocol_version": "0.2.0",
+          "caller_request": {
+            "method": "session.open",
+            "params": {
+              "protocol_version": "0.2.0",
+              "resources": [{ "kind": "workspace", "id": "/tmp/ws" }],
+              "sandbox_tier": "dev-none",
+              "capabilities": ["tool:read_file"]
+            }
+          },
+          "expected": {
+            "outcome": "valid_to_send"
+          }
+        }
+      ]
+    },
+    {
+      "id": "missing_required_profiles",
+      "rfc_section": "RFC 0010 §1, §2",
+      "description": "Even if a server returns a 200 session.open result, the client MUST verify that every non-optional profile listed in required_profiles is present in response.profiles.",
+      "steps": [
+        {
+          "name": "fail_when_required_profile_omitted_from_response",
+          "caller_request": {
+            "method": "session.open",
+            "params": {
+              "protocol_version": "1.0.0",
+              "resources": [{ "kind": "workspace", "id": "/tmp/ws" }],
+              "sandbox_tier": "dev-none",
+              "capabilities": [],
+              "profiles": { "axp.state": ["1.0"] },
+              "required_profiles": ["axp.state"]
+            }
+          },
+          "server_response": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+              "session_id": "s_missing_prof",
+              "granted_tier": "dev-none",
+              "cap_token": "ct_1",
+              "protocol_version": "1.0.0",
+              "profiles": {
+                "axp.core": { "version": "1.0" }
+              }
+            }
+          },
+          "expected": {
+            "outcome": "client_error",
+            "missing_profile": "axp.state"
+          }
+        }
+      ]
+    }
+  ]
+}
