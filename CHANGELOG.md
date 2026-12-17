@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0] - Unreleased
+
+The first stable protocol. It is in public beta as `1.0.0-beta.N`. To move from `0.x`, read [docs/UPGRADING.md](https://github.com/ml-rust/axp/blob/main/docs/UPGRADING.md).
+
+`axp-proto`, `axp-client` and `axp-cli` have version `1.0.0`. All other crates have version `0.11.0`.
+
 ### Added
 
 - Protocol `1.0.0`. Send `"protocol_version": "1.0.0"` in `session.open`. The schemas are in `schemas/v1.0/`.
@@ -14,7 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `--min-protocol-version` on `axp serve` sets the oldest protocol version that a session can use. Pass `1.0.0` to refuse `0.2.0`.
 - `axp serve --allow-code-jobs` turns on `code` jobs.
 - The discovery document lists `supported_versions`.
-- `1.x` sessions refuse unknown request fields, unknown enum values and integers above `2^53 - 1`, and name the field.
+- `1.x` sessions refuse unknown request fields, repeated fields, unknown enum values and integers above `2^53 - 1`, and name the field.
 - `axp-client` has `Client::builder`, `open_session_with_options` and a `preview` feature for the `0.x` profiles.
 
 ### Changed
@@ -303,7 +309,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v0.10.2...HEAD
+[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.1...HEAD
+[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.1
 [0.10.2]: https://github.com/ml-rust/axp/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ml-rust/axp/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/axp/compare/v0.9.0...v0.10.0

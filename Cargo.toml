@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.10.2"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -45,17 +45,17 @@ redb = "2.6"
 jsonschema = { version = "0.66", default-features = false }
 
 # Internal
-axp-proto = { path = "crates/axp-proto", version = "0.10.2" }
-axp-env-agent = { path = "crates/axp-env-agent", version = "0.10.2" }
-axp-env-oci = { path = "crates/axp-env-oci", version = "0.10.2" }
-axp-env-vm = { path = "crates/axp-env-vm", version = "0.10.2" }
-axp-env-vz = { path = "crates/axp-env-vz", version = "0.10.2" }
-axp-env-hcs = { path = "crates/axp-env-hcs", version = "0.10.2" }
-axp-core = { path = "crates/axp-core", version = "0.10.2", default-features = false }
-axp-sandbox = { path = "crates/axp-sandbox", version = "0.10.2" }
-axp-transport = { path = "crates/axp-transport", version = "0.10.2", default-features = false }
-axp-codemode = { path = "crates/axp-codemode", version = "0.10.2" }
-axp-client = { path = "crates/axp-client", version = "0.10.2" }
+axp-proto = { path = "crates/axp-proto", version = "1.0.0" }
+axp-env-agent = { path = "crates/axp-env-agent", version = "0.11.0" }
+axp-env-oci = { path = "crates/axp-env-oci", version = "0.11.0" }
+axp-env-vm = { path = "crates/axp-env-vm", version = "0.11.0" }
+axp-env-vz = { path = "crates/axp-env-vz", version = "0.11.0" }
+axp-env-hcs = { path = "crates/axp-env-hcs", version = "0.11.0" }
+axp-core = { path = "crates/axp-core", version = "0.11.0", default-features = false }
+axp-sandbox = { path = "crates/axp-sandbox", version = "0.11.0" }
+axp-transport = { path = "crates/axp-transport", version = "0.11.0", default-features = false }
+axp-codemode = { path = "crates/axp-codemode", version = "0.11.0" }
+axp-client = { path = "crates/axp-client", version = "1.0.0" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
