@@ -15,6 +15,9 @@ on:
       version:
         description: "Tag version without the leading v"
         value: ${{ jobs.validate.outputs.version }}
+      internal_version:
+        description: "0.x internal crates version with any tag prerelease suffix"
+        value: ${{ jobs.validate.outputs.internal_version }}
       is_full_release:
         description: "true when the version carries no prerelease suffix"
         value: ${{ jobs.validate.outputs.is_full_release }}
@@ -31,6 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      internal_version: ${{ steps.version.outputs.internal_version }}
       is_full_release: ${{ steps.version.outputs.is_full_release }}
       base_version: ${{ steps.version.outputs.base_version }}
     steps:
@@ -49,41 +53,77 @@ jobs:
           set -euo pipefail
           TAG_VERSION="${TAG#v}"
 
-          METADATA=$(cargo metadata --no-deps --format-version=1)
-          CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-transport axp-studio axp-client axp-env-agent axp-env-vm axp-env-vz axp-env-hcs axp-cli axp-env-oci)
-          CARGO_VERSION=""
-
-          echo "Tag version: $TAG_VERSION"
-          for crate in "${CRATES[@]}"; do
-            V=$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<< "$METADATA")
-            if [[ -z "$V" ]]; then
-              echo "::error::Crate '$crate' not found in cargo metadata"
-              exit 1
-            fi
-            echo "$crate version: $V"
-            if [[ -z "$CARGO_VERSION" ]]; then
-              CARGO_VERSION="$V"
-            elif [[ "$V" != "$CARGO_VERSION" ]]; then
-              echo "::error::Workspace crate version mismatch: axp-proto '$CARGO_VERSION' != $crate '$V'"
-              exit 1
-            fi
-          done
-
-          CARGO_BASE=$(echo "$CARGO_VERSION" | grep -oP '^\d+\.\d+\.\d+')
-
           if [[ ! "$TAG_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-[a-zA-Z]+\.[0-9]+)?$ ]]; then
             echo "::error::Invalid tag format '$TAG'. Expected: vX.Y.Z or vX.Y.Z-label.N"
             exit 1
           fi
 
           TAG_BASE="${BASH_REMATCH[1]}"
+          TAG_SUFFIX="${BASH_REMATCH[2]:-}"
 
-          if [[ "$TAG_BASE" != "$CARGO_BASE" ]]; then
-            echo "::error::Base version mismatch! Tag '$TAG_BASE' != Cargo.toml '$CARGO_BASE'"
+          METADATA=$(cargo metadata --no-deps --format-version=1)
+          STABLE_CRATES=(axp-proto axp-client axp-cli)
+          STABLE_VERSION=""
+
+          echo "Tag version: $TAG_VERSION"
+          for crate in "${STABLE_CRATES[@]}"; do
+            V=$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<< "$METADATA")
+            if [[ -z "$V" ]]; then
+              echo "::error::Stable crate '$crate' not found in cargo metadata"
+              exit 1
+            fi
+            echo "Stable crate $crate version: $V"
+            if [[ -z "$STABLE_VERSION" ]]; then
+              STABLE_VERSION="$V"
+            elif [[ "$V" != "$STABLE_VERSION" ]]; then
+              echo "::error::Stable crate version mismatch: axp-proto '$STABLE_VERSION' != $crate '$V'"
+              exit 1
+            fi
+          done
+
+          STABLE_BASE=$(echo "$STABLE_VERSION" | grep -oP '^\d+\.\d+\.\d+')
+          if [[ "$TAG_BASE" != "$STABLE_BASE" ]]; then
+            echo "::error::Base version mismatch! Tag '$TAG_BASE' != stable crates '$STABLE_BASE'"
             exit 1
           fi
 
-          # Full release = no hyphen suffix (v0.1.0, not v0.1.0-beta.1)
+          # RFC 0010 §10: all other publishable workspace crates (excluding
+          # publish = false crates such as axp-conformance) share one 0.x version.
+          mapfile -t INTERNAL_CRATES < <(
+            jq -r '.packages[]
+              | select(.publish == null or (.publish | length) > 0)
+              | select(.name != "axp-proto" and .name != "axp-client" and .name != "axp-cli")
+              | .name' <<< "$METADATA"
+          )
+
+          if [[ "${#INTERNAL_CRATES[@]}" -eq 0 ]]; then
+            echo "::error::No internal publishable workspace crates found in cargo metadata"
+            exit 1
+          fi
+
+          INTERNAL_VERSION=""
+          INTERNAL_FIRST=""
+          for crate in "${INTERNAL_CRATES[@]}"; do
+            V=$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<< "$METADATA")
+            echo "Internal crate $crate version: $V"
+            if [[ -z "$INTERNAL_VERSION" ]]; then
+              INTERNAL_VERSION="$V"
+              INTERNAL_FIRST="$crate"
+            elif [[ "$V" != "$INTERNAL_VERSION" ]]; then
+              echo "::error::Internal crate version mismatch: $INTERNAL_FIRST '$INTERNAL_VERSION' != $crate '$V'"
+              exit 1
+            fi
+          done
+
+          if [[ ! "$INTERNAL_VERSION" =~ ^(0\.[0-9]+\.[0-9]+)(-[a-zA-Z]+\.[0-9]+)?$ ]]; then
+            echo "::error::Internal crates must use a 0.x version per RFC 0010 §10, got '$INTERNAL_VERSION'"
+            exit 1
+          fi
+
+          INTERNAL_BASE="${BASH_REMATCH[1]}"
+          INTERNAL_TAG_VERSION="${INTERNAL_BASE}${TAG_SUFFIX}"
+
+          # Full release = no hyphen suffix (v1.0.0, not v1.0.0-beta.1)
           if [[ "$TAG_VERSION" == *-* ]]; then
             echo "is_full_release=false" >> "$GITHUB_OUTPUT"
           else
@@ -91,6 +131,7 @@ jobs:
           fi
 
           echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "internal_version=$INTERNAL_TAG_VERSION" >> "$GITHUB_OUTPUT"
           echo "base_version=$TAG_BASE" >> "$GITHUB_OUTPUT"
 
       # A release with no changelog entry is a release nobody can read. The gate
