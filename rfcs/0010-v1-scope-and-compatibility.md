@@ -276,7 +276,7 @@ Job `status` is closed because a client decides from it whether a job ended. `ex
 **Tier check, on `1.x` sessions:** `session.open` checks that the host can run a process in the tier.
 
 - **When:** the request names `sandbox_tier`, or the session gets `proc.spawn`.
-- **Error:** `-32002`, kind `forbidden`, reason `tier_unavailable`. `details.tier` names the tier.
+- **Error:** `-32002`, kind `forbidden`, reason `tier_unavailable`. `details.tier` names the tier. A tier that the operator does not allow, such as `dev-none` by default, fails the same way.
 - **Not for `container`:** section 2 covers that tier. `tier_unavailable` never applies to it.
 - **Otherwise:** the session opens. This keeps hosts working that run only in-process capabilities. If a capability has to start a process, `job.start` answers with the same error and creates no job.
 

@@ -1,9 +1,10 @@
 //! JSON-RPC method handlers for the AXP transport layer.
 //!
-//! Each public function corresponds to one JSON-RPC method.  All handlers share
-//! the same async signature `(state: &AppState, params: serde_json::Value) ->
-//! Result<serde_json::Value, TransportError>` so that `dispatch` can call them
-//! uniformly from a `match` arm.
+//! Each public function corresponds to one JSON-RPC method.  All handlers take
+//! `(state: &AppState, params: serde_json::Value)` and return a `Result` so that
+//! `dispatch` can call them uniformly from a `match` arm.  The hot methods return
+//! their typed response, which the HTTP edge writes straight to bytes; the rest
+//! return a `serde_json::Value`.  [`Reply`] carries either one.
 //!
 //! The two private helpers [`parse_params`] and [`to_value`] are used by every
 //! handler to decode incoming parameters and encode outgoing results; do not
@@ -49,6 +50,51 @@ fn parse_params<T: DeserializeOwned>(params: serde_json::Value) -> Result<T, Tra
 /// [`TransportError::Internal`].
 fn to_value<T: Serialize>(v: &T) -> Result<serde_json::Value, TransportError> {
     serde_json::to_value(v).map_err(|e| TransportError::Internal(e.to_string()))
+}
+
+/// What a handler answers with. A method that returns a large or frequent response keeps
+/// it typed, so that the HTTP edge serializes it once, straight to bytes. Every other
+/// method answers with a `Value`.
+// One reply lives for one request, and a box per response would cost an allocation.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Reply {
+    Value(serde_json::Value),
+    Index(axp_proto::IndexResponse),
+    Describe(axp_proto::CapabilityDetail),
+    DescribeBatch(axp_proto::DescribeBatchResponse),
+    StateList(axp_proto::StateListResponse),
+    StateRead(axp_proto::StateReadResponse),
+    StateReadBatch(axp_proto::StateReadBatchResponse),
+    JobStart(axp_proto::JobStartResponse),
+    JobStatus(axp_proto::JobStatusResponse),
+    SessionAudit(SessionAuditResponse),
+}
+
+impl Reply {
+    /// The reply as a `Value`, for callers that hold a `JsonRpcResponse`.
+    pub(crate) fn into_value(self) -> Result<serde_json::Value, TransportError> {
+        match self {
+            Reply::Value(value) => Ok(value),
+            typed => to_value(&typed),
+        }
+    }
+}
+
+impl Serialize for Reply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Reply::Value(value) => value.serialize(serializer),
+            Reply::Index(response) => response.serialize(serializer),
+            Reply::Describe(response) => response.serialize(serializer),
+            Reply::DescribeBatch(response) => response.serialize(serializer),
+            Reply::StateList(response) => response.serialize(serializer),
+            Reply::StateRead(response) => response.serialize(serializer),
+            Reply::StateReadBatch(response) => response.serialize(serializer),
+            Reply::JobStart(response) => response.serialize(serializer),
+            Reply::JobStatus(response) => response.serialize(serializer),
+            Reply::SessionAudit(response) => response.serialize(serializer),
+        }
+    }
 }
 
 /// Unified authentication gate for every authenticated method.
@@ -124,13 +170,30 @@ fn authorize_raw_session(
 ) -> Result<(SessionId, bool), TransportError> {
     let session_id = SessionId(credential_field(params, "session_id")?.to_owned());
     let cap_token = credential_field(params, "cap_token")?;
-    let (is_v1, is_closing_or_expired, has_profile) = state
+    let is_v1 = authorize_session(state, &session_id, cap_token, required_profile)?;
+    Ok((session_id, is_v1))
+}
+
+/// Authenticate a session and, under the same lock, read what the caller needs from it.
+///
+/// Returns whether the session speaks `1.x`, and what `read` returns. The answers and their
+/// order are those of [`authorize_raw_session`]: an unknown, closing or expired session or a
+/// wrong token is `Unauthorized`, and a missing `required_profile` is `NotImplemented`.
+pub(crate) fn authorize_session_with<T>(
+    state: &AppState,
+    session_id: &SessionId,
+    cap_token: &str,
+    required_profile: Option<&str>,
+    read: impl FnOnce(&axp_core::Session) -> T,
+) -> Result<(bool, T), TransportError> {
+    let (is_v1, is_closing_or_expired, has_profile, out) = state
         .sessions
-        .authorize_and_read(&session_id, cap_token, |guard| {
+        .authorize_and_read(session_id, cap_token, |guard| {
             (
                 guard.is_v1(),
                 guard.is_closing() || guard.is_expired(),
                 required_profile.is_none_or(|p| guard.has_profile(p)),
+                read(guard),
             )
         })
         .ok_or(TransportError::Unauthorized)?;
@@ -140,7 +203,18 @@ fn authorize_raw_session(
     if !has_profile {
         return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
     }
-    Ok((session_id, is_v1))
+    Ok((is_v1, out))
+}
+
+/// Authenticate a session. Returns whether it speaks `1.x`.
+pub(crate) fn authorize_session(
+    state: &AppState,
+    session_id: &SessionId,
+    cap_token: &str,
+    required_profile: Option<&str>,
+) -> Result<bool, TransportError> {
+    authorize_session_with(state, session_id, cap_token, required_profile, |_| ())
+        .map(|(is_v1, ())| is_v1)
 }
 
 fn authenticated_session_capabilities(
@@ -170,7 +244,7 @@ fn require_authorized_session_with_profile(
     Ok(())
 }
 
-fn map_session_missing_to_unauthorized(err: axp_core::Error) -> TransportError {
+pub(crate) fn map_session_missing_to_unauthorized(err: axp_core::Error) -> TransportError {
     match err {
         axp_core::Error::SessionNotFound(_) => TransportError::Unauthorized,
         other => TransportError::Runtime(other),
@@ -820,9 +894,16 @@ pub(crate) async fn open_session_with_durability(
         })?;
 
     if sandbox_tier == EnforcementTier::DevNone && !state.policy.allow_dev_none {
-        return Err(TransportError::PolicyDenied(
-            "dev-none sandbox tier is disabled by server policy".into(),
-        ));
+        let message = "dev-none sandbox tier is disabled by server policy".to_owned();
+        return Err(if is_v1 {
+            axp_core::Error::TierUnavailable {
+                tier: sandbox_tier,
+                reason: message,
+            }
+            .into()
+        } else {
+            TransportError::PolicyDenied(message)
+        });
     }
 
     let effective_state_dir = state
@@ -1358,7 +1439,16 @@ pub(crate) async fn session_delegate(
             req.allow_in_process_providers,
             state.policy.enforce_artifact_read_grant,
         )
-        .map_err(map_session_missing_to_unauthorized)?;
+        .map_err(|err| match err {
+            axp_core::Error::CapabilityDenied { required } if is_v1 => {
+                axp_core::Error::DelegationWidens {
+                    reason: format!("the parent session does not hold `{required}`"),
+                    uncovered: Some(vec![required]),
+                }
+                .into()
+            }
+            other => map_session_missing_to_unauthorized(other),
+        })?;
     if let Err(err) = state
         .runtime
         .prepare_session_sandbox(&delegated.session_id, None, Some(&req.session_id))
@@ -1414,7 +1504,7 @@ pub(crate) async fn session_close(
 pub(crate) async fn session_audit(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<SessionAuditResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("session.audit", &params, None)?;
@@ -1432,8 +1522,7 @@ pub(crate) async fn session_audit(
             .map(audit_event_to_wire)
             .collect::<Result<Vec<_>, _>>()?
     };
-    let resp = SessionAuditResponse::new(events);
-    to_value(&resp)
+    Ok(SessionAuditResponse::new(events))
 }
 
 /// Handle `axp.index`: return the capability catalog for a session.
@@ -1461,31 +1550,29 @@ pub(crate) async fn index_typed(
 pub(crate) async fn index(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::IndexResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("axp.index", &params, None)?;
     }
     let req = parse_params::<IndexRequest>(params)?;
-    let resp = index_typed(state, req).await?;
-    to_value(&resp)
+    index_typed(state, req).await
 }
 
 /// Handle `state.list`: list read-only host state summaries, optionally filtered by URI prefix.
 pub(crate) async fn state_list(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::StateListResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("state.list", &params, None)?;
     }
     let req = parse_params::<StateListRequest>(params)?;
-    let resp = state
+    state
         .runtime
         .list_state(&req.session_id, req.prefix.as_deref())
-        .map_err(map_session_missing_to_unauthorized)?;
-    to_value(&resp)
+        .map_err(map_session_missing_to_unauthorized)
 }
 
 /// Handle `state.read`: read one host state entry by URI.
@@ -1504,32 +1591,30 @@ pub(crate) async fn state_read_typed(
 pub(crate) async fn state_read(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::StateReadResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("state.read", &params, None)?;
     }
     let req = parse_params::<StateReadRequest>(params)?;
-    let resp = state_read_typed(state, req).await?;
-    to_value(&resp)
+    state_read_typed(state, req).await
 }
 
 /// Handle `state.read_batch`: read multiple host state entries by URI.
 pub(crate) async fn state_read_batch(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::StateReadBatchResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("state.read_batch", &params, None)?;
     }
     let req = parse_params::<StateReadBatchRequest>(params)?;
-    let resp = state
+    state
         .runtime
         .read_state_batch_when_known(&req.session_id, &req.uris)
         .await
-        .map_err(map_session_missing_to_unauthorized)?;
-    to_value(&resp)
+        .map_err(map_session_missing_to_unauthorized)
 }
 
 /// Handle `axp.describe`: return full detail for one capability by name.
@@ -1550,14 +1635,13 @@ pub(crate) async fn describe_typed(
 pub(crate) async fn describe(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::CapabilityDetail, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("axp.describe", &params, None)?;
     }
     let req = parse_params::<DescribeRequest>(params)?;
-    let detail = describe_typed(state, req).await?;
-    to_value(&detail)
+    describe_typed(state, req).await
 }
 
 /// Handle `axp.describe_batch`: return full detail for multiple capabilities by name.
@@ -1569,17 +1653,56 @@ pub(crate) async fn describe(
 pub(crate) async fn describe_batch(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::DescribeBatchResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("axp.describe_batch", &params, None)?;
     }
     let req = parse_params::<DescribeBatchRequest>(params)?;
-    let resp = state
+    state
         .runtime
         .describe_batch(&req.session_id, &req.names)
-        .map_err(map_session_missing_to_unauthorized)?;
-    to_value(&resp)
+        .map_err(map_session_missing_to_unauthorized)
+}
+
+fn profile_not_negotiated() -> TransportError {
+    axp_core::Error::NotImplemented("profile not negotiated").into()
+}
+
+fn payload_kind_not_enabled() -> TransportError {
+    axp_core::Error::NotImplemented("execution payload kind not enabled").into()
+}
+
+/// What the gate of `job.start` needs from a session: the `execution` profile, and support for
+/// the payload kind `member`.
+pub(crate) fn job_start_facts(session: &axp_core::Session, member: &str) -> (bool, bool) {
+    (
+        session.has_profile(PROFILE_EXECUTION),
+        if member == "code" {
+            session.supports_code_jobs()
+        } else {
+            session.supports_execution_member(member)
+        },
+    )
+}
+
+/// Refuse a `job.start` whose session lacks the `execution` profile or the payload kind.
+/// `kind_first` puts the kind check before the profile check, as a `code` job needs.
+pub(crate) fn job_start_gate(
+    kind_first: bool,
+    has_execution: bool,
+    supports_member: bool,
+) -> Result<(), TransportError> {
+    if kind_first && !supports_member {
+        return Err(payload_kind_not_enabled());
+    }
+    if !has_execution {
+        return Err(profile_not_negotiated());
+    }
+    if !supports_member {
+        return Err(payload_kind_not_enabled());
+    }
+    Ok(())
 }
 
 /// Handle `job.start`: start a new job in an existing session.
@@ -1601,22 +1724,10 @@ pub(crate) async fn job_start_typed(
     let (has_profile, supports_member) = state
         .sessions
         .authorize_and_read(&req.session_id, &req.cap_token, |guard| {
-            (
-                guard.has_profile(PROFILE_EXECUTION),
-                if member == "code" {
-                    guard.supports_code_jobs()
-                } else {
-                    guard.supports_execution_member(member)
-                },
-            )
+            job_start_facts(guard, member)
         })
         .ok_or(TransportError::Unauthorized)?;
-    if !has_profile {
-        return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
-    }
-    if !supports_member {
-        return Err(axp_core::Error::NotImplemented("execution payload kind not enabled").into());
-    }
+    job_start_gate(false, has_profile, supports_member)?;
     state
         .runtime
         .start_job_response(&req)
@@ -1627,7 +1738,7 @@ pub(crate) async fn job_start_typed(
 pub(crate) async fn job_start(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::JobStartResponse, TransportError> {
     let (session_id, is_v1) = authorize_raw_session(state, &params, None)?;
     let raw_kind = params.get("kind").and_then(|v| v.as_str());
     let (has_execution, supports_code) = state
@@ -1643,19 +1754,16 @@ pub(crate) async fn job_start(
         .ok_or(TransportError::Unauthorized)?;
     if raw_kind == Some("code") {
         if !supports_code {
-            return Err(
-                axp_core::Error::NotImplemented("execution payload kind not enabled").into(),
-            );
+            return Err(payload_kind_not_enabled());
         }
     } else if !has_execution {
-        return Err(axp_core::Error::NotImplemented("profile not negotiated").into());
+        return Err(profile_not_negotiated());
     }
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("job.start", &params, None)?;
     }
     let req = parse_params::<JobStartRequest>(params)?;
-    let resp = job_start_typed(state, req).await?;
-    to_value(&resp)
+    job_start_typed(state, req).await
 }
 
 /// Handle `job.status`: return the current status of a job.
@@ -1667,14 +1775,13 @@ pub(crate) async fn job_start(
 pub(crate) async fn job_status(
     state: &AppState,
     params: serde_json::Value,
-) -> Result<serde_json::Value, TransportError> {
+) -> Result<axp_proto::JobStatusResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_EXECUTION))?;
     if is_v1 {
         crate::strict_validate::validate_rpc_params_v1("job.status", &params, None)?;
     }
     let req = parse_params::<JobStatusRequest>(params)?;
-    let resp = state.engine.status(&req)?;
-    to_value(&resp)
+    Ok(state.engine.status(&req)?)
 }
 
 /// Handle `job.attach_ticket`: mint a short-lived, single-use ticket for `GET` SSE streams.
@@ -2295,6 +2402,25 @@ pub(crate) async fn put_artifact(
     }
 }
 
+/// Answer for an artifact id that the store does not hold. A `1.x` session gets the reason
+/// `not_found`. A `0.2.0` session keeps the shape of that version.
+fn artifact_not_found(state: &AppState, session_id: &SessionId, id: &str) -> Response {
+    let is_v1 = state
+        .sessions
+        .get(session_id)
+        .is_some_and(|handle| handle.read().unwrap_or_else(|p| p.into_inner()).is_v1());
+    let detail = is_v1.then(|| {
+        default_error_detail_for_code(crate::jsonrpc::NOT_FOUND)
+            .with_details(serde_json::json!({ "reason": crate::error::reason::NOT_FOUND }))
+    });
+    artifact_error_response_with_detail(
+        StatusCode::NOT_FOUND,
+        crate::jsonrpc::NOT_FOUND,
+        &format!("artifact not found: {id}"),
+        detail,
+    )
+}
+
 /// Handle `GET /artifacts/{id}`: stream raw artifact bytes with `ETag`, `Content-Type`, and `Range`.
 pub(crate) async fn get_artifact(
     State(state): State<AppState>,
@@ -2341,21 +2467,13 @@ pub(crate) async fn get_artifact(
         }
     }
     if !axp_core::is_valid_artifact_id(&id) {
-        return artifact_error_response(
-            StatusCode::NOT_FOUND,
-            crate::jsonrpc::NOT_FOUND,
-            &format!("artifact not found: {id}"),
-        );
+        return artifact_not_found(&state, &session_id, &id);
     }
 
     let mut range_headers = headers.get_all(header::RANGE).iter();
     if let Some(first_range) = range_headers.next() {
         let Some(meta) = state.runtime.artifacts().meta(&id) else {
-            return artifact_error_response(
-                StatusCode::NOT_FOUND,
-                crate::jsonrpc::NOT_FOUND,
-                &format!("artifact not found: {id}"),
-            );
+            return artifact_not_found(&state, &session_id, &id);
         };
         let total_len = meta.byte_len;
         let valid_single = range_headers.next().is_none();
@@ -2380,11 +2498,7 @@ pub(crate) async fn get_artifact(
             .get_range(&id, start, end_exclusive)
         else {
             if state.runtime.artifacts().meta(&id).is_none() {
-                return artifact_error_response(
-                    StatusCode::NOT_FOUND,
-                    crate::jsonrpc::NOT_FOUND,
-                    &format!("artifact not found: {id}"),
-                );
+                return artifact_not_found(&state, &session_id, &id);
             }
             return range_not_satisfiable_response(total_len);
         };
@@ -2400,11 +2514,7 @@ pub(crate) async fn get_artifact(
     }
 
     let Some(artifact) = state.runtime.artifacts().get(&id) else {
-        return artifact_error_response(
-            StatusCode::NOT_FOUND,
-            crate::jsonrpc::NOT_FOUND,
-            &format!("artifact not found: {id}"),
-        );
+        return artifact_not_found(&state, &session_id, &id);
     };
 
     let mut out_headers = artifact_headers(&artifact.meta);

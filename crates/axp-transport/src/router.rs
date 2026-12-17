@@ -18,10 +18,11 @@ use axum::{
 
 use crate::{
     discovery::PreparedDiscovery,
-    handlers,
+    fast,
+    handlers::{self, Reply},
     jsonrpc::{
-        INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND,
-        parse_raw_envelope,
+        BorrowedRpcId, INVALID_REQUEST, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+        JsonRpcSuccessResponse, METHOD_NOT_FOUND, parse_raw_envelope,
     },
     state::AppState,
 };
@@ -658,6 +659,34 @@ pub(crate) fn extract_session_id_header(headers: &HeaderMap) -> Option<&str> {
     Some(raw)
 }
 
+/// Build the JSON-RPC response for a typed handler result, echoing the raw request id.
+///
+/// A success is serialized once, straight to bytes. An error takes the general response.
+fn direct_rpc_response<R: serde::Serialize>(
+    id: Option<&serde_json::value::RawValue>,
+    res: Result<R, crate::TransportError>,
+) -> Response {
+    match res {
+        Ok(result) => crate::codec::json_response(
+            StatusCode::OK,
+            &JsonRpcSuccessResponse {
+                jsonrpc: "2.0",
+                id: BorrowedRpcId::from_raw(id),
+                result: &result,
+            },
+        ),
+        Err(te) => {
+            let id = id
+                .and_then(|r| serde_json::from_str(r.get()).ok())
+                .unwrap_or(serde_json::Value::Null);
+            crate::codec::json_response(
+                StatusCode::OK,
+                &JsonRpcResponse::error(id, te.to_jsonrpc_error()),
+            )
+        }
+    }
+}
+
 /// Run `work` to its end, even when the caller goes away.
 ///
 /// axum drops a handler when its client disconnects. A start, an open or a
@@ -699,6 +728,37 @@ async fn rpc_handler(
     let bearer = extract_bearer_token(&headers);
     let session_header = extract_session_id_header(&headers);
 
+    // The hot methods read their params from the request text and answer typed. A request
+    // that the strict rules refuse, or a `0.2.0` request that only the older rules allow,
+    // falls through to the general path below, which owns every error and every old rule.
+    match parsed.method.as_ref() {
+        "axp.index" => {
+            if let Some(res) = fast::index(&state, parsed.params, bearer, session_header) {
+                return direct_rpc_response(parsed.id, res);
+            }
+        }
+        "axp.describe" => {
+            if let Some(res) = fast::describe(&state, parsed.params, bearer, session_header) {
+                return direct_rpc_response(parsed.id, res);
+            }
+        }
+        "state.read" => {
+            if let Some(res) = fast::state_read(&state, parsed.params, bearer, session_header).await
+            {
+                return direct_rpc_response(parsed.id, res);
+            }
+        }
+        "job.start" => match fast::job_start(&state, parsed.params, bearer, session_header) {
+            Some(Ok(req)) => {
+                let res = run_to_end(async move { fast::start_job(&state, req).await }).await;
+                return direct_rpc_response(parsed.id, res);
+            }
+            Some(Err(err)) => return direct_rpc_response(parsed.id, Err::<Reply, _>(err)),
+            None => {}
+        },
+        _ => {}
+    }
+
     let id = parsed
         .id
         .and_then(|r| serde_json::from_str(r.get()).ok())
@@ -732,11 +792,21 @@ async fn rpc_handler(
     };
     let bearer = bearer.map(str::to_owned);
     let session_header = session_header.map(str::to_owned);
-    let resp = run_to_end(async move {
-        dispatch_with_headers(&state, req, bearer.as_deref(), session_header.as_deref()).await
+    let (id, outcome) = run_to_end(async move {
+        dispatch_typed(&state, req, bearer.as_deref(), session_header.as_deref()).await
     })
     .await;
-    crate::codec::json_response(StatusCode::OK, &resp)
+    match outcome {
+        Ok(reply) => crate::codec::json_response(
+            StatusCode::OK,
+            &JsonRpcSuccessResponse {
+                jsonrpc: "2.0",
+                id: BorrowedRpcId::from_raw(parsed.id),
+                result: &reply,
+            },
+        ),
+        Err(err) => crate::codec::json_response(StatusCode::OK, &JsonRpcResponse::error(id, err)),
+    }
 }
 
 /// Dispatch a parsed JSON-RPC request to the appropriate method handler.
@@ -757,35 +827,50 @@ pub async fn dispatch(state: &AppState, req: JsonRpcRequest) -> JsonRpcResponse 
 /// Dispatch a parsed JSON-RPC request with optional HTTP bearer and session headers.
 pub(crate) async fn dispatch_with_headers(
     state: &AppState,
-    mut req: JsonRpcRequest,
+    req: JsonRpcRequest,
     bearer: Option<&str>,
     session_header: Option<&str>,
 ) -> JsonRpcResponse {
+    let (id, outcome) = dispatch_typed(state, req, bearer, session_header).await;
+    match outcome.and_then(|reply| reply.into_value().map_err(|te| te.to_jsonrpc_error())) {
+        Ok(value) => JsonRpcResponse::success(id, value),
+        Err(err) => JsonRpcResponse::error(id, err),
+    }
+}
+
+/// Run the handler of `req`. Returns the id to echo and the typed reply, so that the HTTP
+/// edge can write a typed response without building a `Value` tree first.
+async fn dispatch_typed(
+    state: &AppState,
+    mut req: JsonRpcRequest,
+    bearer: Option<&str>,
+    session_header: Option<&str>,
+) -> (serde_json::Value, Result<Reply, JsonRpcError>) {
     if req
         .id
         .as_ref()
         .is_some_and(|req_id| !crate::jsonrpc::is_valid_id(req_id))
     {
-        return JsonRpcResponse::error(
+        return (
             serde_json::Value::Null,
-            JsonRpcError {
+            Err(JsonRpcError {
                 code: INVALID_REQUEST,
                 message: "request id must be a string, number, or null".into(),
                 data: None,
-            },
+            }),
         );
     }
 
     let id = req.id.unwrap_or(serde_json::Value::Null);
 
     if req.jsonrpc != "2.0" {
-        return JsonRpcResponse::error(
+        return (
             id,
-            JsonRpcError {
+            Err(JsonRpcError {
                 code: INVALID_REQUEST,
                 message: "jsonrpc must be \"2.0\"".into(),
                 data: None,
-            },
+            }),
         );
     }
 
@@ -806,87 +891,139 @@ pub(crate) async fn dispatch_with_headers(
     }
 
     let result = match req.method.as_str() {
-        "session.open" => handlers::session_open(state, req.params, bearer).await,
-        "session.delegate" => handlers::session_delegate(state, req.params).await,
-        "session.close" => handlers::session_close(state, req.params).await,
-        "session.audit" => handlers::session_audit(state, req.params).await,
-        "axp.index" => handlers::index(state, req.params).await,
-        "axp.describe" => handlers::describe(state, req.params).await,
-        "axp.describe_batch" => handlers::describe_batch(state, req.params).await,
-        "state.list" => handlers::state_list(state, req.params).await,
-        "state.read" => handlers::state_read(state, req.params).await,
-        "state.read_batch" => handlers::state_read_batch(state, req.params).await,
-        "job.start" => handlers::job_start(state, req.params).await,
-        "job.status" => handlers::job_status(state, req.params).await,
-        "job.attach_ticket" => handlers::job_attach_ticket(state, req.params).await,
-        "job.cancel" => handlers::job_cancel(state, req.params).await,
-        "job.respond" => handlers::job_respond(state, req.params).await,
-        "environment.create" => handlers::environment_create(state, req.params).await,
-        "environment.status" => handlers::environment_status(state, req.params).await,
-        "environment.list" => handlers::environment_list(state, req.params).await,
-        "environment.remove" => handlers::environment_remove(state, req.params).await,
-        "channel.open" => handlers::channel_open(state, req.params).await,
-        "channel.status" => handlers::channel_status(state, req.params).await,
-        "channel.list" => handlers::channel_list(state, req.params).await,
-        "channel.close" => handlers::channel_close(state, req.params).await,
-        "channel.attach_ticket" => handlers::channel_attach_ticket(state, req.params).await,
-        "lease.acquire" => handlers::lease_acquire(state, req.params).await,
-        "lease.renew" => handlers::lease_renew(state, req.params).await,
-        "lease.release" => handlers::lease_release(state, req.params).await,
+        "session.open" => handlers::session_open(state, req.params, bearer)
+            .await
+            .map(Reply::Value),
+        "session.delegate" => handlers::session_delegate(state, req.params)
+            .await
+            .map(Reply::Value),
+        "session.close" => handlers::session_close(state, req.params)
+            .await
+            .map(Reply::Value),
+        "session.audit" => handlers::session_audit(state, req.params)
+            .await
+            .map(Reply::SessionAudit),
+        "axp.index" => handlers::index(state, req.params).await.map(Reply::Index),
+        "axp.describe" => handlers::describe(state, req.params)
+            .await
+            .map(Reply::Describe),
+        "axp.describe_batch" => handlers::describe_batch(state, req.params)
+            .await
+            .map(Reply::DescribeBatch),
+        "state.list" => handlers::state_list(state, req.params)
+            .await
+            .map(Reply::StateList),
+        "state.read" => handlers::state_read(state, req.params)
+            .await
+            .map(Reply::StateRead),
+        "state.read_batch" => handlers::state_read_batch(state, req.params)
+            .await
+            .map(Reply::StateReadBatch),
+        "job.start" => handlers::job_start(state, req.params)
+            .await
+            .map(Reply::JobStart),
+        "job.status" => handlers::job_status(state, req.params)
+            .await
+            .map(Reply::JobStatus),
+        "job.attach_ticket" => handlers::job_attach_ticket(state, req.params)
+            .await
+            .map(Reply::Value),
+        "job.cancel" => handlers::job_cancel(state, req.params)
+            .await
+            .map(Reply::Value),
+        "job.respond" => handlers::job_respond(state, req.params)
+            .await
+            .map(Reply::Value),
+        "environment.create" => handlers::environment_create(state, req.params)
+            .await
+            .map(Reply::Value),
+        "environment.status" => handlers::environment_status(state, req.params)
+            .await
+            .map(Reply::Value),
+        "environment.list" => handlers::environment_list(state, req.params)
+            .await
+            .map(Reply::Value),
+        "environment.remove" => handlers::environment_remove(state, req.params)
+            .await
+            .map(Reply::Value),
+        "channel.open" => handlers::channel_open(state, req.params)
+            .await
+            .map(Reply::Value),
+        "channel.status" => handlers::channel_status(state, req.params)
+            .await
+            .map(Reply::Value),
+        "channel.list" => handlers::channel_list(state, req.params)
+            .await
+            .map(Reply::Value),
+        "channel.close" => handlers::channel_close(state, req.params)
+            .await
+            .map(Reply::Value),
+        "channel.attach_ticket" => handlers::channel_attach_ticket(state, req.params)
+            .await
+            .map(Reply::Value),
+        "lease.acquire" => handlers::lease_acquire(state, req.params)
+            .await
+            .map(Reply::Value),
+        "lease.renew" => handlers::lease_renew(state, req.params)
+            .await
+            .map(Reply::Value),
+        "lease.release" => handlers::lease_release(state, req.params)
+            .await
+            .map(Reply::Value),
         "channel.attach" => {
-            return JsonRpcResponse::error(
+            return (
                 id,
-                JsonRpcError {
+                Err(JsonRpcError {
                     code: INVALID_REQUEST,
                     message: format!(
                         "channel.attach is a streaming endpoint; connect with GET {} (WebSocket)",
                         state.policy.base_path.channel_attach_path()
                     ),
                     data: None,
-                },
+                }),
             );
         }
         "job.attach" => {
-            return JsonRpcResponse::error(
+            return (
                 id,
-                JsonRpcError {
+                Err(JsonRpcError {
                     code: INVALID_REQUEST,
                     message: format!(
                         "job.attach is a streaming endpoint; connect with POST or GET {} (text/event-stream)",
                         state.policy.base_path.attach_path()
                     ),
                     data: None,
-                },
+                }),
             );
         }
         "state.subscribe" => {
-            return JsonRpcResponse::error(
+            return (
                 id,
-                JsonRpcError {
+                Err(JsonRpcError {
                     code: INVALID_REQUEST,
                     message: format!(
                         "state.subscribe is a streaming endpoint; connect with POST or GET {} (text/event-stream)",
                         state.policy.base_path.state_subscribe_path()
                     ),
                     data: None,
-                },
+                }),
             );
         }
         _ => {
-            return JsonRpcResponse::error(
+            return (
                 id,
-                JsonRpcError {
+                Err(JsonRpcError {
                     code: METHOD_NOT_FOUND,
                     message: format!("method not found: {}", req.method),
                     data: None,
-                },
+                }),
             );
         }
     };
 
     match result {
-        Ok(v) => JsonRpcResponse::success(id, v),
-        Err(te) => JsonRpcResponse::error(id, te.to_jsonrpc_error()),
+        Ok(reply) => (id, Ok(reply)),
+        Err(te) => (id, Err(te.to_jsonrpc_error())),
     }
 }
 

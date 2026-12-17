@@ -11,10 +11,12 @@ mod codec;
 
 mod discovery;
 mod error;
+mod fast;
 mod handlers;
 mod jsonrpc;
 mod local_discovery;
 mod mcp_edge;
+mod raw_params;
 mod router;
 mod state;
 mod state_subscribe;
