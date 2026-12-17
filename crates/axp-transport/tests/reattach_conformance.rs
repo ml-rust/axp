@@ -1430,6 +1430,10 @@ async fn sandbox_available(test: &str) -> bool {
         .await;
     let ok = egress == EgressAvailability::Available && Path::new("/usr/bin/python3").exists();
     if !ok {
+        assert!(
+            std::env::var("AXP_LINUX_SANDBOX_REQUIRED").as_deref() != Ok("1"),
+            "{test}: no Landlock, network namespaces or python3 with AXP_LINUX_SANDBOX_REQUIRED=1"
+        );
         eprintln!("SKIP {test}: needs Landlock, network namespaces and python3");
     }
     ok
