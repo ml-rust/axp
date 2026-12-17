@@ -142,7 +142,7 @@ An AXP HTTP server has a configured `base_path` defaulting to `"/"`.
 
 ### 3. `DiscoveryDocument` wire schema (`axp-proto`)
 
-> **Protocol `1.x`:** [RFC 0010](0010-v1-scope-and-compatibility.md) replaces the meaning of `protocol_version`, here and in the local manifest (section 7), and adds `supported_versions`.
+> **Protocol `1.x`:** [RFC 0010](0010-v1-scope-and-compatibility.md) replaces the meaning of `protocol_version`, here and in the local manifest (section 7), and adds `supported_versions`. The original text stays in force for `0.2.0`.
 
 Add pure data types to `axp-proto` (re-exported at crate root):
 
@@ -253,6 +253,8 @@ Validation rules (fail fast at startup):
 - `spec_url` and `docs_url` remain fixed to canonical AXP links in the initial revision (preventing arbitrary link injection in HTML/Link headers).
 
 ### 7. Part 2 — Local run-directory endpoint discovery
+
+> **Protocol `1.x`:** [RFC 0010](0010-v1-scope-and-compatibility.md) replaces the meaning of `protocol_version` in `LocalEndpointManifest` and adds `supported_versions`. The original text stays in force for `0.2.0`.
 
 HTTP L0 discovery solves known-URL endpoints (`https://example.com/axp`). Local desktop and
 embedded hosts (e.g. `127.0.0.1:0` ephemeral ports) also need zero-configuration local

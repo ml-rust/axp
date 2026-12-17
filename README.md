@@ -10,7 +10,7 @@ AXP is a protocol layer. It is not an agent harness, a remote desktop product or
 
 AXP works alongside MCP. An agent reads a compact tool index and loads a tool's schema only when it selects that tool, so tool lists cost little context.
 
-AXP is an early draft. The protocol and the runtime will change.
+Protocol `1.0.0` freezes four stable profiles (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`), published in [`schemas/v1.0/`](schemas/v1.0/) and verified by `axp-conformance`. Preview profiles (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`) remain `0.x` and require explicit opt-in in `profiles`.
 
 ## Protocol areas
 
@@ -19,7 +19,7 @@ AXP is an early draft. The protocol and the runtime will change.
 | Discovery | A self-describing endpoint, a compact tool index, and one schema on demand | `GET <base>`, `axp.index`, `axp.describe`, `axp.describe_batch` |
 | Sessions | One authorized interaction, bound to typed resources, a sandbox tier, profiles, grants and a lifecycle | `session.open`, `session.close` |
 | Capabilities | Named tools from any provider: built-in, in-process, MCP or WebAssembly | `tool:<name>` grants |
-| Execution | Async jobs that run commands, WebAssembly code or capabilities, with approvals and cancellation | `job.start`, `job.status`, `job.cancel`, `job.respond` |
+| Execution | Async jobs that run commands or capabilities (`axp.execution` `1.0`), plus optional WebAssembly code (`axp.code` `0.1` preview with `--allow-code-jobs`), with approvals and cancellation | `job.start`, `job.status`, `job.cancel`, `job.respond` |
 | State and events | Read-only host state and resumable event streams | `state.list`, `state.read`, `state.read_batch`, `<base>/state/subscribe`, `<base>/job/attach` |
 | Channels | Interactive two-way channels (`axp.channel` `0.1`, `axp.terminal` `0.1`, `axp.lease` `0.1` control leases and takeover) | `channel.open`, `channel.status`, `channel.list`, `channel.close`, `channel.attach_ticket`, `lease.acquire`, `lease.renew`, `lease.release`, `GET <base>/channel/attach` |
 | Artifacts | Content-addressed files with byte-range reads | `PUT <base>/artifacts`, `GET <base>/artifacts/{id}` |
@@ -29,7 +29,7 @@ AXP is an early draft. The protocol and the runtime will change.
 
 Every grant in a `session.open` response names who enforces it: the operating system, the AXP runtime, or a transport check. A host never reports an unenforced grant as enforced. It stops `session.open` with an error instead.
 
-The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIME-API.md). The design and its boundaries are in [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md).
+The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIME-API.md). Production setup is in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The design and its boundaries are in [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md).
 
 ## Execution environments
 
@@ -67,15 +67,16 @@ cargo add axp-core axp-transport   # runtime and HTTP server
 cargo add axp-client               # client
 ```
 
-| Crate | Default features | Optional features |
-| ----- | ---------------- | ----------------- |
-| `axp-core` | `codemode` | Disable default features to leave out `wasmtime`. |
-| `axp-proto` | None | `rkyv` |
-| `axp-transport` | `codemode` | `sonic`, `env-oci` |
-| `axp-env-oci` | None | Rootless Podman environment provider |
-| `axp-env-agent` | None | Static Linux PID-1 guest agent |
-| `axp-cli` | `tls` | `env-oci`, `env-vz`, `env-hcs` (enable `--env-config` on `axp serve`) |
-| `axp-client` | None | `tls` (`reqwest/rustls`) |
+| Crate | Version | Default features | Optional features |
+| ----- | ------- | ---------------- | ----------------- |
+| `axp-proto` | `1.0.0` | None | `rkyv`, `preview` |
+| `axp-client` | `1.0.0` | None | `tls` (`reqwest/rustls`), `preview` |
+| `axp-cli` | `1.0.0` | `tls` | `env-oci`, `env-vz`, `env-hcs` (enable `--env-config` on `axp serve`) |
+| `axp-core` | `0.x` | `codemode` | Disable default features to leave out `wasmtime`. |
+| `axp-transport` | `0.x` | `codemode` | `sonic`, `env-oci` |
+| `axp-env-oci` | `0.x` | None | Rootless Podman environment provider |
+| `axp-env-agent` | `0.x` | None | Static Linux PID-1 guest agent |
+| `axp-conformance` | `0.x` | None | Protocol `1.0.0` black-box conformance runner |
 
 ## Quick start
 
@@ -101,7 +102,7 @@ rpc() { curl -s --unix-socket "$SOCK" http://localhost/ \
   -H 'content-type: application/json' -H "authorization: Bearer $TOKEN" -d "$1"; }
 
 OPEN=$(rpc '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{
-  "protocol_version":"0.2.0",
+  "protocol_version":"1.0.0",
   "resources":[{"kind":"workspace","id":"/tmp/axp-demo"}],
   "sandbox_tier":"kernel-lsm",
   "capabilities":["fs.read($workspace)","proc.spawn"]}}')
@@ -116,7 +117,7 @@ The response names each grant's enforcer. The OS enforces the read scope:
 {"granted_tier":"kernel-lsm","grants":[{"enforced_by":"os","grant":"fs.read(/tmp/axp-demo)","guarantees":["fs.read_scope"]},{"enforced_by":"runtime","grant":"proc.spawn","guarantees":["proc.spawn_gate"]}]}
 ```
 
-Start a command job and stream its output. Each log frame carries its bytes in `data`:
+Start a command job and stream its output. Each `log` event carries base64 bytes in `data`:
 
 ```bash
 run() {
@@ -126,7 +127,7 @@ run() {
   curl -sN --unix-socket "$SOCK" http://localhost/job/attach \
     -H 'content-type: application/json' -H "authorization: Bearer $TOKEN" \
     -d "{\"session_id\":\"$SID\",\"job_id\":\"$JOB\",\"from_offset\":0}" \
-    | sed -n 's/^data: //p' | jq -j '.data | implode'
+    | sed -n 's/^data: //p' | jq -r 'select(.kind=="log") | .data' | base64 -d
 }
 
 run 'cat hello.txt'
@@ -171,6 +172,8 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 | `--summary <TEXT>` | Generic AXP summary | One-line summary in discovery responses. |
 | `--allow-non-loopback` | `false` | Allow binding to a non-loopback IP address. |
 | `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier, which has no sandbox. |
+| `--allow-code-jobs` | `false` | `[preview]` Allow sessions to submit `code` jobs (`axp.code` `0.1`). |
+| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted protocol version (`0.2.0` or `1.0.0`). |
 | `--workspace-root <PATH>` | None | Restrict session workspaces to this directory (repeatable). |
 | `--default-workspace <PATH>` | None | Scratch workspace root for sessions that name no workspace. |
 | `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
@@ -280,9 +283,11 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 
 | Version | Meaning |
 | ------- | ------- |
-| Release `0.10.2` | The crates and the CLI. |
-| Protocol `0.2.0` | The wire contract a client sends as `protocol_version` in `session.open`. A `0.2.0` server also accepts `0.1.0` clients. |
-| Profile `0.2` | One protocol profile, such as `axp.core` or `axp.execution`. Each profile has its own version. |
+| `axp-proto`, `axp-client`, `axp-cli` `1.0.0` | Wire types, client SDK, and CLI binary (Cargo SemVer). |
+| Runtime crates `0.x` | Server and provider crates (`axp-core`, `axp-transport`, etc.). |
+| Protocol `1.0.0` | The wire contract a client sends as `protocol_version` in `session.open`. `0.2.0` is deprecated; `0.1.0` is refused. |
+| Stable profile `1.0` | Stable profile contract (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`), matching the session's `major.minor`. |
+| Preview profile `0.x` | Exact-versioned preview profiles (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`). |
 
 ## Security
 
