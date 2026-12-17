@@ -9,8 +9,20 @@
 #     axp-studio, axp-env-* (excluding publish = false crates like
 #     axp-conformance) -> <internal_version>
 #
+# Both versions can carry a pre-release suffix, such as 1.0.0-rc.1 and
+# 0.11.0-rc.1. The stamp also pins each axp-* entry in [workspace.dependencies]
+# to `=<version>` of its line.
+#
+# A pre-release stamp changes the version of the workspace crates, so the
+# workspace entries of Cargo.lock go stale. Run `cargo update --workspace` before
+# a `--locked` build. It changes only those entries.
+#
 # When [internal_version] is omitted, all publishable crates are stamped with
-# <stable_version> for backward compatibility. Re-running is idempotent.
+# <stable_version>. Re-running is idempotent. The script always runs every
+# step, so the dependency pins are right even when the manifests already
+# carry the right versions.
+#
+# Needs bash, cargo, jq and perl. It runs on bash 3.2 (macOS).
 
 set -euo pipefail
 
@@ -33,27 +45,13 @@ for crate in axp-proto axp-client axp-cli; do
     fi
 done
 
-mapfile -t PUBLISHABLE_CRATES < <(
+# bash 3.2 has no mapfile. Read the names line by line.
+PUBLISHABLE_CRATES=()
+while IFS= read -r crate; do
+    PUBLISHABLE_CRATES+=("$crate")
+done < <(
     jq -r '.packages[] | select(.publish == null or (.publish | length) > 0) | .name' <<< "$METADATA"
 )
-
-ALL_MATCH=true
-for crate in "${PUBLISHABLE_CRATES[@]}"; do
-    CUR=$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<< "$METADATA")
-    if is_stable_crate "$crate"; then
-        TARGET="$STABLE_VERSION"
-    else
-        TARGET="$INTERNAL_VERSION"
-    fi
-    if [[ "$CUR" != "$TARGET" ]]; then
-        ALL_MATCH=false
-    fi
-done
-
-if [[ "$ALL_MATCH" == true ]]; then
-    echo "Versions already match (stable=${STABLE_VERSION}, internal=${INTERNAL_VERSION}) — nothing to stamp."
-    exit 0
-fi
 
 # Rewrite [workspace.package] version in root Cargo.toml to the internal version
 # (inherited by internal crates using `version.workspace = true`).

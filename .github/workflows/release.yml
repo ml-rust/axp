@@ -8,6 +8,13 @@
 #                      sparse index before the next
 #   github_release  -> GitHub Release, with the changelog section as the body
 #
+# Two version lines (RFC 0010 section 10). The tag names the stable line:
+#   v1.0.0        axp-proto, axp-client, axp-cli 1.0.0; every other crate 0.M.P
+#   v1.0.0-rc.1   axp-proto, axp-client, axp-cli 1.0.0-rc.1; every other crate 0.M.P-rc.1
+# 0.M.P is the version in the committed manifests. A pre-release is a GitHub
+# pre-release, is never the latest release, and `cargo install axp-cli` skips
+# it. `scripts/ci/stamp_version.sh` writes the versions in each job.
+#
 # Each stage is idempotent and independently selectable: an already-indexed
 # version is skipped, rate limits (HTTP 429) are retried automatically, and the
 # release is overwritten in place. A crates.io outage or a bad release body is
@@ -70,6 +77,12 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
+      # Release Prepare runs validate-version, the whole of ci.yml and the
+      # dependency audit for the pushed tag. ci.yml and audit.yml are called
+      # from it, so they have no run of their own for a tag. The newest run
+      # must have finished with success. A rerun counts through its latest
+      # attempt. A failed, cancelled, unfinished or missing run refuses the
+      # release, whatever other runs exist for the commit.
       - name: Verify CI and audit passed on tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,19 +92,8 @@ jobs:
           COMMIT_SHA=$(git rev-parse HEAD)
           echo "Verifying CI & audit status for ${TAG} (${COMMIT_SHA})..."
 
-          RUNS_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${COMMIT_SHA}&per_page=100")
-          PASSING_RUN=$(jq -rs '
-            [.[].workflow_runs[]
-              | select((.path == ".github/workflows/release-prepare.yml" or .path == ".github/workflows/ci.yml")
-                and .status == "completed"
-                and .conclusion == "success")][0].id // empty
-          ' <<< "$RUNS_JSON")
-
-          if [[ -z "$PASSING_RUN" ]]; then
-            echo "::error::No completed passing Release Prepare or CI run found for commit ${COMMIT_SHA} (tag ${TAG})."
-            exit 1
-          fi
-          echo "Verified passing CI run id=${PASSING_RUN} for ${COMMIT_SHA}."
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+            | bash scripts/ci/check_required_runs.sh "$TAG" ".github/workflows/release-prepare.yml"
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
@@ -137,9 +139,13 @@ jobs:
       - name: Build guest kit builder container
         run: docker build -t axp-guest-kit-builder guest-kit
 
+      # The stamp changes the version of the workspace crates in a pre-release.
+      # `cargo update --workspace` writes those versions to Cargo.lock and keeps
+      # every dependency at its locked version, so `--locked` still holds.
       - name: Build static axp-env-agent binaries
         run: |
           set -euo pipefail
+          cargo update --workspace
           cargo build --release --locked -p axp-env-agent --target x86_64-unknown-linux-musl
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
             cargo build --release --locked -p axp-env-agent --target aarch64-unknown-linux-musl
@@ -384,6 +390,10 @@ jobs:
           # so crates.io requires all 13 workspace crates to be published before axp-cli
           # even when ship_vm_providers is false.
           CRATES=(axp-proto axp-codemode axp-sandbox axp-core axp-env-agent axp-env-oci axp-env-vm axp-env-vz axp-env-hcs axp-transport axp-studio axp-client axp-cli)
+
+          # Stop before the first upload when the list misses a crate or
+          # puts a crate before one it depends on. A published crate stays.
+          bash scripts/ci/check_publish_order.sh "${CRATES[@]}" <<< "$METADATA"
 
           is_published() {
             curl -sf \
@@ -642,6 +652,8 @@ jobs:
           TAG: ${{ inputs.tag }}
           BASE: ${{ needs.validate-version.outputs.base_version }}
           IS_FULL_RELEASE: ${{ needs.validate-version.outputs.is_full_release }}
+          STABLE_VERSION: ${{ needs.validate-version.outputs.version }}
+          INTERNAL_VERSION: ${{ needs.validate-version.outputs.internal_version }}
         run: |
           set -euo pipefail
           # `-l` is required: `git tag` with a pattern but no list flag is the
@@ -658,6 +670,10 @@ jobs:
           {
             cat /tmp/changelog-section.md
             echo
+            if [[ "$STABLE_VERSION" != "$INTERNAL_VERSION" ]]; then
+              echo "**Crates:** \`axp-proto\`, \`axp-client\` and \`axp-cli\` ${STABLE_VERSION}. All other axp crates ${INTERNAL_VERSION}."
+              echo
+            fi
             if [[ -n "$PREVIOUS_TAG" ]]; then
               echo "**Full diff:** https://github.com/ml-rust/axp/compare/${PREVIOUS_TAG}...${TAG}"
             else
@@ -673,4 +689,6 @@ jobs:
           body_path: /tmp/release-notes.md
           files: release-artifacts/**/*
           draft: false
+          # A pre-release such as v1.0.0-rc.1 is never the latest release.
           prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
+          make_latest: ${{ needs.validate-version.outputs.is_full_release == 'true' && 'true' || 'false' }}

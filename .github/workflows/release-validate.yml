@@ -1,6 +1,15 @@
 # Reusable tag/version validation. Called by release-prepare.yml (from the
 # pushed tag) and release.yml (from the dispatched tag), so the two entry
 # points can never disagree about what a tag means.
+#
+# The workspace has two version lines (RFC 0010 section 10). A tag vX.Y.Z or
+# vX.Y.Z-label.N names the stable line:
+#   - axp-proto, axp-client and axp-cli get X.Y.Z or X.Y.Z-label.N.
+#   - Every other publishable crate keeps the 0.M.P of the committed manifests
+#     and gets the same label: 0.M.P or 0.M.P-label.N.
+# The committed stable manifests must carry the tag's X.Y.Z. The other
+# crates must carry a 0.M.P. `scripts/ci/stamp_version.sh` writes the final
+# versions before a build or a publish.
 
 name: Release Validate
 
@@ -143,4 +152,18 @@ jobs:
       # the `## [0.1.0]` section it is a candidate for, so the notes are written
       # once and rehearsed by every beta.
       - name: Require a changelog section
-        run: bash scripts/ci/changelog_section.sh "${{ steps.version.outputs.base_version }}"
+        run: bash scripts/ci/changelog_section.sh "${{ steps.version.outputs.base_version }}" "$RUNNER_TEMP/changelog-section.md"
+
+      # With two version lines, the section must say which version the
+      # other crates get. Only the stable line is in the tag.
+      - name: Require the version of the other crates in the changelog section
+        env:
+          BASE: ${{ steps.version.outputs.base_version }}
+          INTERNAL: ${{ steps.version.outputs.internal_version }}
+        run: |
+          set -euo pipefail
+          INTERNAL_BASE="${INTERNAL%%-*}"
+          if [[ "$INTERNAL_BASE" != "$BASE" ]] && ! grep -qF "$INTERNAL_BASE" "$RUNNER_TEMP/changelog-section.md"; then
+            echo "::error::The '## [$BASE]' section of CHANGELOG.md must name version $INTERNAL_BASE of the crates that are not axp-proto, axp-client or axp-cli."
+            exit 1
+          fi

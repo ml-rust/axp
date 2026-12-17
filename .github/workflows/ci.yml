@@ -17,25 +17,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
-      - name: Check SemVer compatibility (axp-proto, axp-client)
-        run: |
-          set -euo pipefail
-          for crate in axp-proto axp-client; do
-            CRATE_JSON=$(curl -fsSL -H "User-Agent: axp-ci (github.com/ml-rust/axp)" \
-              "https://crates.io/api/v1/crates/${crate}" 2>/dev/null || true)
-            BASELINE=$(jq -r '(.versions // []) | map(select(.yanked == false)) | .[0].num // empty' <<< "$CRATE_JSON")
-            if [[ -z "$BASELINE" ]]; then
-              echo "::notice::${crate} has no published baseline on crates.io yet — skipping semver check"
-              continue
-            fi
-            echo "Checking ${crate} against crates.io baseline ${BASELINE}..."
-            cargo semver-checks check-release -p "${crate}"
-          done
+      # A tag must carry versions that fit the API changes. A pull request
+      # carries the version of the last release, so it gets a warning.
+      - name: Compare the public API of each crate with its last release
+        env:
+          MODE: ${{ github.ref_type == 'tag' && 'enforce' || 'report' }}
+        run: bash scripts/ci/semver_check.sh "$MODE"
 
   minimum-rust:
     name: Minimum Rust version
@@ -181,9 +175,9 @@ jobs:
         env:
           AXP_LINUX_SANDBOX_REQUIRED: '1'
         run: cargo nextest run --workspace
-      - name: Run AXP v1.0.0 conformance suite
-        run: cargo nextest run -p axp-conformance
       - name: Run tests (feature matrix)
+        env:
+          AXP_LINUX_SANDBOX_REQUIRED: '1'
         run: |
           cargo nextest run -p axp-core --no-default-features
           cargo nextest run -p axp-proto --features rkyv
@@ -295,6 +289,89 @@ jobs:
       - name: Run Windows keeper restart tests
         if: matrix.os == 'windows-latest'
         run: cargo nextest run -p axp-cli --test reattach_windows --no-capture
+
+  server-conformance:
+    name: Server conformance over TCP (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            tier: kernel-lsm
+            long_command: sleep 30
+          - os: macos-latest
+            tier: process-token
+            long_command: sleep 30
+          - os: windows-latest
+            tier: process-token
+            long_command: ping -n 30 127.0.0.1
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the server and the suite
+        run: cargo build -p axp-cli -p axp-conformance
+      - name: Run axp-conformance against axp serve
+        shell: bash
+        env:
+          TIER: ${{ matrix.tier }}
+          LONG_COMMAND: ${{ matrix.long_command }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/axp-conformance"
+          rm -rf "$work"
+          mkdir -p "$work/root/ws"
+          printf 'conformance-bootstrap-token' > "$work/token"
+          native() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
+          root="$(native "$work/root")"
+          workspace="$(native "$work/root/ws")"
+          token_file="$(native "$work/token")"
+          port=17300
+          ./target/debug/axp serve \
+            --addr "127.0.0.1:$port" \
+            --bootstrap-token-file "$token_file" \
+            --workspace-root "$root" \
+            --min-protocol-version 1.0.0 \
+            > "$work/server.log" 2>&1 &
+          server_pid=$!
+          stop_server() {
+            status=$?
+            kill "$server_pid" 2>/dev/null || true
+            if [ "$RUNNER_OS" = "Windows" ]; then taskkill //F //IM axp.exe >/dev/null 2>&1 || true; fi
+            wait "$server_pid" 2>/dev/null || true
+            if [ "$status" -ne 0 ]; then
+              echo "::group::axp serve log"
+              cat "$work/server.log" || true
+              echo "::endgroup::"
+            fi
+            exit "$status"
+          }
+          trap stop_server EXIT
+          ready=0
+          for _ in $(seq 1 240); do
+            if curl -fsS -o /dev/null "http://127.0.0.1:$port/"; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              echo "::error::axp serve exited before it was ready"
+              exit 1
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::axp serve did not answer within 120 seconds"
+            exit 1
+          fi
+          ./target/debug/axp-conformance \
+            --url "http://127.0.0.1:$port" \
+            --token-file "$token_file" \
+            --workspace "$workspace" \
+            --sandbox-tier "$TIER" \
+            --builtin-tools \
+            --long-command "$LONG_COMMAND" \
+            --slow
 
   fuzz:
     name: Fuzz Parsers (Linux)
