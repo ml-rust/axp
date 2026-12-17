@@ -156,7 +156,7 @@ pub enum Error {
     },
 
     /// A requested sandbox enforcement tier cannot be honored on this host.
-    #[error("tier `{}` unavailable: {reason}", tier_name(*tier))]
+    #[error("tier `{}` unavailable: {reason}", tier.as_str())]
     TierUnavailable {
         /// The requested enforcement tier.
         tier: axp_proto::EnforcementTier,
@@ -702,18 +702,6 @@ impl From<crate::SchemaValidationError> for Error {
 
 /// A `Result` alias that defaults the error type to [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// The name of a tier on the wire.
-fn tier_name(tier: axp_proto::EnforcementTier) -> &'static str {
-    use axp_proto::EnforcementTier;
-    match tier {
-        EnforcementTier::KernelLsm => "kernel-lsm",
-        EnforcementTier::Container => "container",
-        EnforcementTier::ProcessToken => "process-token",
-        EnforcementTier::DevNone => "dev-none",
-        _ => "unknown",
-    }
-}
 
 #[cfg(test)]
 mod tests {

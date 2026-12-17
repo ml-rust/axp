@@ -545,12 +545,12 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         );
     } else {
         println!(
-            "Connected to {} (AXP {}) at {} — session {} ({:?})",
+            "Connected to {} (AXP {}) at {} — session {} ({})",
             discovery.title,
             discovery.protocol_version,
             url,
             session.session_id.0,
-            session.granted_tier
+            session.granted_tier.as_str()
         );
     }
     Ok(())

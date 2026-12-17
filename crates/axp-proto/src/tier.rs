@@ -27,6 +27,19 @@ pub enum EnforcementTier {
     Unknown,
 }
 
+impl EnforcementTier {
+    /// The name of the tier on the wire. An unknown tier of a newer server gives `unknown`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KernelLsm => "kernel-lsm",
+            Self::Container => "container",
+            Self::ProcessToken => "process-token",
+            Self::DevNone => "dev-none",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// The tiers a request can name. It has no catch-all, so serde refuses an unknown
 /// value with the message that lists every accepted one.
 #[derive(Deserialize)]
@@ -109,6 +122,18 @@ mod tests {
     fn unknown_tier_deserializes_to_unknown() {
         let decoded: EnforcementTier = serde_json::from_str(r#""hypervisor-v2""#).unwrap();
         assert_eq!(decoded, EnforcementTier::Unknown);
+    }
+
+    #[test]
+    fn as_str_is_the_name_on_the_wire() {
+        for tier in [
+            EnforcementTier::KernelLsm,
+            EnforcementTier::Container,
+            EnforcementTier::ProcessToken,
+            EnforcementTier::DevNone,
+        ] {
+            assert_eq!(serde_json::to_value(tier).unwrap(), tier.as_str());
+        }
     }
 
     #[test]
