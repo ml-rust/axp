@@ -33,6 +33,15 @@
       "when": "A request object, an object inside it that AXP defines, or a query parameter has a name that the session's version does not define and that does not start with x-. This includes format on job/attach in 1.x."
     },
     {
+      "reason": "duplicate_field",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["*", "job/attach", "state/subscribe"],
+      "when": "A request object, an object inside it that AXP defines, or a query parameter has the same name twice, also a name that starts with x-. field_path is the pointer to the repeated name. The check does not look inside the params of a capability job, the input of an approval, or the value of an x-field."
+    },
+    {
       "reason": "unknown_value",
       "stability": "stable",
       "origin": "error",

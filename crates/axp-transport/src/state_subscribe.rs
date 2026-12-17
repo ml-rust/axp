@@ -265,7 +265,7 @@ pub(crate) async fn state_subscribe_sse_post(
     }
 
     if is_v1 {
-        crate::strict_validate::validate_state_subscribe_body_v1(&val)?;
+        crate::strict_validate::validate_state_subscribe_body_v1(&val, Some(&body[..]))?;
     }
 
     let body: StateSubscribePostBody = serde_json::from_value(val)

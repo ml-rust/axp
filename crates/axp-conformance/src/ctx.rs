@@ -66,6 +66,16 @@ pub(crate) struct Session {
     pub open: Value,
 }
 
+/// The members of a JSON object as text, without the braces.
+pub(crate) fn members_of(params: &Value) -> String {
+    params
+        .to_string()
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or_default()
+        .to_owned()
+}
+
 impl Session {
     /// Credentials in `params`, merged with `extra`.
     pub(crate) fn params(&self, extra: Value) -> Value {
@@ -78,6 +88,16 @@ impl Session {
             }
         }
         Value::Object(map)
+    }
+
+    /// Credentials, then `members`, as the text of a `params` object. `members` is JSON text
+    /// without braces and not empty, such as `"a":1,"a":2`.
+    pub(crate) fn params_text(&self, members: &str) -> String {
+        format!(
+            r#"{{"session_id":{},"cap_token":{},{members}}}"#,
+            json!(self.id),
+            json!(self.token)
+        )
     }
 
     /// Bearer and session headers, for the HTTP routes.
@@ -242,8 +262,25 @@ impl<'a> Ctx<'a> {
         params: Value,
         headers: &[(&str, &str)],
     ) -> Result<Rpc, String> {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let mut rb = self.req(Method::POST, &self.rpc_url).json(&body);
+        self.rpc_text(method, &params.to_string(), headers).await
+    }
+
+    /// POST a JSON-RPC call whose `params` is JSON text that the caller wrote. A parsed value
+    /// cannot hold a repeated field name, so the cases for that rule send text.
+    pub(crate) async fn rpc_text(
+        &self,
+        method: &str,
+        params: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Rpc, String> {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":{},"params":{params}}}"#,
+            json!(method)
+        );
+        let mut rb = self
+            .req(Method::POST, &self.rpc_url)
+            .header("content-type", "application/json")
+            .body(body);
         for (name, value) in headers {
             rb = rb.header(*name, *value);
         }
@@ -287,17 +324,39 @@ impl<'a> Ctx<'a> {
 
     /// Call `session.open` with the bootstrap token, when there is one.
     pub(crate) async fn open_rpc(&self, params: Value) -> Result<Rpc, String> {
+        self.open_rpc_text(&params.to_string()).await
+    }
+
+    /// Like [`Self::open_rpc`], with `params` as JSON text.
+    pub(crate) async fn open_rpc_text(&self, params: &str) -> Result<Rpc, String> {
         match self.cfg.token.as_deref() {
             Some(token) => {
                 let header = format!("Bearer {token}");
-                self.rpc_with(
+                self.rpc_text(
                     "session.open",
                     params,
                     &[("authorization", header.as_str())],
                 )
                 .await
             }
-            None => self.rpc("session.open", params).await,
+            None => self.rpc_text("session.open", params, &[]).await,
+        }
+    }
+
+    /// The text of the standard `session.open` params, without the members named in `drop`,
+    /// followed by `members`. `members` is JSON text such as `"a":1,"a":2`.
+    pub(crate) fn open_text(&self, drop: &[&str], members: &str) -> String {
+        let mut base = self.open_params(&[]);
+        if let Some(map) = base.as_object_mut() {
+            for name in drop {
+                map.remove(*name);
+            }
+        }
+        let inner = members_of(&base);
+        if inner.is_empty() {
+            format!("{{{members}}}")
+        } else {
+            format!("{{{inner},{members}}}")
         }
     }
 
@@ -329,6 +388,16 @@ impl<'a> Ctx<'a> {
         extra: Value,
     ) -> Result<Rpc, String> {
         self.rpc(method, s.params(extra)).await
+    }
+
+    /// Call a method with `members` as the text that follows the credentials in `params`.
+    pub(crate) async fn call_text(
+        &self,
+        s: &Session,
+        method: &str,
+        members: &str,
+    ) -> Result<Rpc, String> {
+        self.rpc_text(method, &s.params_text(members), &[]).await
     }
 
     /// Call a method and require a success that matches `schema`.

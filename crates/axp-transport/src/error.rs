@@ -64,6 +64,7 @@ macro_rules! reasons {
 reasons! {
     // Strict `1.x` request checks.
     UNKNOWN_FIELD, "unknown_field", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    DUPLICATE_FIELD, "duplicate_field", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
     UNKNOWN_VALUE, "unknown_value", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
     INVALID_TYPE, "invalid_type", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
     MISSING_FIELD, "missing_field", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
@@ -1616,9 +1617,7 @@ mod catalog_tests {
             assert_eq!(spec.code, Some(rpc.code), "code of `{wire}`");
             emitted.insert(spec.reason);
         }
-        for (method, params) in strict_probes() {
-            let strict = crate::strict_validate::validate_rpc_params_v1(method, &params, None)
-                .expect_err("probe must fail");
+        let mut note_strict = |strict: crate::strict_validate::StrictValidationError| {
             let err = TransportError::from(strict);
             let rpc = err.to_jsonrpc_error();
             let detail = err.to_error_detail();
@@ -1630,7 +1629,19 @@ mod catalog_tests {
             assert_eq!(spec.kind, detail.kind, "kind of `{}`", spec.reason);
             assert_eq!(spec.code, Some(rpc.code), "code of `{}`", spec.reason);
             emitted.insert(spec.reason);
+        };
+        for (method, params) in strict_probes() {
+            note_strict(
+                crate::strict_validate::validate_rpc_params_v1(method, &params, None)
+                    .expect_err("probe must fail"),
+            );
         }
+        let text = br#"{"session_id":"s","cap_token":"t","limit":1,"limit":2}"#;
+        let parsed: Value = serde_json::from_slice(text).expect("probe text");
+        note_strict(
+            crate::strict_validate::validate_rpc_request_v1("axp.index", &parsed, Some(text), None)
+                .expect_err("a repeated field must fail"),
+        );
         emitted
     }
 

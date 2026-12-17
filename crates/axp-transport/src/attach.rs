@@ -380,7 +380,7 @@ pub(crate) async fn attach_sse_post(
     }
 
     if is_v1 {
-        crate::strict_validate::validate_job_attach_body_v1(&val)?;
+        crate::strict_validate::validate_job_attach_body_v1(&val, Some(&body[..]))?;
     }
 
     let body: AttachPostBody = serde_json::from_value(val)
@@ -1665,6 +1665,170 @@ mod tests {
             StatusCode::OK,
             "the ticket must survive refused requests"
         );
+    }
+
+    /// Send `req`. A refusal comes back with its decoded body. A stream is not read.
+    async fn refusal(router: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = router.clone().oneshot(req).await.expect("response");
+        let status = resp.status();
+        if !status.is_client_error() {
+            return (status, serde_json::Value::Null);
+        }
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+        (status, serde_json::from_slice(&bytes).expect("json"))
+    }
+
+    fn get_request(uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    fn post_request(uri: &str, token: &str, sid: &SessionId, body: String) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-axp-session-id", &sid.0)
+            .body(Body::from(body))
+            .expect("request")
+    }
+
+    fn assert_repeat(refused: &(StatusCode, serde_json::Value), path: &str, context: &str) {
+        let (status, body) = refused;
+        assert_eq!(*status, StatusCode::BAD_REQUEST, "{context}: {body}");
+        let data = &body["error"]["data"];
+        assert_eq!(data["details"]["reason"], "duplicate_field", "{context}");
+        assert_eq!(data["field_path"], path, "{context}");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_query_name_is_refused_on_1x_and_keeps_the_ticket() {
+        let (state, sid, _token, jid, _dir) = finished_job().await;
+        let router = build_router(state.clone());
+        let ticket = job_ticket(&state, &sid, &jid);
+        let job = &jid.0;
+
+        for (query, path) in [
+            (
+                format!("job_id={job}&job_id={job}&ticket={ticket}"),
+                "/job_id",
+            ),
+            (format!("job_id={job}&ticket={ticket}&x-a=1&x-a=2"), "/x-a"),
+            (
+                format!("job_id={job}&ticket={ticket}&from_offset=0&from_offset=1"),
+                "/from_offset",
+            ),
+            // A repeat comes before an unknown name.
+            (
+                format!("job_id={job}&ticket={ticket}&bogus=1&bogus=2"),
+                "/bogus",
+            ),
+        ] {
+            let refused = refusal(&router, get_request(&format!("/job/attach?{query}"))).await;
+            assert_repeat(&refused, path, &query);
+        }
+        let ok = get_status(
+            &router,
+            &format!("/job/attach?job_id={job}&ticket={ticket}"),
+        )
+        .await;
+        assert_eq!(ok, StatusCode::OK, "a refused repeat must keep the ticket");
+
+        let ticket = state_ticket(&state, &sid);
+        for (query, path) in [
+            (
+                format!("ticket={ticket}&from_seq=0&from_seq=1"),
+                "/from_seq",
+            ),
+            (format!("ticket={ticket}&x-a=1&x-a=1"), "/x-a"),
+        ] {
+            let refused = refusal(&router, get_request(&format!("/state/subscribe?{query}"))).await;
+            assert_repeat(&refused, path, &query);
+        }
+        let ok = get_status(&router, &format!("/state/subscribe?ticket={ticket}")).await;
+        assert_eq!(ok, StatusCode::OK, "a refused repeat must keep the ticket");
+    }
+
+    #[tokio::test]
+    async fn a_0_2_session_keeps_the_last_value_of_a_repeated_query_name() {
+        let (state, sid, _token, jid, _dir) =
+            finished_job_on(axp_proto::PROTOCOL_VERSION_0_2).await;
+        let router = build_router(state.clone());
+        let job = &jid.0;
+        let ticket = job_ticket(&state, &sid, &jid);
+        let ok = get_status(
+            &router,
+            &format!("/job/attach?job_id=j_wrong&job_id={job}&ticket={ticket}&x-a=1&x-a=2"),
+        )
+        .await;
+        assert_eq!(ok, StatusCode::OK);
+        let ticket = state_ticket(&state, &sid);
+        let ok = get_status(
+            &router,
+            &format!("/state/subscribe?ticket={ticket}&from_seq=0&from_seq=1"),
+        )
+        .await;
+        assert_eq!(ok, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_body_name_is_refused_on_1x_only() {
+        for version in VERSIONS {
+            let (state, sid, token, jid, _dir) = finished_job_on(version).await;
+            let router = build_router(state);
+            let job = &jid.0;
+            let is_v1 = version == axp_proto::PROTOCOL_VERSION;
+            for (uri, body, path) in [
+                (
+                    "/job/attach",
+                    format!(r#"{{"job_id":"{job}","job_id":"{job}"}}"#),
+                    "/job_id",
+                ),
+                (
+                    "/job/attach",
+                    format!(r#"{{"job_id":"{job}","x-a":1,"x-a":2}}"#),
+                    "/x-a",
+                ),
+                (
+                    "/state/subscribe",
+                    r#"{"prefix":"a","prefix":"b"}"#.to_owned(),
+                    "/prefix",
+                ),
+            ] {
+                let refused = refusal(&router, post_request(uri, &token, &sid, body.clone())).await;
+                if is_v1 {
+                    assert_repeat(&refused, path, &format!("{version} {uri} {body}"));
+                } else {
+                    assert_eq!(refused.0, StatusCode::OK, "{version} {uri} {body}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_body_name_comes_after_authentication_and_the_profile() {
+        let (state, sid, token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+        let body = format!(r#"{{"job_id":"{0}","job_id":"{0}"}}"#, jid.0);
+        for uri in ["/job/attach", "/state/subscribe"] {
+            let wrong = post_request(uri, "ct_wrong", &sid, body.clone());
+            let (status, answer) = refusal(&router, wrong).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {answer}");
+            assert!(answer["error"]["data"]["field_path"].is_null(), "{answer}");
+            assert!(
+                answer["error"]["data"]["details"]["reason"].is_null(),
+                "{answer}"
+            );
+        }
+        // The session of this helper negotiated every stable profile, so the repeat is
+        // the first refusal here.
+        let right = post_request("/job/attach", &token, &sid, body);
+        assert_repeat(&refusal(&router, right).await, "/job_id", "right token");
     }
 
     #[tokio::test]

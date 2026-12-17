@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/common.json",
   "title": "AXP v1.0 Common Definitions",
-  "description": "Shared definitions. A definition for a request is closed to unknown fields. A definition for a response allows them. An open set (RFC 0010 section 5) is a plain string here, and its description lists the values that 1.0 defines. A client ignores a value that it does not know.",
+  "description": "Shared definitions. A definition for a request is closed to unknown fields. JSON Schema cannot say that a field name appears once, so a request schema does not refuse a repeated name. A server refuses it with duplicate_field (RFC 0010 section 4). A definition for a response allows unknown fields. An open set (RFC 0010 section 5) is a plain string here, and its description lists the values that 1.0 defines. A client ignores a value that it does not know.",
   "$defs": {
     "safe_u64": {
       "type": "integer",

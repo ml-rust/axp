@@ -3,8 +3,10 @@
 use axp_proto::MAX_SAFE_INTEGER;
 use serde_json::{Value, json};
 
-use crate::check::{INVALID_PARAMS, NOT_IMPLEMENTED, UNAUTHORIZED, Want};
-use crate::ctx::{Ctx, Session, case, merged, spec, with_session};
+use super::authorization::{denial_tool, need_command_jobs};
+use crate::check::{INVALID_PARAMS, NOT_IMPLEMENTED, UNAUTHORIZED, Want, reason_of};
+use crate::ctx::{Ctx, Session, case, members_of, merged, session_from, spec, with_session};
+use crate::http::pct;
 
 /// One method with a valid request body and the profile it belongs to.
 pub(super) struct Method {
@@ -578,6 +580,8 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
     });
 
     refused_start(ctx).await;
+    repeated_fields(ctx).await;
+    repeated_names_that_others_own(ctx).await;
 }
 
 /// A refused `job.start` must leave no job behind.
@@ -628,4 +632,332 @@ async fn refused_starts(ctx: &Ctx<'_>, s: &Session) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Two members that repeat one `x-` name.
+const REPEATED_X: &str = r#""x-conformance":1,"x-conformance":2"#;
+
+/// Join member texts and leave out the empty ones.
+fn join(parts: &[String]) -> String {
+    let kept: Vec<&str> = parts
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.is_empty())
+        .collect();
+    kept.join(",")
+}
+
+/// A field name that appears twice in one object is refused (RFC 0010 section 4). A parsed
+/// value cannot hold the repeat, so every request here is sent as text.
+async fn repeated_fields(ctx: &mut Ctx<'_>) {
+    case!(
+        ctx,
+        spec("strict", "repeated_field_top_level", "axp.core", "0010 s4"),
+        {
+            let want = Want::reason("duplicate_field");
+            let tier = json!(ctx.tier);
+            let text = ctx.open_text(&[], &format!(r#""sandbox_tier":{tier}"#));
+            let rpc = ctx.open_rpc_text(&text).await?;
+            ctx.err(&rpc, &want.clone().path("/sandbox_tier").versions())
+                .map_err(|e| format!("session.open: {e}"))?;
+            let text = ctx.open_text(&[], REPEATED_X);
+            let rpc = ctx.open_rpc_text(&text).await?;
+            ctx.err(&rpc, &want.clone().path("/x-conformance").versions())
+                .map_err(|e| format!("session.open x- field: {e}"))?;
+            with_session!(ctx, s, ctx.open(&[]), {
+                for m in METHODS.iter().filter(|m| ctx.runs(m.profile)) {
+                    let members = join(&[members_of(&(m.params)()), REPEATED_X.to_owned()]);
+                    let rpc = ctx.call_text(&s, m.name, &members).await?;
+                    ctx.err(&rpc, &want.clone().path("/x-conformance"))
+                        .map_err(|e| format!("{}: {e}", m.name))?;
+                }
+                let rpc = ctx
+                    .call_text(&s, "axp.index", r#""limit":1,"limit":2"#)
+                    .await?;
+                ctx.err(&rpc, &want.clone().path("/limit"))
+                    .map_err(|e| format!("axp.index: {e}"))?;
+                for (name, value) in [("session_id", json!(s.id)), ("cap_token", json!(s.token))] {
+                    let rpc = ctx
+                        .call_text(&s, "axp.index", &format!(r#""{name}":{value}"#))
+                        .await?;
+                    ctx.err(&rpc, &want.clone().path(&format!("/{name}")))
+                        .map_err(|e| format!("repeated {name}: {e}"))?;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec("strict", "repeated_field_nested", "axp.core", "0010 s4"),
+        {
+            let want = Want::reason("duplicate_field");
+            let ws = json!(ctx.cfg.workspace);
+            let entries = [
+                (
+                    format!(r#""resources":[{{"kind":"workspace","id":{ws},"id":{ws}}}]"#),
+                    "/resources/0/id",
+                ),
+                (
+                    format!(
+                        r#""resources":[{{"kind":"workspace","id":{ws},"x-note":1,"x-note":2}}]"#
+                    ),
+                    "/resources/0/x-note",
+                ),
+            ];
+            for (members, path) in entries {
+                let text = ctx.open_text(&["resources"], &members);
+                let rpc = ctx.open_rpc_text(&text).await?;
+                ctx.err(&rpc, &want.clone().path(path).versions())
+                    .map_err(|e| format!("session.open {path}: {e}"))?;
+            }
+            let profiles = r#""profiles":{"axp.core":["1.0"],"axp.core":["1.0"]}"#;
+            let text = ctx.open_text(&[], profiles);
+            let rpc = ctx.open_rpc_text(&text).await?;
+            ctx.err(&rpc, &want.clone().path("/profiles/axp.core").versions())
+                .map_err(|e| format!("session.open profiles: {e}"))?;
+            with_session!(ctx, s, ctx.open(&[]), {
+                let members =
+                    format!(r#""resources":[{{"kind":"workspace","id":{ws},"id":{ws}}}]"#);
+                let rpc = ctx.call_text(&s, "session.delegate", &members).await?;
+                ctx.err(&rpc, &want.clone().path("/resources/0/id"))
+                    .map_err(|e| format!("session.delegate: {e}"))?;
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "strict",
+            "repeated_field_in_attach_and_subscribe",
+            "axp.execution",
+            "0010 s4"
+        ),
+        {
+            if !ctx.runs("axp.execution") {
+                return Err(crate::report::Stop::skip_optional(
+                    "axp.execution does not run",
+                ));
+            }
+            // Route, JSON body, query, and the pointer of the repeat.
+            let mut routes = vec![
+                (
+                    "/job/attach",
+                    r#"{"job_id":"j-none","job_id":"j-none"}"#,
+                    "job_id=j-none&job_id=j-none",
+                    "/job_id",
+                ),
+                (
+                    "/job/attach",
+                    r#"{"job_id":"j-none","x-a":1,"x-a":2}"#,
+                    "job_id=j-none&x-a=1&x-a=2",
+                    "/x-a",
+                ),
+            ];
+            if ctx.runs("axp.state") {
+                routes.push((
+                    "/state/subscribe",
+                    r#"{"prefix":"a","prefix":"a"}"#,
+                    "prefix=a&prefix=a",
+                    "/prefix",
+                ));
+                routes.push((
+                    "/state/subscribe",
+                    r#"{"x-a":1,"x-a":2}"#,
+                    "x-a=1&x-a=2",
+                    "/x-a",
+                ));
+            }
+            with_session!(ctx, s, ctx.open(&[]), {
+                let want = Want::reason("duplicate_field");
+                for (route, body, query, path) in routes {
+                    let url = ctx.url(route);
+                    let post = ctx
+                        .req(reqwest::Method::POST, &url)
+                        .header("content-type", "application/json")
+                        .body(body.to_owned());
+                    let reply = ctx.send(s.authed(post)).await?;
+                    ctx.http_err(&reply, &want.clone().path(path))
+                        .map_err(|e| format!("POST {route} {body}: {e}"))?;
+                    let url = format!("{url}?session_id={}&{query}", pct(&s.id));
+                    let reply = ctx
+                        .send(s.authed(ctx.req(reqwest::Method::GET, &url)))
+                        .await?;
+                    ctx.http_err(&reply, &want.clone().path(path))
+                        .map_err(|e| format!("GET {route}?{query}: {e}"))?;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "strict",
+            "repeated_field_starts_nothing",
+            "axp.execution",
+            "0010 s4"
+        ),
+        {
+            need_command_jobs(ctx)?;
+            with_session!(ctx, s, ctx.open(&["proc.spawn"]), {
+                let before = ctx.count_events(&s, "job_started").await?;
+                for members in [
+                    r#""kind":"command","command":"echo x","dry_run":true,"dry_run":false"#,
+                    r#""kind":"command","kind":"command","command":"echo x""#,
+                    r#""kind":"command","command":"echo x","command":"echo y""#,
+                    r#""kind":"command","command":"echo x","wait_ms":0,"wait_ms":1"#,
+                ] {
+                    let rpc = ctx.call_text(&s, "job.start", members).await?;
+                    ctx.err(&rpc, &Want::reason("duplicate_field"))
+                        .map_err(|e| format!("job.start {members}: {e}"))?;
+                }
+                let after = ctx.count_events(&s, "job_started").await?;
+                if before != after {
+                    return Err(format!(
+                        "job.start with a repeated field left {} started job(s)",
+                        after - before
+                    )
+                    .into());
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "strict",
+            "repeated_field_check_order",
+            "axp.core",
+            "0010 s4"
+        ),
+        {
+            let leaks = |error: &Value| {
+                let text = error.to_string();
+                text.contains("duplicate") || text.contains("repeated")
+            };
+            // Authentication comes first, and the caller learns nothing about the repeat.
+            let wrong = r#"{"session_id":"s-none","cap_token":"wrong","limit":1,"limit":2}"#;
+            let rpc = ctx.rpc_text("axp.index", wrong, &[]).await?;
+            ctx.err(&rpc, &Want::code(UNAUTHORIZED))?;
+            if rpc.error().is_some_and(leaks) {
+                return Err(format!("a wrong token learns about the repeat: {}", rpc.body).into());
+            }
+            let rpc = ctx
+                .rpc_text("axp.index", r#"{"limit":1,"limit":2}"#, &[])
+                .await?;
+            let error = rpc.error().ok_or("a call without credentials must fail")?;
+            let code = error.get("code").and_then(Value::as_i64);
+            if !matches!(code, Some(UNAUTHORIZED | INVALID_PARAMS)) || leaks(error) {
+                return Err(format!("a call without credentials got the error {error}").into());
+            }
+            with_session!(ctx, s, ctx.open(&[]), {
+                let params = format!(
+                    r#"{{"session_id":{},"cap_token":"wrong","limit":1,"limit":2}}"#,
+                    json!(s.id)
+                );
+                let rpc = ctx.rpc_text("axp.index", &params, &[]).await?;
+                ctx.err(&rpc, &Want::code(UNAUTHORIZED))?;
+                if rpc.error().is_some_and(leaks) {
+                    return Err("a wrong token on a live session learns about the repeat".into());
+                }
+                Ok(())
+            })?;
+            // The profile of the method comes before the repeat.
+            if ctx.runs("axp.execution") {
+                let params = merged(
+                    &ctx.open_params(&[]),
+                    json!({ "profiles": { "axp.core": ["1.0"] } }),
+                );
+                with_session!(ctx, s, ctx.open_with(params), {
+                    let members = r#""job_id":"j-none","job_id":"j-none""#;
+                    let rpc = ctx.call_text(&s, "job.status", members).await?;
+                    ctx.err(&rpc, &Want::code(NOT_IMPLEMENTED))?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+    );
+}
+
+/// What another party owns can repeat a name: the `params` of a `capability` job, the `input`
+/// of an approval, and the value of an `x-` field.
+async fn repeated_names_that_others_own(ctx: &mut Ctx<'_>) {
+    case!(
+        ctx,
+        spec(
+            "strict",
+            "repeated_name_inside_x_value_is_accepted",
+            "axp.core",
+            "0010 s4"
+        ),
+        {
+            with_session!(ctx, s, ctx.open(&[]), {
+                for members in [
+                    r#""x-conformance":{"a":1,"a":2}"#,
+                    r#""x-one":1,"x-two":{"a":1,"a":2}"#,
+                ] {
+                    let rpc = ctx.call_text(&s, "axp.index", members).await?;
+                    ctx.ok(&rpc, "axp.index.response.json")
+                        .map_err(|e| format!("axp.index {members}: {e}"))?;
+                }
+                Ok(())
+            })?;
+            let text = ctx.open_text(&[], r#""x-conformance":{"a":1,"a":2}"#);
+            let rpc = ctx.open_rpc_text(&text).await?;
+            let s = session_from(ctx.ok(&rpc, "session.open.response.json")?)?;
+            ctx.close(&s).await;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "strict",
+            "repeated_name_inside_capability_params_is_accepted",
+            "axp.execution",
+            "0010 s4"
+        ),
+        {
+            if !ctx.runs("axp.execution") {
+                return Err(crate::report::Stop::skip_optional(
+                    "axp.execution does not run",
+                ));
+            }
+            let name = denial_tool(ctx)
+                .map(|(name, _)| name)
+                .unwrap_or_else(|_| "conformance.none".to_owned());
+            with_session!(ctx, s, ctx.open(&[]), {
+                let job = format!(
+                    r#""kind":"capability","name":{},"params":{{"a":1,"a":2}}"#,
+                    json!(name)
+                );
+                let respond = r#""job_id":"j-none","approval_id":"a","decision":"approve","input":{"a":1,"a":2}"#;
+                for (method, members) in [("job.start", job.as_str()), ("job.respond", respond)] {
+                    let rpc = ctx.call_text(&s, method, members).await?;
+                    if let Some(err) = rpc.error()
+                        && matches!(reason_of(err), Some("duplicate_field" | "unknown_field"))
+                    {
+                        return Err(
+                            format!("{method}: the repeat is not ours to refuse: {err}").into()
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
 }

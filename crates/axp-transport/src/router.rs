@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State, connect_info::Connected},
     http::{Extensions, HeaderMap, Method, Request, StatusCode, header, request::Parts},
     middleware::{self, Next},
@@ -708,6 +708,18 @@ where
     }
 }
 
+/// The text of `params` as a slice of `body`, which shares the buffer. `raw` borrows from
+/// `body`, so the slice always exists. A copy covers a `raw` that does not.
+fn params_slice(body: &Bytes, raw: &serde_json::value::RawValue) -> Bytes {
+    let text = raw.get().as_bytes();
+    let start = (text.as_ptr() as usize).wrapping_sub(body.as_ptr() as usize);
+    let end = start.saturating_add(text.len());
+    match body.get(start..end) {
+        Some(found) if found == text => body.slice(start..end),
+        _ => Bytes::copy_from_slice(text),
+    }
+}
+
 /// Axum handler for `POST /`.
 ///
 /// Parses the raw request bytes as a JSON-RPC 2.0 request and delegates to
@@ -790,10 +802,20 @@ async fn rpc_handler(
         method: parsed.method.into_owned(),
         params,
     };
+    // A parsed `params` has lost a repeated field name. A `1.x` session refuses one, so the
+    // handler gets the text. Taking a slice of the body copies nothing.
+    let params_text = parsed.params.map(|raw| params_slice(&body, raw));
     let bearer = bearer.map(str::to_owned);
     let session_header = session_header.map(str::to_owned);
     let (id, outcome) = run_to_end(async move {
-        dispatch_typed(&state, req, bearer.as_deref(), session_header.as_deref()).await
+        dispatch_typed(
+            &state,
+            req,
+            params_text.as_deref(),
+            bearer.as_deref(),
+            session_header.as_deref(),
+        )
+        .await
     })
     .await;
     match outcome {
@@ -820,6 +842,11 @@ async fn rpc_handler(
 /// clients to that endpoint.
 ///
 /// The response id always echoes the request id (`null` when absent).
+///
+/// `req` is already parsed, so `dispatch` cannot see a field name that the request text
+/// repeated: the parsed `params` keeps the last value. Only a request that arrives as text
+/// over HTTP gets the `duplicate_field` check of a `1.x` session. A caller that parses the
+/// text itself must refuse a repeated name before it calls `dispatch`.
 pub async fn dispatch(state: &AppState, req: JsonRpcRequest) -> JsonRpcResponse {
     dispatch_with_headers(state, req, None, None).await
 }
@@ -831,7 +858,7 @@ pub(crate) async fn dispatch_with_headers(
     bearer: Option<&str>,
     session_header: Option<&str>,
 ) -> JsonRpcResponse {
-    let (id, outcome) = dispatch_typed(state, req, bearer, session_header).await;
+    let (id, outcome) = dispatch_typed(state, req, None, bearer, session_header).await;
     match outcome.and_then(|reply| reply.into_value().map_err(|te| te.to_jsonrpc_error())) {
         Ok(value) => JsonRpcResponse::success(id, value),
         Err(err) => JsonRpcResponse::error(id, err),
@@ -840,9 +867,13 @@ pub(crate) async fn dispatch_with_headers(
 
 /// Run the handler of `req`. Returns the id to echo and the typed reply, so that the HTTP
 /// edge can write a typed response without building a `Value` tree first.
+///
+/// `raw` is the text of `req.params` when the request arrived as text. The handlers of a
+/// `1.x` session read it to refuse a repeated field name.
 async fn dispatch_typed(
     state: &AppState,
     mut req: JsonRpcRequest,
+    raw: Option<&[u8]>,
     bearer: Option<&str>,
     session_header: Option<&str>,
 ) -> (serde_json::Value, Result<Reply, JsonRpcError>) {
@@ -891,83 +922,85 @@ async fn dispatch_typed(
     }
 
     let result = match req.method.as_str() {
-        "session.open" => handlers::session_open(state, req.params, bearer)
+        "session.open" => handlers::session_open(state, req.params, raw, bearer)
             .await
             .map(Reply::Value),
-        "session.delegate" => handlers::session_delegate(state, req.params)
+        "session.delegate" => handlers::session_delegate(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "session.close" => handlers::session_close(state, req.params)
+        "session.close" => handlers::session_close(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "session.audit" => handlers::session_audit(state, req.params)
+        "session.audit" => handlers::session_audit(state, req.params, raw)
             .await
             .map(Reply::SessionAudit),
-        "axp.index" => handlers::index(state, req.params).await.map(Reply::Index),
-        "axp.describe" => handlers::describe(state, req.params)
+        "axp.index" => handlers::index(state, req.params, raw)
+            .await
+            .map(Reply::Index),
+        "axp.describe" => handlers::describe(state, req.params, raw)
             .await
             .map(Reply::Describe),
-        "axp.describe_batch" => handlers::describe_batch(state, req.params)
+        "axp.describe_batch" => handlers::describe_batch(state, req.params, raw)
             .await
             .map(Reply::DescribeBatch),
-        "state.list" => handlers::state_list(state, req.params)
+        "state.list" => handlers::state_list(state, req.params, raw)
             .await
             .map(Reply::StateList),
-        "state.read" => handlers::state_read(state, req.params)
+        "state.read" => handlers::state_read(state, req.params, raw)
             .await
             .map(Reply::StateRead),
-        "state.read_batch" => handlers::state_read_batch(state, req.params)
+        "state.read_batch" => handlers::state_read_batch(state, req.params, raw)
             .await
             .map(Reply::StateReadBatch),
-        "job.start" => handlers::job_start(state, req.params)
+        "job.start" => handlers::job_start(state, req.params, raw)
             .await
             .map(Reply::JobStart),
-        "job.status" => handlers::job_status(state, req.params)
+        "job.status" => handlers::job_status(state, req.params, raw)
             .await
             .map(Reply::JobStatus),
-        "job.attach_ticket" => handlers::job_attach_ticket(state, req.params)
+        "job.attach_ticket" => handlers::job_attach_ticket(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "job.cancel" => handlers::job_cancel(state, req.params)
+        "job.cancel" => handlers::job_cancel(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "job.respond" => handlers::job_respond(state, req.params)
+        "job.respond" => handlers::job_respond(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "environment.create" => handlers::environment_create(state, req.params)
+        "environment.create" => handlers::environment_create(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "environment.status" => handlers::environment_status(state, req.params)
+        "environment.status" => handlers::environment_status(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "environment.list" => handlers::environment_list(state, req.params)
+        "environment.list" => handlers::environment_list(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "environment.remove" => handlers::environment_remove(state, req.params)
+        "environment.remove" => handlers::environment_remove(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "channel.open" => handlers::channel_open(state, req.params)
+        "channel.open" => handlers::channel_open(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "channel.status" => handlers::channel_status(state, req.params)
+        "channel.status" => handlers::channel_status(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "channel.list" => handlers::channel_list(state, req.params)
+        "channel.list" => handlers::channel_list(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "channel.close" => handlers::channel_close(state, req.params)
+        "channel.close" => handlers::channel_close(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "channel.attach_ticket" => handlers::channel_attach_ticket(state, req.params)
+        "channel.attach_ticket" => handlers::channel_attach_ticket(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "lease.acquire" => handlers::lease_acquire(state, req.params)
+        "lease.acquire" => handlers::lease_acquire(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "lease.renew" => handlers::lease_renew(state, req.params)
+        "lease.renew" => handlers::lease_renew(state, req.params, raw)
             .await
             .map(Reply::Value),
-        "lease.release" => handlers::lease_release(state, req.params)
+        "lease.release" => handlers::lease_release(state, req.params, raw)
             .await
             .map(Reply::Value),
         "channel.attach" => {
@@ -2344,6 +2377,27 @@ mod tests {
         method: &str,
         params: serde_json::Value,
     ) -> serde_json::Value {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        post_text(router, headers, body.to_string()).await
+    }
+
+    /// Like `rpc_call`, with the text of `params` written by the caller. A parsed value cannot
+    /// hold a repeated field name, so the tests of that rule send text.
+    async fn text_call(
+        router: &axum::Router,
+        headers: &[(&str, &str)],
+        method: &str,
+        params: &str,
+    ) -> serde_json::Value {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+        post_text(router, headers, body).await
+    }
+
+    async fn post_text(
+        router: &axum::Router,
+        headers: &[(&str, &str)],
+        body: String,
+    ) -> serde_json::Value {
         use axum::body::to_bytes;
         use tower::ServiceExt;
 
@@ -2355,10 +2409,9 @@ mod tests {
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let resp = router
             .clone()
-            .oneshot(builder.body(Body::from(body.to_string())).expect("request"))
+            .oneshot(builder.body(Body::from(body)).expect("request"))
             .await
             .expect("response");
         serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.expect("bytes"))
@@ -2639,6 +2692,396 @@ mod tests {
             assert_eq!(
                 new["error"]["data"]["details"]["reason"], "grant_unimplemented",
                 "1.0.0 {grant}: {new}"
+            );
+        }
+    }
+
+    // ── Repeated field names (RFC 0010 section 4) ────────────────────────────────
+
+    fn workspace_state() -> AppState {
+        AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true))
+    }
+
+    /// Open a session of `version` that holds `proc.spawn` and has `dir` as its workspace.
+    async fn open_with_workspace(
+        router: &axum::Router,
+        dir: &std::path::Path,
+        version: &str,
+    ) -> (String, String) {
+        let mut extra = json!({
+            "resources": [{ "kind": "workspace", "id": dir.to_string_lossy() }],
+            "capabilities": ["proc.spawn"]
+        });
+        if version == "0.2.0" {
+            extra["profiles"] = json!({
+                "axp.core": ["0.2"],
+                "axp.execution": ["0.2"],
+                "axp.state": ["0.2"]
+            });
+        }
+        open_wire_session(router, version, extra).await
+    }
+
+    fn credentials_text(sid: &str, token: &str) -> String {
+        format!(r#""session_id":"{sid}","cap_token":"{token}""#)
+    }
+
+    fn reason_of(resp: &serde_json::Value) -> Option<&str> {
+        resp["error"]["data"]["details"]["reason"].as_str()
+    }
+
+    /// A request per method family with one repeated name: the method, the text of its
+    /// members after the credentials, and the pointer of the error.
+    const REPEATS: &[(&str, &str, &str)] = &[
+        // The fast path reads these methods.
+        ("axp.index", r#""limit":1,"limit":2"#, "/limit"),
+        ("axp.index", r#""x-a":1,"x-a":2"#, "/x-a"),
+        ("axp.describe", r#""name":"a","name":"a""#, "/name"),
+        (
+            "state.read",
+            r#""uri":"state://host/presence","uri":"state://host/presence""#,
+            "/uri",
+        ),
+        (
+            "job.start",
+            r#""kind":"command","command":"echo x","dry_run":true,"dry_run":false"#,
+            "/dry_run",
+        ),
+        // Only the general path handles these.
+        ("session.audit", r#""x-a":1,"x-a":2"#, "/x-a"),
+        ("state.list", r#""prefix":"a","prefix":"b""#, "/prefix"),
+        (
+            "axp.describe_batch",
+            r#""names":["a"],"names":["b"]"#,
+            "/names",
+        ),
+        (
+            "state.read_batch",
+            r#""uris":["state://host/presence"],"uris":["state://host/presence"]"#,
+            "/uris",
+        ),
+        ("job.status", r#""job_id":"j","job_id":"j""#, "/job_id"),
+        (
+            "job.attach_ticket",
+            r#""kind":"job","job_id":"j","job_id":"j""#,
+            "/job_id",
+        ),
+        (
+            "session.delegate",
+            r#""resources":[{"kind":"workspace","id":"a","id":"b"}]"#,
+            "/resources/0/id",
+        ),
+    ];
+
+    #[tokio::test]
+    async fn a_1x_session_refuses_a_repeated_field_and_a_0_2_session_keeps_the_last_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = build_router(workspace_state());
+
+        let (sid, token) = open_with_workspace(&router, dir.path(), "1.0.0").await;
+        let auth = credentials_text(&sid, &token);
+        for &(method, members, path) in REPEATS {
+            let params = format!("{{{auth},{members}}}");
+            let resp = text_call(&router, &[], method, &params).await;
+            assert_eq!(
+                resp["error"]["code"],
+                crate::jsonrpc::INVALID_PARAMS,
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                reason_of(&resp),
+                Some("duplicate_field"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["field_path"], path,
+                "{method}: {resp}"
+            );
+        }
+
+        let (sid, token) = open_with_workspace(&router, dir.path(), "0.2.0").await;
+        let auth = credentials_text(&sid, &token);
+        for &(method, members, _) in REPEATS {
+            let params = format!("{{{auth},{members}}}");
+            let resp = text_call(&router, &[], method, &params).await;
+            assert_ne!(
+                reason_of(&resp),
+                Some("duplicate_field"),
+                "0.2.0 {method}: {resp}"
+            );
+        }
+        for (method, members) in [
+            ("axp.index", r#""limit":1,"limit":2"#),
+            ("session.audit", r#""x-a":1,"x-a":2"#),
+        ] {
+            let params = format!("{{{auth},{members}}}");
+            let resp = text_call(&router, &[], method, &params).await;
+            assert!(resp.get("result").is_some(), "0.2.0 {method}: {resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_repeat_starts_nothing_and_a_0_2_session_runs_the_last_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = workspace_state();
+        let router = build_router(state.clone());
+        let members = r#""kind":"command","command":"echo x","dry_run":true,"dry_run":false"#;
+
+        let (sid, token) = open_with_workspace(&router, dir.path(), "1.0.0").await;
+        let params = format!("{{{},{members}}}", credentials_text(&sid, &token));
+        let resp = text_call(&router, &[], "job.start", &params).await;
+        assert_eq!(reason_of(&resp), Some("duplicate_field"), "{resp}");
+        let jobs = state
+            .engine
+            .jobs()
+            .list_for_session(&axp_proto::SessionId(sid));
+        assert!(jobs.is_empty(), "a refused job.start started {jobs:?}");
+
+        let (sid, token) = open_with_workspace(&router, dir.path(), "0.2.0").await;
+        let params = format!("{{{},{members}}}", credentials_text(&sid, &token));
+        let resp = text_call(&router, &[], "job.start", &params).await;
+        assert!(resp["result"]["job_id"].is_string(), "{resp}");
+        let jobs = state
+            .engine
+            .jobs()
+            .list_for_session(&axp_proto::SessionId(sid));
+        assert_eq!(jobs.len(), 1, "0.2.0 keeps the last value: {jobs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_field_ranks_after_authentication_profile_and_kind() {
+        let router = wire_router();
+        let (core_sid, core_token) = open_wire_session(
+            &router,
+            "1.0.0",
+            json!({ "profiles": { "axp.core": ["1.0"] } }),
+        )
+        .await;
+        let (sid, token) = open_wire_session(&router, "1.0.0", json!({})).await;
+
+        // Authentication comes first, on the fast path and on the general path.
+        for (method, members) in [
+            ("axp.index", r#""limit":1,"limit":2"#),
+            ("session.audit", r#""x-a":1,"x-a":2"#),
+        ] {
+            let wrong = format!(r#"{{"session_id":"{sid}","cap_token":"ct_wrong",{members}}}"#);
+            let resp = text_call(&router, &[], method, &wrong).await;
+            assert_eq!(
+                resp["error"]["code"],
+                crate::jsonrpc::UNAUTHORIZED,
+                "{method}: {resp}"
+            );
+            assert!(resp["error"]["data"]["field_path"].is_null(), "{resp}");
+            assert_eq!(reason_of(&resp), None, "{resp}");
+
+            let none = format!("{{{members}}}");
+            let resp = text_call(&router, &[], method, &none).await;
+            assert_eq!(
+                reason_of(&resp),
+                None,
+                "{method} without credentials: {resp}"
+            );
+            let message = resp["error"]["message"].as_str().expect("message");
+            assert!(!message.contains("repeated"), "{message}");
+        }
+
+        // The profile of the method comes next.
+        let core_auth = credentials_text(&core_sid, &core_token);
+        for (method, members) in [
+            ("state.read", r#""uri":"u","uri":"u""#),
+            ("job.status", r#""job_id":"j","job_id":"j""#),
+            (
+                "job.start",
+                r#""kind":"command","command":"x","dry_run":true,"dry_run":false"#,
+            ),
+        ] {
+            let params = format!("{{{core_auth},{members}}}");
+            let resp = text_call(&router, &[], method, &params).await;
+            assert_eq!(
+                resp["error"]["code"],
+                crate::jsonrpc::NOT_IMPLEMENTED,
+                "{method}: {resp}"
+            );
+        }
+
+        // The kind of a job or a ticket comes after that.
+        let auth = credentials_text(&sid, &token);
+        for (method, members) in [
+            ("job.start", r#""kind":"code","code":"x","code":"y""#),
+            (
+                "job.attach_ticket",
+                r#""kind":"channel","job_id":"j","job_id":"j""#,
+            ),
+        ] {
+            let params = format!("{{{auth},{members}}}");
+            let resp = text_call(&router, &[], method, &params).await;
+            assert_eq!(
+                resp["error"]["code"],
+                crate::jsonrpc::NOT_IMPLEMENTED,
+                "{method}: {resp}"
+            );
+        }
+
+        // Then the repeat comes with the other field checks, and it comes first among them.
+        let params = format!(r#"{{{auth},"bogus":1,"limit":1,"limit":2}}"#);
+        let resp = text_call(&router, &[], "axp.index", &params).await;
+        assert_eq!(reason_of(&resp), Some("duplicate_field"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn repeated_credentials_and_version_are_refused_after_they_take_effect() {
+        let router = wire_router();
+        let (sid, token) = open_wire_session(&router, "1.0.0", json!({})).await;
+
+        // The server authenticates with the last value, then refuses the repeat.
+        let cases = [
+            (
+                format!(r#""session_id":"{sid}","session_id":"{sid}","cap_token":"{token}""#),
+                Some("/session_id"),
+            ),
+            (
+                format!(r#""session_id":"{sid}","cap_token":"{token}","cap_token":"{token}""#),
+                Some("/cap_token"),
+            ),
+            (
+                format!(r#""session_id":"s_none","session_id":"{sid}","cap_token":"{token}""#),
+                Some("/session_id"),
+            ),
+            (
+                format!(r#""session_id":"{sid}","session_id":"s_none","cap_token":"{token}""#),
+                None,
+            ),
+        ];
+        for (members, path) in cases {
+            let resp = text_call(&router, &[], "axp.index", &format!("{{{members}}}")).await;
+            match path {
+                Some(path) => {
+                    assert_eq!(
+                        reason_of(&resp),
+                        Some("duplicate_field"),
+                        "{members}: {resp}"
+                    );
+                    assert_eq!(
+                        resp["error"]["data"]["field_path"], path,
+                        "{members}: {resp}"
+                    );
+                }
+                None => assert_eq!(
+                    resp["error"]["code"],
+                    crate::jsonrpc::UNAUTHORIZED,
+                    "{members}: {resp}"
+                ),
+            }
+        }
+        let params = format!(
+            r#"{{"session_id":"{sid}","cap_token":"{token}","kind":"command","kind":"command","command":"x"}}"#
+        );
+        let resp = text_call(&router, &[], "job.start", &params).await;
+        assert_eq!(resp["error"]["data"]["field_path"], "/kind", "{resp}");
+
+        // `session.open` negotiates with the last value. A `1.x` result is then refused.
+        let rest = r#""sandbox_tier":"dev-none","capabilities":[]"#;
+        for first in ["1.0.0", "0.2.0"] {
+            let params =
+                format!(r#"{{"protocol_version":"{first}","protocol_version":"1.0.0",{rest}}}"#);
+            let resp = text_call(&router, &[], "session.open", &params).await;
+            assert_eq!(reason_of(&resp), Some("duplicate_field"), "{first}: {resp}");
+            assert_eq!(
+                resp["error"]["data"]["field_path"], "/protocol_version",
+                "{resp}"
+            );
+            let versions = &resp["error"]["data"]["details"]["supported_versions"];
+            assert!(versions.is_array(), "{resp}");
+        }
+        let params = format!(r#"{{"protocol_version":"1.0.0","protocol_version":"0.2.0",{rest}}}"#);
+        let resp = text_call(&router, &[], "session.open", &params).await;
+        assert!(
+            resp.get("result").is_some(),
+            "0.2.0 keeps the last value: {resp}"
+        );
+        let params = format!(r#"{{"protocol_version":"9.0.0","protocol_version":"9.0.0",{rest}}}"#);
+        let resp = text_call(&router, &[], "session.open", &params).await;
+        assert!(resp.get("error").is_some(), "{resp}");
+        assert_ne!(reason_of(&resp), Some("duplicate_field"), "{resp}");
+
+        // A repeated name in an object of the request, and in a nested object.
+        let params = format!(r#"{{"protocol_version":"1.0.0",{rest},"sandbox_tier":"dev-none"}}"#);
+        let resp = text_call(&router, &[], "session.open", &params).await;
+        assert_eq!(
+            resp["error"]["data"]["field_path"], "/sandbox_tier",
+            "{resp}"
+        );
+        let params = format!(
+            r#"{{"protocol_version":"1.0.0",{rest},"resources":[{{"kind":"workspace","id":"a","id":"b"}}]}}"#
+        );
+        let resp = text_call(&router, &[], "session.open", &params).await;
+        assert_eq!(
+            resp["error"]["data"]["field_path"], "/resources/0/id",
+            "{resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn names_that_others_own_may_repeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = build_router(workspace_state());
+        let (sid, token) = open_with_workspace(&router, dir.path(), "1.0.0").await;
+        let auth = credentials_text(&sid, &token);
+
+        // The params of a `capability` job and the input of an approval.
+        let job = r#""kind":"capability","name":"read_file","params":{"a":1,"a":2}"#;
+        let respond =
+            r#""job_id":"j_none","approval_id":"a","decision":"approve","input":{"a":1,"a":2}"#;
+        for (method, members) in [("job.start", job), ("job.respond", respond)] {
+            let params = format!("{{{auth},{members}}}");
+            let resp = text_call(&router, &[], method, &params).await;
+            assert_ne!(
+                reason_of(&resp),
+                Some("duplicate_field"),
+                "{method}: {resp}"
+            );
+            assert_ne!(reason_of(&resp), Some("unknown_field"), "{method}: {resp}");
+        }
+
+        // The value of an `x-` field, with one extension on the fast path and two off it.
+        for members in [r#""x-a":{"b":1,"b":2}"#, r#""x-a":1,"x-b":{"c":1,"c":2}"#] {
+            let params = format!("{{{auth},{members}}}");
+            let resp = text_call(&router, &[], "axp.index", &params).await;
+            assert!(resp.get("result").is_some(), "{members}: {resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_name_reaches_the_batch_methods_over_http() {
+        let router = build_router(workspace_state());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_with_workspace(&router, dir.path(), "1.0.0").await;
+        let bearer = format!("Bearer {token}");
+        let headers = [
+            ("authorization", bearer.as_str()),
+            ("x-axp-session-id", sid.as_str()),
+        ];
+        for (method, params, path) in [
+            (
+                "axp.describe_batch",
+                r#"{"names":["read_file"],"names":["read_file"]}"#,
+                "/names",
+            ),
+            (
+                "state.read_batch",
+                r#"{"uris":["state://host/presence"],"uris":[]}"#,
+                "/uris",
+            ),
+        ] {
+            let resp = text_call(&router, &headers, method, params).await;
+            assert_eq!(
+                reason_of(&resp),
+                Some("duplicate_field"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["field_path"], path,
+                "{method}: {resp}"
             );
         }
     }

@@ -9,12 +9,23 @@
 //! `METHODS` is the one source of the field list of every method. The published
 //! request schemas in `schemas/v1.0/` must list the same fields. The borrowed reader
 //! in `raw_params` reads the same table, so a field is never listed twice.
+//!
+//! A parsed `serde_json::Value` keeps the last of two equal names, so the repeated-name
+//! check reads the request text. It walks the objects that `METHODS` defines and builds
+//! no tree.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::fmt;
 
 use axp_core::RuntimeCapability;
 use axp_proto::MAX_SAFE_INTEGER;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use crate::error::{TransportError, reason};
+use crate::raw_params::Key;
 
 /// Structured error produced by strict `1.x` wire validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -864,6 +875,215 @@ fn validate_method(
     validate_object(obj, &Path::Root, &[spec.fields, variant.fields])
 }
 
+// ── Repeated names ─────────────────────────────────────────────────────────────
+
+/// What the scan expects at one place of a request. It reads the field tables, so the list
+/// of objects that AXP defines exists once.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// The object of a method or route.
+    Method(&'static MethodSpec),
+    /// One resource reference.
+    Resource,
+    /// An array of resource references.
+    Resources,
+    /// An object that maps profile names to version lists.
+    Names,
+    /// A place that AXP does not define, or that another party owns: the `params` of a
+    /// `capability` job, the `input` of an approval, the value of an `x-` field.
+    Other,
+}
+
+impl Shape {
+    fn of(ty: Ty) -> Self {
+        match ty {
+            Ty::Resource => Shape::Resource,
+            Ty::Resources => Shape::Resources,
+            Ty::StrArrayMap => Shape::Names,
+            _ => Shape::Other,
+        }
+    }
+
+    /// The shape of the member `name`. The check cannot rely on `kind`, because `kind` can
+    /// be the repeated name, so a method looks in every variant.
+    fn member(self, name: &str) -> Self {
+        let field = match self {
+            Shape::Method(spec) => spec
+                .fields
+                .iter()
+                .chain(spec.variants.iter().flat_map(|variant| variant.fields))
+                .find(|field| field.name == name),
+            Shape::Resource => RESOURCE_FIELDS.iter().find(|field| field.name == name),
+            _ => None,
+        };
+        field.map_or(Shape::Other, |field| Shape::of(field.ty))
+    }
+
+    /// The place holds an object whose names must be unique.
+    fn is_object(self) -> bool {
+        matches!(self, Shape::Method(_) | Shape::Resource | Shape::Names)
+    }
+}
+
+/// Walks the text of one request and records the first repeated name. An error from the walk
+/// stops it.
+#[derive(Clone, Copy)]
+struct Walk<'p> {
+    shape: Shape,
+    path: &'p Path<'p>,
+    found: &'p Cell<Option<String>>,
+}
+
+impl<'de> DeserializeSeed<'de> for Walk<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        match self.shape {
+            Shape::Other => deserializer.deserialize_ignored_any(IgnoredAny).map(|_| ()),
+            _ => deserializer.deserialize_any(self),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for Walk<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let unique = self.shape.is_object();
+        let mut seen: HashSet<Cow<'de, str>> = HashSet::new();
+        while let Some(Key(name)) = map.next_key::<Key<'de>>()? {
+            if unique && seen.contains(&*name) {
+                self.found.set(Some(Path::Key(self.path, &name).pointer()));
+                return Err(de::Error::custom("repeated name"));
+            }
+            let child = Path::Key(self.path, &name);
+            map.next_value_seed(Walk {
+                shape: self.shape.member(&name),
+                path: &child,
+                found: self.found,
+            })?;
+            if unique {
+                seen.insert(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let element = if matches!(self.shape, Shape::Resources) {
+            Shape::Resource
+        } else {
+            Shape::Other
+        };
+        let mut index = 0;
+        loop {
+            let child = Path::Index(self.path, index);
+            let walk = Walk {
+                shape: element,
+                path: &child,
+                found: self.found,
+            };
+            if seq.next_element_seed(walk)?.is_none() {
+                return Ok(());
+            }
+            index += 1;
+        }
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+/// The JSON Pointer to the first name that `text` repeats inside an object that `shape`
+/// defines. Text that does not parse gives `None`: the caller parsed it already, so the
+/// text is whole.
+fn first_repeat(shape: Shape, text: &[u8]) -> Option<String> {
+    let found = Cell::new(None);
+    let root = Path::Root;
+    let walk = Walk {
+        shape,
+        path: &root,
+        found: &found,
+    };
+    // An error here is a repeated name, which `found` holds.
+    let _ = walk.deserialize(&mut serde_json::Deserializer::from_slice(text));
+    found.take()
+}
+
+/// The first query name that appears twice. Names are decoded.
+fn first_repeated_query(pairs: &[(String, String)]) -> Option<&str> {
+    let mut seen = HashSet::with_capacity(pairs.len());
+    pairs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .find(|name| !seen.insert(*name))
+}
+
+fn repeated_field(pointer: String) -> StrictValidationError {
+    StrictValidationError::new(
+        pointer.clone(),
+        reason::DUPLICATE_FIELD,
+        format!("repeated field at `{pointer}`"),
+    )
+}
+
+/// Refuse request text that names a field twice in an object that `spec` defines. `None`
+/// stands for a request that the caller parsed already, which no longer holds a repeat.
+fn check_repeats(
+    spec: &'static MethodSpec,
+    raw: Option<&[u8]>,
+) -> Result<(), StrictValidationError> {
+    match raw.and_then(|text| first_repeat(Shape::Method(spec), text)) {
+        Some(pointer) => Err(repeated_field(pointer)),
+        None => Ok(()),
+    }
+}
+
+/// Validate the `params` of a JSON-RPC request under strict `1.x` rules (RFC 0010 §4).
+/// `raw` is the text of `params`. The repeated-name check comes first among the field checks.
+pub(crate) fn validate_rpc_request_v1(
+    method: &str,
+    params: &serde_json::Value,
+    raw: Option<&[u8]>,
+    supported_versions_for_open: Option<&[String]>,
+) -> Result<(), StrictValidationError> {
+    if let Some(spec) = spec_for(method)
+        && let Err(err) = check_repeats(spec, raw)
+    {
+        return Err(if method == "session.open" {
+            err.with_supported_versions(supported_versions_for_open)
+        } else {
+            err
+        });
+    }
+    validate_rpc_params_v1(method, params, supported_versions_for_open)
+}
+
 /// Validate raw JSON-RPC `params` under strict `1.x` rules (RFC 0010 §4).
 pub(crate) fn validate_rpc_params_v1(
     method: &str,
@@ -902,6 +1122,9 @@ fn validate_query(
     pairs: &[(String, String)],
     spec: &MethodSpec,
 ) -> Result<(), StrictValidationError> {
+    if let Some(name) = first_repeated_query(pairs) {
+        return Err(repeated_field(json_pointer(&[name])));
+    }
     for (key, value) in pairs {
         if is_extension_key(key) {
             continue;
@@ -928,7 +1151,12 @@ fn validate_query(
     Ok(())
 }
 
-fn validate_body(body: &serde_json::Value, spec: &MethodSpec) -> Result<(), StrictValidationError> {
+fn validate_body(
+    body: &serde_json::Value,
+    raw: Option<&[u8]>,
+    spec: &'static MethodSpec,
+) -> Result<(), StrictValidationError> {
+    check_repeats(spec, raw)?;
     let Some(obj) = body.as_object() else {
         return Err(StrictValidationError::new(
             String::new(),
@@ -946,11 +1174,12 @@ pub(crate) fn validate_job_attach_query_v1(
     validate_query(pairs, &JOB_ATTACH)
 }
 
-/// Validate `POST /job/attach` JSON body under strict `1.x` rules.
+/// Validate `POST /job/attach` JSON body under strict `1.x` rules. `raw` is the body text.
 pub(crate) fn validate_job_attach_body_v1(
     body: &serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<(), StrictValidationError> {
-    validate_body(body, &JOB_ATTACH)
+    validate_body(body, raw, &JOB_ATTACH)
 }
 
 /// Validate `GET /state/subscribe` query parameters under strict `1.x` rules.
@@ -960,11 +1189,12 @@ pub(crate) fn validate_state_subscribe_query_v1(
     validate_query(pairs, &STATE_SUBSCRIBE)
 }
 
-/// Validate `POST /state/subscribe` JSON body under strict `1.x` rules.
+/// Validate `POST /state/subscribe` JSON body under strict `1.x` rules. `raw` is the body text.
 pub(crate) fn validate_state_subscribe_body_v1(
     body: &serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<(), StrictValidationError> {
-    validate_body(body, &STATE_SUBSCRIBE)
+    validate_body(body, raw, &STATE_SUBSCRIBE)
 }
 
 #[cfg(test)]
@@ -1172,7 +1402,7 @@ mod tests {
             "job_id": "j1",
             "format": "structured"
         });
-        let err = validate_job_attach_body_v1(&body)
+        let err = validate_job_attach_body_v1(&body, None)
             .expect_err("format is not defined on 1.x POST job/attach");
         assert_eq!(err.reason, "unknown_field");
         assert_eq!(err.field_path, "/format");
@@ -1198,8 +1428,8 @@ mod tests {
             "prefix": "app/",
             "from_seq": -1
         });
-        let err =
-            validate_state_subscribe_body_v1(&bad_seq).expect_err("negative from_seq must fail");
+        let err = validate_state_subscribe_body_v1(&bad_seq, None)
+            .expect_err("negative from_seq must fail");
         assert_eq!(err.reason, "integer_out_of_range");
         assert_eq!(err.field_path, "/from_seq");
 
@@ -1442,10 +1672,240 @@ mod table_tests {
             .expect_err("job_id is required");
         assert_eq!(err.reason, reason::MISSING_FIELD);
         assert_eq!(err.field_path, "/job_id");
-        let err = validate_job_attach_body_v1(&json!({ "session_id": "s" }))
+        let err = validate_job_attach_body_v1(&json!({ "session_id": "s" }), None)
             .expect_err("job_id is required");
         assert_eq!(err.reason, reason::MISSING_FIELD);
         assert_eq!(err.field_path, "/job_id");
-        assert!(validate_state_subscribe_body_v1(&json!({})).is_ok());
+        assert!(validate_state_subscribe_body_v1(&json!({}), None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn scan(method: &str, text: &str) -> Option<String> {
+        let spec = spec_for(method).expect("method in METHODS");
+        first_repeat(Shape::Method(spec), text.as_bytes())
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_repeated_top_level_name_is_found_with_its_pointer() {
+        assert_eq!(
+            scan("axp.index", r#"{"limit":1,"limit":2}"#).as_deref(),
+            Some("/limit")
+        );
+        assert_eq!(
+            scan("job.start", r#"{"dry_run":true,"dry_run":false}"#).as_deref(),
+            Some("/dry_run")
+        );
+        assert_eq!(scan("axp.index", r#"{"limit":1,"query":"a"}"#), None);
+    }
+
+    #[test]
+    fn credentials_and_kind_count_like_any_other_name() {
+        for text in [
+            r#"{"session_id":"a","session_id":"a"}"#,
+            r#"{"cap_token":"a","cap_token":"b"}"#,
+            r#"{"kind":"command","kind":"command"}"#,
+        ] {
+            assert!(scan("job.start", text).is_some(), "{text}");
+        }
+        assert_eq!(
+            scan(
+                "session.open",
+                r#"{"protocol_version":"1.0.0","protocol_version":"1.0.0"}"#
+            )
+            .as_deref(),
+            Some("/protocol_version")
+        );
+    }
+
+    #[test]
+    fn an_escaped_name_repeats_its_plain_form() {
+        assert_eq!(
+            scan("axp.index", r#"{"limit":1,"li\u006dit":2}"#).as_deref(),
+            Some("/limit")
+        );
+    }
+
+    #[test]
+    fn x_fields_repeat_but_their_values_belong_to_the_vendor() {
+        assert_eq!(
+            scan("axp.index", r#"{"x-a":1,"x-a":2}"#).as_deref(),
+            Some("/x-a")
+        );
+        assert_eq!(
+            scan(
+                "axp.index",
+                r#"{"x-a":{"b":1,"b":2},"x-c":[{"d":1,"d":2}]}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn nested_objects_that_axp_defines_are_walked() {
+        assert_eq!(
+            scan(
+                "session.open",
+                r#"{"resources":[{"kind":"workspace","id":"a"},{"kind":"workspace","id":"a","id":"b"}]}"#
+            )
+            .as_deref(),
+            Some("/resources/1/id")
+        );
+        assert_eq!(
+            scan(
+                "session.open",
+                r#"{"profiles":{"axp.core":["1.0"],"axp.core":["2.0"]}}"#
+            )
+            .as_deref(),
+            Some("/profiles/axp.core")
+        );
+        assert_eq!(
+            scan(
+                "channel.open",
+                r#"{"resource":{"kind":"k","id":"a","host":"h","host":"i"}}"#
+            )
+            .as_deref(),
+            Some("/resource/host")
+        );
+    }
+
+    #[test]
+    fn every_nested_type_in_the_table_is_walked() {
+        for spec in METHODS {
+            let fields = spec
+                .fields
+                .iter()
+                .chain(spec.variants.iter().flat_map(|variant| variant.fields));
+            for field in fields {
+                let name = field.name;
+                let (text, expected) = match field.ty {
+                    Ty::Resources => (
+                        format!(r#"{{"{name}":[{{"kind":"k","id":"a","id":"b"}}]}}"#),
+                        format!("/{name}/0/id"),
+                    ),
+                    Ty::Resource => (
+                        format!(r#"{{"{name}":{{"kind":"k","id":"a","id":"b"}}}}"#),
+                        format!("/{name}/id"),
+                    ),
+                    Ty::StrArrayMap => (
+                        format!(r#"{{"{name}":{{"p":[],"p":[]}}}}"#),
+                        format!("/{name}/p"),
+                    ),
+                    _ => continue,
+                };
+                assert_eq!(
+                    scan(spec.method, &text),
+                    Some(expected),
+                    "{} field `{name}`",
+                    spec.method
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_others_own_is_not_walked() {
+        let capability = r#"{"kind":"capability","name":"n","params":{"a":1,"a":2}}"#;
+        assert_eq!(scan("job.start", capability), None);
+        let approval =
+            r#"{"job_id":"j","approval_id":"a","decision":"approve","input":{"a":1,"a":2}}"#;
+        assert_eq!(scan("job.respond", approval), None);
+        assert_eq!(scan("axp.index", r#"{"unknown":{"a":1,"a":2}}"#), None);
+        assert_eq!(
+            scan("axp.index", r#"{"query":"a","limit":[{"a":1,"a":2}]}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn text_that_does_not_hold_an_object_has_nothing_to_repeat() {
+        for text in ["null", "[1,2]", "5", r#""x""#, "", r#"{"limit":"#] {
+            assert_eq!(scan("axp.index", text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_request_check_runs_before_the_other_field_checks() {
+        let text = br#"{"session_id":"s","cap_token":"t","bogus":1,"limit":1,"limit":2}"#;
+        let parsed: Value = serde_json::from_slice(text).expect("json");
+        let err = validate_rpc_request_v1("axp.index", &parsed, Some(text), None)
+            .expect_err("repeat must fail");
+        assert_eq!(err.reason, reason::DUPLICATE_FIELD);
+        assert_eq!(err.field_path, "/limit");
+        let err = validate_rpc_request_v1("axp.index", &parsed, None, None)
+            .expect_err("without the text the other check runs");
+        assert_eq!(err.reason, reason::UNKNOWN_FIELD);
+    }
+
+    #[test]
+    fn session_open_keeps_its_supported_versions_on_a_repeat() {
+        let supported = vec!["1.0.0".to_owned()];
+        let text =
+            br#"{"protocol_version":"1.0.0","sandbox_tier":"dev-none","sandbox_tier":"dev-none"}"#;
+        let parsed: Value = serde_json::from_slice(text).expect("json");
+        let err = validate_rpc_request_v1("session.open", &parsed, Some(text), Some(&supported))
+            .expect_err("repeat must fail");
+        assert_eq!(err.reason, reason::DUPLICATE_FIELD);
+        assert_eq!(err.field_path, "/sandbox_tier");
+        assert_eq!(
+            err.supported_versions.as_deref(),
+            Some(supported.as_slice())
+        );
+    }
+
+    #[test]
+    fn a_method_without_an_entry_has_no_check() {
+        let text = br#"{"a":1,"a":2}"#;
+        let parsed: Value = serde_json::from_slice(text).expect("json");
+        assert!(validate_rpc_request_v1("no.such.method", &parsed, Some(text), None).is_ok());
+    }
+
+    #[test]
+    fn a_repeated_query_name_is_refused_before_anything_else() {
+        let err = validate_job_attach_query_v1(&pairs(&[("job_id", "a"), ("job_id", "b")]))
+            .expect_err("repeat must fail");
+        assert_eq!(err.reason, reason::DUPLICATE_FIELD);
+        assert_eq!(err.field_path, "/job_id");
+
+        let err = validate_state_subscribe_query_v1(&pairs(&[("x-a", "1"), ("x-a", "1")]))
+            .expect_err("a repeated x- name must fail");
+        assert_eq!(err.field_path, "/x-a");
+
+        let err = validate_job_attach_query_v1(&pairs(&[("bogus", "1"), ("bogus", "2")]))
+            .expect_err("repeat must fail");
+        assert_eq!(err.reason, reason::DUPLICATE_FIELD);
+
+        assert!(
+            validate_job_attach_query_v1(&pairs(&[("job_id", "a"), ("from_offset", "1")])).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_repeated_body_name_is_refused() {
+        let text = br#"{"job_id":"a","job_id":"b"}"#;
+        let parsed: Value = serde_json::from_slice(text).expect("json");
+        let err = validate_job_attach_body_v1(&parsed, Some(text)).expect_err("repeat must fail");
+        assert_eq!(err.reason, reason::DUPLICATE_FIELD);
+        assert_eq!(err.field_path, "/job_id");
+
+        let text = br#"{"prefix":"a","prefix":"b"}"#;
+        let parsed: Value = serde_json::from_slice(text).expect("json");
+        let err =
+            validate_state_subscribe_body_v1(&parsed, Some(text)).expect_err("repeat must fail");
+        assert_eq!(err.field_path, "/prefix");
+
+        let parsed = json!({ "job_id": "a" });
+        assert!(validate_job_attach_body_v1(&parsed, Some(br#"{"job_id":"a"}"#)).is_ok());
     }
 }

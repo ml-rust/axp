@@ -89,12 +89,12 @@ After a restart:
 
 ## Methods
 
-On `1.x` sessions, requests reject unknown fields (except `x-*` vendor fields), unknown enum values (`unknown_value`), integers above `2^53 - 1` (`integer_out_of_range`), and bare tool names without `tool:` (`unknown_grant`). `0.1.0` is refused. `0.2.0` is deprecated and can be disabled with `--min-protocol-version 1.0.0`. No session reads its workspace without an explicit `fs.read($workspace)` grant.
+On `1.x` sessions, requests reject unknown fields (except `x-*` vendor fields), a field that appears twice in one object (`duplicate_field`), unknown enum values (`unknown_value`), integers above `2^53 - 1` (`integer_out_of_range`), and bare tool names without `tool:` (`unknown_grant`). `0.1.0` is refused. `0.2.0` is deprecated and can be disabled with `--min-protocol-version 1.0.0`. No session reads its workspace without an explicit `fs.read($workspace)` grant.
 
 | Method | Params | Result |
 | ------ | ------ | ------ |
 | `session.open` | `1.0.0`: `protocol_version` (`"1.0.0"`), `profiles` (optional map; omitted enables stable profiles only), `required_profiles`, `required_guarantees`, `resources` (`ResourceRef[]`), `sandbox_tier`, `capabilities` (`$workspace` paths, `tool:<name>`). `0.2.0` deprecated compat: `protocol_version: "0.2.0"`. | `session_id`, `granted_tier`, `cap_token`, `protocol_version`, `host_id`, `resources`, `profiles`, `grants`, `lifecycle` |
-| `session.delegate` | `session_id`, `cap_token`, `capabilities` (optional array), `resources` (optional `ResourceRef[]`, `0.2.0`), `ttl_secs` (optional), `allow_in_process_providers` (optional bool) | `session_id`, `granted_tier`, `cap_token`, `resources` (`0.2.0`), `grants` (`0.2.0`) |
+| `session.delegate` | `session_id`, `cap_token`, `capabilities` (optional array), `resources` (optional `ResourceRef[]`), `ttl_secs` (optional), `allow_in_process_providers` (optional bool) | `session_id`, `granted_tier`, `cap_token`, `resources`, `grants` |
 | `session.close` | `session_id`, `cap_token` | `ok` |
 | `session.audit` | `session_id`, `cap_token` | `events` (each with `ts_millis`, `event`, and event fields) |
 | `axp.index` | `session_id`, `cap_token`, `namespace` (optional), `query` (optional), `limit` (optional), `cursor` (optional) | `entries` (`name`, `desc`), `next_cursor` (optional) |

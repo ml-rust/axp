@@ -70,7 +70,7 @@ A case is not exercised when the run lacks what it needs, for example no `--stat
 |---|---|
 | 1 Versions | discovery document, missing and malformed versions, `supported_versions` in the error, higher minor |
 | 2 Profiles | default selection, wrong `axp.core` version, required names, preview profiles, core-only sessions |
-| 4 Strict requests | unknown fields (top level and nested), `x-` fields, unknown values, wrong types, missing fields, integers above 2^53-1, grant strings, check order, refused `job.start` starts nothing |
+| 4 Strict requests | unknown fields (top level and nested), `x-` fields, unknown values, wrong types, missing fields, integers above 2^53-1, grant strings, check order, refused `job.start` starts nothing, repeated fields (top level, nested, `job/attach` and `state/subscribe` body and query, `x-` names, check order, starts nothing), repeated names inside `capability` params, approval `input` and `x-` values accepted |
 | 5 Execution | command job, exit code, `Last-Event-ID` resume, POST attach, cancel, `wait_ms`, idempotency, unknown job, capability job |
 | 6 and 7 Guarantees and grants | unmet guarantee, granted tier, `tier_unavailable`, preview grants |
 | 5, 7 and 8 Authorization | missing `proc.spawn`, missing tool grant, `fs.read` outside the workspace, delegation widening, closed session, wrong, missing and foreign tokens, bootstrap token, routes without credentials, `cap_token` in a URL, single-use and bound tickets, ticket expiry |
@@ -98,7 +98,7 @@ The suite checks every response against `schemas/v1.0` and every `details.reason
 
 ## Self-check
 
-`cargo nextest run -p axp-conformance` runs the suite against the real router. It also runs the suite against copies of the router that are made wrong on purpose (grants everything, ignores unknown fields, no replay, wrong status codes, reusable tickets, no Host check). The suite must fail on each.
+`cargo nextest run -p axp-conformance` runs the suite against the real router. It also runs the suite against copies of the router that are made wrong on purpose (grants everything, ignores unknown fields, ignores repeated fields, no replay, wrong status codes, reusable tickets, no Host check). The suite must fail on each.
 
 ## Check a client
 

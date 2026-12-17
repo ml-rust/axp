@@ -55,6 +55,20 @@ async fn a_server_that_ignores_unknown_fields_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_ignores_repeated_fields_fails() {
+    let report = run_against(Mutation::IgnoreRepeatedFields).await;
+    assert_fails(
+        &report,
+        &[
+            "strict::repeated_field_top_level",
+            "strict::repeated_field_nested",
+            "strict::repeated_field_in_attach_and_subscribe",
+            "strict::repeated_field_starts_nothing",
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_replay_fails() {
     let report = run_against(Mutation::NoReplay).await;
     assert_fails(

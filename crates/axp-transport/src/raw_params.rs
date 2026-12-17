@@ -2,10 +2,11 @@
 //!
 //! One pass keeps scalar members as slices of the request, so a valid request builds no
 //! `serde_json::Value` tree. The reader accepts a request only when the strict `1.x` rules
-//! in [`crate::strict_validate::METHODS`] accept it. It returns `None` for everything else:
-//! an invalid request, or a `0.2.0` request that the older rules allow. The caller then takes
-//! the general path, which owns every error message and every `0.2.0` rule. A request that
-//! both paths accept yields the same typed request, so the two paths answer alike.
+//! in [`crate::strict_validate::METHODS`] accept it and no field name repeats. It returns `None`
+//! for everything else: an invalid request, a repeated name, or a `0.2.0` request that the older
+//! rules allow. The caller then takes the general path, which owns every error message and every
+//! `0.2.0` rule. A request that both paths accept yields the same typed request, so the two
+//! paths answer alike.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -104,7 +105,7 @@ impl<'de> Deserialize<'de> for Raw<'de> {
 }
 
 /// An object key. It borrows from the request unless it holds an escape.
-struct Key<'a>(Cow<'a, str>);
+pub(crate) struct Key<'a>(pub(crate) Cow<'a, str>);
 
 struct KeyVisitor;
 
@@ -133,6 +134,7 @@ impl<'de> Deserialize<'de> for Key<'de> {
 type Member<'a> = (Cow<'a, str>, Raw<'a>);
 
 /// The members of one `params` object, in request order, without the `x-` extensions.
+/// A second `x-` member makes the reader give up.
 struct Members<'a> {
     len: usize,
     slots: [Option<Member<'a>>; MAX_MEMBERS],
@@ -172,8 +174,15 @@ impl<'de> Visitor<'de> for MembersVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members<'de>, A::Error> {
         let mut members = Members::new();
+        let mut extensions = 0;
         while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
             if is_extension_key(&key) {
+                // Two `x-` members can repeat a name. The reader keeps no list of them, so a
+                // second one sends the request to the general path, which checks the names.
+                extensions += 1;
+                if extensions > 1 {
+                    return Err(de::Error::custom("more than one extension member"));
+                }
                 map.next_value::<de::IgnoredAny>()?;
                 continue;
             }
@@ -270,7 +279,8 @@ fn accepts(spec: &MethodSpec, members: &Members<'_>, headers: Credentials) -> bo
         let Some(field) = field_of(key) else {
             return false;
         };
-        // A repeated key goes the general way, which keeps the last value.
+        // A repeated key goes the general way, which refuses it on a `1.x` session and keeps
+        // the last value on a `0.2.0` session.
         if members
             .pairs()
             .take(index)
@@ -524,6 +534,31 @@ mod tests {
         assert!(!reads(
             "axp.index",
             r#"{"session_id":"s","session_id":"s","cap_token":"t"}"#
+        ));
+    }
+
+    #[test]
+    fn a_repeated_name_or_a_second_extension_never_reads() {
+        assert!(!reads(
+            "axp.index",
+            r#"{"session_id":"s","session_id":"s","cap_token":"t"}"#
+        ));
+        assert!(!reads(
+            "job.start",
+            r#"{"session_id":"s","cap_token":"t","kind":"command","command":"ls","dry_run":true,"dry_run":false}"#
+        ));
+        assert!(reads(
+            "axp.index",
+            r#"{"session_id":"s","cap_token":"t","x-a":1}"#
+        ));
+        assert!(!reads(
+            "axp.index",
+            r#"{"session_id":"s","cap_token":"t","x-a":1,"x-a":2}"#
+        ));
+        // A second extension member goes the general way, which compares the names.
+        assert!(!reads(
+            "axp.index",
+            r#"{"session_id":"s","cap_token":"t","x-a":1,"x-b":2}"#
         ));
     }
 

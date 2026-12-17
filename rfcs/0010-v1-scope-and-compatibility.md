@@ -204,7 +204,7 @@ Keywords follow RFC 2119.
 
 ### 4. Requests: unknown fields and values
 
-On a `1.x` session, a server MUST refuse a request that contains something the session does not define.
+On a `1.x` session, a server MUST refuse a request that contains something the session does not define, or a field name twice in one object. A client MUST NOT send a repeated name.
 
 **What defines a request:**
 
@@ -215,22 +215,24 @@ On a `1.x` session, a server MUST refuse a request that contains something the s
 | Case | Error | Reason |
 | --- | --- | --- |
 | Field name that is not defined | `-32602`, `invalid_params` | `unknown_field` |
+| Field name that appears twice in one object | `-32602`, `invalid_params` | `duplicate_field` |
 | Unknown value of a field with a fixed set of values, such as `sandbox_tier`, `decision`, or the `kind` of a job or an attach ticket | `-32602`, `invalid_params` | `unknown_value` |
 | Grant with a verb that AXP does not define | `-32602`, `invalid_params` | `unknown_grant` |
 | Grant with a known verb and a wrong argument, such as `fs.read(/a` | `-32602`, `invalid_params` | `invalid_grant` |
 | Integer above `2^53 - 1` in a field that AXP defines | `-32602`, `invalid_params` | `integer_out_of_range` |
 
-- **Details:** `field_path` is a JSON Pointer (RFC 6901) into `params`, or into the body. For a query parameter, it is `/<name>`. On `session.open`, `details.supported_versions` is present.
+- **Details:** `field_path` is a JSON Pointer (RFC 6901) into `params`, or into the body. For a query parameter, it is `/<name>`. For a repeated name, it points to the repeated name. On `session.open`, `details.supported_versions` is present.
 - **Other sets keep their reason:** an unknown resource `kind` fails with `resource_kind_unsupported`, an unknown channel `kind` with `channel_kind_unsupported`, an unknown guarantee with `guarantee_unavailable`.
 - **Known, but not in the session:** a preview's grant gives `grant_unimplemented`. A `code` job without `axp.code` and a `channel` ticket without `axp.channel` give `not_implemented` (`-32003`). The `channel` ticket belongs to the preview.
-- **Scope:** the `params` of every method, every object inside them that AXP defines, the JSON bodies of `job/attach` and `state/subscribe`, and the query parameters of those two routes. HTTP headers are not checked.
+- **Scope:** the `params` of every method, every object inside them that AXP defines, the JSON bodies of `job/attach` and `state/subscribe`, and the query parameters of those two routes. HTTP headers are not checked. A repeated query parameter is a repeated name.
 - **Selected by `kind`:** fields are checked for the chosen `kind`. A `command` job with a `code` field fails.
 - **Grants:** every place that takes grants: `session.open`, `session.delegate` and `job.start`. A tool grant needs its prefix: `tool:read_file`. A bare `read_file` fails.
 - **Grants from the operator:** `--default-capability`, the capability ceiling of `ServerPolicy` and the environment config follow the same strict rules. The server checks them when it starts. It refuses to start on a bad one, and the error names the setting, the value and the `tool:<name>` form. Every session then gets only strict grants from the server, also an MCP session and one that omits `capabilities`.
 - **No effect:** the server checks all of this before it does anything. A refused `job.start` starts nothing.
-- **Order:** authentication, then the profile of the method, then whether the session has the requested job or ticket `kind`, then these checks, then the tier check of section 6, then grants and the remaining checks. An unauthenticated caller learns nothing new.
-- **Vendor fields:** a field name that starts with `x-` is accepted in every one of these objects. A server that does not know it ignores it. A vendor MUST NOT put a safety requirement there.
-- **Not covered:** the `params` of a `capability` job and the `input` of an approval. The schema of the capability covers them.
+- **Repeated credentials and version:** when `session_id`, `cap_token`, `kind` or `protocol_version` repeats, the server authenticates and negotiates with the last value, then refuses the request. A `session.open` whose negotiated version is `0.2.0` keeps the `0.2.0` rules.
+- **Order:** authentication, then the profile of the method, then whether the session has the requested job or ticket `kind`, then these checks (repeated names included), then the tier check of section 6, then grants and the remaining checks. An unauthenticated caller learns nothing new.
+- **Vendor fields:** a field name that starts with `x-` is accepted in every one of these objects, once. A server that does not know it ignores it. A vendor MUST NOT put a safety requirement there.
+- **Not covered:** the `params` of a `capability` job, the `input` of an approval and the value of an `x-` field. The schema of the capability covers the first two.
 - **A field of the other version** keeps its reason `version_field_mismatch`: `workspace` and `features` on `1.x`.
 - **`0.2.0` sessions** keep today's behaviour: unknown fields are ignored, and an unknown bare word is a tool name.
 

@@ -4,9 +4,9 @@
 //! once, and calls the runtime with borrowed arguments, so the request builds no `Value` tree.
 //! `None` sends the request to the general path. A `Some` answer is final. It equals the answer
 //! of the general path for the same request, and it keeps the order of RFC 0010: authentication,
-//! profile, job kind, fields, tier, grants. The reader accepts only a request with valid fields,
-//! so the field step has nothing left to refuse here, and the tier and grant steps run in the
-//! runtime as they do on the general path.
+//! profile, job kind, fields, tier, grants. The reader accepts only a request with valid fields
+//! and no repeated name, so the field step has nothing left to refuse here, and the tier and
+//! grant steps run in the runtime as they do on the general path.
 
 use std::borrow::Cow;
 

@@ -130,6 +130,8 @@ pub enum Mutation {
     TicketReusable,
     /// Hide foreign Host and Origin headers from the server.
     HostOriginIgnored,
+    /// Keep the last of two equal names in a body or a query, as a parser that ignores repeats.
+    IgnoreRepeatedFields,
 }
 
 struct Proxy {
@@ -209,6 +211,18 @@ async fn forward(State(p): State<Arc<Proxy>>, req: Request<Body>) -> Response<Bo
         Mutation::HostOriginIgnored => {
             headers.remove("origin");
             headers.remove("host");
+        }
+        Mutation::IgnoreRepeatedFields => {
+            // Parsing into a value keeps the last of two equal names.
+            if let Some(value) = request_json.as_ref() {
+                body = Bytes::from(value.to_string());
+            }
+            let mut last: Vec<(String, String)> = Vec::new();
+            for (name, value) in pairs.drain(..) {
+                last.retain(|(seen, _)| *seen != name);
+                last.push((name, value));
+            }
+            pairs = last;
         }
         Mutation::TicketReusable => {
             let ticket = pairs

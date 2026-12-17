@@ -782,6 +782,7 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
 pub(crate) async fn session_open(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
     bearer: Option<&str>,
 ) -> Result<serde_json::Value, TransportError> {
     if state
@@ -811,9 +812,10 @@ pub(crate) async fn session_open(
             &state.policy.min_protocol_version,
             axp_proto::MAX_V1_MINOR,
         );
-        crate::strict_validate::validate_rpc_params_v1(
+        crate::strict_validate::validate_rpc_request_v1(
             "session.open",
             &normalized_params,
+            raw,
             Some(&supported_versions),
         )?;
     } else {
@@ -1423,10 +1425,11 @@ fn create_ephemeral_session_dir(root: &std::path::Path) -> Result<PathBuf, Trans
 pub(crate) async fn session_delegate(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("session.delegate", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("session.delegate", &params, raw, None)?;
     }
     let req = parse_params::<SessionDelegateRequest>(params)?;
     let delegated = state
@@ -1479,10 +1482,11 @@ pub(crate) async fn session_delegate(
 pub(crate) async fn session_close(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("session.close", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("session.close", &params, raw, None)?;
     }
     let req = parse_params::<SessionCloseRequest>(params)?;
     state
@@ -1504,10 +1508,11 @@ pub(crate) async fn session_close(
 pub(crate) async fn session_audit(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<SessionAuditResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("session.audit", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("session.audit", &params, raw, None)?;
     }
     let req = parse_params::<SessionAuditRequest>(params)?;
     let events = {
@@ -1550,10 +1555,11 @@ pub(crate) async fn index_typed(
 pub(crate) async fn index(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::IndexResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("axp.index", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("axp.index", &params, raw, None)?;
     }
     let req = parse_params::<IndexRequest>(params)?;
     index_typed(state, req).await
@@ -1563,10 +1569,11 @@ pub(crate) async fn index(
 pub(crate) async fn state_list(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::StateListResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("state.list", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("state.list", &params, raw, None)?;
     }
     let req = parse_params::<StateListRequest>(params)?;
     state
@@ -1591,10 +1598,11 @@ pub(crate) async fn state_read_typed(
 pub(crate) async fn state_read(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::StateReadResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("state.read", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("state.read", &params, raw, None)?;
     }
     let req = parse_params::<StateReadRequest>(params)?;
     state_read_typed(state, req).await
@@ -1604,10 +1612,11 @@ pub(crate) async fn state_read(
 pub(crate) async fn state_read_batch(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::StateReadBatchResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_STATE))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("state.read_batch", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("state.read_batch", &params, raw, None)?;
     }
     let req = parse_params::<StateReadBatchRequest>(params)?;
     state
@@ -1635,10 +1644,11 @@ pub(crate) async fn describe_typed(
 pub(crate) async fn describe(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::CapabilityDetail, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("axp.describe", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("axp.describe", &params, raw, None)?;
     }
     let req = parse_params::<DescribeRequest>(params)?;
     describe_typed(state, req).await
@@ -1653,10 +1663,11 @@ pub(crate) async fn describe(
 pub(crate) async fn describe_batch(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::DescribeBatchResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("axp.describe_batch", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("axp.describe_batch", &params, raw, None)?;
     }
     let req = parse_params::<DescribeBatchRequest>(params)?;
     state
@@ -1738,6 +1749,7 @@ pub(crate) async fn job_start_typed(
 pub(crate) async fn job_start(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::JobStartResponse, TransportError> {
     let (session_id, is_v1) = authorize_raw_session(state, &params, None)?;
     let raw_kind = params.get("kind").and_then(|v| v.as_str());
@@ -1760,7 +1772,7 @@ pub(crate) async fn job_start(
         return Err(profile_not_negotiated());
     }
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("job.start", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("job.start", &params, raw, None)?;
     }
     let req = parse_params::<JobStartRequest>(params)?;
     job_start_typed(state, req).await
@@ -1775,10 +1787,11 @@ pub(crate) async fn job_start(
 pub(crate) async fn job_status(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<axp_proto::JobStatusResponse, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_EXECUTION))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("job.status", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("job.status", &params, raw, None)?;
     }
     let req = parse_params::<JobStatusRequest>(params)?;
     Ok(state.engine.status(&req)?)
@@ -1788,6 +1801,7 @@ pub(crate) async fn job_status(
 pub(crate) async fn job_attach_ticket(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (session_id, is_v1) = authorize_raw_session(state, &params, None)?;
     if is_v1 {
@@ -1802,7 +1816,7 @@ pub(crate) async fn job_attach_ticket(
             Some("channel") => require_session_profile(state, &session_id, PROFILE_CHANNEL)?,
             _ => {}
         }
-        crate::strict_validate::validate_rpc_params_v1("job.attach_ticket", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("job.attach_ticket", &params, raw, None)?;
     }
     let req = parse_params::<axp_proto::JobAttachTicketRequest>(params)?;
     match &req.target {
@@ -1844,10 +1858,11 @@ pub(crate) async fn job_attach_ticket(
 pub(crate) async fn job_cancel(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_EXECUTION))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("job.cancel", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("job.cancel", &params, raw, None)?;
     }
     let req = parse_params::<JobCancelRequest>(params)?;
     let resp = state.engine.cancel(&req)?;
@@ -1858,10 +1873,11 @@ pub(crate) async fn job_cancel(
 pub(crate) async fn job_respond(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_EXECUTION))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("job.respond", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("job.respond", &params, raw, None)?;
     }
     let req = parse_params::<JobRespondRequest>(params)?;
     let resp = state.engine.respond(&req)?;
@@ -1874,10 +1890,11 @@ pub(crate) async fn job_respond(
 pub(crate) async fn channel_open(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("channel.open", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("channel.open", &params, raw, None)?;
     }
     let req = parse_params::<ChannelOpenRequest>(params)?;
     let mut resp = state
@@ -1900,10 +1917,11 @@ pub(crate) async fn channel_open(
 pub(crate) async fn channel_status(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("channel.status", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("channel.status", &params, raw, None)?;
     }
     let req = parse_params::<ChannelStatusRequest>(params)?;
     let resp = state
@@ -1918,10 +1936,11 @@ pub(crate) async fn channel_status(
 pub(crate) async fn channel_list(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("channel.list", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("channel.list", &params, raw, None)?;
     }
     let req = parse_params::<ChannelListRequest>(params)?;
     let resp = state
@@ -1935,10 +1954,11 @@ pub(crate) async fn channel_list(
 pub(crate) async fn channel_close(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("channel.close", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("channel.close", &params, raw, None)?;
     }
     let req = parse_params::<ChannelCloseRequest>(params)?;
     let resp = state
@@ -1953,10 +1973,16 @@ pub(crate) async fn channel_close(
 pub(crate) async fn channel_attach_ticket(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_CHANNEL))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("channel.attach_ticket", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1(
+            "channel.attach_ticket",
+            &params,
+            raw,
+            None,
+        )?;
     }
     let req = parse_params::<ChannelAttachTicketRequest>(params)?;
     let caps = authenticated_session_capabilities(state, &req.session_id, &req.cap_token)?;
@@ -2017,10 +2043,11 @@ pub(crate) async fn channel_attach_ticket(
 pub(crate) async fn lease_acquire(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_LEASE))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("lease.acquire", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("lease.acquire", &params, raw, None)?;
     }
     let req = parse_params::<LeaseAcquireRequest>(params)?;
     let resp = state
@@ -2042,10 +2069,11 @@ pub(crate) async fn lease_acquire(
 pub(crate) async fn lease_renew(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_LEASE))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("lease.renew", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("lease.renew", &params, raw, None)?;
     }
     let req = parse_params::<LeaseRenewRequest>(params)?;
     let resp = state
@@ -2060,10 +2088,11 @@ pub(crate) async fn lease_renew(
 pub(crate) async fn lease_release(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(PROFILE_LEASE))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("lease.release", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("lease.release", &params, raw, None)?;
     }
     let req = parse_params::<LeaseReleaseRequest>(params)?;
     let resp = state
@@ -2108,12 +2137,13 @@ fn require_environment_create_member(
 pub(crate) async fn environment_create(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (session_id, is_v1) =
         authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
     require_environment_create_member(state, &session_id)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("environment.create", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("environment.create", &params, raw, None)?;
     }
     let req = parse_params::<axp_proto::EnvironmentCreateRequest>(params)?;
     let resp = state
@@ -2134,10 +2164,11 @@ pub(crate) async fn environment_create(
 pub(crate) async fn environment_status(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("environment.status", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("environment.status", &params, raw, None)?;
     }
     let req = parse_params::<axp_proto::EnvironmentStatusRequest>(params)?;
     let resp = state
@@ -2152,10 +2183,11 @@ pub(crate) async fn environment_status(
 pub(crate) async fn environment_list(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (_, is_v1) = authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("environment.list", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("environment.list", &params, raw, None)?;
     }
     let req = parse_params::<axp_proto::EnvironmentListRequest>(params)?;
     let allow_create = has_environment_create_member(state, &req.session_id)?;
@@ -2170,12 +2202,13 @@ pub(crate) async fn environment_list(
 pub(crate) async fn environment_remove(
     state: &AppState,
     params: serde_json::Value,
+    raw: Option<&[u8]>,
 ) -> Result<serde_json::Value, TransportError> {
     let (session_id, is_v1) =
         authorize_raw_session(state, &params, Some(axp_proto::PROFILE_ENVIRONMENT))?;
     require_environment_create_member(state, &session_id)?;
     if is_v1 {
-        crate::strict_validate::validate_rpc_params_v1("environment.remove", &params, None)?;
+        crate::strict_validate::validate_rpc_request_v1("environment.remove", &params, raw, None)?;
     }
     let req = parse_params::<axp_proto::EnvironmentRemoveRequest>(params)?;
     let resp = state
