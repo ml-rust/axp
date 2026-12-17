@@ -217,7 +217,9 @@ pub fn run() -> std::process::ExitCode {
             run_current_thread("describe error", client_cmd::describe(args))
         }
         Some(Command::Run(args)) => {
-            run_current_thread("run error", client_cmd::run_capability(args))
+            run_current_thread_with("run error", client_cmd::run_capability(args), |e| {
+                client_cmd::run_exit_code(e.as_ref())
+            })
         }
         Some(Command::Artifact { command }) => match command {
             client_cmd::ArtifactCommand::Get(args) => {
@@ -296,6 +298,19 @@ where
     F: Future<Output = Result<(), E>>,
     E: std::fmt::Display,
 {
+    run_current_thread_with(err_prefix, fut, |_| std::process::ExitCode::FAILURE)
+}
+
+/// Like [`run_current_thread`], with `exit_code` choosing the process exit code of an error.
+fn run_current_thread_with<F, E>(
+    err_prefix: &str,
+    fut: F,
+    exit_code: impl FnOnce(&E) -> std::process::ExitCode,
+) -> std::process::ExitCode
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -310,7 +325,7 @@ where
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{err_prefix}: {e}");
-            std::process::ExitCode::FAILURE
+            exit_code(&e)
         }
     }
 }
@@ -660,11 +675,9 @@ fn build_server_policy_with_env(
             .cloned()
             .map(axp_proto::Capability)
             .collect();
-        policy = policy.with_default_capabilities_wire(&wire).map_err(|e| {
-            invalid_input(format!(
-                "invalid --default-capability ({e}); use `tool:<name>` for tool capabilities"
-            ))
-        })?;
+        policy = policy
+            .with_default_capabilities_wire(&wire)
+            .map_err(|e| invalid_input(format!("invalid --default-capability: {e}")))?;
     }
 
     if let Some(env_config_path) = &args.env_config {

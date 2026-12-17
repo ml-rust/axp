@@ -194,6 +194,9 @@ pub(crate) async fn attach_sse(
     let ticket = query_get(&pairs, "ticket").map(str::to_owned);
     let job_id_str = query_get(&pairs, "job_id").unwrap_or("");
 
+    // A matching ticket is consumed only after every other check passes, so a refused
+    // request leaves it usable. A mismatched ticket is consumed at once.
+    let mut pending_ticket = None;
     let (session_id, cap_token) = if let Some(ticket) = ticket {
         if headers.contains_key(header::AUTHORIZATION) {
             return Err(AttachError::from(TransportError::Unauthorized));
@@ -213,8 +216,9 @@ pub(crate) async fn attach_sse(
             job_id: axp_proto::JobId(job_id_str.to_owned()),
         };
         let sid = state
-            .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
+            .check_attach_ticket_consuming_mismatch(&ticket, expected_session.as_ref(), &target)
             .ok_or_else(|| AttachError::from(TransportError::Unauthorized))?;
+        pending_ticket = Some((ticket, expected_session, target));
         (sid, String::new())
     } else {
         let cap_token = match crate::router::extract_bearer_token(&headers) {
@@ -283,6 +287,7 @@ pub(crate) async fn attach_sse(
         None => 0,
     };
     let format = query_get(&pairs, "format").map(str::to_owned);
+    check_attach_format(format.as_deref(), is_v1)?;
 
     // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
     let from_offset = headers
@@ -292,6 +297,12 @@ pub(crate) async fn attach_sse(
         .map(|id| id.saturating_add(1))
         .unwrap_or(query_from_offset);
 
+    let session_id = match pending_ticket {
+        Some((ticket, expected_session, target)) => state
+            .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
+            .ok_or_else(|| AttachError::from(TransportError::Unauthorized))?,
+        None => session_id,
+    };
     let req = axp_proto::JobAttachRequest::new(session_id, cap_token, axp_proto::JobId(job_id))
         .with_from_offset(from_offset);
 
@@ -432,9 +443,21 @@ fn stream_attach(
                 .insert("x-accel-buffering", HeaderValue::from_static("no"));
             Ok(resp)
         }
-        Some(other) => Err(AttachError::from(TransportError::InvalidParams(format!(
-            "unsupported attach format `{other}`"
-        )))),
+        Some(other) => Err(unsupported_attach_format(other)),
+    }
+}
+
+fn unsupported_attach_format(format: &str) -> AttachError {
+    AttachError::from(TransportError::InvalidParams(format!(
+        "unsupported attach format `{format}`"
+    )))
+}
+
+/// Refuse an attach format that `stream_attach` cannot serve, before any ticket is consumed.
+fn check_attach_format(format: Option<&str>, is_v1: bool) -> Result<(), AttachError> {
+    match if is_v1 { Some("structured") } else { format } {
+        None | Some("log" | "structured") => Ok(()),
+        Some(other) => Err(unsupported_attach_format(other)),
     }
 }
 
@@ -1352,7 +1375,7 @@ mod tests {
             .expect("response");
         assert_eq!(cross_resp.status(), StatusCode::UNAUTHORIZED);
 
-        // Wrong job_id -> 401 (also consumes ticket).
+        // Wrong job_id -> 401 (also consumes ticket; see `mismatched_ticket_is_consumed_and_gets_401`).
         let wrong_job_resp = router
             .clone()
             .oneshot(
@@ -1519,5 +1542,253 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(sub_ctype.contains("text/event-stream"), "got {sub_ctype}");
+    }
+
+    async fn get_status(router: &axum::Router, uri: &str) -> StatusCode {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response")
+            .status()
+    }
+
+    fn assert_refused_not_unauthorized(status: StatusCode, context: &str) {
+        assert!(
+            status.is_client_error() && status != StatusCode::UNAUTHORIZED,
+            "{context}: expected a field error, got {status}"
+        );
+    }
+
+    fn job_ticket(state: &AppState, sid: &SessionId, jid: &JobId) -> String {
+        state
+            .mint_attach_ticket(
+                sid.clone(),
+                axp_proto::AttachTicketTarget::Job {
+                    job_id: jid.clone(),
+                },
+            )
+            .expect("mint")
+            .ticket
+    }
+
+    fn state_ticket(state: &AppState, sid: &SessionId) -> String {
+        state
+            .mint_attach_ticket(
+                sid.clone(),
+                axp_proto::AttachTicketTarget::StateSubscribe { prefix: None },
+            )
+            .expect("mint")
+            .ticket
+    }
+
+    #[tokio::test]
+    async fn refused_job_attach_keeps_the_ticket_usable() {
+        let (state, sid, _token, jid, _dir) = finished_job().await;
+        let router = build_router(state.clone());
+        let ticket = job_ticket(&state, &sid, &jid);
+
+        let unknown_field = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket={ticket}&bogus=1", jid.0),
+        )
+        .await;
+        assert_refused_not_unauthorized(unknown_field, "unknown query field");
+        let bad_offset = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket={ticket}&from_offset=x", jid.0),
+        )
+        .await;
+        assert_refused_not_unauthorized(bad_offset, "bad from_offset");
+
+        let ok = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket={ticket}", jid.0),
+        )
+        .await;
+        assert_eq!(
+            ok,
+            StatusCode::OK,
+            "the ticket must survive refused requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_job_attach_format_on_0_2_keeps_the_ticket_usable() {
+        let (state, sid, _token, jid, _dir) =
+            finished_job_on(axp_proto::PROTOCOL_VERSION_0_2).await;
+        let router = build_router(state.clone());
+        let ticket = job_ticket(&state, &sid, &jid);
+
+        let refused = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket={ticket}&format=bogus", jid.0),
+        )
+        .await;
+        assert_refused_not_unauthorized(refused, "unsupported format");
+        let ok = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket={ticket}", jid.0),
+        )
+        .await;
+        assert_eq!(ok, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn refused_state_subscribe_keeps_the_ticket_usable() {
+        let (state, sid, _token, _jid, _dir) = finished_job().await;
+        let router = build_router(state.clone());
+        let ticket = state_ticket(&state, &sid);
+
+        let unknown_field = get_status(
+            &router,
+            &format!("/state/subscribe?ticket={ticket}&bogus=1"),
+        )
+        .await;
+        assert_refused_not_unauthorized(unknown_field, "unknown query field");
+        let bad_seq = get_status(
+            &router,
+            &format!("/state/subscribe?ticket={ticket}&from_seq=x"),
+        )
+        .await;
+        assert_refused_not_unauthorized(bad_seq, "bad from_seq");
+
+        let ok = get_status(&router, &format!("/state/subscribe?ticket={ticket}")).await;
+        assert_eq!(
+            ok,
+            StatusCode::OK,
+            "the ticket must survive refused requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_ticket_is_consumed_and_gets_401() {
+        let (state, sid, _token, jid, _dir) = finished_job().await;
+        let router = build_router(state.clone());
+
+        // Wrong job id: 401, and the same ticket with the right job id then fails too.
+        let ticket = job_ticket(&state, &sid, &jid);
+        let wrong = get_status(
+            &router,
+            &format!("/job/attach?job_id=j_wrong&ticket={ticket}"),
+        )
+        .await;
+        assert_eq!(wrong, StatusCode::UNAUTHORIZED);
+        let right = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket={ticket}", jid.0),
+        )
+        .await;
+        assert_eq!(
+            right,
+            StatusCode::UNAUTHORIZED,
+            "a mismatch consumes the ticket"
+        );
+
+        // Wrong session: same.
+        let ticket = job_ticket(&state, &sid, &jid);
+        let wrong = get_status(
+            &router,
+            &format!(
+                "/job/attach?job_id={}&session_id=s_other&ticket={ticket}",
+                jid.0
+            ),
+        )
+        .await;
+        assert_eq!(wrong, StatusCode::UNAUTHORIZED);
+        let right = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket={ticket}", jid.0),
+        )
+        .await;
+        assert_eq!(
+            right,
+            StatusCode::UNAUTHORIZED,
+            "a mismatch consumes the ticket"
+        );
+
+        // Wrong prefix on state/subscribe: same.
+        let ticket = state_ticket(&state, &sid);
+        let wrong = get_status(
+            &router,
+            &format!("/state/subscribe?prefix=other/&ticket={ticket}"),
+        )
+        .await;
+        assert_eq!(wrong, StatusCode::UNAUTHORIZED);
+        let right = get_status(&router, &format!("/state/subscribe?ticket={ticket}")).await;
+        assert_eq!(
+            right,
+            StatusCode::UNAUTHORIZED,
+            "a mismatch consumes the ticket"
+        );
+
+        // Wrong session on state/subscribe: same.
+        let ticket = state_ticket(&state, &sid);
+        let wrong = get_status(
+            &router,
+            &format!("/state/subscribe?session_id=s_other&ticket={ticket}"),
+        )
+        .await;
+        assert_eq!(wrong, StatusCode::UNAUTHORIZED);
+        let right = get_status(&router, &format!("/state/subscribe?ticket={ticket}")).await;
+        assert_eq!(
+            right,
+            StatusCode::UNAUTHORIZED,
+            "a mismatch consumes the ticket"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_ticket_gets_401_before_any_field_error() {
+        let (state, _sid, _token, jid, _dir) = finished_job().await;
+        let router = build_router(state);
+
+        let job = get_status(
+            &router,
+            &format!("/job/attach?job_id={}&ticket=nope&bogus=1", jid.0),
+        )
+        .await;
+        assert_eq!(job, StatusCode::UNAUTHORIZED);
+        let sub = get_status(&router, "/state/subscribe?ticket=nope&bogus=1").await;
+        assert_eq!(sub, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn parallel_uses_of_one_ticket_give_exactly_one_success() {
+        let (state, sid, _token, jid, _dir) = finished_job().await;
+        let router = build_router(state.clone());
+
+        let ticket = job_ticket(&state, &sid, &jid);
+        let uri = format!("/job/attach?job_id={}&ticket={ticket}", jid.0);
+        let (a, b) = tokio::join!(get_status(&router, &uri), get_status(&router, &uri));
+        let mut statuses = [a, b];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::UNAUTHORIZED]);
+
+        let ticket = state_ticket(&state, &sid);
+        let uri = format!("/state/subscribe?ticket={ticket}");
+        let (a, b) = tokio::join!(get_status(&router, &uri), get_status(&router, &uri));
+        let mut statuses = [a, b];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::UNAUTHORIZED]);
+
+        let ticket = state_ticket(&state, &sid);
+        let target = axp_proto::AttachTicketTarget::StateSubscribe { prefix: None };
+        let wins = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| state.redeem_attach_ticket(&ticket, None, &target)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .count()
+        });
+        assert_eq!(wins, 1, "exactly one thread may consume the ticket");
     }
 }

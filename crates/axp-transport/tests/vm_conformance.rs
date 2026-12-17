@@ -369,16 +369,14 @@ async fn rfc0008_01_template_reports_and_kernel_isolation() {
         .register_provider(Arc::new(MockVmProvider::new("oci", true, true)))
         .unwrap();
 
-    let policy = ServerPolicy {
-        allow_dev_none: true,
-        environment_allow_create: true,
-        environment_templates: vec![
+    let policy = ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_environment_allow_create(true)
+        .with_environment_templates(vec![
             vm_template("vm-vz", "vz"),
             vm_template("vm-hcs", "hcs"),
             vm_template("oci-tpl", "oci"),
-        ],
-        ..Default::default()
-    };
+        ]);
     let server = TestServer::start(runtime, policy).await;
 
     let open = server
@@ -572,12 +570,10 @@ async fn rfc0008_03_shares_reserved_paths_and_limits() {
         "fs.read({})",
         share_dir.path().display()
     ))];
-    let policy = ServerPolicy {
-        allow_dev_none: true,
-        environment_allow_create: true,
-        environment_templates: vec![hcs_tpl],
-        ..Default::default()
-    };
+    let policy = ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_environment_allow_create(true)
+        .with_environment_templates(vec![hcs_tpl]);
     let server = TestServer::start(runtime, policy).await;
 
     let open = server
@@ -645,11 +641,9 @@ async fn rfc0008_03_shares_reserved_paths_and_limits() {
         .iter()
         .map(|c| axp_proto::Capability(c.clone()))
         .collect();
-    let many_policy = ServerPolicy {
-        allow_dev_none: true,
-        environment_templates: vec![many_tpl],
-        ..ServerPolicy::default()
-    };
+    let many_policy = ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_environment_templates(vec![many_tpl]);
     let many_rt = AxpRuntime::new();
     many_rt
         .environments()
@@ -822,20 +816,19 @@ async fn rfc0008_05_quotas_creating_limit_and_restart_lifecycle() {
         .register_provider(provider.clone())
         .unwrap();
 
-    let policy = ServerPolicy {
-        environment_templates: vec![vm_template("vm-vz", "vz")],
-        max_environments: 16,
-        max_environments_creating: 4,
-        max_environment_memory_bytes_total: 16 * 1024 * 1024 * 1024,
-        host_environments: (0..6)
-            .map(|i| HostEnvironmentConfig {
-                id: format!("host-vm-{i}"),
-                template: "vm-vz".to_owned(),
-                capabilities: Vec::new(),
-            })
-            .collect(),
-        ..Default::default()
-    };
+    let hosts: Vec<_> = (0..6)
+        .map(|i| HostEnvironmentConfig {
+            id: format!("host-vm-{i}"),
+            template: "vm-vz".to_owned(),
+            capabilities: Vec::new(),
+        })
+        .collect();
+    let policy = ServerPolicy::default()
+        .with_environment_templates(vec![vm_template("vm-vz", "vz")])
+        .with_max_environments(16)
+        .with_max_environments_creating(4)
+        .with_max_environment_memory_bytes_total(16 * 1024 * 1024 * 1024)
+        .with_host_environments(hosts);
 
     let server = TestServer::start(runtime, policy).await;
     assert!(
@@ -852,13 +845,11 @@ async fn rfc0008_05_quotas_creating_limit_and_restart_lifecycle() {
         .environments()
         .register_provider(provider2)
         .unwrap();
-    let policy2 = ServerPolicy {
-        allow_dev_none: true,
-        environment_allow_create: true,
-        environment_templates: vec![vm_template("vm-vz", "vz")],
-        max_environment_memory_bytes_total: (2 * 1024 + 256) * 1024 * 1024,
-        ..Default::default()
-    };
+    let policy2 = ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_environment_allow_create(true)
+        .with_environment_templates(vec![vm_template("vm-vz", "vz")])
+        .with_max_environment_memory_bytes_total((2 * 1024 + 256) * 1024 * 1024);
     let server2 = TestServer::start(runtime2, policy2).await;
 
     let open = server2

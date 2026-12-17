@@ -2,16 +2,14 @@
 //! (`find_tools`, `inspect_tools`, `read_state`, `run_tool`, `approve_job`,
 //! `read_artifact`) over an in-process [`AxpRuntime`].
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use axp_core::{AxpRuntime, CapToken, CapabilitySet, RuntimeCapability, SessionOptions, Workspace};
 use axp_proto::{
     ApprovalDecision, Capability, DescribeBatchResponse, EnforcementTier, IndexResponse, JobId,
-    JobPayload, JobRespondResponse, JobStartRequest, JobStartResponse, NegotiatedProfile,
-    PROFILE_ARTIFACT, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_STATE, PROTOCOL_VERSION,
-    ResourceRef, SessionId, StateListResponse, StateReadBatchResponse,
+    JobPayload, JobRespondResponse, JobStartRequest, JobStartResponse, PROFILE_EXECUTION,
+    PROTOCOL_VERSION, ResourceRef, SessionId, StateListResponse, StateReadBatchResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -126,7 +124,7 @@ impl StudioHost {
             Some(ws),
             tier,
             capabilities,
-            default_v0_2_options(resources),
+            studio_session_options(resources),
         )?)
     }
 
@@ -140,9 +138,12 @@ impl StudioHost {
         tier: EnforcementTier,
         capabilities: CapabilitySet,
     ) -> Result<(SessionId, CapToken)> {
-        Ok(self
-            .runtime
-            .open_session(None, tier, capabilities, default_v0_2_options(Vec::new()))?)
+        Ok(self.runtime.open_session(
+            None,
+            tier,
+            capabilities,
+            studio_session_options(Vec::new()),
+        )?)
     }
 
     /// Records `revision_tag` as the session's current revision for optimistic checks.
@@ -340,36 +341,34 @@ impl StudioHost {
     }
 }
 
-fn default_v0_2_options(resources: Vec<ResourceRef>) -> SessionOptions {
-    let mut negotiated_profiles = BTreeMap::new();
-    for profile in [
-        PROFILE_CORE,
-        PROFILE_EXECUTION,
-        PROFILE_STATE,
-        PROFILE_ARTIFACT,
-    ] {
-        negotiated_profiles.insert(
-            profile.to_owned(),
-            NegotiatedProfile::new("1.0").with_optional(if profile == PROFILE_EXECUTION {
-                vec!["capability".to_owned()]
-            } else {
-                Vec::new()
-            }),
-        );
+/// Session options for a studio session: the current protocol version with its stable
+/// profiles. `axp.execution` offers capability jobs only, never raw `command` jobs.
+fn studio_session_options(resources: Vec<ResourceRef>) -> SessionOptions {
+    let mut options = SessionOptions::for_protocol_version(PROTOCOL_VERSION);
+    if let Some(execution) = options.negotiated_profiles.get_mut(PROFILE_EXECUTION) {
+        execution.optional = vec!["capability".to_owned()];
     }
-    SessionOptions {
-        allow_in_process_providers: true,
-        protocol_version: PROTOCOL_VERSION.to_owned(),
-        negotiated_profiles,
-        resources,
-        ..SessionOptions::default()
-    }
+    options.allow_in_process_providers = true;
+    options.resources = resources;
+    options
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::PoisonError;
+
+    #[test]
+    fn studio_session_options_match_the_stable_profiles_with_capability_jobs_only() {
+        let options = studio_session_options(Vec::new());
+        assert_eq!(options.protocol_version, PROTOCOL_VERSION);
+        assert!(options.allow_in_process_providers);
+        let mut expected = axp_core::stable_session_profiles(PROTOCOL_VERSION);
+        if let Some(execution) = expected.get_mut(PROFILE_EXECUTION) {
+            execution.optional = vec!["capability".to_owned()];
+        }
+        assert_eq!(options.negotiated_profiles, expected);
+    }
 
     #[test]
     fn open_session_binds_canonical_workspace_resource_and_execution_optional() {

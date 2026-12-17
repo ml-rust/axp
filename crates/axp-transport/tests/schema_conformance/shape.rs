@@ -1,5 +1,4 @@
-#![allow(missing_docs)]
-//! Schema conformance and CI cross-check tests for `schemas/v1.0/` and `schemas/v0.2/`.
+//! Structure rules of the schema files, and the required keys of axp-proto responses.
 
 use std::path::{Path, PathBuf};
 
@@ -12,20 +11,13 @@ use axp_proto::{
     SessionId, SessionOpenResponse, StateChangeEvent, StateChangeKind, StateEntry,
     StateListResponse, StateSummary,
 };
-use axp_transport::{AppState, ServerPolicy, serve};
 use reqwest::Client;
 use serde_json::{Value, json};
 
-const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+use crate::support::schemas::{read_json, workspace_root};
+use crate::support::server::{policy, rpc, spawn};
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
+const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
 fn collect_json_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -40,40 +32,14 @@ fn collect_json_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 async fn spawn_server() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local_addr");
-    let state = AppState::new()
-        .try_with_policy(ServerPolicy::default().with_allow_dev_none(true))
-        .expect("policy");
-    tokio::spawn(async move {
-        let _ = serve(listener, state).await;
-    });
-    format!("http://{addr}")
-}
-
-async fn rpc(client: &Client, base: &str, method: &str, params: Value) -> Value {
-    client
-        .post(format!("{base}/"))
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params
-        }))
-        .send()
-        .await
-        .expect("rpc request")
-        .json::<Value>()
-        .await
-        .expect("rpc json")
+    let state = axp_transport::AppState::new()
+        .try_with_policy(policy())
+        .expect("valid policy");
+    spawn(state).await
 }
 
 fn assert_required_keys(schema_path: &Path, val: &Value) {
-    let schema: Value =
-        serde_json::from_str(&std::fs::read_to_string(schema_path).expect("read schema"))
-            .expect("parse schema");
+    let schema = read_json(schema_path);
     if let Some(req) = schema.get("required").and_then(Value::as_array) {
         for k in req {
             let key = k.as_str().expect("required key");
@@ -98,9 +64,7 @@ fn schemas_parse_and_follow_draft_2020_12_and_rfc0010_rules() {
     assert!(!v02_files.is_empty(), "schemas/v0.2/ must not be empty");
 
     for path in v1_files.iter().chain(v02_files.iter()) {
-        let raw = std::fs::read_to_string(path).expect("read schema");
-        let doc: Value = serde_json::from_str(&raw)
-            .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", path.display()));
+        let doc = read_json(path);
         assert_eq!(
             doc.get("$schema").and_then(Value::as_str),
             Some(DRAFT_2020_12),
@@ -109,20 +73,16 @@ fn schemas_parse_and_follow_draft_2020_12_and_rfc0010_rules() {
         );
     }
 
-    let common: Value = serde_json::from_str(
-        &std::fs::read_to_string(v1_dir.join("common.json")).expect("read common.json"),
-    )
-    .expect("parse common.json");
+    let common = read_json(&v1_dir.join("common.json"));
     assert_eq!(
         common["$defs"]["safe_u64"]["maximum"].as_u64(),
-        Some(MAX_SAFE_INTEGER),
+        Some(axp_proto::MAX_SAFE_INTEGER),
         "common.json safe_u64 must set maximum: 9007199254740991"
     );
 
     for path in &v1_files {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let doc: Value =
-            serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("parse");
+        let doc = read_json(path);
 
         if name.ends_with(".request.json") {
             let rejects_unknown = doc.get("additionalProperties") == Some(&Value::Bool(false))
@@ -148,10 +108,7 @@ fn schemas_parse_and_follow_draft_2020_12_and_rfc0010_rules() {
         }
     }
 
-    let job_start: Value = serde_json::from_str(
-        &std::fs::read_to_string(v1_dir.join("job.start.request.json")).expect("read"),
-    )
-    .expect("parse");
+    let job_start = read_json(&v1_dir.join("job.start.request.json"));
     let cap_branch = job_start["oneOf"]
         .as_array()
         .expect("oneOf")
@@ -164,65 +121,12 @@ fn schemas_parse_and_follow_draft_2020_12_and_rfc0010_rules() {
         "capability params must be free-form {{}}"
     );
 
-    let job_respond: Value = serde_json::from_str(
-        &std::fs::read_to_string(v1_dir.join("job.respond.request.json")).expect("read"),
-    )
-    .expect("parse");
+    let job_respond = read_json(&v1_dir.join("job.respond.request.json"));
     assert_eq!(
         job_respond["properties"]["input"],
         json!({}),
         "job.respond input must be free-form {{}}"
     );
-}
-
-#[test]
-fn error_reasons_catalog_contains_all_stable_reasons() {
-    let root = workspace_root();
-    let raw = std::fs::read_to_string(root.join("schemas/v1.0/error-reasons.json"))
-        .expect("read error-reasons.json");
-    let doc: Value = serde_json::from_str(&raw).expect("parse error-reasons.json");
-    let reasons: Vec<&str> = doc["reasons"]
-        .as_array()
-        .expect("reasons array")
-        .iter()
-        .filter_map(|r| r["reason"].as_str())
-        .collect();
-
-    for required in [
-        "unknown_field",
-        "version_field_mismatch",
-        "integer_out_of_range",
-        "invalid_type",
-        "unknown_value",
-        "unknown_grant",
-        "invalid_grant",
-        "unsupported_protocol_version",
-        "tier_unavailable",
-        "profile_unavailable",
-        "grant_unimplemented",
-        "grant_unenforced",
-        "guarantee_unavailable",
-        "resource_kind_unsupported",
-        "missing_field",
-        "invalid_encoding",
-        "invalid_json",
-        "payload_too_large",
-        "replay_gap",
-        "revision_conflict",
-        "idempotency_conflict",
-        "unauthorized",
-        "forbidden",
-        "not_found",
-        "conflict",
-        "not_implemented",
-        "rate_limited",
-        "timeout",
-    ] {
-        assert!(
-            reasons.contains(&required),
-            "error-reasons.json missing required reason `{required}`"
-        );
-    }
 }
 
 #[test]
@@ -366,10 +270,7 @@ fn axp_proto_serialized_responses_match_schema_required_keys() {
         .unwrap(),
     );
 
-    let common: Value = serde_json::from_str(
-        &std::fs::read_to_string(v1_dir.join("common.json")).expect("read common.json"),
-    )
-    .expect("parse common.json");
+    let common = read_json(&v1_dir.join("common.json"));
     let meta_val = serde_json::to_value(ArtifactMeta::new("art_1", "text/plain", 42)).unwrap();
     for k in common["$defs"]["artifact_meta"]["required"]
         .as_array()

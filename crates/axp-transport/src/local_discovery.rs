@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axp_proto::{LocalEndpointManifest, PROTOCOL_VERSION, validate_local_app_name};
+use axp_proto::{
+    LocalEndpointManifest, MAX_V1_MINOR, PROTOCOL_VERSION, supported_versions_for_min,
+    validate_local_app_name, validate_min_protocol_version,
+};
 
 use crate::BasePath;
 
@@ -102,79 +105,59 @@ pub struct LocalEndpointGuard {
 impl LocalEndpointGuard {
     /// Publish a local endpoint manifest in [`default_local_run_dir`] for `app` listening on `addr`.
     ///
+    /// `min_protocol_version` is the server's `min_protocol_version`. The manifest lists every
+    /// version from it up to the newest this build serves, so a client can select a version.
+    ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name or non-loopback `addr`,
-    /// or an underlying filesystem error.
+    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name, non-loopback `addr` or
+    /// invalid `min_protocol_version`, or an underlying filesystem error.
     pub fn publish(
         app: &str,
         addr: SocketAddr,
         base_path: &BasePath,
         bootstrap_token: Option<String>,
         title: Option<String>,
-    ) -> io::Result<Self> {
-        Self::publish_with_versions(app, addr, base_path, bootstrap_token, title, Vec::new())
-    }
-
-    /// Publish a local endpoint manifest in [`default_local_run_dir`] with explicit
-    /// `supported_versions`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name or non-loopback `addr`,
-    /// or an underlying filesystem error.
-    pub fn publish_with_versions(
-        app: &str,
-        addr: SocketAddr,
-        base_path: &BasePath,
-        bootstrap_token: Option<String>,
-        title: Option<String>,
-        supported_versions: Vec<String>,
+        min_protocol_version: &str,
     ) -> io::Result<Self> {
         let run_dir = default_local_run_dir()?;
         let url = loopback_url(addr, base_path)?;
-        Self::publish_in_with_versions(
+        Self::publish_in(
             &run_dir,
             app,
             url,
             bootstrap_token,
             title,
-            supported_versions,
+            min_protocol_version,
         )
     }
 
     /// Publish a local endpoint manifest inside an explicit `run_dir` (useful for tests or
     /// embedded hosts with custom state directories).
     ///
+    /// `min_protocol_version` has the same meaning as in [`LocalEndpointGuard::publish`].
+    ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name or non-loopback `url`,
-    /// or an underlying filesystem error.
+    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name, non-loopback `url` or
+    /// invalid `min_protocol_version`, or an underlying filesystem error.
     pub fn publish_in(
         run_dir: &Path,
         app: &str,
         url: impl Into<String>,
         bootstrap_token: Option<String>,
         title: Option<String>,
+        min_protocol_version: &str,
     ) -> io::Result<Self> {
-        Self::publish_in_with_versions(run_dir, app, url, bootstrap_token, title, Vec::new())
-    }
-
-    /// Publish a local endpoint manifest inside an explicit `run_dir` with explicit
-    /// `supported_versions`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::InvalidInput`] for an invalid `app` name or non-loopback `url`,
-    /// or an underlying filesystem error.
-    pub fn publish_in_with_versions(
-        run_dir: &Path,
-        app: &str,
-        url: impl Into<String>,
-        bootstrap_token: Option<String>,
-        title: Option<String>,
-        supported_versions: Vec<String>,
-    ) -> io::Result<Self> {
+        if !validate_min_protocol_version(min_protocol_version, MAX_V1_MINOR) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid min_protocol_version `{min_protocol_version}`: expected \"0.2.0\" or \"1.<m>.0\" with m <= {MAX_V1_MINOR}"
+                ),
+            ));
+        }
+        let supported_versions = supported_versions_for_min(min_protocol_version, MAX_V1_MINOR);
         validate_local_app_name(app)
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
         let url = url.into();
@@ -538,8 +521,10 @@ mod tests {
             "http://127.0.0.1:45678/axp",
             Some("boot-tok".into()),
             Some("Acme CAD".into()),
+            "0.2.0",
         )
         .expect("publish");
+        assert_eq!(guard.manifest().supported_versions, ["0.2.0", "1.0.0"]);
 
         assert!(!stale_path.exists(), "dead-PID manifest must be pruned");
         assert!(guard.pid_path().exists());
@@ -574,7 +559,8 @@ mod tests {
                 "../escape",
                 "http://127.0.0.1:7300/",
                 None,
-                None
+                None,
+                "1.0.0"
             )
             .is_err()
         );
@@ -584,7 +570,8 @@ mod tests {
                 "acme",
                 "http://evil.example:7300/",
                 None,
-                None
+                None,
+                "1.0.0"
             )
             .is_err()
         );
@@ -595,9 +582,25 @@ mod tests {
             "http://127.0.0.1:99999/",
         ] {
             assert!(
-                LocalEndpointGuard::publish_in(dir.path(), "acme", bad_url, None, None).is_err(),
+                LocalEndpointGuard::publish_in(dir.path(), "acme", bad_url, None, None, "1.0.0")
+                    .is_err(),
                 "expected malformed URL {bad_url:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn publish_writes_supported_versions_for_the_minimum_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = "http://127.0.0.1:45678/axp";
+        let guard = LocalEndpointGuard::publish_in(dir.path(), "acme", url, None, None, "1.0.0")
+            .expect("publish");
+        assert_eq!(guard.manifest().supported_versions, ["1.0.0"]);
+        drop(guard);
+
+        let err = LocalEndpointGuard::publish_in(dir.path(), "acme", url, None, None, "0.1.0")
+            .expect_err("an unknown minimum version must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("0.1.0"));
     }
 }

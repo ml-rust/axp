@@ -3375,13 +3375,13 @@ async fn policy_defaults_distinguish_omitted_vs_explicit_empty_caps_and_clean_up
         .expect("workspace roots")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
         .with_allow_dev_none(true)
-        .with_default_capabilities(axp_core::CapabilitySet::new(vec![RuntimeCapability::Tool(
-            "read_file".into(),
-        )]))
-        .with_max_capabilities(axp_core::CapabilitySet::new(vec![
-            RuntimeCapability::Tool("read_file".into()),
-            RuntimeCapability::ArtifactRead(None),
-        ]))
+        .with_default_capabilities_wire(&[axp_proto::Capability("tool:read_file".into())])
+        .expect("default capabilities")
+        .with_max_capabilities_wire([
+            axp_proto::Capability("tool:read_file".into()),
+            axp_proto::Capability("artifact.read(*)".into()),
+        ])
+        .expect("max capabilities")
         .with_enforce_artifact_read_grant(true);
     let state = AppState::with_runtime(runtime).with_policy(policy);
     let base = spawn_server_with(state).await;
@@ -3553,9 +3553,8 @@ async fn l0_discovery_output_is_identical_with_or_without_server_defaults() {
         .expect("ws")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
         .with_allow_dev_none(true)
-        .with_default_capabilities(axp_core::CapabilitySet::new(vec![RuntimeCapability::Tool(
-            "read_file".into(),
-        )]));
+        .with_default_capabilities_wire(&[axp_proto::Capability("tool:read_file".into())])
+        .expect("default capabilities");
     let configured_base = spawn_server_with(AppState::new().with_policy(configured_policy)).await;
     let client = Client::new();
 
@@ -3626,10 +3625,11 @@ async fn mcp_auto_session_csprng_auth_first_cap_ttl_approval_and_delete() {
         .expect("ws")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
         .with_allow_dev_none(true)
-        .with_default_capabilities(CapabilitySet::new(vec![
-            RuntimeCapability::Tool("extrude".into()),
-            RuntimeCapability::Tool("confirm_delete".into()),
-        ]))
+        .with_default_capabilities_wire(&[
+            axp_proto::Capability("tool:extrude".into()),
+            axp_proto::Capability("tool:confirm_delete".into()),
+        ])
+        .expect("default capabilities")
         .with_allow_in_process_providers(true)
         .with_mcp_expose_resources(false)
         .with_max_mcp_sessions(1)
@@ -3846,9 +3846,8 @@ async fn malformed_caps_do_not_leak_ephemeral_dir_and_mcp_idle_ttl_expires_and_e
         .expect("ws")
         .with_default_sandbox_tier(EnforcementTier::DevNone)
         .with_allow_dev_none(true)
-        .with_default_capabilities(CapabilitySet::new(vec![RuntimeCapability::Tool(
-            "read_file".into(),
-        )]))
+        .with_default_capabilities_wire(&[axp_proto::Capability("tool:read_file".into())])
+        .expect("default capabilities")
         .with_enforce_artifact_read_grant(true)
         .with_mcp_session_idle_ttl(Duration::from_millis(80));
     let base = spawn_server_with(AppState::with_runtime(runtime).with_policy(policy)).await;
@@ -4087,9 +4086,8 @@ async fn rfc0002_opaque_default_workspace_rewrites_grants_and_delegates() {
         .with_allow_dev_none(true)
         .with_default_workspace_per_session(root.path())
         .expect("default workspace per session")
-        .with_default_capabilities(axp_core::CapabilitySet::new(vec![
-            axp_core::RuntimeCapability::parse_str("fs.write($workspace)").expect("cap"),
-        ]));
+        .with_default_capabilities_wire(&[axp_proto::Capability("fs.write($workspace)".into())])
+        .expect("default capabilities");
     let base = spawn_server_with(AppState::new().with_policy(policy)).await;
     let client = reqwest::Client::new();
 
@@ -4954,10 +4952,11 @@ async fn rfc0002_opaque_workspace_redacts_error_paths_and_rejects_relative_id() 
         .with_allow_dev_none(true)
         .with_default_workspace_per_session(root.path())
         .expect("default workspace per session")
-        .with_max_capabilities(CapabilitySet::new(vec![
-            RuntimeCapability::ProcSpawn,
-            RuntimeCapability::Tool("read_file".into()),
-        ]));
+        .with_max_capabilities_wire([
+            axp_proto::Capability("proc.spawn".into()),
+            axp_proto::Capability("tool:read_file".into()),
+        ])
+        .expect("max capabilities");
     let base = spawn_server_with(AppState::new().with_policy(policy)).await;
     let client = Client::new();
 

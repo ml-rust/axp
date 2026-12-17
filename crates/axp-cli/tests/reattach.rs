@@ -1422,9 +1422,12 @@ async fn crash_while_stopping_an_ended_sessions_keeper_leaves_nothing() {
     // keeper is done. `SIGSTOP` again undoes the `SIGCONT` of that stop.
     let server = host.start(120, &[]).await;
     server.crash();
-    if alive(keeper) {
-        signal("-STOP", keeper);
-    }
+    // The keeper can also end first.
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &keeper.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(stopped.success() || !alive(keeper), "kill -STOP {keeper}");
     assert!(host.state_stop().status.success());
     assert!(!alive(keeper), "nothing knows the keeper any more");
     assert!(!alive(leader), "the tree outlived its keeper's record");

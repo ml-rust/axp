@@ -2,19 +2,18 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/session.open.request.json",
   "title": "AXP v1.0 session.open Request",
+  "description": "A request that names workspace or features fails with version_field_mismatch. The server validates the request against the version that it negotiated, not the one that the client asked for.",
   "type": "object",
+  "required": ["protocol_version"],
   "properties": {
-    "protocol_version": { "type": ["string", "null"] },
+    "protocol_version": { "type": "string", "minLength": 1 },
     "sandbox_tier": {
       "oneOf": [
         { "$ref": "common.json#/$defs/sandbox_tier" },
         { "type": "null" }
       ]
     },
-    "capabilities": {
-      "type": ["array", "null"],
-      "items": { "type": "string", "minLength": 1 }
-    },
+    "capabilities": { "$ref": "common.json#/$defs/grant_list" },
     "resources": {
       "type": ["array", "null"],
       "items": { "$ref": "common.json#/$defs/resource_ref" }
@@ -23,7 +22,7 @@
       "type": ["object", "null"],
       "additionalProperties": {
         "type": "array",
-        "items": { "type": "string" }
+        "items": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" }
       }
     },
     "required_profiles": {

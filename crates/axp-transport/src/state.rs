@@ -55,14 +55,6 @@ pub struct ServerPolicy {
     /// Whether `job.start` with `kind: "code"` is enabled on `1.x` sessions (defaults to `false`; fail closed).
     pub allow_code_jobs: bool,
 
-    /// Raw wire strings passed via `with_default_capabilities_wire` for strict startup validation.
-    #[doc(hidden)]
-    pub raw_default_capabilities: Option<Vec<String>>,
-
-    /// Raw wire strings passed via `with_max_capabilities_wire` for strict startup validation.
-    #[doc(hidden)]
-    pub raw_max_capabilities: Option<Vec<String>>,
-
     /// Maximum number of filesystem objects walked when applying Windows AppContainer ACLs.
     pub max_grant_walk_objects: usize,
 
@@ -106,11 +98,13 @@ pub struct ServerPolicy {
     /// Optional default capabilities granted when `session.open` omits `capabilities` (`None`).
     ///
     /// Never applied when the caller explicitly passes `"capabilities": []` (`Some(vec![])`).
-    pub default_capabilities: Option<CapabilitySet>,
+    /// Set only through [`ServerPolicy::with_default_capabilities_wire`], which parses strictly.
+    pub(crate) default_capabilities: Option<CapabilitySet>,
 
     /// Optional capability ceiling enforced on `session.open`: every requested or default
     /// capability must be permitted by this set.
-    pub max_capabilities: Option<CapabilitySet>,
+    /// Set only through [`ServerPolicy::with_max_capabilities_wire`], which parses strictly.
+    pub(crate) max_capabilities: Option<CapabilitySet>,
 
     /// Optional default sandbox tier used when `session.open` omits `sandbox_tier`.
     ///
@@ -241,8 +235,6 @@ impl Default for ServerPolicy {
         Self {
             allow_dev_none: false,
             allow_code_jobs: false,
-            raw_default_capabilities: None,
-            raw_max_capabilities: None,
             max_grant_walk_objects: 1_000_000,
             windows_appcontainer_mode: axp_core::WindowsAppContainerMode::Auto,
             allowed_workspace_roots: Vec::new(),
@@ -568,18 +560,6 @@ impl ServerPolicy {
         self
     }
 
-    /// Configure default capabilities granted when `session.open` omits `capabilities` (`None`).
-    pub fn with_default_capabilities(mut self, caps: CapabilitySet) -> Self {
-        self.default_capabilities = Some(caps);
-        self
-    }
-
-    /// Configure a maximum capability ceiling enforced on `session.open`.
-    pub fn with_max_capabilities(mut self, caps: CapabilitySet) -> Self {
-        self.max_capabilities = Some(caps);
-        self
-    }
-
     /// Configure the default sandbox tier used when `session.open` omits `sandbox_tier`.
     pub fn with_default_sandbox_tier(mut self, tier: EnforcementTier) -> Self {
         self.default_sandbox_tier = Some(tier);
@@ -638,32 +618,29 @@ impl ServerPolicy {
         self.max_request_body_bytes = bytes;
         self
     }
-    /// Parse wire-format capability strings strictly and configure default session capabilities.
+    /// Configure the capabilities granted when `session.open` omits `capabilities` (`None`).
+    ///
+    /// Operator grants follow the strict `1.x` grammar on every protocol version. A bad grant
+    /// returns an error that names the setting, the value and the `tool:<name>` form, so the
+    /// server never starts with it. This is the only way to set the default grants.
     pub fn with_default_capabilities_wire(
         mut self,
         caps: &[axp_proto::Capability],
     ) -> Result<Self, TransportError> {
-        for cap in caps {
-            validate_strict_capability_wire("default_capabilities", &cap.0)
-                .map_err(TransportError::InvalidParams)?;
-        }
-        self.raw_default_capabilities = Some(caps.iter().map(|c| c.0.clone()).collect());
-        self.default_capabilities = Some(CapabilitySet::from_wire(caps)?);
+        self.default_capabilities = Some(parse_operator_grants("default_capabilities", caps)?);
         Ok(self)
     }
 
-    /// Parse wire-format capability strings strictly and configure the maximum capability ceiling.
+    /// Configure the capability ceiling enforced on `session.open`.
+    ///
+    /// Strict like [`ServerPolicy::with_default_capabilities_wire`]. This is the only way to set
+    /// the ceiling.
     pub fn with_max_capabilities_wire(
         mut self,
         capabilities: impl IntoIterator<Item = axp_proto::Capability>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, TransportError> {
         let wire: Vec<axp_proto::Capability> = capabilities.into_iter().collect();
-        for cap in &wire {
-            validate_strict_capability_wire("max_capabilities", &cap.0)?;
-        }
-        let set = CapabilitySet::from_wire(&wire).map_err(|e| e.to_string())?;
-        self.raw_max_capabilities = Some(wire.into_iter().map(|c| c.0).collect());
-        self.max_capabilities = Some(set);
+        self.max_capabilities = Some(parse_operator_grants("max_capabilities", &wire)?);
         Ok(self)
     }
 
@@ -987,19 +964,6 @@ impl ServerPolicy {
         }
         self.validate_state_dir()?;
         self.validate_vendor_profiles()?;
-        for (field_name, raw_caps) in [
-            (
-                "default_capabilities",
-                self.raw_default_capabilities.as_deref(),
-            ),
-            ("max_capabilities", self.raw_max_capabilities.as_deref()),
-        ] {
-            if let Some(caps) = raw_caps {
-                for raw in caps {
-                    validate_strict_capability_wire(field_name, raw)?;
-                }
-            }
-        }
         // Sandboxed tiers are always permitted by ServerPolicy (dev-none is opt-in).
         for (field_name, cap_set) in [
             ("default_capabilities", self.default_capabilities.as_ref()),
@@ -1079,12 +1043,23 @@ pub(crate) fn is_canonical_profile_version(version: &str) -> bool {
         .is_some_and(|(major, minor)| canonical(major) && canonical(minor))
 }
 
-fn validate_strict_capability_wire(setting: &str, raw: &str) -> Result<(), String> {
-    RuntimeCapability::parse_str_strict(raw).map(|_| ()).map_err(|e| {
-        format!(
-            "{setting} contains invalid capability `{raw}`: {e}; use `tool:<name>` for tool grants"
-        )
-    })
+/// Parse operator grants under the strict rules. The error names the setting and the value.
+fn parse_operator_grants(
+    setting: &str,
+    wire: &[axp_proto::Capability],
+) -> Result<CapabilitySet, TransportError> {
+    let grants = wire
+        .iter()
+        .map(|cap| {
+            RuntimeCapability::parse_str_strict(&cap.0).map_err(|e| {
+                TransportError::InvalidParams(format!(
+                    "{setting} contains invalid capability `{}`: {e}; use `tool:<name>` for tool grants",
+                    cap.0
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CapabilitySet::new(grants))
 }
 
 /// Resolve `path` through its deepest existing ancestor, so a symlink in
@@ -1585,11 +1560,49 @@ impl AppState {
         Ok(JobAttachTicketResponse::new(raw_ticket, expires_at_millis))
     }
 
+    /// Check a single-use SSE attach ticket, consuming it only when it does not match.
+    ///
+    /// A ticket with the wrong session or target is removed under the same lock that finds the
+    /// mismatch, and the call returns `None`. A matching ticket stays pending, so a caller runs
+    /// its other checks and then calls [`Self::redeem_attach_ticket`]. A ticket whose session is
+    /// no longer live is also removed.
+    pub fn check_attach_ticket_consuming_mismatch(
+        &self,
+        raw_ticket: &str,
+        expected_session: Option<&SessionId>,
+        expected_target: &AttachTicketTarget,
+    ) -> Option<SessionId> {
+        let now = Instant::now();
+        let digest = axp_core::sha256_hex(raw_ticket.as_bytes());
+        let entry = {
+            let mut map = self
+                .attach_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, e| e.expires_at > now);
+            let entry = map.get(&digest)?;
+            if !Self::attach_ticket_binding_matches(entry, now, expected_session, expected_target) {
+                map.remove(&digest);
+                return None;
+            }
+            entry.clone()
+        };
+        let sid = self.check_attach_ticket(&entry, now, expected_session, expected_target, false);
+        if sid.is_none() {
+            self.attach_tickets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&digest);
+        }
+        sid
+    }
+
     /// Atomically redeem a single-use SSE attach ticket.
     ///
     /// Returns `Some(session_id)` only if the ticket exists, has not expired,
     /// matches `expected_session` (when `Some`) and `expected_target`, and the
-    /// owning session is still live (`!closing && !is_expired()`).
+    /// owning session is still live (`!closing && !is_expired()`). Of parallel
+    /// calls with one ticket, exactly one returns `Some`.
     pub fn redeem_attach_ticket(
         &self,
         raw_ticket: &str,
@@ -1606,15 +1619,31 @@ impl AppState {
             map.retain(|_, e| e.expires_at > now);
             map.remove(&digest)?
         };
-        if entry.expires_at <= now {
-            return None;
-        }
-        if let Some(expected) = expected_session
-            && &entry.session_id != expected
-        {
-            return None;
-        }
-        if &entry.target != expected_target {
+        self.check_attach_ticket(&entry, now, expected_session, expected_target, true)
+    }
+
+    /// Whether `entry` is unexpired and bound to `expected_session` (when `Some`) and the target.
+    fn attach_ticket_binding_matches(
+        entry: &AttachTicketEntry,
+        now: Instant,
+        expected_session: Option<&SessionId>,
+        expected_target: &AttachTicketTarget,
+    ) -> bool {
+        entry.expires_at > now
+            && expected_session.is_none_or(|expected| &entry.session_id == expected)
+            && &entry.target == expected_target
+    }
+
+    /// Apply the ticket rules to `entry`. `touch` refreshes the session's idle timer.
+    fn check_attach_ticket(
+        &self,
+        entry: &AttachTicketEntry,
+        now: Instant,
+        expected_session: Option<&SessionId>,
+        expected_target: &AttachTicketTarget,
+        touch: bool,
+    ) -> Option<SessionId> {
+        if !Self::attach_ticket_binding_matches(entry, now, expected_session, expected_target) {
             return None;
         }
         let handle = self.sessions.get(&entry.session_id)?;
@@ -1622,8 +1651,10 @@ impl AppState {
         if guard.is_closing() || guard.is_expired() {
             return None;
         }
-        guard.touch();
-        Some(entry.session_id)
+        if touch {
+            guard.touch();
+        }
+        Some(entry.session_id.clone())
     }
 
     /// Remove all pending attach tickets belonging to `session_id`.
@@ -2317,6 +2348,7 @@ mod tests {
         let max_err = ServerPolicy::default()
             .with_max_capabilities_wire([axp_proto::Capability("read_file".to_owned())])
             .expect_err("bare tool word must fail strict max_capabilities_wire");
+        let max_err = max_err.to_string();
         assert!(max_err.contains("max_capabilities"));
         assert!(max_err.contains("read_file"));
         assert!(max_err.contains("tool:<name>"));
@@ -2332,31 +2364,32 @@ mod tests {
 
     #[test]
     fn validate_startup_rejects_legacy_net_connect_in_defaults_and_ceiling() {
-        let legacy_caps =
-            CapabilitySet::from_wire(&[axp_proto::Capability("net.connect(localhost)".to_owned())])
-                .expect("parse legacy grant");
+        let legacy_caps = [axp_proto::Capability("net.connect(localhost)".to_owned())];
 
         let default_err = ServerPolicy::default()
-            .with_default_capabilities(legacy_caps.clone())
+            .with_default_capabilities_wire(&legacy_caps)
+            .expect("legacy net.connect parses")
             .validate_startup()
             .expect_err("legacy grant in default_capabilities must fail startup");
         assert!(default_err.contains("net.connect(localhost)"));
         assert!(default_err.contains("default_capabilities"));
 
         let max_err = ServerPolicy::default()
-            .with_max_capabilities(legacy_caps)
+            .with_max_capabilities_wire(legacy_caps)
+            .expect("legacy net.connect parses")
             .validate_startup()
             .expect_err("legacy grant in max_capabilities must fail startup");
         assert!(max_err.contains("net.connect(localhost)"));
         assert!(max_err.contains("max_capabilities"));
 
-        let strict_caps = CapabilitySet::from_wire(&[axp_proto::Capability(
+        let strict_caps = [axp_proto::Capability(
             "net.connect(github.com:443)".to_owned(),
-        )])
-        .expect("parse strict grant");
+        )];
         ServerPolicy::default()
-            .with_default_capabilities(strict_caps.clone())
-            .with_max_capabilities(strict_caps)
+            .with_default_capabilities_wire(&strict_caps)
+            .expect("strict grant")
+            .with_max_capabilities_wire(strict_caps)
+            .expect("strict grant")
             .with_egress_private_hosts_strs(["10.0.4.20", "internal.corp:8443"])
             .expect("valid private hosts")
             .validate_startup()

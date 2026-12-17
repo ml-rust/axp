@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/common.json",
   "title": "AXP v1.0 Common Definitions",
+  "description": "Shared definitions. A definition for a request is closed to unknown fields. A definition for a response allows them. An open set (RFC 0010 section 5) is a plain string here, and its description lists the values that 1.0 defines. A client ignores a value that it does not know.",
   "$defs": {
     "safe_u64": {
       "type": "integer",
@@ -17,10 +18,26 @@
       "minLength": 1
     },
     "sandbox_tier": {
+      "description": "Tier that a request can name. The set is closed on a request.",
       "type": "string",
       "enum": ["kernel-lsm", "process-token", "container", "dev-none"]
     },
+    "granted_tier": {
+      "description": "Open set. 1.0 defines kernel-lsm, process-token, container and dev-none. A client that meets another value treats it as not the tier that it asked for.",
+      "type": "string",
+      "minLength": 1
+    },
+    "grant": {
+      "description": "Capability grant string. The pattern checks the verb and the shape. The server also checks the argument (RFC 0010 section 7): fs.read and fs.write take an absolute path, $workspace or $workspace/<path>. net.connect takes <host>[:<port>]. artifact.read takes * or a SHA-256. Channel and environment verbs belong to previews.",
+      "type": "string",
+      "pattern": "^(tool:[^\\s]+|proc\\.spawn|pty\\.open|(fs\\.read|fs\\.write|net\\.connect|artifact\\.read|channel\\.open|channel\\.control|channel\\.observe|channel\\.takeover|environment\\.create|environment\\.observe|environment\\.bind|environment\\.remove)\\([^\\s]*\\))$"
+    },
+    "grant_list": {
+      "type": ["array", "null"],
+      "items": { "$ref": "#/$defs/grant" }
+    },
     "resource_ref": {
+      "description": "Resource reference in a request.",
       "type": "object",
       "required": ["kind", "id"],
       "properties": {
@@ -33,7 +50,19 @@
       },
       "additionalProperties": false
     },
+    "resource_ref_reported": {
+      "description": "Resource reference in a response. Open set: kind. 1.0 defines workspace. A client ignores an entry with a kind that it does not know.",
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "host": { "type": ["string", "null"] },
+        "kind": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": true
+    },
     "negotiated_profile": {
+      "description": "Open set: the profile names (the keys of profiles) and the members of optional. A client ignores a name that it does not know.",
       "type": "object",
       "required": ["version"],
       "properties": {
@@ -46,10 +75,12 @@
       "additionalProperties": true
     },
     "enforced_by": {
+      "description": "Open set. 1.0 defines runtime, os, provider, none and unknown. A client treats the guarantee as absent for a value that it does not know.",
       "type": "string",
-      "enum": ["runtime", "os", "provider", "none", "unknown"]
+      "minLength": 1
     },
     "grant_report": {
+      "description": "Open set: the strings of guarantees. A client treats a guarantee that it does not know as absent. Open set: grant. A client ignores an entry with a grant that it does not know.",
       "type": "object",
       "required": ["grant", "enforced_by"],
       "properties": {
@@ -95,19 +126,12 @@
       "additionalProperties": true
     },
     "error_kind": {
+      "description": "Open set. 1.0 defines invalid_params, unauthorized, forbidden, conflict, timeout, rate_limited, internal and unknown. A client that meets another value uses the JSON-RPC code and retryable.",
       "type": "string",
-      "enum": [
-        "invalid_params",
-        "unauthorized",
-        "forbidden",
-        "conflict",
-        "timeout",
-        "rate_limited",
-        "internal",
-        "unknown"
-      ]
+      "minLength": 1
     },
     "error_detail": {
+      "description": "Open set: details.reason. Only a reason in error-reasons.json is a promise. A client that meets another reason uses the JSON-RPC code and retryable.",
       "type": "object",
       "required": ["kind"],
       "properties": {
@@ -120,6 +144,7 @@
       "additionalProperties": true
     },
     "job_status": {
+      "description": "Closed set: status. exited, killed, failed and interrupted are final. A new reason to end uses failed with a detail. The reason string of failed is for people and is not a promise.",
       "type": "object",
       "required": ["status"],
       "properties": {
@@ -133,16 +158,28 @@
         "reason": { "type": "string" },
         "detail": { "$ref": "#/$defs/error_detail" }
       },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "awaiting_approval" } } },
+          "then": { "required": ["approval_id", "summary"] }
+        },
+        {
+          "if": { "properties": { "status": { "const": "exited" } } },
+          "then": { "required": ["code"] }
+        },
+        {
+          "if": { "properties": { "status": { "const": "failed" } } },
+          "then": { "required": ["reason"] }
+        }
+      ],
       "additionalProperties": true
     },
     "host_presence": {
+      "description": "Value of state://host/presence. Open set: actor. 1.0 defines human, agent, idle and unknown. A client treats another actor as unknown, and busy still holds.",
       "type": "object",
       "required": ["actor", "busy", "updated_at_millis"],
       "properties": {
-        "actor": {
-          "type": "string",
-          "enum": ["human", "agent", "idle", "unknown"]
-        },
+        "actor": { "type": "string", "minLength": 1 },
         "busy": { "type": "boolean" },
         "updated_at_millis": { "$ref": "#/$defs/safe_u64" },
         "reason": { "type": ["string", "null"] }

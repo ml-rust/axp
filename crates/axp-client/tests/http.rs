@@ -1755,10 +1755,16 @@ async fn client_connect_local_and_subscribe_state_with_presence() {
         format!("{base}/axp"),
         Some(bootstrap.to_owned()),
         Some("Acme CAD".to_owned()),
+        "0.2.0",
     )
     .expect("publish local manifest");
 
     let conn = Client::connect_local_in(run_dir.path(), "acme").expect("connect_local_in");
+    assert_eq!(
+        axp_client::select_protocol_version_from_manifest(&conn.manifest).as_deref(),
+        Some("1.0.0"),
+        "a published manifest must pass the client's version selection"
+    );
     assert_eq!(conn.manifest.app, "acme");
     assert_eq!(conn.manifest.bootstrap_token.as_deref(), Some(bootstrap));
 

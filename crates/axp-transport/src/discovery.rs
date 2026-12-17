@@ -1068,6 +1068,17 @@ mod tests {
     }
 
     #[test]
+    fn prepared_discovery_lists_supported_versions_for_the_minimum_version() {
+        for (min, expected) in [("0.2.0", vec!["0.2.0", "1.0.0"]), ("1.0.0", vec!["1.0.0"])] {
+            let policy = ServerPolicy::default().with_min_protocol_version(min);
+            let prepared = PreparedDiscovery::from_policy(&policy);
+            let doc: serde_json::Value =
+                serde_json::from_slice(&prepared.json.body).expect("json discovery");
+            assert_eq!(doc["supported_versions"], serde_json::json!(expected));
+        }
+    }
+
+    #[test]
     fn prepared_discovery_uses_distinct_etags_per_format_and_escapes_html() {
         let policy = ServerPolicy::default()
             .with_base_path("/axp")

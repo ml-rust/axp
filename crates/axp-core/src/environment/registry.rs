@@ -1050,7 +1050,10 @@ impl EnvironmentRegistry {
         }
 
         // Rule 5: template max_capabilities covers each requested grant.
-        let max_caps = CapabilitySet::from_wire(&tpl_cfg.max_capabilities)?;
+        let max_caps = CapabilitySet::from_wire_strict_indexed(
+            &tpl_cfg.max_capabilities,
+            "/max_capabilities",
+        )?;
         let uncovered_policy =
             check_grants_cover_environment(&max_caps, None, &pinned.resolved_grants);
         if !uncovered_policy.is_empty() {
@@ -2822,7 +2825,7 @@ pub(super) mod tests {
         );
 
         // Owner workspace covers it
-        let owner_caps = CapabilitySet::from_wire(&[
+        let owner_caps = CapabilitySet::from_wire_lenient(&[
             Capability("fs.read($workspace)".into()),
             Capability("fs.write($workspace)".into()),
             Capability("net.connect(=index.crates.io:443)".into()),
@@ -2869,7 +2872,7 @@ pub(super) mod tests {
         let child_sid = SessionId("s_child".into());
         let outsider_sid = SessionId("s_outsider".into());
 
-        let owner_caps = CapabilitySet::from_wire(&[
+        let owner_caps = CapabilitySet::from_wire_lenient(&[
             Capability("environment.create(dev)".into()),
             Capability("fs.read($workspace)".into()),
             Capability("fs.write($workspace)".into()),
@@ -2988,7 +2991,7 @@ pub(super) mod tests {
                 owner_sid.clone(),
                 Some(ws.clone()),
                 EnforcementTier::Container,
-                CapabilitySet::from_wire(&[
+                CapabilitySet::from_wire_lenient(&[
                     Capability(format!("environment.bind({})", r1.environment_id.0)),
                     Capability("fs.read($workspace/proj)".into()),
                 ])
@@ -3332,7 +3335,8 @@ pub(super) mod tests {
                 sid.clone(),
                 None,
                 EnforcementTier::KernelLsm,
-                CapabilitySet::from_wire(&[Capability("environment.create(dev)".into())]).unwrap(),
+                CapabilitySet::from_wire_lenient(&[Capability("environment.create(dev)".into())])
+                    .unwrap(),
                 CapToken::generate().unwrap(),
             )
             .unwrap();
@@ -3414,7 +3418,7 @@ pub(super) mod tests {
                 obs_sid.clone(),
                 None,
                 EnforcementTier::KernelLsm,
-                CapabilitySet::from_wire(&obs_caps).unwrap(),
+                CapabilitySet::from_wire_lenient(&obs_caps).unwrap(),
                 CapToken::generate().unwrap(),
             )
             .unwrap();
@@ -3436,7 +3440,8 @@ pub(super) mod tests {
                 sid.clone(),
                 None,
                 EnforcementTier::KernelLsm,
-                CapabilitySet::from_wire(&[Capability("environment.create(vm)".into())]).unwrap(),
+                CapabilitySet::from_wire_lenient(&[Capability("environment.create(vm)".into())])
+                    .unwrap(),
                 CapToken::generate().unwrap(),
             )
             .unwrap();
@@ -3535,7 +3540,7 @@ pub(super) mod tests {
                 sid.clone(),
                 None,
                 EnforcementTier::KernelLsm,
-                CapabilitySet::from_wire(&[
+                CapabilitySet::from_wire_lenient(&[
                     Capability("environment.create(vm)".into()),
                     cap.clone(),
                 ])

@@ -2,10 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/job.event.json",
   "title": "AXP v1.0 JobEventFrame",
+  "description": "One event of the structured job stream. Open set: kind. 1.0 defines log, progress, result, artifact, awaiting_approval and terminal. Each of these needs the fields that the rules below list. An event with another kind is valid: a client skips it and keeps its seq. Closed set: stream.",
   "type": "object",
   "required": ["kind", "job_id", "seq", "ts_millis"],
   "properties": {
-    "kind": { "type": "string" },
+    "kind": { "type": "string", "minLength": 1 },
     "job_id": { "$ref": "common.json#/$defs/job_id" },
     "seq": { "$ref": "common.json#/$defs/safe_u64" },
     "ts_millis": { "$ref": "common.json#/$defs/safe_u64" },
@@ -14,7 +15,7 @@
       "enum": ["stdout", "stderr"]
     },
     "data": { "type": "string" },
-    "percent": { "type": "number" },
+    "percent": { "type": "number", "minimum": 0, "maximum": 100 },
     "message": { "type": "string" },
     "metrics": {},
     "value": {},
@@ -30,5 +31,31 @@
     "input_schema": { "type": ["object", "null"] },
     "status": { "$ref": "common.json#/$defs/job_status" }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "log" } } },
+      "then": { "required": ["stream", "data"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "progress" } } },
+      "then": { "required": ["percent", "message"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "result" } } },
+      "then": { "required": ["value"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "artifact" } } },
+      "then": { "required": ["artifact_id", "media_type", "byte_len"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "awaiting_approval" } } },
+      "then": { "required": ["approval_id", "summary", "impact"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "terminal" } } },
+      "then": { "required": ["status"] }
+    }
+  ],
   "additionalProperties": true
 }

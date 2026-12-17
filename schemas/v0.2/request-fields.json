@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v0.2/request-fields.json",
   "title": "AXP v0.2.0 Frozen Request Fields",
+  "description": "The fields of every request that a 0.2.0 session accepts, as release 0.10.2 defines them. The list is frozen. A 0.2.0 server ignores a field that is not in it. The job/attach, state/subscribe and channel/attach entries list the body or query names of the route, and a channel/attach query is an upgrade request of a WebSocket.",
   "protocol_version": "0.2.0",
   "methods": {
     "session.open": [
@@ -47,11 +48,63 @@
     "job.status": ["session_id", "cap_token", "job_id"],
     "job.cancel": ["session_id", "cap_token", "job_id"],
     "job.respond": ["session_id", "cap_token", "job_id", "approval_id", "decision", "input"],
-    "job.attach_ticket": ["session_id", "cap_token", "kind", "job_id", "prefix"],
+    "job.attach_ticket": [
+      "session_id",
+      "cap_token",
+      "kind",
+      "job_id",
+      "prefix",
+      "channel_id",
+      "role"
+    ],
     "job/attach": ["session_id", "cap_token", "ticket", "job_id", "from_offset", "format"],
     "state.list": ["session_id", "cap_token", "prefix"],
     "state.read": ["session_id", "cap_token", "uri"],
     "state.read_batch": ["session_id", "cap_token", "uris"],
-    "state/subscribe": ["session_id", "cap_token", "ticket", "prefix", "from_seq"]
+    "state/subscribe": ["session_id", "cap_token", "ticket", "prefix", "from_seq"],
+    "channel.open": [
+      "session_id",
+      "cap_token",
+      "kind",
+      "resource",
+      "params",
+      "bindings",
+      "idempotency_key"
+    ],
+    "channel.status": ["session_id", "cap_token", "channel_id"],
+    "channel.list": ["session_id", "cap_token", "kind"],
+    "channel.close": ["session_id", "cap_token", "channel_id"],
+    "channel.attach_ticket": ["session_id", "cap_token", "channel_id", "role"],
+    "channel/attach": [
+      "session_id",
+      "cap_token",
+      "ticket",
+      "channel_id",
+      "role",
+      "from_seq",
+      "control_epoch"
+    ],
+    "lease.acquire": [
+      "session_id",
+      "cap_token",
+      "channel_id",
+      "mode",
+      "ttl_ms",
+      "actor",
+      "note"
+    ],
+    "lease.renew": ["session_id", "cap_token", "lease_id", "ttl_ms"],
+    "lease.release": ["session_id", "cap_token", "lease_id", "restore"],
+    "environment.create": [
+      "session_id",
+      "cap_token",
+      "template",
+      "capabilities",
+      "required_guarantees",
+      "idempotency_key"
+    ],
+    "environment.status": ["session_id", "cap_token", "environment_id", "wait_ms"],
+    "environment.list": ["session_id", "cap_token"],
+    "environment.remove": ["session_id", "cap_token", "environment_id"]
   }
 }

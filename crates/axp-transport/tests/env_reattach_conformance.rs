@@ -19,9 +19,7 @@ use axp_core::environment::{
     EnvironmentTemplateConfig, ExitStatus, HostEnvironmentConfig, ImagePullPolicy,
     InstanceValidation, KeptTree, ProbeReport, ProcessSignal, RootfsMode, TreeReattachSpec,
 };
-use axp_core::{
-    ArtifactStore, AxpRuntime, CapabilitySet, DEFAULT_ARTIFACT_MAX_BYTES, Error, Result,
-};
+use axp_core::{ArtifactStore, AxpRuntime, DEFAULT_ARTIFACT_MAX_BYTES, Error, Result};
 use axp_proto::{Capability, EnforcementTier, EnvironmentState, PROTOCOL_VERSION};
 use axp_transport::{AppState, ServerPolicy, serve_with_shutdown};
 use serde_json::{Value, json};
@@ -484,7 +482,6 @@ impl Host {
             Capability(format!("environment.bind({ENV_ID})")),
         ];
         wire.extend(self.net_grants());
-        let caps = CapabilitySet::from_wire(&wire).expect("capabilities");
         let (provider, image) = match &self.live {
             Some(live) => ("oci", live.image.as_str()),
             None => ("kept", "none"),
@@ -494,8 +491,10 @@ impl Host {
             .with_allow_dev_none(true)
             .with_default_sandbox_tier(EnforcementTier::DevNone)
             .with_default_workspace_empty()
-            .with_max_capabilities(caps.clone())
-            .with_default_capabilities(caps)
+            .with_max_capabilities_wire(wire.clone())
+            .expect("capabilities")
+            .with_default_capabilities_wire(&wire)
+            .expect("capabilities")
             .with_state_dir(Some(state_dir.clone()))
             .with_reattach_window(window)
             .with_max_keepers(16)

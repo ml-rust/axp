@@ -5,11 +5,8 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axp_core::{
-    AxpRuntime, CapabilitySet, InProcessOutput, InProcessProvider, ProviderRegistry,
-    RuntimeCapability,
-};
-use axp_proto::{EnforcementTier, HOST_PRESENCE_URI};
+use axp_core::{AxpRuntime, InProcessOutput, InProcessProvider, ProviderRegistry};
+use axp_proto::{Capability, EnforcementTier, HOST_PRESENCE_URI};
 use axp_studio::server::{
     build_loopback_router, check_loopback_host_and_origin, generate_loopback_token,
     is_loopback_host, serve_loopback_axp, serve_loopback_axp_with_policy,
@@ -168,10 +165,11 @@ async fn loopback_router_runs_in_process_tools_streams_activity_state_and_omits_
                 .with_default_workspace_shared(&ws_root)?
                 .with_default_sandbox_tier(EnforcementTier::DevNone)
                 .with_allow_dev_none(true)
-                .with_default_capabilities(CapabilitySet::new(vec![
-                    RuntimeCapability::Tool("echo_cad".to_owned()),
-                    RuntimeCapability::Tool("fail_cad".to_owned()),
-                ]));
+                .with_default_capabilities_wire(&[
+                    Capability("tool:echo_cad".to_owned()),
+                    Capability("tool:fail_cad".to_owned()),
+                ])
+                .map_err(|e| StudioError::Server(e.to_string()))?;
             Ok(policy)
         })
         .await?;

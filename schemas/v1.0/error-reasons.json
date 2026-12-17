@@ -1,232 +1,531 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/error-reasons.json",
-  "title": "AXP v1.0 Stable Error Reasons Catalog",
+  "title": "AXP v1.0 Error Reasons Catalog",
   "version": "1.0.0",
+  "description": "Every details.reason that the server emits. Only a reason in this list is a promise. A client decides from the JSON-RPC code, details.reason and retryable. The set is open: a client that meets another reason uses the code and retryable. An entry with stability preview belongs to a preview profile and can change in a minor version.",
+  "http_status_by_jsonrpc_code": {
+    "-32602": 400,
+    "-32004": 401,
+    "-32002": 403,
+    "-32001": 404,
+    "-32005": 409,
+    "-32003": 501,
+    "other": 500
+  },
+  "origins": {
+    "error": "error.data.details.reason of a JSON-RPC or HTTP error.",
+    "control_frame": "details.reason of an error control frame on a channel WebSocket. The frame has no JSON-RPC code.",
+    "job_detail": "detail.details.reason of a failed job. The frame has no JSON-RPC code."
+  },
+  "not_a_promise": {
+    "failed_job_reason": "The reason string of a failed job status is for people. Its text can change in any release. A client reads detail instead.",
+    "message": "The message of an error is for people."
+  },
   "reasons": [
     {
       "reason": "unknown_field",
+      "stability": "stable",
+      "origin": "error",
       "kind": "invalid_params",
       "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["*"],
-      "condition": "Request object or query contains an unrecognized field not starting with `x-` (including `format` on `job/attach` in 1.x)."
-    },
-    {
-      "reason": "version_field_mismatch",
-      "kind": "invalid_params",
-      "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["session.open"],
-      "condition": "Request contains a field removed in the negotiated protocol version (`workspace` or `features` on `session.open` in 1.x)."
-    },
-    {
-      "reason": "integer_out_of_range",
-      "kind": "invalid_params",
-      "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["*"],
-      "condition": "AXP-defined integer field is negative, non-integer, or exceeds 9007199254740991 (2^53 - 1)."
-    },
-    {
-      "reason": "invalid_type",
-      "kind": "invalid_params",
-      "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["*"],
-      "condition": "Field value has an unexpected JSON type."
+      "methods": ["*", "job/attach", "state/subscribe"],
+      "when": "A request object, an object inside it that AXP defines, or a query parameter has a name that the session's version does not define and that does not start with x-. This includes format on job/attach in 1.x."
     },
     {
       "reason": "unknown_value",
+      "stability": "stable",
+      "origin": "error",
       "kind": "invalid_params",
       "jsonrpc_code": -32602,
-      "http_status": 400,
       "methods": ["*"],
-      "condition": "Enum field value is not one of the recognized stable values."
+      "when": "A field with a fixed set of values has a value outside the set, such as sandbox_tier, decision, or the kind of a job or an attach ticket."
     },
     {
-      "reason": "unknown_grant",
+      "reason": "invalid_type",
+      "stability": "stable",
+      "origin": "error",
       "kind": "invalid_params",
       "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["session.open", "session.delegate", "job.start"],
-      "condition": "Capability grant string is not a recognized stable capability in strict 1.x validation."
-    },
-    {
-      "reason": "invalid_grant",
-      "kind": "invalid_params",
-      "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["session.open", "session.delegate", "job.start"],
-      "condition": "Capability grant string is malformed in strict 1.x validation."
-    },
-    {
-      "reason": "unsupported_protocol_version",
-      "kind": "invalid_params",
-      "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["session.open"],
-      "condition": "Requested `protocol_version` is not supported by the server."
-    },
-    {
-      "reason": "tier_unavailable",
-      "kind": "forbidden",
-      "jsonrpc_code": -32002,
-      "http_status": 403,
-      "methods": ["session.open"],
-      "condition": "Requested `sandbox_tier` is not available on this host."
-    },
-    {
-      "reason": "profile_unavailable",
-      "kind": "invalid_params",
-      "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["session.open"],
-      "condition": "Requested required profile is not supported by the server."
-    },
-    {
-      "reason": "grant_unimplemented",
-      "kind": "forbidden",
-      "jsonrpc_code": -32002,
-      "http_status": 403,
-      "methods": ["session.open", "session.delegate"],
-      "condition": "Requested capability grant is not implemented by this runtime."
-    },
-    {
-      "reason": "grant_unenforced",
-      "kind": "forbidden",
-      "jsonrpc_code": -32002,
-      "http_status": 403,
-      "methods": ["session.open", "session.delegate"],
-      "condition": "Requested capability grant cannot be enforced at the negotiated tier."
-    },
-    {
-      "reason": "guarantee_unavailable",
-      "kind": "forbidden",
-      "jsonrpc_code": -32002,
-      "http_status": 403,
-      "methods": ["session.open"],
-      "condition": "Requested required guarantee cannot be satisfied by the runtime."
-    },
-    {
-      "reason": "resource_kind_unsupported",
-      "kind": "invalid_params",
-      "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["session.open", "session.delegate"],
-      "condition": "Requested resource `kind` is not supported by the runtime."
+      "methods": ["*", "job/attach", "state/subscribe"],
+      "when": "A field has the wrong JSON type, or params or a body is not an object."
     },
     {
       "reason": "missing_field",
+      "stability": "stable",
+      "origin": "error",
       "kind": "invalid_params",
       "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["*"],
-      "condition": "Required field is missing or empty."
+      "methods": ["*", "job/attach"],
+      "when": "A required field is absent, null or an empty string. A capability job needs params, and params can be null. field_path names the field."
     },
     {
-      "reason": "invalid_encoding",
+      "reason": "integer_out_of_range",
+      "stability": "stable",
+      "origin": "error",
       "kind": "invalid_params",
       "jsonrpc_code": -32602,
-      "http_status": 400,
-      "methods": ["*"],
-      "condition": "Request body or query string is not valid UTF-8 or percent-encoding."
+      "methods": ["*", "job/attach", "state/subscribe"],
+      "when": "An integer that AXP defines is negative or above 9007199254740991 (2^53 - 1)."
     },
     {
-      "reason": "invalid_json",
+      "reason": "unknown_grant",
+      "stability": "stable",
+      "origin": "error",
       "kind": "invalid_params",
-      "jsonrpc_code": -32700,
-      "http_status": 400,
-      "methods": ["*"],
-      "condition": "Request body is not valid JSON."
+      "jsonrpc_code": -32602,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "when": "A grant has a verb that AXP does not define. A bare tool name such as read_file is one case: the grant needs the tool: prefix."
     },
     {
-      "reason": "payload_too_large",
+      "reason": "invalid_grant",
+      "stability": "stable",
+      "origin": "error",
       "kind": "invalid_params",
-      "jsonrpc_code": -32600,
-      "http_status": 413,
-      "methods": ["*"],
-      "condition": "Request body exceeds the server's maximum payload size."
+      "jsonrpc_code": -32602,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "when": "A grant has a known verb and a wrong argument, such as fs.read(/a."
     },
     {
-      "reason": "replay_gap",
+      "reason": "version_field_mismatch",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open"],
+      "when": "The request has a field that the negotiated version removed: workspace or features on 1.x."
+    },
+    {
+      "reason": "unsupported_protocol_version",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open"],
+      "when": "The server supports no version that fits the requested protocol_version. details.supported_versions lists the versions that it supports."
+    },
+    {
+      "reason": "profile_unavailable",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open"],
+      "when": "A profile in required_profiles is not available. details.missing lists the profiles."
+    },
+    {
+      "reason": "tier_unavailable",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["session.open", "job.start"],
+      "when": "The host cannot run the requested sandbox_tier. details.tier names the tier."
+    },
+    {
+      "reason": "grant_unimplemented",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "when": "The grant is known, but this runtime or session does not implement it, such as the grant of a preview."
+    },
+    {
+      "reason": "grant_unenforced",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "when": "The host cannot enforce the grant at the negotiated tier. details.cause, details.path and details.message can say why."
+    },
+    {
+      "reason": "guarantee_unavailable",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["session.open"],
+      "when": "A guarantee in required_guarantees cannot hold. An unknown guarantee name gives the same reason. details.missing lists the guarantees."
+    },
+    {
+      "reason": "resource_kind_unsupported",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open", "session.delegate"],
+      "when": "A resource has a kind that the runtime does not support."
+    },
+    {
+      "reason": "resource_limit",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open", "session.delegate"],
+      "when": "A resource binding exceeds a limit of the host, such as one workspace for each session. details.limit names the limit. Previews also use it for their own limits."
+    },
+    {
+      "reason": "resource_unavailable",
+      "stability": "stable",
+      "origin": "error",
       "kind": "conflict",
       "jsonrpc_code": -32005,
-      "http_status": 409,
-      "methods": ["job/attach", "state/subscribe"],
-      "condition": "Requested `from_offset` or `from_seq` is older than the retained replay window."
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "when": "A bound resource is missing, not reachable, or has changed identity, such as a workspace that was deleted or replaced. retryable is true when a terminal keeper has not answered yet."
+    },
+    {
+      "reason": "workspace_required",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "when": "The request needs a workspace, such as a command job or a $workspace grant, and the session has none."
+    },
+    {
+      "reason": "delegation_widens",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["session.delegate"],
+      "when": "The child session asks for a grant or resource that its parent does not cover. details.uncovered can list the grants."
     },
     {
       "reason": "revision_conflict",
+      "stability": "stable",
+      "origin": "error",
       "kind": "conflict",
       "jsonrpc_code": -32005,
-      "http_status": 409,
       "methods": ["job.start"],
-      "condition": "Precondition `expected_revision` did not match current state."
+      "when": "expected_revision does not match the current revision. retryable is true. details.expected and details.current carry the revisions."
     },
     {
       "reason": "idempotency_conflict",
+      "stability": "stable",
+      "origin": "error",
       "kind": "conflict",
       "jsonrpc_code": -32005,
-      "http_status": 409,
       "methods": ["job.start"],
-      "condition": "Provided `idempotency_key` was already used with different parameters."
+      "when": "The idempotency_key was already used with a different request."
     },
     {
-      "reason": "unauthorized",
-      "kind": "unauthorized",
-      "jsonrpc_code": -32004,
-      "http_status": 401,
-      "methods": ["*"],
-      "condition": "Missing, invalid, expired, or revoked `cap_token` or attach ticket."
-    },
-    {
-      "reason": "forbidden",
-      "kind": "forbidden",
-      "jsonrpc_code": -32002,
-      "http_status": 403,
-      "methods": ["*"],
-      "condition": "Caller lacks the required capability grant or scope for the requested operation."
+      "reason": "replay_gap",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "methods": ["job/attach", "state/subscribe"],
+      "when": "The requested from_offset, from_seq or Last-Event-ID is outside the retained replay window. details.earliest_seq and details.latest_seq give the window."
     },
     {
       "reason": "not_found",
-      "kind": "unknown",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
       "jsonrpc_code": -32001,
-      "http_status": 404,
       "methods": ["*"],
-      "condition": "Target session, job, capability, state URI, or artifact does not exist or is not visible to this session."
-    },
-    {
-      "reason": "conflict",
-      "kind": "conflict",
-      "jsonrpc_code": -32005,
-      "http_status": 409,
-      "methods": ["job.start", "job.respond"],
-      "condition": "State conflict (e.g. job not in `awaiting_approval` state)."
+      "when": "The job, capability, approval or state URI does not exist, or the session cannot see it. An unknown session or a wrong token is unauthorized and carries no reason."
     },
     {
       "reason": "not_implemented",
-      "kind": "internal",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
       "jsonrpc_code": -32003,
-      "http_status": 501,
       "methods": ["*"],
-      "condition": "Requested method or feature is not implemented by this server."
+      "when": "The session did not negotiate the profile of the method, or a code job runs without axp.code, or a channel ticket runs without axp.channel."
+    },
+    {
+      "reason": "path_reserved",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "when": "Windows hosts only. A path overlaps a reserved directory or name."
+    },
+    {
+      "reason": "batch_program",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["job.start"],
+      "when": "Windows hosts only. The program is a .bat or .cmd file, which a job cannot run directly."
+    },
+    {
+      "reason": "command_multiline",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["job.start"],
+      "when": "Windows hosts only. The command has more than one line."
+    },
+    {
+      "reason": "command_too_long",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["job.start"],
+      "when": "Windows hosts only. The command is longer than the host allows."
+    },
+    {
+      "reason": "program_not_found",
+      "stability": "stable",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["job.start"],
+      "when": "Windows hosts only. The program of the command does not exist."
+    },
+    {
+      "reason": "cpu_time_limit",
+      "stability": "stable",
+      "origin": "job_detail",
+      "kind": "timeout",
+      "jsonrpc_code": null,
+      "methods": ["job.start", "job.status", "job/attach"],
+      "when": "Windows hosts only. A command job ended because it used all of its CPU time. The reason is in detail.details of the failed status."
+    },
+    {
+      "reason": "channel_kind_unsupported",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["channel.open"],
+      "when": "The channel kind is unknown to the runtime. details.kind names it."
+    },
+    {
+      "reason": "binding_unsupported",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["channel.open"],
+      "when": "The runtime supports none of the requested bindings."
+    },
+    {
+      "reason": "channel_controller_busy",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "methods": ["channel.attach_ticket", "channel/attach"],
+      "when": "The channel already has a controller."
+    },
+    {
+      "reason": "channel_closed",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "methods": ["channel.attach_ticket", "channel/attach", "lease.acquire"],
+      "when": "The channel is closed."
+    },
+    {
+      "reason": "lease_not_held",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "methods": ["lease.renew", "lease.release"],
+      "when": "The caller does not hold the lease."
+    },
+    {
+      "reason": "lease_unsupported",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["lease.acquire"],
+      "when": "The channel is not lease-managed."
     },
     {
       "reason": "rate_limited",
+      "stability": "preview",
+      "origin": "control_frame",
       "kind": "rate_limited",
-      "jsonrpc_code": -32029,
-      "http_status": 429,
-      "methods": ["*"],
-      "condition": "Caller exceeded server rate or concurrency limits."
+      "jsonrpc_code": null,
+      "methods": ["channel/attach"],
+      "when": "The attachment sent more sequenced frames than the rate limit allows. retryable is true."
     },
     {
-      "reason": "timeout",
-      "kind": "timeout",
-      "jsonrpc_code": -32008,
-      "http_status": 504,
-      "methods": ["*"],
-      "condition": "Operation timed out before completion."
+      "reason": "up_window_full",
+      "stability": "preview",
+      "origin": "control_frame",
+      "kind": "conflict",
+      "jsonrpc_code": null,
+      "methods": ["channel/attach"],
+      "when": "The input window of the channel is full. retryable is true."
+    },
+    {
+      "reason": "slow_consumer",
+      "stability": "preview",
+      "origin": "control_frame",
+      "kind": "conflict",
+      "jsonrpc_code": null,
+      "methods": ["channel/attach"],
+      "when": "The attachment reads too slowly and the server detached it. retryable is true."
+    },
+    {
+      "reason": "control_taken",
+      "stability": "preview",
+      "origin": "control_frame",
+      "kind": "conflict",
+      "jsonrpc_code": null,
+      "methods": ["channel/attach"],
+      "when": "Another session took control of the channel."
+    },
+    {
+      "reason": "environment_template_unknown",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["environment.create"],
+      "when": "The template is unknown."
+    },
+    {
+      "reason": "environment_grant_class",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["environment.create"],
+      "when": "A grant is of a class that an environment does not accept."
+    },
+    {
+      "reason": "environment_path_reserved",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["environment.create"],
+      "when": "A share path overlaps a reserved path of the environment."
+    },
+    {
+      "reason": "environment_share_invalid",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["environment.create"],
+      "when": "A share cannot be mounted. details.cause names the cause."
+    },
+    {
+      "reason": "environment_write_without_read",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["environment.create"],
+      "when": "A grant writes a path that no grant reads."
+    },
+    {
+      "reason": "environment_cwd_invalid",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["job.start"],
+      "when": "The cwd is not valid inside the environment."
+    },
+    {
+      "reason": "environment_tier_mismatch",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["session.open", "job.start"],
+      "when": "The requested tier does not match the tier of the environment."
+    },
+    {
+      "reason": "environment_required",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["job.start"],
+      "when": "The job needs an environment and the session has none."
+    },
+    {
+      "reason": "environment_job_unsupported",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "methods": ["job.start"],
+      "when": "The environment cannot run this kind of job."
+    },
+    {
+      "reason": "environment_grant_mismatch",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["session.open", "job.start"],
+      "when": "The grants of the session are not covered by the environment. details.uncovered can list them."
+    },
+    {
+      "reason": "environment_policy_denied",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["environment.create"],
+      "when": "The operator policy denies the environment."
+    },
+    {
+      "reason": "environment_host_managed",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["environment.remove"],
+      "when": "The host manages the environment, so a session cannot remove it."
+    },
+    {
+      "reason": "environment_backend_unavailable",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "methods": ["environment.create"],
+      "when": "The backend of the environment is not available. details.cause can say why."
+    },
+    {
+      "reason": "environment_not_ready",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "methods": ["job.start", "environment.remove"],
+      "when": "The environment is not ready yet."
+    },
+    {
+      "reason": "environment_validation_failed",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "internal",
+      "jsonrpc_code": -32603,
+      "methods": ["environment.create", "environment.status"],
+      "when": "The environment failed a validation check. details.check names it."
+    },
+    {
+      "reason": "environment_agent_protocol",
+      "stability": "preview",
+      "origin": "error",
+      "kind": "internal",
+      "jsonrpc_code": -32603,
+      "methods": ["environment.create", "environment.status", "job.start"],
+      "when": "The agent inside the environment broke the protocol."
     }
   ]
 }

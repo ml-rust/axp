@@ -2,7 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/job.attach.request.json",
   "title": "AXP v1.0 job.attach Request (POST body / GET query)",
+  "description": "The JSON body of POST job/attach. The query of GET job/attach carries the same names, and each value is the decimal text of the number. Credentials can also come in headers, so session_id, cap_token and ticket are optional. The format field is not defined in 1.x and fails with unknown_field.",
   "type": "object",
+  "required": ["job_id"],
   "properties": {
     "session_id": { "$ref": "common.json#/$defs/session_id" },
     "cap_token": { "type": "string", "minLength": 1 },

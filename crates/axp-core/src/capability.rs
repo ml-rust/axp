@@ -662,10 +662,13 @@ impl CapabilitySet {
         Self { grants }
     }
 
-    /// Parse a slice of wire-format [`axp_proto::Capability`] values.
+    /// Parse wire-format [`axp_proto::Capability`] values under the lenient `0.2.0` rules.
     ///
+    /// A bare word becomes `tool:<word>`. Only `0.2.0` client requests use this form.
+    /// Never use it for operator input (policy, config, templates): those follow
+    /// [`from_wire_strict_indexed`](Self::from_wire_strict_indexed).
     /// Returns an error at the first malformed entry.
-    pub fn from_wire(wire: &[axp_proto::Capability]) -> Result<Self> {
+    pub fn from_wire_lenient(wire: &[axp_proto::Capability]) -> Result<Self> {
         let grants = wire
             .iter()
             .map(RuntimeCapability::parse)
@@ -2395,24 +2398,24 @@ mod tests {
     }
 
     #[test]
-    fn capability_set_from_wire_parses_all() {
+    fn capability_set_from_wire_lenient_parses_all() {
         let wire = vec![
             axp_proto::Capability("fs.read(/proj)".to_owned()),
             axp_proto::Capability("proc.spawn".to_owned()),
         ];
-        let set = CapabilitySet::from_wire(&wire).unwrap();
+        let set = CapabilitySet::from_wire_lenient(&wire).unwrap();
         assert_eq!(set.grants().len(), 2);
     }
 
     #[test]
-    fn capability_set_from_wire_errors_on_malformed() {
+    fn capability_set_from_wire_lenient_errors_on_malformed() {
         let wire = vec![
             axp_proto::Capability("fs.read(/proj)".to_owned()),
             axp_proto::Capability("".to_owned()), // malformed
         ];
         assert!(
-            CapabilitySet::from_wire(&wire).is_err(),
-            "malformed entry must cause from_wire to fail"
+            CapabilitySet::from_wire_lenient(&wire).is_err(),
+            "malformed entry must cause from_wire_lenient to fail"
         );
     }
 
@@ -3008,9 +3011,10 @@ mod tests {
 
     #[test]
     fn evaluate_grants_rejects_terminal_channel_on_unsupported_sandbox_tier() {
-        let caps_open =
-            CapabilitySet::from_wire(&[axp_proto::Capability("channel.open(terminal)".to_owned())])
-                .unwrap();
+        let caps_open = CapabilitySet::from_wire_lenient(&[axp_proto::Capability(
+            "channel.open(terminal)".to_owned(),
+        )])
+        .unwrap();
         let err = evaluate_grants(
             &caps_open,
             axp_proto::EnforcementTier::Container,
@@ -3027,7 +3031,8 @@ mod tests {
         );
 
         let caps_pty = expand_channel_capabilities(
-            &CapabilitySet::from_wire(&[axp_proto::Capability("pty.open".to_owned())]).unwrap(),
+            &CapabilitySet::from_wire_lenient(&[axp_proto::Capability("pty.open".to_owned())])
+                .unwrap(),
             true,
         );
         let err_pty = evaluate_grants(
@@ -3107,7 +3112,8 @@ mod tests {
     #[test]
     fn pty_open_does_not_expand_to_channel_takeover() {
         let expanded = expand_channel_capabilities(
-            &CapabilitySet::from_wire(&[axp_proto::Capability("pty.open".to_owned())]).unwrap(),
+            &CapabilitySet::from_wire_lenient(&[axp_proto::Capability("pty.open".to_owned())])
+                .unwrap(),
             true,
         );
         assert!(
@@ -3121,7 +3127,7 @@ mod tests {
 
     #[test]
     fn channel_takeover_evaluate_grants() {
-        let caps = CapabilitySet::from_wire(&[axp_proto::Capability(
+        let caps = CapabilitySet::from_wire_lenient(&[axp_proto::Capability(
             "channel.takeover(terminal)".to_owned(),
         )])
         .unwrap();
