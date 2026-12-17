@@ -44,10 +44,14 @@ jobs:
       - name: Write summary
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
+          INTERNAL_VERSION: ${{ needs.validate-version.outputs.internal_version }}
           REPO: ${{ github.repository }}
         run: |
           {
             echo "## Prepared v${VERSION}"
+            echo
+            echo "- \`axp-proto\`, \`axp-client\`, \`axp-cli\`: ${VERSION}"
+            echo "- Every other published crate: ${INTERNAL_VERSION}"
             echo
             echo "The tag validates, the changelog section exists, and the full"
             echo "suite passed. Publish with:"
