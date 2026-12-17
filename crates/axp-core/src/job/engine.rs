@@ -7346,6 +7346,10 @@ mod tests {
     #[tokio::test]
     async fn proxied_command_job_misspelled_program_returns_job_spawn_not_egress_setup_failed() {
         if !axp_sandbox::probe_egress(EnforcementTier::KernelLsm).await {
+            assert!(
+                std::env::var("AXP_LINUX_SANDBOX_REQUIRED").as_deref() != Ok("1"),
+                "KernelLsm egress is unavailable with AXP_LINUX_SANDBOX_REQUIRED=1"
+            );
             eprintln!("SKIP proxied_command_job_misspelled_program: KernelLsm egress unavailable");
             return;
         }
