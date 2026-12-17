@@ -156,6 +156,8 @@ jobs:
         env:
           AXP_LINUX_SANDBOX_REQUIRED: '1'
         run: cargo nextest run --workspace
+      - name: Run AXP v1.0.0 conformance suite
+        run: cargo nextest run -p axp-conformance
       - name: Run tests (feature matrix)
         run: |
           cargo nextest run -p axp-core --no-default-features
