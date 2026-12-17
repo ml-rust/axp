@@ -1,6 +1,6 @@
 # AXP: Agent Execution Protocol
 
-## Technical Architecture (v0 draft)
+## Technical Architecture (v1.0)
 
 > **What AXP is:** an open protocol for agents to discover and run work in applications, computers and services, under explicit permissions. AXP defines sessions, capabilities, execution, state, artifacts, authorization, delegation and transport. Providers connect it to execution environments. Protocol profiles add specialized interaction without changing the core.
 >
@@ -12,9 +12,11 @@ This document describes the protocol's boundaries, object model, layers and secu
 
 | Version | Meaning |
 | ------- | ------- |
-| **AXP release `0.10.2`** | Version of the software distribution (crates and CLI) |
-| **AXP protocol `0.2.0`** | Version of the negotiated wire-level contract (`protocol_version` in `session.open`) |
-| **Profile version `0.2`** | Version of an individual protocol profile (`axp.core`, `axp.execution`, etc.) |
+| **AXP `1.0.0` (`axp-proto`, `axp-client`, `axp-cli`)** | Version of the wire types, client SDK, and CLI binary |
+| **Runtime crates `0.x` (`axp-core`, `axp-transport`, …)** | Version of the Rust server/embedding crates |
+| **AXP protocol `1.0.0`** | Negotiated wire contract (`protocol_version` in `session.open`). `0.2.0` is deprecated; `0.1.0` is refused. |
+| **Stable profile `1.0`** | Matches the session's `major.minor` protocol version (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`) |
+| **Preview profile `0.x`** | Exact per-profile version (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`) |
 
 ---
 
@@ -68,7 +70,7 @@ A CAD application can implement core, execution, state and artifacts. A remote d
 
 In this example, AXP defines how a client discovers a desktop, requests access, negotiates a stream, obtains control and loses it on revocation. The product implements capture, encoding, rendering, networking, OS integration and the user experience. Any AXP client can then drive any compatible desktop product.
 
-`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`, `axp.channel` (`0.1`), `axp.terminal` (`0.1`), `axp.lease` (`0.1`), and `axp.environment` (`0.1`) exist today. The desktop, browser, and filesystem profiles are not specified yet.
+The four `1.0` stable profiles are `axp.core`, `axp.execution`, `axp.state`, and `axp.artifact` (specified in `schemas/v1.0/` and verified by `axp-conformance`). The `0.x` preview profiles are `axp.code` (`0.1`), `axp.channel` (`0.1`), `axp.terminal` (`0.1`), `axp.lease` (`0.1`), and `axp.environment` (`0.1`). The desktop, browser, and filesystem profiles are not specified yet.
 
 ### 1.4 Design principles
 
@@ -181,7 +183,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 | Layer | Responsibility | Approach |
 | ----- | -------------- | -------- |
 | **L0 Transport** | Move framed messages | `0600` Unix domain socket default on Unix (opt-in TCP requires bootstrap token + `--workspace-root`), Streamable-HTTP (`POST`/`GET`/`HEAD <base>` under configurable `--base-path`, resumable SSE `POST`/`GET <base>/job/attach` and `POST`/`GET <base>/state/subscribe` with `Last-Event-ID` and `job.attach_ticket`, WebSocket `GET <base>/channel/attach` for `axp.channel` `0.1` / `axp.terminal` `0.1`, `POST`/`DELETE`/`GET <base>/mcp`, `<base>/artifacts`), plus local run-dir discovery (`LocalEndpointGuard`). Optional `rkyv` zero-copy types on `axp-proto`. |
-| **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, `0.2.0` profile/guarantee negotiation, strict no-mixed-field `0.1.0` compatibility, and `session.delegate` attenuation. |
+| **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, `1.0.0` profile/guarantee negotiation (strict unknown-field and `tool:<name>` grant checks), deprecated `0.2.0` compat (`--min-protocol-version`), and `session.delegate` attenuation. |
 | **L2 Discovery** | Lazy capability discovery | Compact `axp.index` catalog plus on-demand `axp.describe` and `axp.describe_batch`. Registration runs a description-quality check. |
 | **L3 Execution** | Run jobs, stream logs, reattach | Structured async jobs with durable replay buffer, `wait_ms` inline results, and `job.respond` approvals. |
 | **L4 Providers** | Supply capabilities | Native, CodeMode, `McpToolProvider`, `McpStdioClientProvider`, and `InProcessProvider` behind one `Provider` trait. |
@@ -225,7 +227,7 @@ job.status { job_id }                         → pending | running | awaiting_a
 - **Durable host** (`axp serve --state-dir`, `lifecycle.durable: true`): sessions, token digests, job records and logs, idempotency keys, channel records and artifacts survive a restart in a `redb` database and per-job files. Without `--reattach-window-secs > 0`, an unfinished job reports `interrupted` at restart and never runs again, and on Unix the next start kills process groups left by a crash.
 - **Reattach-running host** (`axp serve --state-dir <PATH> --reattach-window-secs <N>`, `lifecycle.reattach_running: true`): reattachable command jobs and terminal channels run under per-tree keeper processes that survive server restarts within the window, writing logs and HMAC-signed exit records so a restarted server reattaches live trees or adopts completed outcomes. In an `oci` environment the agent starts the tree and reports its exit, and the keeper takes over its output streams. Code-mode jobs, in-process jobs, VM environment trees, and trees started past `--max-keepers` are not keeper-backed (`reattachable: false`) and end as `interrupted` at restart. Grants overlapping `--state-dir` fail with `grant_unenforced` (`reserved_path`) on every tier, including `dev-none`.
 
-**Code mode** (`kind: "code"`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when the `codemode` feature is enabled. Components call session capabilities without an inference round-trip per step. Disabling `codemode` makes `job.start` return `-32003` (`NOT_IMPLEMENTED`).
+**Code mode** (`kind: "code"`, preview profile `axp.code` `0.1`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when `codemode` is compiled in and the operator passes `--allow-code-jobs` (off by default). Components call session capabilities without an inference round-trip per step. Otherwise `job.start` returns `-32003` (`NOT_IMPLEMENTED`).
 
 **PTY** (`pty.open`): implemented on Linux, macOS, and Windows (ConPTY) when `axp.terminal` `0.1` is negotiated, expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`. Windows also reports `proc.tree_teardown`. Fails closed with `grant_unimplemented` without `axp.terminal`.
 
@@ -304,7 +306,7 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 
 ## 9. Implementation
 
-- **Core: Rust workspace.** Ships `axp-proto`, `axp-sandbox`, `axp-codemode`, `axp-core`, `axp-env-agent`, `axp-env-oci`, `axp-env-vm`, `axp-env-vz`, `axp-env-hcs`, `axp-transport`, `axp-studio`, `axp-client`, and the `axp` CLI (`axp-cli`). Runs on Linux, macOS, and Windows.
+- **Core: Rust workspace.** Ships `axp-proto`, `axp-client`, and `axp-cli` at `1.0.0`, plus runtime crates (`axp-sandbox`, `axp-codemode`, `axp-core`, `axp-env-agent`, `axp-env-oci`, `axp-env-vm`, `axp-env-vz`, `axp-env-hcs`, `axp-transport`, `axp-studio`) at `0.x`, `schemas/v1.0/`, and the `axp-conformance` suite. Runs on Linux, macOS, and Windows.
 - **Execution environments:** `axp-core` defines the environment provider traits and `axp.environment` `0.1` lifecycle. `axp-env-oci` implements the rootless Podman reference provider (`oci`), and `axp-env-agent` provides the static Linux PID-1 guest agent with 4-stage validation (image/policy check, container/agent startup, handshake/capability check, and readiness/liveness verification). `axp-env-vz` (macOS Virtualization.framework) and `axp-env-hcs` (Windows HCS) run Linux VMs on the shared `axp-env-vm` code.
 - **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-cli` and `axp-transport` offer `env-oci` for rootless Podman execution environments. `axp-proto` adds optional `rkyv` derives, `axp-transport` adds optional `sonic` JSON parsing, and `axp-client` adds optional `tls` (`reqwest/rustls`, enabled in `axp-cli`).
 - **SDKs:** `axp-client` provides the Rust async HTTP/SSE client. TypeScript, Python, and Go SDKs are planned.
@@ -314,18 +316,18 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 ## 10. Minimal message sketch (illustrative, JSON-RPC + SSE baseline)
 
 ```jsonc
-// 1. open a sandboxed session (0.2.0)
+// 1. open a sandboxed session (1.0.0)
 → {"jsonrpc":"2.0","id":1,"method":"session.open","params":{
-     "protocol_version":"0.2.0",
+     "protocol_version":"1.0.0",
      "resources":[{"kind":"workspace","id":"/proj"}],
      "sandbox_tier":"kernel-lsm",
      "capabilities":["fs.read($workspace)","fs.write($workspace)","proc.spawn"],
      "required_profiles":["axp.execution"],"required_guarantees":["fs.write_scope"]}}
 ← {"jsonrpc":"2.0","id":1,"result":{
      "session_id":"s_91","granted_tier":"kernel-lsm","cap_token":"ct_...",
-     "protocol_version":"0.2.0","host_id":"workstation-01",
+     "protocol_version":"1.0.0","host_id":"workstation-01",
      "resources":[{"host":"workstation-01","kind":"workspace","id":"/proj"}],
-     "profiles":{"axp.core":{"version":"0.2"},"axp.execution":{"version":"0.2","optional":["command","capability","code"]}},
+     "profiles":{"axp.core":{"version":"1.0"},"axp.execution":{"version":"1.0","optional":["command","capability"]},"axp.state":{"version":"1.0"},"axp.artifact":{"version":"1.0"}},
      "grants":[{"grant":"fs.read($workspace)","enforced_by":"os","guarantees":["fs.read_scope"]},{"grant":"fs.write($workspace)","enforced_by":"os","guarantees":["fs.write_scope"]},{"grant":"proc.spawn","enforced_by":"runtime","guarantees":["proc.spawn_gate"]}],
      "lifecycle":{"durable":false,"reattach_running":false}}}
 
@@ -343,11 +345,10 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 ← {"jsonrpc":"2.0","id":4,"result":{"job_id":"j_5"}}
 
 // 5. attach or reattach via GET /job/attach?session_id=s_91&job_id=j_5&from_offset=0
-//    (header: Authorization: Bearer ct_...)
+//    (header: Authorization: Bearer ct_...; 1.x always emits structured JobEventFrame)
 ← id: 0
-← data: {"job_id":"j_5","seq":0,"stream":"stdout","data":[100,105,102,102],"ts_millis":1700000000000}
+← data: {"kind":"log","job_id":"j_5","seq":0,"ts_millis":1700000000000,"stream":"stdout","data":"ZGlmZg=="}
 
-// with ?format=structured, frames carry a tagged kind (e.g. terminal)
 ← id: 1
 ← data: {"kind":"terminal","job_id":"j_5","seq":1,"ts_millis":1700000000100,"status":{"status":"exited","code":0}}
 ```
@@ -356,4 +357,4 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 
 ## 11. Status & contributing
 
-This is an early draft. The protocol develops in the open under an Apache-2.0 license, with changes proposed through a public RFC process. Feedback, implementations, and conformance reports are welcome. See `CONTRIBUTING.md` and `rfcs/README.md`.
+Protocol `1.0.0` is specified by the accepted RFCs, `schemas/v1.0/`, and `axp-conformance`. The protocol develops in the open under an Apache-2.0 license, with changes proposed through a public RFC process. Feedback, implementations, and conformance reports are welcome. See `CONTRIBUTING.md` and `rfcs/README.md`.

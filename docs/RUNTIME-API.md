@@ -1,14 +1,22 @@
 # Runtime API reference
 
-This page lists the methods that `axp serve` exposes. For the design, read [AXP-ARCHITECTURE.md](AXP-ARCHITECTURE.md).
+This page documents the AXP HTTP/JSON-RPC/SSE surface and the `axp` CLI. For the design, read [AXP-ARCHITECTURE.md](AXP-ARCHITECTURE.md).
+
+## Contract scope: normative `1.0` vs preview and Rust server notes
+
+- **Normative `1.0` contract:** The stable profiles (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`), `schemas/v1.0/`, HTTP status mappings, `state://host/presence`, and the CLI exit-code / `--json` contracts below are normative for AXP `1.0.0` (RFC 0010 §§8, 10, 12).
+- **Preview profiles (`0.x`):** `axp.code` (`0.1`), `axp.channel` (`0.1`), `axp.terminal` (`0.1`), `axp.lease` (`0.1`), and `axp.environment` (`0.1`) are previews. Clients must select them explicitly in `profiles`, and they may change in any minor release.
+- **Rust server notes:** `axp serve` flags, `ServerPolicy`, keeper reattachment, Windows AppContainer/LPAC details, and `0.2.0` compatibility behavior describe the reference Rust runtime (`axp-core` / `axp-transport` `0.x`).
 
 ## Versioning
 
 | Version | Meaning |
 | ------- | ------- |
-| **AXP release `0.10.2`** | Version of the software distribution (crates and CLI) |
-| **AXP protocol `0.2.0`** | Version of the negotiated wire-level contract (`protocol_version` in `session.open`) |
-| **Profile version `0.2`** | Version of an individual protocol profile (`axp.core`, `axp.execution`, etc.) |
+| **AXP `1.0.0` (`axp-proto`, `axp-client`, `axp-cli`)** | Version of the wire types, client SDK, and CLI binary |
+| **Runtime crates `0.x` (`axp-core`, `axp-transport`, …)** | Version of the Rust server/embedding crates |
+| **AXP protocol `1.0.0`** | Negotiated wire contract (`protocol_version` in `session.open`). `0.2.0` is deprecated; `0.1.0` is refused. |
+| **Stable profile version `1.0`** | Matches the session's `major.minor` protocol version (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`) |
+| **Preview profile version `0.x`** | Exact per-profile version (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`) |
 
 ## Transport
 
@@ -79,9 +87,11 @@ After a restart:
 
 ## Methods
 
+On `1.x` sessions, requests reject unknown fields (except `x-*` vendor fields), unknown enum values (`unknown_value`), integers above `2^53 - 1` (`integer_out_of_range`), and bare tool names without `tool:` (`unknown_grant`). `0.1.0` is refused; `0.2.0` is deprecated and can be disabled with `--min-protocol-version 1.0.0`.
+
 | Method | Params | Result |
 | ------ | ------ | ------ |
-| `session.open` | `0.2.0`: `protocol_version` (`"0.2.0"`), `profiles` (optional map), `required_profiles`, `required_guarantees`, `resources` (`ResourceRef[]`), `sandbox_tier`, `capabilities` (`$workspace` paths). `0.1.0` compat: `workspace`, `sandbox_tier`, `capabilities`, `features` (mixing `0.1.0` and `0.2.0` fields returns `version_field_mismatch`). | `session_id`, `granted_tier`, `cap_token`, `protocol_version`, `host_id`, `resources`, `profiles`, `grants`, `lifecycle` (`0.1.0` also returns `features`) |
+| `session.open` | `1.0.0`: `protocol_version` (`"1.0.0"`), `profiles` (optional map; omitted enables stable profiles only), `required_profiles`, `required_guarantees`, `resources` (`ResourceRef[]`), `sandbox_tier`, `capabilities` (`$workspace` paths, `tool:<name>`). `0.2.0` deprecated compat: `protocol_version: "0.2.0"`. | `session_id`, `granted_tier`, `cap_token`, `protocol_version`, `host_id`, `resources`, `profiles`, `grants`, `lifecycle` |
 | `session.delegate` | `session_id`, `cap_token`, `capabilities` (optional array), `resources` (optional `ResourceRef[]`, `0.2.0`), `ttl_secs` (optional), `allow_in_process_providers` (optional bool) | `session_id`, `granted_tier`, `cap_token`, `resources` (`0.2.0`), `grants` (`0.2.0`) |
 | `session.close` | `session_id`, `cap_token` | `ok` |
 | `session.audit` | `session_id`, `cap_token` | `events` (each with `ts_millis`, `event`, and event fields) |
@@ -140,28 +150,41 @@ When `axp.environment` `0.1` (optional member `create`) is negotiated, sessions 
 ```bash
 curl -s http://127.0.0.1:7300/ \
   -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"protocol_version":"0.2.0","resources":[{"kind":"workspace","id":"/absolute/path/to/project"}],"sandbox_tier":"dev-none","capabilities":["fs.read($workspace)","proc.spawn"]}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"protocol_version":"1.0.0","resources":[{"kind":"workspace","id":"/absolute/path/to/project"}],"sandbox_tier":"dev-none","capabilities":["fs.read($workspace)","proc.spawn"]}}'
 ```
 
 The response has this shape:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>","protocol_version":"0.2.0","host_id":"workstation-01","resources":[{"host":"workstation-01","kind":"workspace","id":"/absolute/path/to/project"}],"profiles":{"axp.core":{"version":"0.2"},"axp.execution":{"version":"0.2","optional":["command","capability","code"]}},"grants":[{"grant":"fs.read($workspace)","enforced_by":"none","guarantees":[]},{"grant":"proc.spawn","enforced_by":"runtime","guarantees":["proc.spawn_gate"]}],"lifecycle":{"durable":false,"reattach_running":false}}}
+{"jsonrpc":"2.0","id":1,"result":{"session_id":"<session_id>","granted_tier":"dev-none","cap_token":"<cap_token>","protocol_version":"1.0.0","host_id":"workstation-01","resources":[{"host":"workstation-01","kind":"workspace","id":"/absolute/path/to/project"}],"profiles":{"axp.core":{"version":"1.0"},"axp.execution":{"version":"1.0","optional":["command","capability"]},"axp.state":{"version":"1.0"},"axp.artifact":{"version":"1.0"}},"grants":[{"grant":"fs.read($workspace)","enforced_by":"none","guarantees":[]},{"grant":"proc.spawn","enforced_by":"runtime","guarantees":["proc.spawn_gate"]}],"lifecycle":{"durable":false,"reattach_running":false}}}
 ```
+
+## Host presence (`state://host/presence`)
+
+`state://host/presence` is the normative host-state URI under `axp.state` `1.0` for cooperative UI/host presence:
+
+| Field | Type | Meaning |
+| ----- | ---- | ------- |
+| `actor` | string (`"human"` \| `"agent"` \| `"idle"`; open set) | Currently active actor on the host |
+| `busy` | boolean | Whether the host is busy with an active interaction |
+| `updated_at_millis` | integer (`<= 2^53 - 1`) | Unix epoch milliseconds when presence last changed |
+| `reason` | string (optional) | Short human-readable reason (e.g. `"dragging slider"`) |
+
+Other `state://host/*` URIs are reserved; `state://channel/*` and `state://environment/*` belong to their `0.x` previews.
 
 ## Job payloads
 
 `job.start` reads the payload fields at the top level of `params`. The `kind` field selects the payload type.
 
-| `kind` | Fields | Grant that the check requires |
-| ------ | ------ | ----------------------------- |
-| `command` | `command`: shell string, run with `sh -c` | `proc.spawn` |
-| `code` | `code`: base64 WebAssembly component. `lang`: optional, must be `wasm-component` when present | None beyond the job capabilities check |
-| `capability` | `name`: registry capability name. `params`: JSON object passed to the resolver | `tool:<name>` |
+| `kind` | Profile | Fields | Grant that the check requires |
+| ------ | ------- | ------ | ----------------------------- |
+| `command` | `axp.execution` `1.0` | `command`: shell string, run with `sh -c` | `proc.spawn` |
+| `capability` | `axp.execution` `1.0` | `name`: registry capability name. `params`: JSON object passed to the resolver | `tool:<name>` |
+| `code` | `axp.code` `0.1` (preview) | `code`: base64 WebAssembly component. `lang`: optional, must be `wasm-component` when present | None beyond the job capabilities check |
 
 The `cwd` field is relative to the workspace. The `capabilities` field lists job-level grants. Each job grant must fit inside the session grants.
 
-Code mode (`kind: "code"`) requires the default `codemode` feature on `axp-core` and `axp-transport`. Without `codemode`, `job.start` returns `-32003` (`NOT_IMPLEMENTED`).
+Code mode (`kind: "code"`) is a `0.1` preview (`axp.code`). It requires `--allow-code-jobs` on `axp serve` (off by default) and the `codemode` feature on `axp-core` and `axp-transport`. Without them, `job.start` returns `-32003` (`NOT_IMPLEMENTED`).
 
 ### Example: start a command job
 
@@ -205,15 +228,13 @@ Non-browser clients stream via `POST <base>/job/attach` with `Authorization: Bea
 | `ticket` | No | Single-use 30s attach ticket from `job.attach_ticket` (for `EventSource` / browser clients). |
 | `job_id` | Yes | Job to attach to (must match the ticket's bound `job_id` when `ticket` is used). |
 | `from_offset` | No | Sequence number to resume from. Default `0`. |
-| `format` | No | `log` (default) for `LogEventFrame`, or `structured` for `JobEventFrame`. |
+| `format` | No | `0.2.0` only: `log` (default) or `structured`. On `1.x`, `format` is undefined and streams always emit `JobEventFrame`. |
 
 When `Last-Event-ID` parses as a `u64`, the stream resumes at `id + 1` instead of `from_offset`. If the requested sequence falls outside the retained buffer, the endpoint returns `409 Conflict` (`-32005` `replay_gap` with `earliest_seq` and `latest_seq`).
 
 A session keeps the output of its most recent finished jobs, 128 by default. An older finished job without an `idempotency_key` is removed. An older job with a key keeps its status, result and artifacts, and loses its log and event stream: every read of them returns `replay_gap`.
 
-Each SSE event sets `id` to the sequence `seq`. By default (`format=log`), `data` holds `LogEventFrame` JSON (`job_id`, `seq`, `stream`, byte-array `data`, `ts_millis`).
-
-With `?format=structured`, `data` holds a `JobEventFrame` tagged by `kind`:
+Each SSE event sets `id` to the sequence `seq`. On `1.x` sessions (and on `0.2.0` with `format=structured`), `data` holds a `JobEventFrame` tagged by `kind`:
 
 | `kind` | Fields |
 | ------ | ------ |
@@ -271,4 +292,30 @@ The audit log does not record file writes or file reads.
 | -32004 | `UNAUTHORIZED` | The session is unknown, expired, or closing, or the `cap_token` is wrong. |
 | -32005 | `CONFLICT` | The `expected_revision`, `replay_gap` (`earliest_seq`, `latest_seq`), `idempotency_conflict`, or resource state conflicts. |
 
-JSON-RPC errors include structured `error.data` (`ErrorDetail`: `kind`, `retryable`, optional `retry_after_ms`, optional `field_path`, and optional `details` such as `details.reason`, `earliest_seq`, `latest_seq`, or `missing`).
+JSON-RPC errors include structured `error.data` (`ErrorDetail`: `kind`, `retryable`, optional `retry_after_ms`, optional `field_path`, and optional `details` such as `details.reason`, `earliest_seq`, `latest_seq`, or `missing`). See `schemas/v1.0/error-reasons.json` for the normative `details.reason` catalog.
+
+## CLI exit codes and `--json` output
+
+For `axp serve`, `connect`, `index`, `describe`, `run`, `artifact`, `disconnect`, and `state` (RFC 0010 §10):
+
+### Exit codes
+
+| Code | Meaning |
+| ---- | ------- |
+| `0` | Success |
+| `1` | Runtime or remote error |
+| `2` | CLI usage or argument validation error |
+| Job exit code | Returned by `axp run` when the remote job exits non-zero (non-exit failures return `1`) |
+
+### `--json` output
+
+| Command | `--json` output shape |
+| ------- | --------------------- |
+| `axp serve` | Not supported; prints startup line (`AXP runtime listening on ...`) |
+| `axp connect` | `{"url", "title", "protocol_version", "session_id", "granted_tier"}` |
+| `axp index` | `{"entries": [{"name", "desc"}], "next_cursor"?}` |
+| `axp describe <name>` | `{"signature", "schema", "output_schema"?, "annotations"?}` |
+| `axp run <cap>` | `{"job_id", "status", "result", "artifacts", "logs"}` |
+| `axp artifact get <id> -o <path>` | `{"id", "path", "content_type", "bytes", "sha256_verified"}` |
+| `axp disconnect` | `{"disconnected": true}` |
+| `axp state stop --state-dir <path>` | `{"state_dir", "stopped_keepers", "killed_groups", "finalized_jobs", "finalized_channels"}` |

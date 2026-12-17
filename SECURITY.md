@@ -15,7 +15,14 @@ We discuss the report and the fix with you in that private thread. We publish an
 
 ## Supported versions
 
-Until `1.0`, only the latest release gets security fixes. Upgrade to it to get a fix.
+Security support follows RFC 0010 §11:
+
+| Release line | Security fixes |
+| ------------ | -------------- |
+| Latest `1.x` minor (including its runtime crates, e.g. `axp-core` `0.x`) | Yes |
+| Older `1.x` minors | No (upgrade within `1.x` is compatible) |
+| Last `1.x` minor after `2.0.0` | 12 months after `2.0.0` |
+| `0.10.x` and older | No |
 
 Published advisories are on the [advisories page](https://github.com/ml-rust/axp/security/advisories). The `Security` sections of the [changelog](CHANGELOG.md) list every security fix.
 
@@ -30,9 +37,11 @@ Report anything that lets a client, a job or a guest do more than its grants and
 - A tier or a grant is reported as enforced when it is not.
 - One client stops the server for all clients.
 
-These are known limits:
+These are known limits and operator switches:
 
 - `dev-none` confines nothing. It runs only with `--allow-dev-none`.
+- `axp.code` (`0.1` preview) runs WebAssembly components inside the server process. It is disabled by default; enable only with `--allow-code-jobs`.
+- `0.2.0` sessions ignore unknown request fields and treat bare words as tool grants. Pass `--min-protocol-version 1.0.0` to refuse `0.2.0` sessions.
 - The server speaks plain HTTP. Put a TLS proxy in front of it for remote use.
 - An operating system sandbox shares the host kernel, so it does not stop a kernel exploit.
 - A sandbox does not stop prompt injection. It limits what an injected agent can do.
