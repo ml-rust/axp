@@ -2950,7 +2950,7 @@ mod tests {
             KeeperSpawnRequest, recv_control_buffered, send_control_async,
             write_test_keeper_wrapper,
         };
-        use crate::keeper::link::connect_and_authenticate;
+        use crate::keeper::link::{TEST_RECONNECT_WAIT, connect_and_authenticate_with_timeout};
         use crate::keeper::protocol::{KeeperControl, KeeperKind, KeeperSpawnSpec};
         use crate::keeper::records::{
             KeeperExitReason, create_keeper_dir, generate_keeper_key, is_keeper_identity_alive,
@@ -3162,11 +3162,12 @@ mod tests {
 
         // Reconnect and authenticate as a restarted server.
         let kd = keeper_dir.clone();
-        let mut reattached =
-            tokio::task::spawn_blocking(move || connect_and_authenticate(&kd, &key))
-                .await
-                .expect("join")
-                .expect("reattach auth");
+        let mut reattached = tokio::task::spawn_blocking(move || {
+            connect_and_authenticate_with_timeout(&kd, &key, TEST_RECONNECT_WAIT)
+        })
+        .await
+        .expect("join")
+        .expect("reattach auth");
 
         match reattached.recv_control().expect("recv hello") {
             KeeperControl::Hello { owner, kind, .. } => {
@@ -3334,11 +3335,12 @@ mod tests {
             .expect("send second LeaseCommit");
         drop(reattached);
         let kd = keeper_dir.clone();
-        let mut reattached =
-            tokio::task::spawn_blocking(move || connect_and_authenticate(&kd, &key))
-                .await
-                .expect("join")
-                .expect("reattach after the lost reply");
+        let mut reattached = tokio::task::spawn_blocking(move || {
+            connect_and_authenticate_with_timeout(&kd, &key, TEST_RECONNECT_WAIT)
+        })
+        .await
+        .expect("join")
+        .expect("reattach after the lost reply");
         reattached
             .send_control(&KeeperControl::StatusReq)
             .expect("send StatusReq after the lost reply");
@@ -3392,7 +3394,7 @@ mod tests {
         use crate::keeper::job_runner::{
             KeeperSpawnRequest, send_control_async, write_test_keeper_wrapper,
         };
-        use crate::keeper::link::connect_and_authenticate;
+        use crate::keeper::link::{TEST_RECONNECT_WAIT, connect_and_authenticate_with_timeout};
         use crate::keeper::protocol::{KeeperControl, KeeperSpawnSpec};
         use crate::keeper::records::{
             KeeperExitReason, create_keeper_dir, generate_keeper_key, read_and_verify_exit,
@@ -3465,11 +3467,12 @@ mod tests {
 
         std::fs::write(&trig1, b"go").expect("trigger 1");
         let kd1_clone = kd1.clone();
-        let mut reattached =
-            tokio::task::spawn_blocking(move || connect_and_authenticate(&kd1_clone, &key1))
-                .await
-                .expect("join")
-                .expect("auth 1");
+        let mut reattached = tokio::task::spawn_blocking(move || {
+            connect_and_authenticate_with_timeout(&kd1_clone, &key1, TEST_RECONNECT_WAIT)
+        })
+        .await
+        .expect("join")
+        .expect("auth 1");
         assert!(matches!(
             reattached.recv_control().expect("hello"),
             KeeperControl::Hello { .. }

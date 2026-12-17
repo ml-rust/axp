@@ -2884,7 +2884,7 @@ mod tests {
         use axp_sandbox::{EnforcementTier, SandboxPolicy};
 
         use crate::job::log::{FileJobReplayLog, InMemoryJobReplayLog};
-        use crate::keeper::link::connect_and_authenticate;
+        use crate::keeper::link::{TEST_RECONNECT_WAIT, connect_and_authenticate_with_timeout};
         use crate::keeper::records::{
             create_keeper_dir, generate_keeper_key, is_keeper_identity_alive, read_and_verify_exit,
             read_identity, write_key_file,
@@ -2992,11 +2992,12 @@ mod tests {
         drop(conn.link);
 
         let kd = keeper_dir.clone();
-        let mut reattached =
-            tokio::task::spawn_blocking(move || connect_and_authenticate(&kd, &key))
-                .await
-                .expect("join")
-                .expect("reattach auth");
+        let mut reattached = tokio::task::spawn_blocking(move || {
+            connect_and_authenticate_with_timeout(&kd, &key, TEST_RECONNECT_WAIT)
+        })
+        .await
+        .expect("join")
+        .expect("reattach auth");
 
         // Keeper sends Hello upon authenticated reconnect.
         match reattached.recv_control().expect("recv hello") {
@@ -3234,7 +3235,7 @@ mod tests {
     async fn env_tree_keeper_drains_past_the_pipe_buffer_without_a_server() {
         use std::io::Write as _;
 
-        use crate::keeper::link::connect_and_authenticate;
+        use crate::keeper::link::{TEST_RECONNECT_WAIT, connect_and_authenticate_with_timeout};
         use crate::keeper::records::read_and_verify_exit;
         use crate::keeper::tail_reader::JobLogTailReader;
 
@@ -3262,7 +3263,9 @@ mod tests {
         // The streams ended. The exit comes from the next runtime.
         let link_dir = keeper_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let mut link = connect_and_authenticate(&link_dir, &key).expect("reconnect");
+            let mut link =
+                connect_and_authenticate_with_timeout(&link_dir, &key, TEST_RECONNECT_WAIT)
+                    .expect("reconnect");
             assert!(matches!(
                 link.recv_control().expect("hello"),
                 KeeperControl::Hello { .. }
@@ -3438,7 +3441,7 @@ mod tests {
         use axp_sandbox::{EnforcementTier, SandboxPolicy};
 
         use crate::job::log::FileJobReplayLog;
-        use crate::keeper::link::connect_and_authenticate;
+        use crate::keeper::link::{TEST_RECONNECT_WAIT, connect_and_authenticate_with_timeout};
         use crate::keeper::records::{
             create_keeper_dir, generate_keeper_key, read_and_verify_exit, write_key_file,
         };
@@ -3511,7 +3514,8 @@ mod tests {
         let mut reattached = tokio::time::timeout(
             Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {
-                let mut link = connect_and_authenticate(&kdir_clone, &key)?;
+                let mut link =
+                    connect_and_authenticate_with_timeout(&kdir_clone, &key, TEST_RECONNECT_WAIT)?;
                 let _hello = link.recv_control()?;
                 link.send_control(&KeeperControl::StatusReq)?;
                 let status = loop {
