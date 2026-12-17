@@ -712,3 +712,89 @@ fn v3_downgrade_refusal_leaves_database_bytes_and_schema_untouched() {
     let version = u64::from_le_bytes(raw.value().try_into().expect("8-byte u64"));
     assert_eq!(version, 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn read_only_state_dir_fails_closed_without_corrupting_store() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+    let state_dir = dir.path().join("state");
+
+    let (sid, token) = boot(dir.path(), |runtime, _| async move {
+        spawn_session(&runtime, ws_path, v02_options())
+    });
+
+    if is_root(&state_dir) {
+        return;
+    }
+
+    let path = db_path(dir.path());
+    {
+        let _dir_guard = ModeGuard::set(state_dir.clone(), 0o500, 0o700);
+        let _db_guard = ModeGuard::set(path, 0o400, 0o600);
+
+        let err = try_enable_durable(dir.path())
+            .expect_err("read-only durable state dir must fail closed");
+        assert!(matches!(err, Error::DurableState { .. }), "got {err:?}");
+    }
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(restored.session_ids.contains(&sid));
+        assert!(runtime.sessions().authorize(&sid, &token));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn v1_to_v2_migration_preserves_idempotency_fingerprint_and_rejects_mismatch() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path();
+
+    let (sid, jid) = boot(dir.path(), |runtime, _| async move {
+        let (sid, _) = spawn_session(&runtime, ws_path, v02_options());
+        let mut req = command(&sid, "echo v1-idem-original");
+        req.idempotency_key = Some("v1-idem-key".to_owned());
+        let jid = runtime.start_job(&req).await.expect("start job");
+        let status = wait_status(&runtime, &sid, &jid, |s| {
+            matches!(s, JobStatusProto::Exited { .. })
+        })
+        .await;
+        assert_eq!(status, JobStatusProto::Exited { code: 0 });
+        (sid, jid)
+    });
+
+    let path = db_path(dir.path());
+    {
+        let db = Database::open(&path).expect("open redb");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(META).expect("open meta");
+            meta.insert(META_SCHEMA, 1u64.to_le_bytes().as_slice())
+                .expect("write schema 1");
+        }
+        txn.commit().expect("commit");
+    }
+
+    boot(dir.path(), |runtime, _| async move {
+        let mut retry_req = command(&sid, "echo v1-idem-original");
+        retry_req.idempotency_key = Some("v1-idem-key".to_owned());
+        let retried = runtime
+            .start_job(&retry_req)
+            .await
+            .expect("identical retry must deduplicate after v1->v2 migration");
+        assert_eq!(retried, jid);
+
+        let mut conflict_req = command(&sid, "echo v1-idem-different");
+        conflict_req.idempotency_key = Some("v1-idem-key".to_owned());
+        let err = runtime
+            .start_job(&conflict_req)
+            .await
+            .expect_err("conflicting retry must be rejected after v1->v2 migration");
+        assert!(
+            matches!(err, Error::IdempotencyConflict),
+            "expected IdempotencyConflict, got {err:?}"
+        );
+    });
+}

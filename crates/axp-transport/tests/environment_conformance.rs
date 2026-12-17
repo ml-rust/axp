@@ -1680,6 +1680,58 @@ async fn rfc0006_05_oci_live_podman_isolation() {
     let out = std::fs::read_to_string(rw_dir.path().join("out.txt")).expect("read rw out.txt");
     assert_eq!(out.trim(), "ok");
 
+    // Negative net.egress_scope check: ungranted outbound egress from inside the container must fail.
+    let egress_start = assert_rpc_ok(
+        &srv.rpc(
+            "job.start",
+            json!({
+                "session_id": c_sid,
+                "cap_token": c_tok,
+                "idempotency_key": "live-oci-egress-deny",
+                "kind": "command",
+                "command": "sh -c 'nc -w 2 1.1.1.1 80 >/dev/null 2>&1 || wget -T 2 -qO- http://1.1.1.1/ >/dev/null 2>&1'"
+            }),
+        )
+        .await,
+    );
+    let egress_job_id = egress_start["job_id"]
+        .as_str()
+        .expect("egress job_id")
+        .to_owned();
+    let egress_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let egress_status = loop {
+        let st = assert_rpc_ok(
+            &srv.rpc(
+                "job.status",
+                json!({
+                    "session_id": c_sid,
+                    "cap_token": c_tok,
+                    "job_id": egress_job_id
+                }),
+            )
+            .await,
+        );
+        let state = st["status"]["status"].as_str().unwrap_or("");
+        if matches!(state, "exited" | "killed" | "failed" | "interrupted") {
+            break st;
+        }
+        assert!(
+            tokio::time::Instant::now() < egress_deadline,
+            "egress deny job {egress_job_id} did not reach terminal state within 15s: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        egress_status["status"]["status"].as_str(),
+        Some("exited"),
+        "expected exited status for blocked egress probe: {egress_status}"
+    );
+    assert_ne!(
+        egress_status["status"]["code"].as_i64(),
+        Some(0),
+        "ungranted outbound egress must fail inside OCI container: {egress_status}"
+    );
+
     let rem = client
         .environment_remove(&EnvironmentRemoveRequest {
             session_id: sess.session_id.clone(),
