@@ -18,8 +18,8 @@ pub use channel::{
     settle_up_seq,
 };
 pub use client::{
-    AttachJobOptions, AttachedJob, AttachedJobEvents, Client, ClientBuilder, StateSubscription,
-    select_protocol_version_from_discovery,
+    AttachJobOptions, AttachedJob, AttachedJobEvents, Client, ClientBuilder, OpenSessionOptions,
+    StateSubscription, select_protocol_version_from_discovery,
 };
 pub use error::{Error, Result, RpcError};
 pub use local::{
