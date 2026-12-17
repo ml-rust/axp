@@ -38,7 +38,7 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 | Local processes | `command` jobs run under the OS sandbox: Landlock and seccomp on Linux, Seatbelt on macOS, AppContainer/LPAC, Job Object, and ConPTY on Windows (`process-token`). |
 | Native applications | The application embeds the runtime (`AxpRuntime`), registers its functions as capabilities (`InProcessProvider`), and publishes live state (`StateProvider`). |
 | External APIs | MCP servers and bridge programs mount as capabilities. See [MCP](#mcp). |
-| WebAssembly code | `code` jobs run WebAssembly components through `wasmtime`. |
+| WebAssembly code | `code` jobs run WebAssembly components through `wasmtime`, inside the server process. The server offers them only when started with `--allow-code-jobs`. |
 | Remote hosts | `axp serve --addr` listens on TCP with a bootstrap token. The server speaks plain HTTP, so put a TLS proxy in front of it. `axp-client` connects over HTTPS. |
 | Containers | `axp.environment` `0.1` manages OCI containers through `axp-env-oci` (rootless Podman) and `axp-env-agent` (Linux PID-1 guest agent). |
 | Virtual machines | `axp.environment` `0.1` manages lightweight Linux VMs via `vz` (macOS Virtualization.framework) and `hcs` (Windows HCS), advertising `env.kernel_isolation` and managed via `axp env image add` / `axp env kit add`. |
@@ -51,7 +51,7 @@ Rust 1.88 or later is required.
 cargo install axp-cli
 ```
 
-This installs the `axp` binary: the server (`axp serve`) and a command-line client.
+This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo skips pre-releases. To install one, name it: `cargo install axp-cli --version 1.0.0-rc.1`.
 
 The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
 
@@ -71,12 +71,14 @@ cargo add axp-client               # client
 | ----- | ------- | ---------------- | ----------------- |
 | `axp-proto` | `1.0.0` | None | `rkyv`, `preview` |
 | `axp-client` | `1.0.0` | None | `tls` (`reqwest/rustls`), `preview` |
-| `axp-cli` | `1.0.0` | `tls` | `env-oci`, `env-vz`, `env-hcs` (enable `--env-config` on `axp serve`) |
+| `axp-cli` | `1.0.0` | None. Always built with TLS for `https://` URLs. | `env-oci`, `env-vz`, `env-hcs` (enable `--env-config` on `axp serve`) |
 | `axp-core` | `0.x` | `codemode` | Disable default features to leave out `wasmtime`. |
-| `axp-transport` | `0.x` | `codemode` | `sonic`, `env-oci` |
+| `axp-transport` | `0.x` | `codemode` | `sonic` |
 | `axp-env-oci` | `0.x` | None | Rootless Podman environment provider |
 | `axp-env-agent` | `0.x` | None | Static Linux PID-1 guest agent |
-| `axp-conformance` | `0.x` | None | Protocol `1.0.0` black-box conformance runner |
+| `axp-conformance` | `0.x` | None | Protocol `1.0.0` black-box conformance runner. Not published to crates.io: run it from a checkout of this repository. |
+
+`axp-proto`, `axp-client` and `axp-cli` follow Cargo SemVer from `1.0.0`. The other crates stay on `0.x`, and a breaking change raises their minor version. A release tag `vX.Y.Z` sets the version of the first three. The changelog of each release names the version of the others.
 
 ## Quick start
 
@@ -127,7 +129,7 @@ run() {
   curl -sN --unix-socket "$SOCK" http://localhost/job/attach \
     -H 'content-type: application/json' -H "authorization: Bearer $TOKEN" \
     -d "{\"session_id\":\"$SID\",\"job_id\":\"$JOB\",\"from_offset\":0}" \
-    | sed -n 's/^data: //p' | jq -r 'select(.kind=="log") | .data' | base64 -d
+    | sed -n 's/^data: //p' | jq -j 'select(.kind=="log") | .data | @base64d'
 }
 
 run 'cat hello.txt'
@@ -172,12 +174,12 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 | `--summary <TEXT>` | Generic AXP summary | One-line summary in discovery responses. |
 | `--allow-non-loopback` | `false` | Allow binding to a non-loopback IP address. |
 | `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier, which has no sandbox. |
-| `--allow-code-jobs` | `false` | `[preview]` Allow sessions to submit `code` jobs (`axp.code` `0.1`). |
-| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted protocol version (`0.2.0` or `1.0.0`). |
+| `--allow-code-jobs` | `false` | `[preview]` Allow sessions to submit `code` jobs (`axp.code` `0.1`). The code runs inside the server process. |
+| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted protocol version (`0.2.0` or `1.0.0`). Use `1.0.0` to refuse the deprecated `0.2.0`. No value accepts `0.1.0`. |
 | `--workspace-root <PATH>` | None | Restrict session workspaces to this directory (repeatable). |
-| `--default-workspace <PATH>` | None | Scratch workspace root for sessions that name no workspace. |
+| `--default-workspace <PATH>` | None | Each session that names no workspace gets a new empty directory under this path. The server removes it when the session ends. |
 | `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
-| `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). |
+| `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). Name a tool as `tool:<name>`. The server does not start with a bare tool name. |
 | `--bootstrap-token-file <PATH>` | None | File with the bootstrap token for `session.open` and MCP sessions. |
 | `--allow-host <HOST>` | None | Extra HTTP `Host` header value to accept (repeatable). |
 | `--mcp-provider <id>` | None | Provider id for one static MCP tool. Use with the other three `--mcp-*` flags. |
@@ -191,6 +193,8 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
 | `--max-keepers <N>` | `256` | Maximum concurrent keeper processes when `--reattach-window-secs` is nonzero. |
 
 ### Keeping sessions across a restart
+
+**Upgrade from `0.10.x`:** the first `1.x` server that opens a `--state-dir` converts it to a new format. The conversion goes one way. Before the upgrade, copy the whole state directory while the server is stopped. A `0.10.x` server refuses the converted directory, so a downgrade needs your copy. Sessions that use protocol `0.1.0` end at the upgrade.
 
 Without `--state-dir`, a restart ends every session and job. With `--state-dir` and `--reattach-window-secs 0` (the default), `session.open` reports `lifecycle.durable: true`. Unfinished jobs and open terminal channels then end as `interrupted` at restart or shutdown. With `--reattach-window-secs <N>` (`N > 0`), command jobs and terminal channels keep running for up to `N` seconds without a server:
 
@@ -225,14 +229,14 @@ Each session declares a sandbox tier. A job stops with an error when the host ca
 | `kernel-lsm` | Landlock limits file access, `rlimit` caps resources, and seccomp-bpf blocks `ptrace`, `process_vm_readv`, `process_vm_writev` and io_uring calls. | Linux with Landlock. Other systems stop job start with an error. |
 | `process-token` | Seatbelt (`sandbox_init`) and `rlimit` (best effort) on macOS; AppContainer/LPAC, Win32 Job Object, and ConPTY on Windows. | macOS and Windows. Linux stops job start with an error. |
 | `dev-none` | None (Win32 Job Object process-tree teardown on Windows). | All systems. Requires `--allow-dev-none`. |
-| `container` | OCI container or VM isolation via `axp-env-oci`, `axp-env-vz`, or `axp-env-hcs` (when bound to an `environment` resource). | Linux (`env-oci`), macOS (`env-vz`), Windows (`env-hcs`). Unbound sessions stop with `environment_required`. |
+| `container` | OCI container or VM isolation via `axp-env-oci`, `axp-env-vz`, or `axp-env-hcs` (when bound to an `environment` resource). | Linux (`env-oci`), macOS (`env-vz`), Windows (`env-hcs`). A session with no bound environment opens when no grant needs an enforcer. Its `command` jobs stop with `environment_required`. |
 
 | Grant | Enforced by | Notes |
 | ----- | ----------- | ----- |
-| `fs.read(<path>)` | Landlock (`kernel-lsm`), Seatbelt (macOS `process-token`), or LPAC AppContainer ACLs (Windows `process-token`) | Protocol `0.2.0` requires an explicit `fs.read($workspace)` to read the workspace. |
+| `fs.read(<path>)` | Landlock (`kernel-lsm`), Seatbelt (macOS `process-token`), or LPAC AppContainer ACLs (Windows `process-token`) | A session reads its workspace only with an explicit `fs.read($workspace)`. No version grants it implicitly. |
 | `fs.write(<path>)` | Landlock (`kernel-lsm`), Seatbelt (macOS `process-token`), or LPAC AppContainer ACLs (Windows `process-token`) | The workspace is read-only unless a write grant covers it. |
 | `proc.spawn` | AXP runtime (+ Win32 Job Object on Windows) | Required for `command` jobs. The seccomp filter does not block `execve`. |
-| `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. |
+| `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. A bare name such as `read_file` fails with `unknown_grant` on a `1.x` session. |
 | `artifact.read(<sha256>\|*)` | Transport check | Checked on `GET <base>/artifacts/{id}` and MCP `artifact://` reads. |
 | `net.connect(<host>[:<port>])` | Egress proxy + OS sandbox (Linux `kernel-lsm`, macOS `process-token`, `container`) | Enforces `net.egress_scope` via a per-tree HTTP/SOCKS5 proxy and OS/container network confinement; fails closed (`grant_unenforced`) when unavailable, and always on Windows `process-token`. |
 | `pty.open` | AXP runtime + OS sandbox (Linux/macOS/Windows) | Expands to terminal channel grants when `axp.terminal` `0.1` is negotiated on Linux, macOS, or Windows; stops `session.open` with `grant_unimplemented` without `axp.terminal`. |
@@ -266,13 +270,13 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 | Area | Functions |
 | ---- | --------- |
 | Connection | `Client::new`, `Client::new_unix` (`unix://` URLs), `Client::connect_local`, `discover`, and the free function `discover_local` |
-| Sessions | `open_session`, `open_session_with_token`, `delegate_session`, `close_session`, `session_audit` |
+| Sessions | `open_session`, `open_session_with_token`, `open_session_with_options`, `delegate_session`, `close_session`, `session_audit` |
 | Discovery and state | `index`, `describe`, `describe_batch`, `list_state`, `read_state`, `read_state_batch`, `subscribe_state` |
-| Jobs | `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `respond_job`, `attach_job_stream`, `attach_job_events_stream` |
-| Channels | `open_channel`, `channel_status`, `list_channels`, `close_channel`, `channel_attach_ticket`, `attach_channel` (`ChannelConnection` over TCP and Unix sockets) |
+| Jobs | `start_job`, `start_job_wait`, `run_tool_sync`, `job_status`, `cancel_job`, `respond_job`, `attach_ticket`, `attach_job`, `attach_job_stream`, `attach_job_events_stream` |
+| Channels (feature `preview`) | `channel_open`, `channel_status`, `channel_list`, `channel_close`, `channel_attach_ticket`, `channel_attach` (`ChannelConnection` over TCP and Unix sockets), `lease_acquire`, `lease_renew`, `lease_release` |
 | Artifacts | `put_artifact`, `get_artifact`, `get_artifact_range`, `download_artifact_to_writer` (checks SHA-256 while streaming) |
 
-`axp-client` speaks plain HTTP by default. For `https://` URLs, enable the `tls` feature or pass a TLS-enabled `reqwest::Client` through `with_http_client`.
+`axp-client` speaks plain HTTP by default. For `https://` URLs, enable the `tls` feature. `Client::builder` sets timeouts, `TCP_NODELAY` and the `User-Agent`.
 
 ## Not available yet
 
@@ -285,7 +289,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 | ------- | ------- |
 | `axp-proto`, `axp-client`, `axp-cli` `1.0.0` | Wire types, client SDK, and CLI binary (Cargo SemVer). |
 | Runtime crates `0.x` | Server and provider crates (`axp-core`, `axp-transport`, etc.). |
-| Protocol `1.0.0` | The wire contract a client sends as `protocol_version` in `session.open`. `0.2.0` is deprecated; `0.1.0` is refused. |
+| Protocol `1.0.0` | The wire contract a client sends as `protocol_version` in `session.open`. `0.2.0` is deprecated. `0.1.0` is refused, and so is a `session.open` that omits `protocol_version`. Send `1.0.0`. |
 | Stable profile `1.0` | Stable profile contract (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`), matching the session's `major.minor`. |
 | Preview profile `0.x` | Exact-versioned preview profiles (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`). |
 

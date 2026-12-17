@@ -6,9 +6,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Protocol `1.0.0`. Send `"protocol_version": "1.0.0"` in `session.open`. The schemas are in `schemas/v1.0/`.
+- `axp-conformance` checks any AXP server or client, in any language. See `docs/CONFORMANCE.md`.
+- `schemas/v1.0/error-reasons.json` lists every `details.reason` the server emits.
+- `--min-protocol-version` on `axp serve` sets the oldest protocol version that a session can use. Pass `1.0.0` to refuse `0.2.0`.
+- `axp serve --allow-code-jobs` turns on `code` jobs.
+- The discovery document lists `supported_versions`.
+- `1.x` sessions refuse unknown request fields, unknown enum values and integers above `2^53 - 1`, and name the field.
+- `axp-client` has `Client::builder`, `open_session_with_options` and a `preview` feature for the `0.x` profiles.
+
+### Changed
+
+- `code` jobs are off by default, and they run inside the server process. Pass `--allow-code-jobs` to use them. A restored session keeps its place and loses `axp.code`.
+- `tool:<name>` is the only way to grant a tool. A bare name in `--default-capability`, a config file or a template stops `axp serve` with an error. A `1.x` request with a bare name fails with `unknown_grant`, and `axp-client` refuses to send one.
+- A `session.open` with an unknown `sandbox_tier` fails and lists the accepted values.
+- The state directory has a new format, and the first `1.x` server that opens it converts it. The conversion goes one way. Before you upgrade, copy the state directory while the server is stopped. A downgrade needs that copy.
+- `axp run` exits with the exit code of the job, from 1 to 255. Any other error exits with `1`.
+- An embedder that uses the Rust crates must change its code:
+  - `axp_proto::PROTOCOL_VERSION` is `1.0.0`. `SUPPORTED_PROTOCOL_VERSIONS` no longer lists `0.1.0`.
+  - Wire structs and enums are `#[non_exhaustive]`. Build them with their constructors and match with a wildcard arm.
+  - `Client::with_http_client` is gone. Use `Client::builder`.
+  - `CapabilitySet::from_wire` is `from_wire_lenient` (client requests on `0.2.0`) or `from_wire_strict_indexed` (operator input).
+  - `ServerPolicy` no longer has public `default_capabilities` and `max_capabilities` fields. Set them with `with_default_capabilities_wire` and `with_max_capabilities_wire`, which parse strictly and return an error.
+  - `DelegatedSession` no longer has the `is_v0_2` field.
+  - `AxpRuntime::enable_durable_with_reattach_and_policy` takes a `RestorePolicy` that chooses which stored sessions survive a restore.
+
+### Deprecated
+
+- Protocol `0.2.0`. It still works. Move to `1.0.0`.
+
+### Removed
+
+- Protocol `0.1.0`. A client must now send `protocol_version`. To move to `1.0.0`, put the workspace in `resources` and add `fs.read($workspace)` to `capabilities`.
+- Automatic read access to the workspace. Ask for `fs.read($workspace)`.
+
+### Fixed
+
+- A corrupt or truncated state database stops the server with an error. It no longer starts with empty state.
+- Dropping an egress proxy closes its open tunnels.
+- A terminal channel closes and frees its lease when its keeper link fails during a reconnect.
+- macOS: jobs under `process-token` can start programs from the workspace and load their libraries.
+- macOS: a sandbox start error names the step that failed and the system error.
+
 ### Security
 
-- Unauthenticated MCP auto-session mode now requires a loopback TCP peer or Unix socket in addition to a loopback `Host` header; do not enable it behind a local reverse proxy.
+- The MCP mode without a token accepts only connections from the same machine. Do not put a reverse proxy in front of it.
 
 ## [0.10.2] - 2026-12-16
 
