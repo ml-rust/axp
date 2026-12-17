@@ -202,10 +202,14 @@ impl Server {
                 "sandbox_tier": "dev-none",
                 "capabilities": capabilities,
                 "profiles": {
-                    "axp.execution": ["0.2"],
+                    "axp.core": ["1.0"],
+                    "axp.execution": ["1.0"],
+                    "axp.state": ["1.0"],
+                    "axp.artifact": ["1.0"],
                     "axp.channel": ["0.1"],
                     "axp.terminal": ["0.1"],
                     "axp.lease": ["0.1"],
+                    "axp.code": ["0.1"],
                 },
             })))
             .await
@@ -1110,11 +1114,13 @@ async fn held_lease_is_never_reported_free_or_missing_after_a_restart() {
                 "channel.observe(terminal)",
             ],
             "profiles": {
-                "axp.execution": ["0.2"],
+                "axp.core": ["1.0"],
+                "axp.execution": ["1.0"],
+                "axp.state": ["1.0"],
+                "axp.artifact": ["1.0"],
                 "axp.channel": ["0.1"],
                 "axp.terminal": ["0.1"],
                 "axp.lease": ["0.1"],
-                "axp.state": ["0.2"],
             },
         })))
         .await
@@ -1571,6 +1577,7 @@ async fn code_job_has_no_keeper_and_ends_with_the_server() {
     std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let bridge = bridge.to_string_lossy().into_owned();
     let mcp = [
+        "--allow-code-jobs",
         "--mcp-provider",
         "test",
         "--mcp-tool",

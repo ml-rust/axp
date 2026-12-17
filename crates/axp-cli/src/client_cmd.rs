@@ -103,6 +103,10 @@ pub struct IndexArgs {
 pub struct DescribeArgs {
     /// Capability name to inspect.
     pub name: String,
+
+    /// Emit raw JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 /// Arguments for `axp run`.
@@ -144,6 +148,10 @@ pub struct ArtifactGetArgs {
     /// Allow overwriting an existing `-o` file or writing binary bytes to a TTY stdout.
     #[arg(long = "force")]
     pub force: bool,
+
+    /// Emit machine-readable JSON (when `-o` is used).
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 /// Arguments for `axp disconnect`.
@@ -152,6 +160,10 @@ pub struct DisconnectArgs {
     /// Suppress output.
     #[arg(long = "quiet")]
     pub quiet: bool,
+
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -159,6 +171,8 @@ struct SavedProfile {
     url: String,
     session_id: String,
     cap_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -494,7 +508,10 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         .workspace
         .as_ref()
         .map(|id| vec![ResourceRef::workspace(id.clone())]);
-    let mut open_req = SessionOpenRequest::v0_2();
+    let mut open_req = SessionOpenRequest::v1_0();
+    if let Some(ver) = axp_client::select_protocol_version_from_discovery(&discovery) {
+        open_req.protocol_version = Some(ver);
+    }
     open_req.sandbox_tier = tier;
     open_req.capabilities = caps.clone();
     open_req.resources = resources;
@@ -507,6 +524,7 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         url: url.clone(),
         session_id: session.session_id.0.clone(),
         cap_token: session.cap_token.clone(),
+        protocol_version: session.protocol_version.clone(),
         local_app,
         workspace: args.workspace,
         sandbox_tier: tier,
@@ -545,11 +563,15 @@ async fn try_reopen_local_profile(
         return Ok(None);
     };
     let conn = Client::connect_local(app)?;
+    let discovery = conn.client.discover().await?;
     let resources = profile
         .workspace
         .as_ref()
         .map(|id| vec![ResourceRef::workspace(id.clone())]);
-    let mut open_req = SessionOpenRequest::v0_2();
+    let mut open_req = SessionOpenRequest::v1_0();
+    if let Some(ver) = axp_client::select_protocol_version_from_discovery(&discovery) {
+        open_req.protocol_version = Some(ver);
+    }
     open_req.sandbox_tier = profile.sandbox_tier;
     open_req.capabilities = profile.capabilities.clone();
     open_req.resources = resources;
@@ -561,6 +583,7 @@ async fn try_reopen_local_profile(
         url: conn.manifest.url,
         session_id: session.session_id.0,
         cap_token: session.cap_token,
+        protocol_version: session.protocol_version,
         local_app: profile.local_app.clone(),
         workspace: profile.workspace.clone(),
         sandbox_tier: profile.sandbox_tier,
@@ -581,10 +604,18 @@ fn is_unauthorized(err: &axp_client::Error) -> bool {
     )
 }
 
+fn client_from_profile(profile: &SavedProfile) -> Result<Client, Box<dyn std::error::Error>> {
+    let client = Client::new(&profile.url)?;
+    if let Some(ver) = &profile.protocol_version {
+        client.register_session_version(&SessionId(profile.session_id.clone()), ver);
+    }
+    Ok(client)
+}
+
 /// Execute `axp index`.
 pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut profile = load_profile()?;
-    let mut client = Client::new(&profile.url)?;
+    let mut client = client_from_profile(&profile)?;
 
     let make_req = |p: &SavedProfile| {
         let mut req = IndexRequest::new(SessionId(p.session_id.clone()), p.cap_token.clone());
@@ -630,7 +661,7 @@ pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
 /// Execute `axp describe`.
 pub async fn describe(args: DescribeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut profile = load_profile()?;
-    let mut client = Client::new(&profile.url)?;
+    let mut client = client_from_profile(&profile)?;
 
     let make_req = |p: &SavedProfile| {
         DescribeRequest::new(
@@ -669,7 +700,7 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     }
 
     let mut profile = load_profile()?;
-    let mut client = Client::new(&profile.url)?;
+    let mut client = client_from_profile(&profile)?;
 
     let make_req = |p: &SavedProfile| {
         JobStartRequest::new(
@@ -832,7 +863,7 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
     }
 
     let mut profile = load_profile()?;
-    let mut client = Client::new(&profile.url)?;
+    let mut client = client_from_profile(&profile)?;
 
     if let Some(out_path) = &args.output {
         if let Ok(meta) = fs::symlink_metadata(out_path) {
@@ -918,10 +949,23 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
                     let _ = fs::remove_file(&tmp_path);
                     return Err(err.into());
                 }
-                eprintln!(
-                    "Saved {} ({ct}, {len} bytes, sha256 verified)",
-                    out_path.display()
-                );
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "id": args.id,
+                            "path": out_path.display().to_string(),
+                            "content_type": ct,
+                            "bytes": len,
+                            "sha256_verified": true,
+                        }))?
+                    );
+                } else {
+                    eprintln!(
+                        "Saved {} ({ct}, {len} bytes, sha256 verified)",
+                        out_path.display()
+                    );
+                }
                 Ok(())
             }
             Err(err) => {
@@ -978,7 +1022,7 @@ pub async fn disconnect(args: DisconnectArgs) -> Result<(), Box<dyn std::error::
     let path = default_profile_path()?;
     if let Ok(raw) = fs::read(&path)
         && let Ok(profile) = serde_json::from_slice::<SavedProfile>(&raw)
-        && let Ok(client) = Client::new(&profile.url)
+        && let Ok(client) = client_from_profile(&profile)
     {
         let _ = client
             .close_session(&SessionCloseRequest::new(
@@ -992,7 +1036,14 @@ pub async fn disconnect(args: DisconnectArgs) -> Result<(), Box<dyn std::error::
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    if !args.quiet {
+    if args.json && !args.quiet {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "disconnected": true,
+            }))?
+        );
+    } else if !args.quiet {
         println!("Disconnected.");
     }
     Ok(())
