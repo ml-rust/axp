@@ -1,6 +1,6 @@
 //! Async HTTP client and SSE stream wrapper for the AXP JSON-RPC API.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -38,7 +38,82 @@ pub struct Client {
     #[cfg_attr(not(feature = "preview"), allow(dead_code))]
     unix_socket: Option<PathBuf>,
     rpc_timeout: Option<std::time::Duration>,
-    session_versions: Arc<RwLock<HashMap<SessionId, String>>>,
+    session_versions: Arc<RwLock<HashMap<SessionId, KnownSession>>>,
+}
+
+/// What the client remembers about a session it can address.
+#[derive(Debug, Clone)]
+struct KnownSession {
+    version: String,
+    /// Set for sessions that came from `session.delegate`, so closing a parent
+    /// also drops the children that the server closes with it.
+    parent: Option<SessionId>,
+}
+
+/// Client-side options for [`Client::open_session_with_options`].
+///
+/// The options never go on the wire. They tell the client how to judge the
+/// `session.open` response.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct OpenSessionOptions {
+    optional_profiles: BTreeSet<String>,
+    bootstrap_token: Option<String>,
+}
+
+impl OpenSessionOptions {
+    /// Create options with no optional profile and no bootstrap token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accept a session that lacks `profile`.
+    ///
+    /// Without this, every profile named in the request's `profiles` must be in
+    /// the response. A name in `required_profiles` stays required.
+    #[must_use]
+    pub fn with_optional_profile(mut self, profile: impl Into<String>) -> Self {
+        self.optional_profiles.insert(profile.into());
+        self
+    }
+
+    /// Accept a session that lacks any of `profiles`.
+    #[must_use]
+    pub fn with_optional_profiles<I, S>(mut self, profiles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.optional_profiles
+            .extend(profiles.into_iter().map(Into::into));
+        self
+    }
+
+    /// Send `token` as the bootstrap bearer token of `session.open`.
+    #[must_use]
+    pub fn with_bootstrap_token(mut self, token: impl Into<String>) -> Self {
+        self.bootstrap_token = Some(token.into());
+        self
+    }
+
+    /// Return `true` when the caller marked `profile` as optional.
+    #[must_use]
+    pub fn is_optional_profile(&self, profile: &str) -> bool {
+        self.optional_profiles.contains(profile)
+    }
+}
+
+impl std::fmt::Debug for OpenSessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSessionOptions")
+            .field("optional_profiles", &self.optional_profiles)
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Builder for configuring and constructing a [`Client`].
@@ -416,11 +491,27 @@ impl Client {
 
     /// Record the negotiated protocol version for an externally opened session
     /// (for example, a persisted CLI profile across processes).
+    ///
+    /// Call this for every session that another client instance opened. Without
+    /// it the version is unknown, and these calls cannot pick the right wire
+    /// shape: [`Client::attach_job`], [`Client::attach_job_stream`] and
+    /// [`Client::attach_job_events_stream`]. Grant checks do not need it,
+    /// because an unknown version gets the strict checks of `1.x` and `0.2.0`.
+    ///
+    /// The client drops the record when [`Client::close_session`] succeeds.
     pub fn register_session_version(&self, id: &SessionId, version: impl Into<String>) {
-        self.session_versions
+        let mut map = self
+            .session_versions
             .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.clone(), version.into());
+            .unwrap_or_else(|p| p.into_inner());
+        let parent = map.get(id).and_then(|known| known.parent.clone());
+        map.insert(
+            id.clone(),
+            KnownSession {
+                version: version.into(),
+                parent,
+            },
+        );
     }
 
     /// Return the negotiated protocol version recorded for `id`, if known.
@@ -430,7 +521,38 @@ impl Client {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
-            .cloned()
+            .map(|known| known.version.clone())
+    }
+
+    fn register_child_session(&self, id: &SessionId, version: String, parent: &SessionId) {
+        self.session_versions
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.clone(),
+                KnownSession {
+                    version,
+                    parent: Some(parent.clone()),
+                },
+            );
+    }
+
+    /// Drop the record of `id` and of every session delegated from it. The
+    /// server closes a delegated subtree together with its root.
+    fn forget_session_tree(&self, id: &SessionId) {
+        let mut map = self
+            .session_versions
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut pending = vec![id.clone()];
+        while let Some(current) = pending.pop() {
+            map.remove(&current);
+            pending.extend(
+                map.iter()
+                    .filter(|(_, known)| known.parent.as_ref() == Some(&current))
+                    .map(|(child, _)| child.clone()),
+            );
+        }
     }
 
     /// Discover and connect to a running local AXP instance for `app` under
@@ -479,8 +601,12 @@ impl Client {
     }
 
     /// Open a workspace session.
+    ///
+    /// Every profile named in `request.profiles` must be in the response. Use
+    /// [`Client::open_session_with_options`] to accept a missing profile.
     pub async fn open_session(&self, request: &SessionOpenRequest) -> Result<SessionOpenResponse> {
-        self.open_session_with_optional_token(request, None).await
+        self.open_session_with_options(request, &OpenSessionOptions::default())
+            .await
     }
 
     /// Open a workspace session using a bootstrap bearer token.
@@ -489,28 +615,50 @@ impl Client {
         request: &SessionOpenRequest,
         bootstrap_token: &str,
     ) -> Result<SessionOpenResponse> {
-        self.open_session_with_optional_token(request, Some(bootstrap_token))
-            .await
+        self.open_session_with_options(
+            request,
+            &OpenSessionOptions::new().with_bootstrap_token(bootstrap_token),
+        )
+        .await
     }
 
-    async fn open_session_with_optional_token(
+    /// Open a workspace session and judge the response with `options`.
+    ///
+    /// The call fails with [`Error::UnsupportedByServer`] when the response
+    /// lacks a profile that the request named in `profiles` or
+    /// `required_profiles`, unless `options` marks that profile optional. A
+    /// `required_profiles` name is never optional. The same applies when the
+    /// response carries a protocol version that the request cannot get.
+    ///
+    /// When the response fails these checks the server has already opened the
+    /// session. The client then sends `session.close` for it, ignores the
+    /// outcome of that call, and returns the original error. The close runs
+    /// inside this future. A caller that drops the future during the close
+    /// abandons it, and the session stays open on the server.
+    pub async fn open_session_with_options(
         &self,
         request: &SessionOpenRequest,
-        bootstrap_token: Option<&str>,
+        options: &OpenSessionOptions,
     ) -> Result<SessionOpenResponse> {
+        let bootstrap_token = options.bootstrap_token.as_deref();
         let mut effective_req = request.clone();
         let target_version = match effective_req.protocol_version.as_deref() {
             Some(v) => v.to_owned(),
             None => {
-                effective_req.protocol_version = Some(axp_proto::PROTOCOL_VERSION_1_0.to_owned());
-                axp_proto::PROTOCOL_VERSION_1_0.to_owned()
+                let highest = format!("1.{}.0", axp_proto::MAX_V1_MINOR);
+                effective_req.protocol_version = Some(highest.clone());
+                highest
             }
         };
 
+        if axp_proto::is_v1_version(&target_version) {
+            refuse_fields_not_in_v1(request)?;
+        }
         if target_version == axp_proto::PROTOCOL_VERSION_0_2 {
-            effective_req = prepare_v0_2_open_request(&effective_req, false)?;
+            effective_req = prepare_v0_2_open_request(&effective_req)?;
         }
 
+        let mut requested_version = target_version.clone();
         let resp: SessionOpenResponse = match rpc::call_with_bearer(
             &self.http,
             &self.base_url,
@@ -526,7 +674,8 @@ impl Client {
                 if axp_proto::is_v1_version(&target_version)
                     && is_pre_v1_unsupported_protocol_error(&err) =>
             {
-                let fallback_req = prepare_v0_2_open_request(request, true)?;
+                let fallback_req = prepare_v0_2_open_request(request)?;
+                requested_version = axp_proto::PROTOCOL_VERSION_0_2.to_owned();
                 rpc::call_with_bearer(
                     &self.http,
                     &self.base_url,
@@ -540,25 +689,19 @@ impl Client {
             Err(err) => return Err(err),
         };
 
-        if let Some(required) = &request.required_profiles {
-            for profile_name in required {
-                let present = resp
-                    .profiles
-                    .as_ref()
-                    .is_some_and(|profiles| profiles.contains_key(profile_name));
-                if !present {
-                    return Err(Error::UnsupportedByServer(format!(
-                        "server did not negotiate required profile `{profile_name}`"
-                    )));
-                }
+        match check_open_response(request, options, &requested_version, &resp) {
+            Ok(version) => {
+                self.register_session_version(&resp.session_id, version);
+                Ok(resp)
+            }
+            Err(err) => {
+                // The server holds the session now. Close it so it does not
+                // outlive this call. The caller gets the original error.
+                let close = SessionCloseRequest::new(resp.session_id.clone(), resp.cap_token);
+                let _ = self.close_session(&close).await;
+                Err(err)
             }
         }
-
-        if let Some(version) = &resp.protocol_version {
-            self.register_session_version(&resp.session_id, version);
-        }
-
-        Ok(resp)
     }
 
     /// Delegate an attenuated child session from a live parent session.
@@ -567,22 +710,29 @@ impl Client {
         request: &SessionDelegateRequest,
     ) -> Result<SessionDelegateResponse> {
         let parent_version = self.session_version(&request.session_id);
-        if parent_version.as_deref() == Some(axp_proto::PROTOCOL_VERSION_0_2) {
+        if needs_client_grant_check(parent_version.as_deref()) {
             validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
         }
         let resp: SessionDelegateResponse = self.rpc("session.delegate", request).await?;
         if let Some(version) = parent_version {
-            self.register_session_version(&resp.session_id, version);
+            self.register_child_session(&resp.session_id, version, &request.session_id);
         }
         Ok(resp)
     }
 
     /// Close a live workspace session.
+    ///
+    /// A successful close also drops the client's record of the session and of
+    /// the sessions delegated from it. An error keeps the record: the server
+    /// answers `unauthorized` both for a session that no longer exists and for
+    /// a wrong `cap_token`, so the client cannot tell the two apart.
     pub async fn close_session(
         &self,
         request: &SessionCloseRequest,
     ) -> Result<SessionCloseResponse> {
-        self.rpc("session.close", request).await
+        let resp = self.rpc("session.close", request).await?;
+        self.forget_session_tree(&request.session_id);
+        Ok(resp)
     }
 
     /// Return audit events for a live workspace session.
@@ -699,9 +849,7 @@ impl Client {
 
     /// Start a job.
     pub async fn start_job(&self, request: &JobStartRequest) -> Result<JobStartResponse> {
-        if self.session_version(&request.session_id).as_deref()
-            == Some(axp_proto::PROTOCOL_VERSION_0_2)
-        {
+        if needs_client_grant_check(self.session_version(&request.session_id).as_deref()) {
             validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
         }
         self.rpc("job.start", request).await
@@ -784,9 +932,7 @@ impl Client {
         &self,
         request: &axp_proto::EnvironmentCreateRequest,
     ) -> Result<axp_proto::EnvironmentCreateResponse> {
-        if self.session_version(&request.session_id).as_deref()
-            == Some(axp_proto::PROTOCOL_VERSION_0_2)
-        {
+        if needs_client_grant_check(self.session_version(&request.session_id).as_deref()) {
             validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
         }
         self.rpc("environment.create", request).await
@@ -1018,6 +1164,11 @@ impl Client {
     ///
     /// This helper is intended for already-terminal jobs or otherwise finite
     /// streams. It waits for the HTTP response body to complete.
+    ///
+    /// The call fails when the session is known to be `1.x`. For a session that
+    /// another client opened, call [`Client::register_session_version`] first:
+    /// an unknown version is treated as `0.2.0`, and a `1.x` server then answers
+    /// with frames that this call cannot decode.
     pub async fn attach_job(&self, request: &JobAttachRequest) -> Result<Vec<LogEventFrame>> {
         if self
             .session_version(&request.session_id)
@@ -1071,6 +1222,12 @@ impl Client {
     }
 
     /// Open a resumable structured `job.attach` SSE stream.
+    ///
+    /// A `0.2.0` session gets `format=structured`. Any other session gets no
+    /// `format`, because `1.x` does not define it. For a session that another
+    /// client opened, call [`Client::register_session_version`] first: a `0.2.0`
+    /// session with an unknown version gets log frames, which this stream
+    /// refuses to decode.
     pub async fn attach_job_events_stream(
         &self,
         request: &JobAttachRequest,
@@ -1383,10 +1540,9 @@ fn is_pre_v1_unsupported_protocol_error(err: &Error) -> bool {
     is_unsupported && !has_supported_versions
 }
 
-fn prepare_v0_2_open_request(
-    request: &SessionOpenRequest,
-    translate_stable_profiles: bool,
-) -> Result<SessionOpenRequest> {
+/// Build the `0.2.0` form of `request`. It refuses input that `0.2.0` cannot
+/// carry, because a `0.2.0` server would drop it without an error.
+fn prepare_v0_2_open_request(request: &SessionOpenRequest) -> Result<SessionOpenRequest> {
     if let Some(caps) = &request.capabilities {
         validate_strict_capabilities_slice(caps, "/capabilities")?;
     }
@@ -1401,7 +1557,7 @@ fn prepare_v0_2_open_request(
     let mut prepared = request.clone();
     prepared.protocol_version = Some(axp_proto::PROTOCOL_VERSION_0_2.to_owned());
 
-    if translate_stable_profiles && let Some(profiles) = &mut prepared.profiles {
+    if let Some(profiles) = &mut prepared.profiles {
         for (name, versions) in profiles.iter_mut() {
             if axp_proto::is_stable_profile(name)
                 && axp_proto::matches_stable_profile_request(versions)
@@ -1423,6 +1579,89 @@ fn prepare_v0_2_open_request(
     }
 
     Ok(prepared)
+}
+
+/// Refuse the fields of `session.open` that `1.x` does not define. The server
+/// answers them with `version_field_mismatch`, and the client must not send them.
+fn refuse_fields_not_in_v1(request: &SessionOpenRequest) -> Result<()> {
+    if request.workspace.is_some() {
+        return Err(Error::UnsupportedByServer(
+            "`workspace` is not defined by protocol 1.x at `/workspace`; use `resources` with a workspace resource, or request protocol 0.2.0".to_owned(),
+        ));
+    }
+    if !request.features.is_empty() {
+        return Err(Error::UnsupportedByServer(
+            "`features` is not defined by protocol 1.x at `/features`; use `profiles`, or request protocol 0.2.0".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Return `true` when the client must check grants itself. A `1.x` server
+/// refuses the same grants, so only a known `1.x` session skips the check. An
+/// unknown version gets it, because a `0.2.0` server does not refuse a bare word.
+fn needs_client_grant_check(version: Option<&str>) -> bool {
+    !version.is_some_and(axp_proto::is_v1_version)
+}
+
+/// Judge a `session.open` response. Return the version of the session.
+///
+/// The version comes from the response. It must be one this client implements
+/// and one the request could get: a `1.m.0` request gets `1.n.0` with `n <= m`,
+/// and a `0.2.0` request gets `0.2.0`. Then every profile named in the request
+/// must be in the response, unless the caller marked it optional.
+#[allow(clippy::absurd_extreme_comparisons)]
+fn check_open_response(
+    request: &SessionOpenRequest,
+    options: &OpenSessionOptions,
+    requested_version: &str,
+    resp: &SessionOpenResponse,
+) -> Result<String> {
+    let Some(version) = resp.protocol_version.as_deref() else {
+        return Err(Error::InvalidRpcResponse(
+            "session.open response has no protocol_version".to_owned(),
+        ));
+    };
+    let implemented_v1 =
+        axp_proto::parse_v1_minor(version).filter(|minor| *minor <= axp_proto::MAX_V1_MINOR);
+    let acceptable = if requested_version == axp_proto::PROTOCOL_VERSION_0_2 {
+        version == axp_proto::PROTOCOL_VERSION_0_2
+    } else if let Some(requested_minor) = axp_proto::parse_v1_minor(requested_version) {
+        implemented_v1.is_some_and(|minor| minor <= requested_minor)
+    } else {
+        version == axp_proto::PROTOCOL_VERSION_0_2 || implemented_v1.is_some()
+    };
+    if !acceptable {
+        return Err(Error::InvalidRpcResponse(format!(
+            "session.open response has protocol_version `{version}`, which does not answer a request for `{requested_version}`"
+        )));
+    }
+
+    let required: &[String] = request.required_profiles.as_deref().unwrap_or(&[]);
+    let mut asked: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    if let Some(profiles) = &request.profiles {
+        asked.extend(profiles.keys().map(String::as_str));
+    }
+    let missing: Vec<String> = asked
+        .into_iter()
+        .filter(|name| {
+            let present = resp
+                .profiles
+                .as_ref()
+                .is_some_and(|profiles| profiles.contains_key(*name));
+            let optional =
+                options.is_optional_profile(name) && !required.iter().any(|r| r.as_str() == *name);
+            !present && !optional
+        })
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::UnsupportedByServer(format!(
+            "server did not negotiate requested profile(s): {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(version.to_owned())
 }
 
 fn is_single_stable_profile_version(version: &str) -> bool {
@@ -2183,6 +2422,347 @@ mod tests {
             .expect_err("missing required profile must fail");
         assert!(matches!(err_prof, Error::UnsupportedByServer(_)));
         server2.await.expect("server2");
+    }
+
+    /// Serve one scripted reply per connection and return the request bodies.
+    async fn scripted_server(
+        replies: Vec<serde_json::Value>,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let (_headers, body) = read_one_http_request(&mut stream).await;
+                seen.push(serde_json::from_slice(&body).expect("json"));
+                write_http_json(&mut stream, "200 OK", reply.to_string().as_bytes()).await;
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn rpc_ok(result: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": result })
+    }
+
+    fn rpc_err(code: i64) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": code, "message": "refused" }
+        })
+    }
+
+    fn open_result(
+        session_id: &str,
+        version: Option<&str>,
+        profiles: &[&str],
+    ) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for name in profiles {
+            map.insert((*name).to_owned(), serde_json::json!({ "version": "1.0" }));
+        }
+        let mut result = serde_json::json!({
+            "session_id": session_id,
+            "granted_tier": "dev-none",
+            "cap_token": format!("ct_{session_id}"),
+            "profiles": map,
+        });
+        if let Some(version) = version {
+            result["protocol_version"] = serde_json::json!(version);
+        }
+        rpc_ok(result)
+    }
+
+    fn state_profile_request() -> SessionOpenRequest {
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(axp_proto::PROFILE_STATE.to_owned(), vec!["1.0".to_owned()]);
+        SessionOpenRequest::v1_0().with_profiles(profiles)
+    }
+
+    #[tokio::test]
+    async fn open_session_fails_on_any_missing_requested_profile_and_closes_the_session() {
+        let (base, server) = scripted_server(vec![
+            open_result("s_leak", Some("1.0.0"), &["axp.core"]),
+            rpc_ok(serde_json::json!({ "ok": true })),
+        ])
+        .await;
+        let client = Client::new(&base).expect("client");
+
+        let err = client
+            .open_session(&state_profile_request())
+            .await
+            .expect_err("a requested profile that is missing must fail");
+        assert!(
+            matches!(&err, Error::UnsupportedByServer(m) if m.contains("axp.state")),
+            "unexpected error {err:?}"
+        );
+
+        let seen = server.await.expect("server");
+        assert_eq!(seen[1]["method"], "session.close");
+        assert_eq!(seen[1]["params"]["session_id"], "s_leak");
+        assert_eq!(seen[1]["params"]["cap_token"], "ct_s_leak");
+        assert_eq!(client.session_version(&SessionId("s_leak".into())), None);
+    }
+
+    #[tokio::test]
+    async fn open_session_returns_the_original_error_when_the_cleanup_close_fails() {
+        let (base, server) = scripted_server(vec![
+            open_result("s_leak", Some("1.0.0"), &["axp.core"]),
+            rpc_err(-32004),
+        ])
+        .await;
+        let client = Client::new(&base).expect("client");
+
+        let err = client
+            .open_session(&state_profile_request())
+            .await
+            .expect_err("missing profile");
+        assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
+        assert_eq!(server.await.expect("server").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn open_session_accepts_a_missing_profile_marked_optional_and_never_sends_the_mark() {
+        let (base, server) =
+            scripted_server(vec![open_result("s_opt", Some("1.0.0"), &["axp.core"])]).await;
+        let client = Client::new(&base).expect("client");
+
+        let options = OpenSessionOptions::new().with_optional_profile(axp_proto::PROFILE_STATE);
+        let resp = client
+            .open_session_with_options(&state_profile_request(), &options)
+            .await
+            .expect("optional profile may be missing");
+        assert_eq!(resp.session_id, SessionId("s_opt".into()));
+
+        let seen = server.await.expect("server");
+        let params = seen[0]["params"].as_object().expect("params");
+        let mut keys: Vec<&str> = params.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["profiles", "protocol_version"]);
+        assert!(!seen[0].to_string().contains("optional"));
+    }
+
+    #[tokio::test]
+    async fn open_session_keeps_a_required_profile_required_even_when_marked_optional() {
+        let (base, server) = scripted_server(vec![
+            open_result("s_req", Some("1.0.0"), &["axp.core"]),
+            rpc_ok(serde_json::json!({ "ok": true })),
+        ])
+        .await;
+        let client = Client::new(&base).expect("client");
+
+        let options = OpenSessionOptions::new().with_optional_profile(axp_proto::PROFILE_STATE);
+        let err = client
+            .open_session_with_options(
+                &state_profile_request()
+                    .with_required_profiles(vec![axp_proto::PROFILE_STATE.to_owned()]),
+                &options,
+            )
+            .await
+            .expect_err("required profile must stay required");
+        assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
+        assert_eq!(server.await.expect("server")[1]["method"], "session.close");
+    }
+
+    #[tokio::test]
+    async fn open_session_refuses_and_closes_a_response_with_a_version_it_cannot_get() {
+        for version in [None, Some("0.2.0"), Some("1.7.0"), Some("2.0.0")] {
+            let (base, server) = scripted_server(vec![
+                open_result("s_ver", version, &["axp.core"]),
+                rpc_ok(serde_json::json!({ "ok": true })),
+            ])
+            .await;
+            let client = Client::new(&base).expect("client");
+
+            let err = client
+                .open_session(&SessionOpenRequest::v1_0())
+                .await
+                .expect_err("unexpected version must fail");
+            assert!(
+                matches!(err, Error::InvalidRpcResponse(_)),
+                "version {version:?}: got {err:?}"
+            );
+            let seen = server.await.expect("server");
+            assert_eq!(seen[1]["method"], "session.close", "version {version:?}");
+            assert_eq!(client.session_version(&SessionId("s_ver".into())), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn open_session_closes_the_session_when_the_fallback_response_lacks_a_profile() {
+        let version_error = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32602,
+                "message": "unsupported protocol_version",
+                "data": { "details": { "reason": "unsupported_protocol_version" } }
+            }
+        });
+        let (base, server) = scripted_server(vec![
+            version_error,
+            open_result("s_old", Some("0.2.0"), &["axp.core"]),
+            rpc_ok(serde_json::json!({ "ok": true })),
+        ])
+        .await;
+        let client = Client::new(&base).expect("client");
+
+        let err = client
+            .open_session(&state_profile_request())
+            .await
+            .expect_err("fallback session lacks axp.state");
+        assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
+        let seen = server.await.expect("server");
+        assert_eq!(seen[2]["method"], "session.close");
+        assert_eq!(seen[2]["params"]["session_id"], "s_old");
+    }
+
+    #[tokio::test]
+    async fn open_session_on_0_2_0_sends_stable_profiles_as_0_2() {
+        let (base, server) =
+            scripted_server(vec![open_result("s_02", Some("0.2.0"), &["axp.core"])]).await;
+        let client = Client::new(&base).expect("client");
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(axp_proto::PROFILE_CORE.to_owned(), vec!["1.0".to_owned()]);
+
+        client
+            .open_session(&SessionOpenRequest::v0_2().with_profiles(profiles))
+            .await
+            .expect("open");
+        let seen = server.await.expect("server");
+        assert_eq!(
+            seen[0]["params"]["profiles"][axp_proto::PROFILE_CORE],
+            serde_json::json!(["0.2"])
+        );
+    }
+
+    #[tokio::test]
+    async fn open_session_refuses_fields_that_1_x_does_not_define_without_sending() {
+        let client = Client::new("http://127.0.0.1:1").expect("client");
+        for request in [
+            SessionOpenRequest::v1_0().with_workspace("/w"),
+            SessionOpenRequest::default().with_workspace("/w"),
+            SessionOpenRequest::v1_0().with_features(vec!["f".to_owned()]),
+        ] {
+            let err = client
+                .open_session(&request)
+                .await
+                .expect_err("1.x has no workspace or features");
+            assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn close_session_forgets_the_session_and_its_delegated_children() {
+        let (base, server) = scripted_server(vec![
+            open_result("s_root", Some("1.0.0"), &["axp.core"]),
+            rpc_ok(serde_json::json!({
+                "session_id": "s_child",
+                "granted_tier": "dev-none",
+                "cap_token": "ct_child"
+            })),
+            rpc_ok(serde_json::json!({
+                "session_id": "s_grandchild",
+                "granted_tier": "dev-none",
+                "cap_token": "ct_grandchild"
+            })),
+            rpc_ok(serde_json::json!({ "ok": true })),
+        ])
+        .await;
+        let client = Client::new(&base).expect("client");
+        let root = client
+            .open_session(&SessionOpenRequest::v1_0())
+            .await
+            .expect("open");
+        let child = client
+            .delegate_session(&SessionDelegateRequest::new(
+                root.session_id.clone(),
+                root.cap_token.clone(),
+            ))
+            .await
+            .expect("delegate");
+        let grandchild = client
+            .delegate_session(&SessionDelegateRequest::new(
+                child.session_id.clone(),
+                child.cap_token.clone(),
+            ))
+            .await
+            .expect("delegate again");
+        assert!(client.session_version(&grandchild.session_id).is_some());
+
+        client
+            .close_session(&SessionCloseRequest::new(
+                root.session_id.clone(),
+                root.cap_token.clone(),
+            ))
+            .await
+            .expect("close");
+        server.await.expect("server");
+        for id in [&root.session_id, &child.session_id, &grandchild.session_id] {
+            assert_eq!(client.session_version(id), None, "{id:?} must be forgotten");
+        }
+        assert!(client.session_versions.read().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_session_keeps_the_record_when_the_server_answers_unauthorized() {
+        let (base, server) = scripted_server(vec![rpc_err(-32004)]).await;
+        let client = Client::new(&base).expect("client");
+        let sid = SessionId("s_live".into());
+        client.register_session_version(&sid, "1.0.0");
+
+        client
+            .close_session(&SessionCloseRequest::new(sid.clone(), "ct_wrong"))
+            .await
+            .expect_err("unauthorized");
+        server.await.expect("server");
+        assert_eq!(client.session_version(&sid).as_deref(), Some("1.0.0"));
+    }
+
+    #[tokio::test]
+    async fn grant_checks_run_when_the_session_version_is_unknown() {
+        let client = Client::new("http://127.0.0.1:1").expect("client");
+        let unknown = SessionId("s_other_client".into());
+        let bare = vec![Capability("read_file".to_owned())];
+
+        let start = JobStartRequest::new(
+            unknown.clone(),
+            "ct",
+            JobPayload::Capability {
+                name: "read_file".to_owned(),
+                params: serde_json::json!({}),
+            },
+        )
+        .with_capabilities(bare.clone());
+        let err = client.start_job(&start).await.expect_err("bare grant");
+        assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
+
+        let delegate = SessionDelegateRequest::new(unknown, "ct").with_capabilities(bare.clone());
+        let err = client
+            .delegate_session(&delegate)
+            .await
+            .expect_err("bare grant");
+        assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
+
+        // A known 1.x session leaves the refusal to the server, which is unreachable here.
+        let known = SessionId("s_v1".into());
+        client.register_session_version(&known, "1.0.0");
+        let start = JobStartRequest::new(
+            known,
+            "ct",
+            JobPayload::Capability {
+                name: "read_file".to_owned(),
+                params: serde_json::json!({}),
+            },
+        )
+        .with_capabilities(bare);
+        let err = client.start_job(&start).await.expect_err("no server");
+        assert!(matches!(err, Error::Http { .. }), "got {err:?}");
     }
 
     #[cfg(unix)]
