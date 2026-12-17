@@ -1,84 +1,68 @@
-//! Self-check integration test booting a live `axp-transport` server and running `run_suite`.
+//! The suite against the real router. Every case must pass, and the claim must stand.
 
-use axp_conformance::{ConformanceConfig, default_stable_profiles, run_suite};
-use axp_transport::{AppState, ServerPolicy, serve};
-use serde_json::Value;
+mod common;
+
+use axp_conformance::{CLAIM, run_suite};
 
 #[tokio::test(flavor = "multi_thread")]
-async fn self_check_live_transport_server_passes_all_conformance_cases() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local_addr");
-
-    let state = AppState::new()
-        .try_with_policy(ServerPolicy::default().with_allow_dev_none(true))
-        .expect("valid policy");
-    tokio::spawn(async move {
-        let _ = serve(listener, state).await;
-    });
-
-    let workspace = tempfile::tempdir().expect("tempdir");
-    let ws_path = workspace
-        .path()
-        .canonicalize()
-        .expect("canonicalize tempdir")
-        .to_string_lossy()
-        .into_owned();
-
-    let config = ConformanceConfig::new(format!("http://{addr}"), ws_path)
-        .with_sandbox_tier("dev-none")
-        .with_profiles(default_stable_profiles());
-
-    let report = run_suite(&config).await;
-    let failures: Vec<String> = report
-        .cases
-        .iter()
-        .filter(|c| !c.passed)
-        .map(|c| {
-            format!(
-                "{}::{}: {}",
-                c.group,
-                c.name,
-                c.detail.as_deref().unwrap_or("")
-            )
-        })
-        .collect();
-
+async fn the_real_router_is_conformant() {
+    let server = common::start_server().await;
+    let cfg = common::config_for(&server, format!("http://{}", server.addr));
+    let report = run_suite(&cfg).await.expect("the suite runs");
     assert!(
-        report.all_passed(),
-        "conformance suite failed ({}/{} passed):\n{}",
-        report.passed,
-        report.total,
-        failures.join("\n")
+        report.conformant,
+        "the real router must support the claim. Missing: {:?}\n{}",
+        report.missing,
+        common::describe_problems(&report)
+    );
+    assert_eq!(report.claim(), Some(CLAIM));
+    assert!(report.profiles_offered_not_run.is_empty());
+    assert!(report.render_text().contains(CLAIM));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subset_of_profiles_does_not_support_the_claim() {
+    let server = common::start_server().await;
+    let cfg = common::config_for(&server, format!("http://{}", server.addr))
+        .with_profiles(vec!["axp.state".to_owned()]);
+    let report = run_suite(&cfg).await.expect("the suite runs");
+    assert!(!report.conformant);
+    assert_eq!(report.claim(), None);
+    assert!(!report.render_text().contains(CLAIM));
+    assert!(
+        report
+            .profiles_offered_not_run
+            .contains(&"axp.execution".to_owned())
     );
 }
 
-#[test]
-fn client_scenarios_fixture_parses_and_covers_required_scenarios() {
-    let raw = include_str!("../fixtures/client-scenarios.json");
-    let doc: Value = serde_json::from_str(raw).expect("valid client-scenarios.json");
-    let scenarios = doc["scenarios"]
-        .as_array()
-        .expect("scenarios must be an array");
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_profile_names_are_errors() {
+    let server = common::start_server().await;
+    let cfg = common::config_for(&server, format!("http://{}", server.addr))
+        .with_profiles(vec!["axp.nothing".to_owned()]);
+    assert!(run_suite(&cfg).await.is_err());
+}
 
-    let expected_ids = [
-        "discovery_negotiation",
-        "v0_2_fallback",
-        "job_event_unknown_skipping_with_seq",
-        "strict_v0_2_grant_rejection",
-        "missing_required_profiles",
-    ];
-    for id in expected_ids {
-        let found = scenarios
-            .iter()
-            .find(|s| s["id"].as_str() == Some(id))
-            .unwrap_or_else(|| panic!("missing required client scenario `{id}`"));
-        assert!(
-            found["steps"]
-                .as_array()
-                .is_some_and(|steps| !steps.is_empty()),
-            "scenario `{id}` must have non-empty steps"
-        );
-    }
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_bootstrap_token_stops_the_run_before_any_case() {
+    let server = common::start_server().await;
+    let cfg =
+        common::config_for(&server, format!("http://{}", server.addr)).with_token("not-the-token");
+    let err = run_suite(&cfg).await.expect_err("preflight must fail");
+    assert!(err.to_string().contains("--token"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transparent_proxy_changes_nothing() {
+    let server = common::start_server().await;
+    let url = common::start_proxy(server.addr, common::Mutation::Transparent).await;
+    let cfg = common::config_for(&server, url);
+    let report = run_suite(&cfg).await.expect("the suite runs");
+    assert!(
+        report.conformant,
+        "Missing: {:?}\n{}",
+        report.missing,
+        common::describe_problems(&report)
+    );
 }

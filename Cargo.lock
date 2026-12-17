@@ -217,10 +217,15 @@ dependencies = [
 name = "axp-conformance"
 version = "0.10.2"
 dependencies = [
+ "async-stream",
+ "axp-client",
  "axp-proto",
  "axp-transport",
+ "axum",
  "base64 0.22.1",
+ "bytes",
  "clap",
+ "jsonschema",
  "reqwest",
  "serde",
  "serde_json",
