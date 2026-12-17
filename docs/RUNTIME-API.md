@@ -14,7 +14,7 @@ This page documents the AXP HTTP/JSON-RPC/SSE surface and the `axp` CLI. For the
 | ------- | ------- |
 | **AXP `1.0.0` (`axp-proto`, `axp-client`, `axp-cli`)** | Version of the wire types, client SDK, and CLI binary |
 | **Runtime crates `0.x` (`axp-core`, `axp-transport`, …)** | Version of the Rust server/embedding crates |
-| **AXP protocol `1.0.0`** | Negotiated wire contract (`protocol_version` in `session.open`). `0.2.0` is deprecated; `0.1.0` is refused. |
+| **AXP protocol `1.0.0`** | Negotiated wire contract (`protocol_version` in `session.open`). `0.2.0` is deprecated. `0.1.0` is refused, and so is a `session.open` that omits `protocol_version`. |
 | **Stable profile version `1.0`** | Matches the session's `major.minor` protocol version (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`) |
 | **Preview profile version `0.x`** | Exact per-profile version (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`) |
 
@@ -32,6 +32,8 @@ This page documents the AXP HTTP/JSON-RPC/SSE surface and the `axp` CLI. For the
 | `GET <base>/channel/attach` | WebSocket upgrade for interactive channel I/O (`axp.channel` `0.1`). Authenticates with `Authorization: Bearer <cap_token>` or `?ticket=<ticket>` from `channel.attach_ticket`. Browser `Origin` headers require explicit opt-in via `channel_allowed_origins` (default rejects `Origin` with `403 Forbidden`). |
 | `PUT <base>/artifacts` | Store raw artifact bytes. Returns `201 Created` JSON `ArtifactMeta`. |
 | `GET <base>/artifacts/{id}` | Fetch artifact bytes with `ETag`, `Content-Type`, and `Range` support. |
+
+`GET <base>` returns the discovery document. It has `protocol`, `protocol_version` (the newest version), `supported_versions` (every version the server accepts, given `--min-protocol-version`), `title`, `summary`, `spec_url`, `docs_url`, `endpoints` and `quickstart`. Each value in `endpoints` is an absolute path that already includes the base path. With `--base-path /axp`, `endpoints.rpc` is `/axp` and `endpoints.attach` is `/axp/job/attach`. Join these paths to the scheme, host and port of the server, not to a URL that has the base path.
 
 For local ephemeral-port desktop hosts, `axp_transport::LocalEndpointGuard` writes `0600` manifests to `<run_dir>/<app>/<pid>.json` and `latest.json` (`$AXP_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/axp`), and `axp_client::Client::connect_local("<app>")` discovers and connects to live loopback instances automatically.
 On Unix, `axp serve` defaults to a `0600` Unix domain socket (`--socket <PATH>`, default `<runtime_dir>/axp.sock`) at base path `/`. Pass `--addr <socket-addr>` to opt into TCP (requires `--bootstrap-token-file` / `AXP_BOOTSTRAP_TOKEN` and `--workspace-root`).
@@ -87,7 +89,7 @@ After a restart:
 
 ## Methods
 
-On `1.x` sessions, requests reject unknown fields (except `x-*` vendor fields), unknown enum values (`unknown_value`), integers above `2^53 - 1` (`integer_out_of_range`), and bare tool names without `tool:` (`unknown_grant`). `0.1.0` is refused; `0.2.0` is deprecated and can be disabled with `--min-protocol-version 1.0.0`.
+On `1.x` sessions, requests reject unknown fields (except `x-*` vendor fields), unknown enum values (`unknown_value`), integers above `2^53 - 1` (`integer_out_of_range`), and bare tool names without `tool:` (`unknown_grant`). `0.1.0` is refused. `0.2.0` is deprecated and can be disabled with `--min-protocol-version 1.0.0`. No session reads its workspace without an explicit `fs.read($workspace)` grant.
 
 | Method | Params | Result |
 | ------ | ------ | ------ |
@@ -184,7 +186,7 @@ Other `state://host/*` URIs are reserved; `state://channel/*` and `state://envir
 
 The `cwd` field is relative to the workspace. The `capabilities` field lists job-level grants. Each job grant must fit inside the session grants.
 
-Code mode (`kind: "code"`) is a `0.1` preview (`axp.code`). It requires `--allow-code-jobs` on `axp serve` (off by default) and the `codemode` feature on `axp-core` and `axp-transport`. Without them, `job.start` returns `-32003` (`NOT_IMPLEMENTED`).
+Code mode (`kind: "code"`) is a `0.1` preview (`axp.code`). It requires `--allow-code-jobs` on `axp serve` (off by default) and the `codemode` feature on `axp-core` and `axp-transport`. The code runs inside the server process, not in the sandbox of the session. Without the switch, `job.start` for `kind: "code"` returns `-32003` (`NOT_IMPLEMENTED`), and a `1.x` session gets no `axp.code` profile. A restored session keeps its place when the switch is off, and loses `axp.code`.
 
 ### Example: start a command job
 
@@ -257,7 +259,7 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 
 ## Audit events
 
-`session.audit` returns events for nine kinds:
+`session.audit` returns events of these kinds:
 
 | `event` | Extra fields |
 | ------- | ------------ |
@@ -292,7 +294,19 @@ The audit log does not record file writes or file reads.
 | -32004 | `UNAUTHORIZED` | The session is unknown, expired, or closing, or the `cap_token` is wrong. |
 | -32005 | `CONFLICT` | The `expected_revision`, `replay_gap` (`earliest_seq`, `latest_seq`), `idempotency_conflict`, or resource state conflicts. |
 
-JSON-RPC errors include structured `error.data` (`ErrorDetail`: `kind`, `retryable`, optional `retry_after_ms`, optional `field_path`, and optional `details` such as `details.reason`, `earliest_seq`, `latest_seq`, or `missing`). See `schemas/v1.0/error-reasons.json` for the normative `details.reason` catalog.
+JSON-RPC errors include structured `error.data` (`ErrorDetail`: `kind`, `retryable`, optional `retry_after_ms`, optional `field_path`, and optional `details` such as `details.reason`, `earliest_seq`, `latest_seq`, or `missing`). `schemas/v1.0/error-reasons.json` is the catalog of every `details.reason` that the server emits. Only a reason in the catalog is a promise. Each entry in `reasons` has:
+
+| Field | Meaning |
+| ----- | ------- |
+| `reason` | The `details.reason` string |
+| `stability` | `stable`, or `preview` for a reason of a preview profile that can change in a minor version |
+| `origin` | Where the reason appears: `error` (JSON-RPC or HTTP error), `control_frame` (channel WebSocket) or `job_detail` (failed job) |
+| `kind` | The `ErrorDetail.kind` that comes with it |
+| `jsonrpc_code` | The JSON-RPC code, or none for a frame with no code |
+| `methods` | The methods and routes that emit it |
+| `when` | What causes it |
+
+`http_status_by_jsonrpc_code` maps each code to its HTTP status (`-32602` to 400, `-32004` to 401, `-32002` to 403, `-32001` to 404, `-32005` to 409, `-32003` to 501, any other to 500). `not_a_promise` lists text that clients must not parse: the `message` of an error and the `reason` string of a failed job. The set of reasons is open. A client that meets an unknown reason decides from the JSON-RPC code and `retryable`.
 
 ## CLI exit codes and `--json` output
 

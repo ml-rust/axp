@@ -39,6 +39,7 @@ Report anything that lets a client, a job or a guest do more than its grants and
 
 These are known limits and operator switches:
 
+- One server is one trust domain. Every session runs as the server's OS user. Run one server per OS user for tenants that do not trust each other.
 - `dev-none` confines nothing. It runs only with `--allow-dev-none`.
 - `axp.code` (`0.1` preview) runs WebAssembly components inside the server process. It is disabled by default; enable only with `--allow-code-jobs`.
 - `0.2.0` sessions ignore unknown request fields and treat bare words as tool grants. Pass `--min-protocol-version 1.0.0` to refuse `0.2.0` sessions.

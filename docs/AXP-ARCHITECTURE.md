@@ -14,7 +14,7 @@ This document describes the protocol's boundaries, object model, layers and secu
 | ------- | ------- |
 | **AXP `1.0.0` (`axp-proto`, `axp-client`, `axp-cli`)** | Version of the wire types, client SDK, and CLI binary |
 | **Runtime crates `0.x` (`axp-core`, `axp-transport`, …)** | Version of the Rust server/embedding crates |
-| **AXP protocol `1.0.0`** | Negotiated wire contract (`protocol_version` in `session.open`). `0.2.0` is deprecated; `0.1.0` is refused. |
+| **AXP protocol `1.0.0`** | Negotiated wire contract (`protocol_version` in `session.open`). `0.2.0` is deprecated. `0.1.0` is refused, and so is a `session.open` that omits `protocol_version`. |
 | **Stable profile `1.0`** | Matches the session's `major.minor` protocol version (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`) |
 | **Preview profile `0.x`** | Exact per-profile version (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`) |
 
@@ -169,8 +169,8 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 | Primitive | Definition |
 | --------- | ---------- |
 | **Session** | Stateful execution context identified by `session_id`. Carries bound resources (including an optional `workspace`), sandbox tier, negotiated profiles, capability set, and audit stream. |
-| **Resources** | Typed `Vec<ResourceRef>` bindings (e.g. `workspace` root). Paths use `$workspace` / `$workspace/<relpath>`; default-deny outside granted paths. |
-| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(<host>[:<port>])`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` is implemented on Linux and macOS when `axp.terminal` `0.1` is negotiated (expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`, and failing closed with `grant_unimplemented` without `axp.terminal` or on Windows). `net.connect` enforces `net.egress_scope` on `kernel-lsm` and `process-token` via a per-tree egress proxy and OS confinement, failing closed (`grant_unenforced`) when unavailable. A holder can derive a weaker child grant, never a stronger one. |
+| **Resources** | Typed `Vec<ResourceRef>` bindings (e.g. `workspace` root). Paths use `$workspace` / `$workspace/<relpath>`; default-deny outside granted paths. A session reads its workspace root only with an explicit `fs.read($workspace)` grant. |
+| **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(<host>[:<port>])`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` is implemented on Linux, macOS and Windows when `axp.terminal` `0.1` is negotiated (expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`, and failing closed with `grant_unimplemented` without `axp.terminal`). `net.connect` enforces `net.egress_scope` on `kernel-lsm` and `process-token` via a per-tree egress proxy and OS confinement, failing closed (`grant_unenforced`) when unavailable. A holder can derive a weaker child grant, never a stronger one. |
 | **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
 | **Provider** | Backend supplying capabilities: Native, CodeMode, MCP-Bridge, `McpStdioClientProvider`, or `InProcessProvider`. |
 | **Job** | Structured async execution (`command`, `code`, or `capability`) with an ordered, resumable log stream. |
@@ -227,7 +227,7 @@ job.status { job_id }                         → pending | running | awaiting_a
 - **Durable host** (`axp serve --state-dir`, `lifecycle.durable: true`): sessions, token digests, job records and logs, idempotency keys, channel records and artifacts survive a restart in a `redb` database and per-job files. Without `--reattach-window-secs > 0`, an unfinished job reports `interrupted` at restart and never runs again, and on Unix the next start kills process groups left by a crash.
 - **Reattach-running host** (`axp serve --state-dir <PATH> --reattach-window-secs <N>`, `lifecycle.reattach_running: true`): reattachable command jobs and terminal channels run under per-tree keeper processes that survive server restarts within the window, writing logs and HMAC-signed exit records so a restarted server reattaches live trees or adopts completed outcomes. In an `oci` environment the agent starts the tree and reports its exit, and the keeper takes over its output streams. Code-mode jobs, in-process jobs, VM environment trees, and trees started past `--max-keepers` are not keeper-backed (`reattachable: false`) and end as `interrupted` at restart. Grants overlapping `--state-dir` fail with `grant_unenforced` (`reserved_path`) on every tier, including `dev-none`.
 
-**Code mode** (`kind: "code"`, preview profile `axp.code` `0.1`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when `codemode` is compiled in and the operator passes `--allow-code-jobs` (off by default). Components call session capabilities without an inference round-trip per step. Otherwise `job.start` returns `-32003` (`NOT_IMPLEMENTED`).
+**Code mode** (`kind: "code"`, preview profile `axp.code` `0.1`): the agent submits a WebAssembly component (`wasm-component`). The runtime executes it inside `wasmtime` using the WASM Component Model when `codemode` is compiled in and the operator passes `--allow-code-jobs` (off by default). The component runs inside the server process, not in the sandbox of the session, so enable the switch only for clients that you trust with the server's user account. Components call session capabilities without an inference round-trip per step. Otherwise `job.start` returns `-32003` (`NOT_IMPLEMENTED`).
 
 **PTY** (`pty.open`): implemented on Linux, macOS, and Windows (ConPTY) when `axp.terminal` `0.1` is negotiated, expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`. Windows also reports `proc.tree_teardown`. Fails closed with `grant_unimplemented` without `axp.terminal`.
 
@@ -308,7 +308,7 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 
 - **Core: Rust workspace.** Ships `axp-proto`, `axp-client`, and `axp-cli` at `1.0.0`, plus runtime crates (`axp-sandbox`, `axp-codemode`, `axp-core`, `axp-env-agent`, `axp-env-oci`, `axp-env-vm`, `axp-env-vz`, `axp-env-hcs`, `axp-transport`, `axp-studio`) at `0.x`, `schemas/v1.0/`, and the `axp-conformance` suite. Runs on Linux, macOS, and Windows.
 - **Execution environments:** `axp-core` defines the environment provider traits and `axp.environment` `0.1` lifecycle. `axp-env-oci` implements the rootless Podman reference provider (`oci`), and `axp-env-agent` provides the static Linux PID-1 guest agent with 4-stage validation (image/policy check, container/agent startup, handshake/capability check, and readiness/liveness verification). `axp-env-vz` (macOS Virtualization.framework) and `axp-env-hcs` (Windows HCS) run Linux VMs on the shared `axp-env-vm` code.
-- **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-cli` and `axp-transport` offer `env-oci` for rootless Podman execution environments. `axp-proto` adds optional `rkyv` derives, `axp-transport` adds optional `sonic` JSON parsing, and `axp-client` adds optional `tls` (`reqwest/rustls`, enabled in `axp-cli`).
+- **Optional features:** `axp-core` and `axp-transport` enable `codemode` (`wasmtime`) by default. `axp-cli` offers `env-oci`, `env-vz` and `env-hcs` for execution environments. `axp-proto` adds optional `rkyv` derives, `axp-transport` adds optional `sonic` JSON parsing, and `axp-client` adds optional `tls` (`reqwest/rustls`, enabled in `axp-cli`).
 - **SDKs:** `axp-client` provides the Rust async HTTP/SSE client. TypeScript, Python, and Go SDKs are planned.
 
 ---
@@ -328,7 +328,7 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
      "protocol_version":"1.0.0","host_id":"workstation-01",
      "resources":[{"host":"workstation-01","kind":"workspace","id":"/proj"}],
      "profiles":{"axp.core":{"version":"1.0"},"axp.execution":{"version":"1.0","optional":["command","capability"]},"axp.state":{"version":"1.0"},"axp.artifact":{"version":"1.0"}},
-     "grants":[{"grant":"fs.read($workspace)","enforced_by":"os","guarantees":["fs.read_scope"]},{"grant":"fs.write($workspace)","enforced_by":"os","guarantees":["fs.write_scope"]},{"grant":"proc.spawn","enforced_by":"runtime","guarantees":["proc.spawn_gate"]}],
+     "grants":[{"grant":"fs.read(/proj)","enforced_by":"os","guarantees":["fs.read_scope"]},{"grant":"fs.write(/proj)","enforced_by":"os","guarantees":["fs.write_scope"]},{"grant":"proc.spawn","enforced_by":"runtime","guarantees":["proc.spawn_gate"]}],
      "lifecycle":{"durable":false,"reattach_running":false}}}
 
 // 2. lazy discovery: compact index of authorized capabilities

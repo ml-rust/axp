@@ -104,5 +104,5 @@ cp -a /var/lib/axp/state "/var/lib/axp/state.bak.$(date +%Y%m%d%H%M%S)"
 ```
 
 - A `1.x` server opens and migrates the state directory of the last `0.x` release and earlier `1.x` releases.
-- Downgrades are not supported: an older binary refuses to start on a newer state schema and leaves the directory untouched.
+- The conversion goes one way. An older binary refuses to start on a converted state directory and leaves it untouched. To downgrade, stop the server, restore the backup, and start the older binary.
 - Restored `0.1.0` sessions (always) and `0.2.0` sessions (when `--min-protocol-version 1.0.0` is set) are terminated at startup along with their jobs.

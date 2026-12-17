@@ -1,8 +1,8 @@
 # Contributing to AXP
 
 Thanks for your interest in AXP. The protocol is being designed in the open, and contributions —
-ideas, critiques, prototypes, and implementations — are all welcome. AXP is an early-stage draft, so
-this is a good time to help shape it.
+ideas, critiques, prototypes, and implementations — are all welcome. Protocol `1.0.0` is frozen, so a
+protocol change needs an RFC.
 
 ## Ways to contribute
 
@@ -52,6 +52,34 @@ cargo test
 ```
 
 The `kernel-lsm` sandbox works on Linux only. See [README](README.md#sandbox-tiers).
+
+## Conformance
+
+`axp-conformance` checks a running server over HTTP and SSE. See [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
+
+## Versions and releases
+
+The workspace has two version lines (RFC 0010 section 10).
+
+| Line | Crates | Version in the manifest |
+| ---- | ------ | ----------------------- |
+| Stable | `axp-proto`, `axp-client`, `axp-cli` | The tag version, for example `1.0.0` |
+| Internal | `axp-core`, `axp-transport`, `axp-sandbox`, `axp-codemode`, `axp-studio`, `axp-env-*` | `0.M.P`. A breaking change raises `M`. |
+
+`axp-conformance` is never published.
+
+A release runs in this order:
+
+1. The release commit sets the versions in the manifests. It raises the internal `0.M.P` whenever internal code changed, because the release skips a crate version that crates.io already has. It adds a changelog section named with the tag version, and names the internal version in that section.
+2. Push the tag `vX.Y.Z` or `vX.Y.Z-label.N`. `Release Prepare` checks the tag against the manifests and the changelog, then runs the whole CI suite.
+3. When `Release Prepare` is green, start `Release` by hand with the tag. It publishes the crates in dependency order and creates the GitHub release.
+
+| Tag | `axp-proto`, `axp-client`, `axp-cli` | Other published crates |
+| --- | ------------------------------------ | ---------------------- |
+| `v1.0.0` | `1.0.0` | `0.M.P` from the manifests |
+| `v1.0.0-rc.1` | `1.0.0-rc.1` | `0.M.P-rc.1` |
+
+A tag with a label is a GitHub pre-release and is never the latest release. `cargo install axp-cli` skips it. Install it with `cargo install axp-cli --version 1.0.0-rc.1`. The stamp of a pre-release makes `Cargo.lock` stale for the workspace crates, so run `cargo update --workspace` before a `--locked` build of a stamped tree.
 
 ## Code of conduct
 
