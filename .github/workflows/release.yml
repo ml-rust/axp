@@ -57,6 +57,54 @@ jobs:
     with:
       ref: ${{ inputs.tag }}
 
+  # RFC 0010 §13: refuse a tag whose CI or dependency audit did not pass.
+  verify-ci-audit:
+    name: Verify CI & Dependency Audit
+    needs: validate-version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Verify CI and audit passed on tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHA=$(git rev-parse HEAD)
+          echo "Verifying CI & audit status for ${TAG} (${COMMIT_SHA})..."
+
+          RUNS_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${COMMIT_SHA}&per_page=100")
+          PASSING_RUN=$(jq -rs '
+            [.[].workflow_runs[]
+              | select((.path == ".github/workflows/release-prepare.yml" or .path == ".github/workflows/ci.yml")
+                and .status == "completed"
+                and .conclusion == "success")][0].id // empty
+          ' <<< "$RUNS_JSON")
+
+          if [[ -z "$PASSING_RUN" ]]; then
+            echo "::error::No completed passing Release Prepare or CI run found for commit ${COMMIT_SHA} (tag ${TAG})."
+            exit 1
+          fi
+          echo "Verified passing CI run id=${PASSING_RUN} for ${COMMIT_SHA}."
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit workspace dependencies
+        run: cargo audit --deny warnings
+
+      - name: Audit fuzz dependencies
+        if: ${{ !cancelled() }}
+        run: cargo audit --deny warnings --file fuzz/Cargo.lock
+
   # ── Guest Kit ───────────────────────────────────────────────────────────────
   build-guest-kit:
     name: Build Guest Kits (x86_64 + aarch64)
@@ -81,7 +129,7 @@ jobs:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - name: Set version from tag
-        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
@@ -297,8 +345,8 @@ jobs:
   # where a file is missing from the package but present in git.
   publish-crate:
     name: Publish to crates.io
-    needs: [validate-version, build-guest-kit, live-vz, live-hcs]
-    if: always() && inputs.publish_crate && needs.validate-version.result == 'success' && (!inputs.ship_vm_providers || (needs.build-guest-kit.result == 'success' && needs.live-vz.result == 'success' && needs.live-hcs.result == 'success'))
+    needs: [validate-version, verify-ci-audit, build-guest-kit, live-vz, live-hcs]
+    if: always() && inputs.publish_crate && needs.validate-version.result == 'success' && needs.verify-ci-audit.result == 'success' && (!inputs.ship_vm_providers || (needs.build-guest-kit.result == 'success' && needs.live-vz.result == 'success' && needs.live-hcs.result == 'success'))
     runs-on: ubuntu-latest
     environment: crates-io
     steps:
@@ -310,7 +358,7 @@ jobs:
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
       - name: Set version from tag
-        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
 
       # Each crate is skipped when its version is already published, so a
       # partial run resumes cleanly at the first unpublished crate.
@@ -322,8 +370,7 @@ jobs:
           KIT_SHA256_AARCH64: ${{ needs.build-guest-kit.outputs.kit_sha256_aarch64 }}
         run: |
           set -euo pipefail
-          VERSION=$(cargo metadata --no-deps --format-version=1 \
-            | jq -r '.packages[] | select(.name == "axp-proto") | .version')
+          METADATA=$(cargo metadata --no-deps --format-version=1)
 
           if [[ "$SHIP_VM_PROVIDERS" == "true" ]]; then
             if [[ ! "$KIT_SHA256_X86_64" =~ ^[0-9a-fA-F]{64}$ || ! "$KIT_SHA256_AARCH64" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -388,6 +435,12 @@ jobs:
           }
 
           for crate in "${CRATES[@]}"; do
+            VERSION=$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<< "$METADATA")
+            if [[ -z "$VERSION" ]]; then
+              echo "::error::Crate '${crate}' not found in cargo metadata"
+              exit 1
+            fi
+
             if is_published "$crate" "$VERSION"; then
               echo "${crate}@${VERSION} already published — skipping"
             else
@@ -448,7 +501,7 @@ jobs:
 
       - name: Set version from tag
         shell: bash
-        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
 
       - name: Build axp-cli release binary
         shell: bash
@@ -524,11 +577,12 @@ jobs:
   # release, and re-running this stage alone is the fix for a bad release body.
   github-release:
     name: Create GitHub Release
-    needs: [validate-version, build-binaries, build-guest-kit]
-    if: always() && inputs.github_release && needs.validate-version.result == 'success' && needs.build-binaries.result == 'success' && (!inputs.ship_vm_providers || needs.build-guest-kit.result == 'success')
+    needs: [validate-version, verify-ci-audit, build-binaries, build-guest-kit]
+    if: always() && inputs.github_release && needs.validate-version.result == 'success' && needs.verify-ci-audit.result == 'success' && needs.build-binaries.result == 'success' && (!inputs.ship_vm_providers || needs.build-guest-kit.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -539,6 +593,34 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
+
+      # RFC 0010 §13: verify signed build provenance before creating the release.
+      - name: Verify signed build provenance for release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate-version.outputs.version }}
+          SHIP_VM_PROVIDERS: ${{ inputs.ship_vm_providers }}
+        run: |
+          set -euo pipefail
+          for name in axp-linux-x86_64 axp-macos-aarch64 axp-windows-x86_64.exe; do
+            echo "Verifying build provenance for ${name}..."
+            gh attestation verify "release-artifacts/${name}/${name}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+          done
+          if [[ "${SHIP_VM_PROVIDERS}" == "true" ]]; then
+            for artifact in \
+              "release-artifacts/guest-kit/axp-env-guest-${VERSION}-x86_64.tar" \
+              "release-artifacts/guest-kit/axp-env-guest-${VERSION}-aarch64.tar" \
+              "release-artifacts/guest-kit/SHA256SUMS" \
+              "release-artifacts/guest-kit/SHA256SUMS-x86_64" \
+              "release-artifacts/guest-kit/SHA256SUMS-aarch64"; do
+              echo "Verifying build provenance for ${artifact}..."
+              gh attestation verify "${artifact}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+            done
+          fi
 
       # `SHA256SUMS` is the name of the guest kit's own list.
       - name: Write checksums of the release binaries

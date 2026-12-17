@@ -12,6 +12,31 @@ jobs:
     name: Security audit
     uses: ./.github/workflows/audit.yml
 
+  semver-checks:
+    name: SemVer checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: Check SemVer compatibility (axp-proto, axp-client)
+        run: |
+          set -euo pipefail
+          for crate in axp-proto axp-client; do
+            CRATE_JSON=$(curl -fsSL -H "User-Agent: axp-ci (github.com/ml-rust/axp)" \
+              "https://crates.io/api/v1/crates/${crate}" 2>/dev/null || true)
+            BASELINE=$(jq -r '(.versions // []) | map(select(.yanked == false)) | .[0].num // empty' <<< "$CRATE_JSON")
+            if [[ -z "$BASELINE" ]]; then
+              echo "::notice::${crate} has no published baseline on crates.io yet — skipping semver check"
+              continue
+            fi
+            echo "Checking ${crate} against crates.io baseline ${BASELINE}..."
+            cargo semver-checks check-release -p "${crate}"
+          done
+
   minimum-rust:
     name: Minimum Rust version
     runs-on: ubuntu-latest
