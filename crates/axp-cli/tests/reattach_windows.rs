@@ -407,7 +407,8 @@ async fn output_past_the_log_cap_fails_the_job() {
 }
 
 /// Windows cannot enforce `kernel-lsm` or a `container` without an environment.
-/// Nothing starts under them, with or without a keeper.
+/// Nothing starts under them, with or without a keeper. A `1.x` session with a tier that the
+/// host cannot run does not even open.
 #[tokio::test(flavor = "multi_thread")]
 async fn tier_that_windows_cannot_enforce_starts_nothing() {
     for window_secs in [0, 120] {
@@ -429,8 +430,17 @@ async fn tier_that_windows_cannot_enforce_starts_nothing() {
             let open = server
                 .client
                 .open_session_with_token(&from(request), TOKEN)
-                .await
-                .unwrap_or_else(|err| panic!("{case}: {err}"));
+                .await;
+            if tier == "kernel-lsm" && version == PROTOCOL_VERSION {
+                let err = open.expect_err("the host cannot run kernel-lsm");
+                assert!(
+                    err.to_string()
+                        .contains("tier `kernel-lsm` unavailable: this host does not support it"),
+                    "{case}: {err}"
+                );
+                continue;
+            }
+            let open = open.unwrap_or_else(|err| panic!("{case}: {err}"));
             let session =
                 Session(json!({ "session_id": open.session_id, "cap_token": open.cap_token }));
             let job = server

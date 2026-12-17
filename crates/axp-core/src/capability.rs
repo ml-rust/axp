@@ -1821,9 +1821,7 @@ pub fn host_can_run_tier(tier: axp_proto::EnforcementTier) -> std::result::Resul
             if caps.supports(other) {
                 Ok(())
             } else {
-                Err(format!(
-                    "host does not support enforcement tier `{other:?}`"
-                ))
+                Err("this host does not support it".to_owned())
             }
         }
     }
