@@ -220,7 +220,27 @@ jobs:
           cargo clippy -p axp-proto --features rkyv --all-targets -- -D warnings
           cargo clippy -p axp-transport --no-default-features --features sonic --all-targets -- -D warnings
       - name: Test axp-sandbox
-        run: cargo nextest run -p axp-sandbox
+        run: cargo nextest run --no-fail-fast -p axp-sandbox
+      - name: Explain macOS sandbox failure
+        if: failure() && matrix.os == 'macos-latest'
+        # Diagnostic only. continue-on-error keeps this step from changing the
+        # job result, and every command is allowed to fail.
+        continue-on-error: true
+        shell: bash {0}
+        run: |
+          profile="$RUNNER_TEMP/axp-seatbelt.sb"
+          echo "::group::Profile text"
+          AXP_DUMP_SBPL="$profile" cargo test -p axp-sandbox --lib dump_sbpl_profile
+          cat "$profile"
+          echo "::endgroup::"
+          echo "::group::sandbox-exec with the profile"
+          sandbox-exec -f "$profile" /usr/bin/true
+          echo "exit status: $?"
+          echo "::endgroup::"
+          echo "::group::Recent sandbox denials"
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "deny("' | tail -n 100
+          echo "::endgroup::"
+          exit 0
       - name: Test axp-core (Windows)
         if: matrix.os == 'windows-latest'
         run: cargo nextest run --no-fail-fast -p axp-core

@@ -72,6 +72,13 @@ struct LinuxHandoff {
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct MacosHandoff {
+    egress: Option<MacosEgress>,
+    status: crate::macos::StatusPipe,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct MacosEgress {
     listeners: [std::net::TcpListener; 2],
     port: u16,
 }
@@ -116,9 +123,15 @@ impl EgressHandoff {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn from_macos(listeners: [std::net::TcpListener; 2], port: u16) -> Self {
+    pub(crate) fn from_macos(
+        egress: Option<([std::net::TcpListener; 2], u16)>,
+        status: crate::macos::StatusPipe,
+    ) -> Self {
         Self {
-            macos: Some(MacosHandoff { listeners, port }),
+            macos: Some(MacosHandoff {
+                egress: egress.map(|(listeners, port)| MacosEgress { listeners, port }),
+                status,
+            }),
         }
     }
 
@@ -130,7 +143,10 @@ impl EgressHandoff {
         }
         #[cfg(target_os = "macos")]
         {
-            self.macos.as_ref().map(|h| h.port)
+            self.macos
+                .as_ref()
+                .and_then(|h| h.egress.as_ref())
+                .map(|e| e.port)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -176,6 +192,23 @@ impl EgressHandoff {
         }
     }
 
+    /// Turn the error from `cmd.spawn()` into a message that names the step
+    /// that failed. Call it on every OS while the handoff is still alive.
+    ///
+    /// On macOS the message reads `setrlimit(RLIMIT_x) failed: ...`,
+    /// `sandbox_init failed: <text>`, or says the sandbox is active but the
+    /// program did not start. Without a hook report, and on other
+    /// OSes, it is the plain text of `err`.
+    pub fn describe_spawn_error(&self, err: &std::io::Error) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(h) = &self.macos {
+                return h.status.describe_spawn_error(err);
+            }
+        }
+        err.to_string()
+    }
+
     /// Complete the post-spawn handoff and return non-blocking TCP listener(s)
     /// ready to accept connections from the sandboxed child tree.
     pub fn finish(self) -> Result<Vec<std::net::TcpListener>, SandboxError> {
@@ -191,17 +224,17 @@ impl EgressHandoff {
         }
         #[cfg(target_os = "macos")]
         {
-            let Some(h) = self.macos else {
+            let Some(egress) = self.macos.and_then(|h| h.egress) else {
                 return Ok(Vec::new());
             };
-            for listener in &h.listeners {
+            for listener in &egress.listeners {
                 listener
                     .set_nonblocking(true)
                     .map_err(|e| SandboxError::Apply {
                         reason: format!("failed to set macOS egress listener nonblocking: {e}"),
                     })?;
             }
-            Ok(h.listeners.into())
+            Ok(egress.listeners.into())
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -312,13 +345,14 @@ impl SandboxPolicy {
             EnforcementTier::ProcessToken => {
                 #[cfg(target_os = "macos")]
                 {
+                    let status = crate::macos::StatusPipe::new()?;
                     if self.egress_proxy {
                         let (v4, v6, port) = crate::macos::bind_dual_stack_loopback()?;
-                        crate::macos::enforce(self, cmd, Some(port))?;
-                        Ok(EgressHandoff::from_macos([v4, v6], port))
+                        crate::macos::enforce(self, cmd, Some(port), Some(&status))?;
+                        Ok(EgressHandoff::from_macos(Some(([v4, v6], port)), status))
                     } else {
-                        crate::macos::enforce(self, cmd, None)?;
-                        Ok(EgressHandoff::none())
+                        crate::macos::enforce(self, cmd, None, Some(&status))?;
+                        Ok(EgressHandoff::from_macos(None, status))
                     }
                 }
                 #[cfg(target_os = "windows")]
@@ -366,7 +400,7 @@ impl SandboxPolicy {
         crate::fds::install_cloexec_hook(cmd)?;
         match self.tier {
             EnforcementTier::DevNone => Ok(()),
-            EnforcementTier::ProcessToken => crate::macos::enforce(self, cmd, port),
+            EnforcementTier::ProcessToken => crate::macos::enforce(self, cmd, port, None),
             EnforcementTier::KernelLsm => Err(SandboxError::Unavailable {
                 tier: self.tier,
                 reason: "kernel-lsm enforcement requires Linux (Landlock + seccomp); on macOS use process-token for Seatbelt".into(),
