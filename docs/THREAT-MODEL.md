@@ -113,14 +113,13 @@ Wire tier names are `dev-none`, `process-token`, `kernel-lsm`, and `container` (
 
 ## 6. Gaps (input for v1 security hardening)
 
-Each item below is a concrete gap where a reported guarantee or security boundary lacks an adversarial CI test on every reporting platform/tier:
+Remaining items where a reported guarantee or security boundary lacks an adversarial CI test on every reporting platform/tier:
 
-1. **Live VM (`vz` / `hcs`) PR/release gating and guest negative tests**: `vm-live.yml` is manual-only (`workflow_dispatch` / unused `workflow_call`), and `release.yml`'s inline `live-vz` / `live-hcs` jobs run only when `ship_vm_providers: true` (default `false`; release `0.10.2` shipped without them). `qemu_live` (`live_vm_qemu_conformance`) tests boot, HMAC control, and positive exec, but not guest escape, RO share write denial, or negative egress attempts.
-2. **Live container and VM negative `net.egress_scope` tests**: bound `container` (`oci`, `vz`, `hcs`) sessions report `net.egress_scope` when `net.connect` grants are present, but live container/VM conformance does not yet attempt outbound connections to ungranted hosts from inside the guest.
-3. **macOS CI suite breadth**: `.github/workflows/ci.yml` (`cross-os-check` on `macos-latest`) skips full `axp-transport` `conformance`.
+1. **Live VM (`vz` / `hcs`) PR/release gating and guest negative tests**: `vm-live.yml` is manual-only (`workflow_dispatch` / unused `workflow_call`), and `release.yml`'s inline `live-vz` / `live-hcs` jobs run only when `ship_vm_providers: true` (default `false`). `qemu_live` (`live_vm_qemu_conformance`) tests boot, HMAC control, and positive exec, but not guest escape, RO share write denial, or negative `net.egress_scope` attempts.
+2. **Live VM negative `net.egress_scope` tests**: `oci` live conformance (`rfc0006_05_oci_live_podman_isolation`) now verifies ungranted outbound egress is blocked inside the container, but live `vz` / `hcs` VM conformance does not yet attempt outbound connections to ungranted hosts from inside the guest.
 
-### Minor code/doc discrepancies noted during audit
+### Closed in v1 hardening
 
-- `crates/axp-proto/src/tier.rs`: doc comments on `EnforcementTier::KernelLsm` and `EnforcementTier::ProcessToken` describe macOS Seatbelt under `KernelLsm`, whereas macOS enforces Seatbelt under `process-token` and refuses `kernel-lsm`.
-- `crates/axp-core/src/capability.rs`: `RuntimeCapability::PtyOpen` reports `terminal.group_teardown` and `proc.tree_teardown` only for bound `container` sessions with `axp.terminal` (all other `PtyOpen` requests return `GrantUnimplemented`).
-- `README.md`: the `net.connect` capability row omits the `container` tier even though `capability.rs` reports `net.egress_scope` for bound containers.
+- **macOS CI conformance**: `.github/workflows/ci.yml` (`cross-os-check` on `macos-latest`) now runs `axp-conformance` and `axp-transport --test schema_conformance` alongside Seatbelt and egress conformance.
+- **Read-only durable store fault test**: `crates/axp-core/tests/durable_faults.rs` (`read_only_state_dir_fails_closed_without_corrupting_store`) verifies read-only state directories fail closed with `Error::DurableState` without corrupting existing sessions.
+- **Doc discrepancies**: `crates/axp-proto/src/tier.rs` doc comments and `README.md`'s `net.connect` tier list (`container` included) are aligned with the implementation.

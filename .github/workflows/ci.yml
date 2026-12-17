@@ -239,6 +239,11 @@ jobs:
       - name: Run macOS egress conformance
         if: matrix.os == 'macos-latest' && !cancelled()
         run: cargo nextest run --no-fail-fast -p axp-transport --test egress_conformance
+      - name: Run macOS HTTP/SSE and schema conformance
+        if: matrix.os == 'macos-latest' && !cancelled()
+        run: |
+          cargo nextest run --no-fail-fast -p axp-conformance
+          cargo nextest run --no-fail-fast -p axp-transport --test schema_conformance
       - name: Run macOS unsupported kernel-lsm refusal test
         if: matrix.os == 'macos-latest' && !cancelled()
         run: cargo nextest run --no-fail-fast -p axp-core -E 'test(kernel_lsm_on_non_linux_fails_job_start)'
