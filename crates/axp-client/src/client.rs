@@ -653,6 +653,9 @@ impl Client {
 
         if axp_proto::is_v1_version(&target_version) {
             refuse_fields_not_in_v1(request)?;
+            if let Some(caps) = &request.capabilities {
+                validate_strict_capabilities_slice(caps, "/capabilities")?;
+            }
         }
         if target_version == axp_proto::PROTOCOL_VERSION_0_2 {
             effective_req = prepare_v0_2_open_request(&effective_req)?;
@@ -710,9 +713,7 @@ impl Client {
         request: &SessionDelegateRequest,
     ) -> Result<SessionDelegateResponse> {
         let parent_version = self.session_version(&request.session_id);
-        if needs_client_grant_check(parent_version.as_deref()) {
-            validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
-        }
+        validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
         let resp: SessionDelegateResponse = self.rpc("session.delegate", request).await?;
         if let Some(version) = parent_version {
             self.register_child_session(&resp.session_id, version, &request.session_id);
@@ -849,9 +850,7 @@ impl Client {
 
     /// Start a job.
     pub async fn start_job(&self, request: &JobStartRequest) -> Result<JobStartResponse> {
-        if needs_client_grant_check(self.session_version(&request.session_id).as_deref()) {
-            validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
-        }
+        validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
         self.rpc("job.start", request).await
     }
 
@@ -932,9 +931,7 @@ impl Client {
         &self,
         request: &axp_proto::EnvironmentCreateRequest,
     ) -> Result<axp_proto::EnvironmentCreateResponse> {
-        if needs_client_grant_check(self.session_version(&request.session_id).as_deref()) {
-            validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
-        }
+        validate_strict_capabilities_slice(&request.capabilities, "/capabilities")?;
         self.rpc("environment.create", request).await
     }
 
@@ -1597,13 +1594,6 @@ fn refuse_fields_not_in_v1(request: &SessionOpenRequest) -> Result<()> {
     Ok(())
 }
 
-/// Return `true` when the client must check grants itself. A `1.x` server
-/// refuses the same grants, so only a known `1.x` session skips the check. An
-/// unknown version gets it, because a `0.2.0` server does not refuse a bare word.
-fn needs_client_grant_check(version: Option<&str>) -> bool {
-    !version.is_some_and(axp_proto::is_v1_version)
-}
-
 /// Judge a `session.open` response. Return the version of the session.
 ///
 /// The version comes from the response. It must be one this client implements
@@ -1674,6 +1664,8 @@ fn is_single_stable_profile_version(version: &str) -> bool {
     !(minor_str.len() > 1 && minor_str.starts_with('0'))
 }
 
+/// Refuse a grant that AXP does not define, before it goes on the wire. A `0.2.0` server takes a
+/// bare word for a tool name, and RFC 0010 section 1 forbids sending it on any version.
 fn validate_strict_capabilities_slice(caps: &[Capability], base_path: &str) -> Result<()> {
     for (idx, cap) in caps.iter().enumerate() {
         let field_path = format!("{base_path}/{idx}");
@@ -2348,42 +2340,14 @@ mod tests {
             .expect_err("bare tool word must be rejected client-side on 0.2.0");
         assert!(matches!(err, Error::UnsupportedByServer(_)));
 
-        // 2. Pre-1.0 fallback rejects bare tool name before retrying with 0.2.0.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        // 2. A 1.x request rejects it too, so it never reaches a server or the 0.2.0 retry.
+        let bad_v1 = SessionOpenRequest::default()
+            .with_capabilities(vec![Capability("read_file".to_owned())]);
+        let err = unused_client
+            .open_session(&bad_v1)
             .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let (_headers, body) = read_one_http_request(&mut stream).await;
-            let rpc: serde_json::Value = serde_json::from_slice(&body).expect("json");
-            assert_eq!(rpc["params"]["protocol_version"], "1.0.0");
-            let err_body = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "error": {
-                    "code": -32602,
-                    "message": "unsupported protocol_version",
-                    "data": {
-                        "kind": "invalid_params",
-                        "retryable": false,
-                        "details": { "reason": "unsupported_protocol_version" }
-                    }
-                }
-            });
-            write_http_json(&mut stream, "200 OK", err_body.to_string().as_bytes()).await;
-        });
-
-        let client = Client::new(format!("http://{addr}")).expect("client");
-        let err_fb = client
-            .open_session(
-                &SessionOpenRequest::default()
-                    .with_capabilities(vec![Capability("read_file".to_owned())]),
-            )
-            .await
-            .expect_err("bare tool word must prevent 0.2.0 retry");
-        assert!(matches!(err_fb, Error::UnsupportedByServer(_)));
-        server.await.expect("only 1 request expected");
+            .expect_err("bare tool word must be rejected client-side on 1.x");
+        assert!(matches!(err, Error::UnsupportedByServer(_)), "{err:?}");
 
         // 3. Missing non-optional required_profile in response fails with UnsupportedByServer.
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2725,7 +2689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grant_checks_run_when_the_session_version_is_unknown() {
+    async fn grant_checks_run_whatever_the_session_version_is() {
         let client = Client::new("http://127.0.0.1:1").expect("client");
         let unknown = SessionId("s_other_client".into());
         let bare = vec![Capability("read_file".to_owned())];
@@ -2749,7 +2713,7 @@ mod tests {
             .expect_err("bare grant");
         assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
 
-        // A known 1.x session leaves the refusal to the server, which is unreachable here.
+        // A known 1.x session gets the same check.
         let known = SessionId("s_v1".into());
         client.register_session_version(&known, "1.0.0");
         let start = JobStartRequest::new(
@@ -2761,8 +2725,8 @@ mod tests {
             },
         )
         .with_capabilities(bare);
-        let err = client.start_job(&start).await.expect_err("no server");
-        assert!(matches!(err, Error::Http { .. }), "got {err:?}");
+        let err = client.start_job(&start).await.expect_err("bare grant");
+        assert!(matches!(err, Error::UnsupportedByServer(_)), "got {err:?}");
     }
 
     #[cfg(unix)]
