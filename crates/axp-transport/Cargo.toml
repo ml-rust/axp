@@ -34,6 +34,7 @@ axp-client = { path = "../axp-client", features = ["preview"] }
 axp-env-vm = { workspace = true }
 axp-env-agent = { workspace = true }
 futures-util = { workspace = true }
+jsonschema = { workspace = true }
 reqwest = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }

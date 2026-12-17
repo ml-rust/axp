@@ -1581,9 +1581,8 @@ mod tests {
             .with_allow_unauthenticated_mcp_auto_session(true)
             .with_default_workspace_empty()
             .with_default_sandbox_tier(EnforcementTier::DevNone)
-            .with_default_capabilities(CapabilitySet::new(vec![RuntimeCapability::Tool(
-                "succeed_tool".into(),
-            )]));
+            .with_default_capabilities_wire(&[axp_proto::Capability("tool:succeed_tool".into())])
+            .expect("strict default capabilities");
         let mut registry = builtin_registry();
         registry
             .register(Arc::new(TestToolProvider))
@@ -1679,7 +1678,8 @@ mod tests {
             .with_allowed_hosts(["evil.example"])
             .with_default_workspace_empty()
             .with_default_sandbox_tier(EnforcementTier::DevNone)
-            .with_default_capabilities(CapabilitySet::new(vec![]));
+            .with_default_capabilities_wire(&[])
+            .expect("empty default capabilities");
         AppState::with_registry(builtin_registry()).with_policy(policy)
     }
 

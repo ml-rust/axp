@@ -2,14 +2,18 @@
 //!
 //! Validates incoming JSON-RPC `params` and HTTP `job/attach` / `state/subscribe`
 //! query/body payloads before typed `serde_json::from_value` deserialization,
-//! ensuring unknown fields, `1.x` removed fields, out-of-range integers, unknown
-//! enum values, and non-strict capability strings fail closed with structured
-//! JSON Pointer `field_path` and `reason` metadata.
+//! ensuring unknown fields, `1.x` removed fields, missing required fields,
+//! out-of-range integers, unknown enum values, and non-strict capability strings
+//! fail closed with structured JSON Pointer `field_path` and `reason` metadata.
+//!
+//! `METHODS` is the one source of the field list of every method. The published
+//! request schemas in `schemas/v1.0/` must list the same fields.
 
-use axp_core::CapabilitySet;
-use axp_proto::{Capability, MAX_SAFE_INTEGER};
+use axp_core::RuntimeCapability;
+use axp_proto::MAX_SAFE_INTEGER;
+use serde_json::{Map, Value};
 
-use crate::error::TransportError;
+use crate::error::{TransportError, reason};
 
 /// Structured error produced by strict `1.x` wire validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,13 +25,26 @@ pub(crate) struct StrictValidationError {
 }
 
 impl StrictValidationError {
-    fn new(field_path: String, reason: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        field_path: String,
+        reason: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             field_path,
             reason,
             message: message.into(),
             supported_versions: None,
         }
+    }
+
+    /// A field that the schema leaves optional but this server needs, because it has no default.
+    pub(crate) fn missing_without_default(field: &str) -> Self {
+        Self::new(
+            json_pointer(&[field]),
+            reason::MISSING_FIELD,
+            format!("missing {field}: the server has no default for it"),
+        )
     }
 
     fn with_supported_versions(mut self, versions: Option<&[String]>) -> Self {
@@ -81,26 +98,27 @@ pub(crate) fn json_pointer(segments: &[&str]) -> String {
     out
 }
 
-/// Validate that `val` is a non-negative integer in `0..=MAX_SAFE_INTEGER`.
-pub(crate) fn check_safe_u64(
+/// Check that `val` is an integer in `0..=MAX_SAFE_INTEGER`. `pointer` builds the field path and
+/// runs only for an error.
+fn check_safe_u64_at(
     val: &serde_json::Value,
-    path: &[&str],
+    pointer: impl FnOnce() -> String,
 ) -> Result<(), StrictValidationError> {
-    let fp = json_pointer(path);
-    if let Some(n) = val.as_u64() {
-        if n <= MAX_SAFE_INTEGER {
-            return Ok(());
-        }
+    if val.as_u64().is_some_and(|n| n <= MAX_SAFE_INTEGER) {
+        return Ok(());
+    }
+    let fp = pointer();
+    if val.as_u64().is_some() {
         return Err(StrictValidationError::new(
             fp.clone(),
-            "integer_out_of_range",
+            reason::INTEGER_OUT_OF_RANGE,
             format!("integer at `{fp}` exceeds MAX_SAFE_INTEGER ({MAX_SAFE_INTEGER})"),
         ));
     }
     if val.as_i64().is_some() {
         return Err(StrictValidationError::new(
             fp.clone(),
-            "integer_out_of_range",
+            reason::INTEGER_OUT_OF_RANGE,
             format!("integer at `{fp}` must be >= 0"),
         ));
     }
@@ -117,32 +135,32 @@ pub(crate) fn check_safe_u64(
         {
             return Err(StrictValidationError::new(
                 fp.clone(),
-                "integer_out_of_range",
+                reason::INTEGER_OUT_OF_RANGE,
                 format!("integer at `{fp}` is out of safe range 0..={MAX_SAFE_INTEGER}"),
             ));
         }
         return Err(StrictValidationError::new(
             fp.clone(),
-            "invalid_type",
+            reason::INVALID_TYPE,
             format!("expected integer at `{fp}`"),
         ));
     }
     Err(StrictValidationError::new(
         fp.clone(),
-        "invalid_type",
+        reason::INVALID_TYPE,
         format!("expected integer at `{fp}`"),
     ))
 }
 
 fn check_safe_u64_query_str(raw: &str, key: &str) -> Result<(), StrictValidationError> {
+    if raw.parse::<u64>().is_ok_and(|n| n <= MAX_SAFE_INTEGER) {
+        return Ok(());
+    }
     let fp = json_pointer(&[key]);
-    if let Ok(n) = raw.parse::<u64>() {
-        if n <= MAX_SAFE_INTEGER {
-            return Ok(());
-        }
+    if raw.parse::<u64>().is_ok() {
         return Err(StrictValidationError::new(
             fp.clone(),
-            "integer_out_of_range",
+            reason::INTEGER_OUT_OF_RANGE,
             format!("integer at `{fp}` exceeds MAX_SAFE_INTEGER ({MAX_SAFE_INTEGER})"),
         ));
     }
@@ -150,13 +168,13 @@ fn check_safe_u64_query_str(raw: &str, key: &str) -> Result<(), StrictValidation
     if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(StrictValidationError::new(
             fp.clone(),
-            "integer_out_of_range",
+            reason::INTEGER_OUT_OF_RANGE,
             format!("integer at `{fp}` is out of safe range 0..={MAX_SAFE_INTEGER}"),
         ));
     }
     Err(StrictValidationError::new(
         fp.clone(),
-        "invalid_type",
+        reason::INVALID_TYPE,
         format!("expected integer at `{fp}`"),
     ))
 }
@@ -165,300 +183,684 @@ fn is_extension_key(key: &str) -> bool {
     key.starts_with("x-")
 }
 
-fn validate_allowed_object_keys(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    prefix: &[&str],
-    allowed: &[&str],
+// ── Field tables ───────────────────────────────────────────────────────────────
+
+/// The JSON type that a field must have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ty {
+    Str,
+    Bool,
+    SafeU64,
+    StrArray,
+    /// Array of capability grant strings, checked under the strict grant grammar.
+    Grants,
+    /// Array of resource references.
+    Resources,
+    /// One resource reference.
+    Resource,
+    /// String from a closed set.
+    Enum(&'static [&'static str]),
+    /// Object that maps names to arrays of strings.
+    StrArrayMap,
+    /// Any JSON value, `null` included. AXP does not define its content.
+    Any,
+}
+
+/// One field of a request object.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Field {
+    pub name: &'static str,
+    pub ty: Ty,
+    pub required: bool,
+}
+
+const fn opt(name: &'static str, ty: Ty) -> Field {
+    Field {
+        name,
+        ty,
+        required: false,
+    }
+}
+
+const fn req(name: &'static str, ty: Ty) -> Field {
+    Field {
+        name,
+        ty,
+        required: true,
+    }
+}
+
+/// Fields that only one value of `kind` defines.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Variant {
+    pub kind: &'static str,
+    /// The `kind` belongs to a preview profile. The published schema leaves it out.
+    pub preview: bool,
+    pub fields: &'static [Field],
+}
+
+/// A method, or a route that takes a JSON body or query.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct MethodSpec {
+    pub method: &'static str,
+    /// The method belongs to a preview profile.
+    pub preview: bool,
+    pub fields: &'static [Field],
+    /// Non-empty when `kind` selects the remaining fields.
+    pub variants: &'static [Variant],
+    /// Fields that an older version defines and `1.x` refuses.
+    pub removed: &'static [&'static str],
+    /// `params: null` stands for an empty object.
+    pub null_params: bool,
+}
+
+const TIERS: &[&str] = &["kernel-lsm", "process-token", "container", "dev-none"];
+const DECISIONS: &[&str] = &["approve", "reject"];
+const ROLES: &[&str] = &["observe", "control"];
+
+const SID: Field = req("session_id", Ty::Str);
+const TOKEN: Field = req("cap_token", Ty::Str);
+/// Credentials of a preview method. Its handler reports a missing one.
+const SID_ANY: Field = opt("session_id", Ty::Any);
+const TOKEN_ANY: Field = opt("cap_token", Ty::Any);
+
+const RESOURCE_FIELDS: &[Field] = &[
+    opt("host", Ty::Str),
+    req("kind", Ty::Str),
+    req("id", Ty::Str),
+];
+
+/// `job/attach`, as a POST body or a GET query.
+const JOB_ATTACH: MethodSpec = MethodSpec {
+    method: "job/attach",
+    preview: false,
+    fields: &[
+        opt("session_id", Ty::Str),
+        opt("cap_token", Ty::Str),
+        opt("ticket", Ty::Str),
+        req("job_id", Ty::Str),
+        opt("from_offset", Ty::SafeU64),
+    ],
+    variants: &[],
+    removed: &[],
+    null_params: false,
+};
+
+/// `state/subscribe`, as a POST body or a GET query.
+const STATE_SUBSCRIBE: MethodSpec = MethodSpec {
+    method: "state/subscribe",
+    preview: false,
+    fields: &[
+        opt("session_id", Ty::Str),
+        opt("cap_token", Ty::Str),
+        opt("ticket", Ty::Str),
+        opt("prefix", Ty::Str),
+        opt("from_seq", Ty::SafeU64),
+    ],
+    variants: &[],
+    removed: &[],
+    null_params: false,
+};
+
+/// Every method and route that `1.x` validates.
+pub(crate) const METHODS: &[MethodSpec] = &[
+    MethodSpec {
+        method: "session.open",
+        preview: false,
+        fields: &[
+            req("protocol_version", Ty::Str),
+            opt("sandbox_tier", Ty::Enum(TIERS)),
+            opt("capabilities", Ty::Grants),
+            opt("resources", Ty::Resources),
+            opt("profiles", Ty::StrArrayMap),
+            opt("required_profiles", Ty::StrArray),
+            opt("required_guarantees", Ty::StrArray),
+        ],
+        variants: &[],
+        removed: &["workspace", "features"],
+        null_params: true,
+    },
+    MethodSpec {
+        method: "session.delegate",
+        preview: false,
+        fields: &[
+            SID,
+            TOKEN,
+            opt("capabilities", Ty::Grants),
+            opt("ttl_secs", Ty::SafeU64),
+            opt("allow_in_process_providers", Ty::Bool),
+            opt("resources", Ty::Resources),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "session.close",
+        preview: false,
+        fields: &[SID, TOKEN],
+        variants: &[],
+        removed: &[],
+        null_params: true,
+    },
+    MethodSpec {
+        method: "session.audit",
+        preview: false,
+        fields: &[SID, TOKEN],
+        variants: &[],
+        removed: &[],
+        null_params: true,
+    },
+    MethodSpec {
+        method: "axp.index",
+        preview: false,
+        fields: &[
+            SID,
+            TOKEN,
+            opt("namespace", Ty::Str),
+            opt("query", Ty::Str),
+            opt("limit", Ty::SafeU64),
+            opt("cursor", Ty::Str),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: true,
+    },
+    MethodSpec {
+        method: "axp.describe",
+        preview: false,
+        fields: &[SID, TOKEN, req("name", Ty::Str)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "axp.describe_batch",
+        preview: false,
+        fields: &[SID, TOKEN, req("names", Ty::StrArray)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "state.list",
+        preview: false,
+        fields: &[SID, TOKEN, opt("prefix", Ty::Str)],
+        variants: &[],
+        removed: &[],
+        null_params: true,
+    },
+    MethodSpec {
+        method: "state.read",
+        preview: false,
+        fields: &[SID, TOKEN, req("uri", Ty::Str)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "state.read_batch",
+        preview: false,
+        fields: &[SID, TOKEN, req("uris", Ty::StrArray)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "job.start",
+        preview: false,
+        fields: &[
+            SID,
+            TOKEN,
+            req("kind", Ty::Str),
+            opt("cwd", Ty::Str),
+            opt("capabilities", Ty::Grants),
+            opt("idempotency_key", Ty::Str),
+            opt("dry_run", Ty::Bool),
+            opt("expected_revision", Ty::Str),
+            opt("wait_ms", Ty::SafeU64),
+        ],
+        variants: &[
+            Variant {
+                kind: "command",
+                preview: false,
+                fields: &[req("command", Ty::Str)],
+            },
+            Variant {
+                kind: "code",
+                preview: true,
+                fields: &[req("code", Ty::Str), opt("lang", Ty::Str)],
+            },
+            Variant {
+                kind: "capability",
+                preview: false,
+                fields: &[req("name", Ty::Str), req("params", Ty::Any)],
+            },
+        ],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "job.status",
+        preview: false,
+        fields: &[SID, TOKEN, req("job_id", Ty::Str)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "job.cancel",
+        preview: false,
+        fields: &[SID, TOKEN, req("job_id", Ty::Str)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "job.respond",
+        preview: false,
+        fields: &[
+            SID,
+            TOKEN,
+            req("job_id", Ty::Str),
+            req("approval_id", Ty::Str),
+            req("decision", Ty::Enum(DECISIONS)),
+            opt("input", Ty::Any),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "job.attach_ticket",
+        preview: false,
+        fields: &[SID, TOKEN, req("kind", Ty::Str)],
+        variants: &[
+            Variant {
+                kind: "job",
+                preview: false,
+                fields: &[req("job_id", Ty::Str)],
+            },
+            Variant {
+                kind: "state_subscribe",
+                preview: false,
+                fields: &[opt("prefix", Ty::Str)],
+            },
+            Variant {
+                kind: "channel",
+                preview: true,
+                fields: &[req("channel_id", Ty::Str), req("role", Ty::Enum(ROLES))],
+            },
+        ],
+        removed: &[],
+        null_params: false,
+    },
+    JOB_ATTACH,
+    STATE_SUBSCRIBE,
+    MethodSpec {
+        method: "channel.open",
+        preview: true,
+        fields: &[
+            SID_ANY,
+            TOKEN_ANY,
+            opt("kind", Ty::Any),
+            opt("resource", Ty::Resource),
+            opt("params", Ty::Any),
+            opt("bindings", Ty::Any),
+            opt("idempotency_key", Ty::Any),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "channel.status",
+        preview: true,
+        fields: &[SID_ANY, TOKEN_ANY, opt("channel_id", Ty::Any)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "channel.close",
+        preview: true,
+        fields: &[SID_ANY, TOKEN_ANY, opt("channel_id", Ty::Any)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "channel.list",
+        preview: true,
+        fields: &[SID_ANY, TOKEN_ANY, opt("kind", Ty::Any)],
+        variants: &[],
+        removed: &[],
+        null_params: true,
+    },
+    MethodSpec {
+        method: "channel.attach_ticket",
+        preview: true,
+        fields: &[
+            SID_ANY,
+            TOKEN_ANY,
+            opt("channel_id", Ty::Any),
+            opt("role", Ty::Any),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "lease.acquire",
+        preview: true,
+        fields: &[
+            SID_ANY,
+            TOKEN_ANY,
+            opt("channel_id", Ty::Any),
+            opt("mode", Ty::Any),
+            opt("ttl_ms", Ty::SafeU64),
+            opt("actor", Ty::Any),
+            opt("note", Ty::Any),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "lease.renew",
+        preview: true,
+        fields: &[
+            SID_ANY,
+            TOKEN_ANY,
+            opt("lease_id", Ty::Any),
+            opt("ttl_ms", Ty::SafeU64),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "lease.release",
+        preview: true,
+        fields: &[
+            SID_ANY,
+            TOKEN_ANY,
+            opt("lease_id", Ty::Any),
+            opt("restore", Ty::Any),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "environment.create",
+        preview: true,
+        fields: &[
+            SID_ANY,
+            TOKEN_ANY,
+            opt("template", Ty::Any),
+            opt("capabilities", Ty::Grants),
+            opt("required_guarantees", Ty::Any),
+            opt("idempotency_key", Ty::Any),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "environment.status",
+        preview: true,
+        fields: &[
+            SID_ANY,
+            TOKEN_ANY,
+            opt("environment_id", Ty::Any),
+            opt("wait_ms", Ty::SafeU64),
+        ],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+    MethodSpec {
+        method: "environment.list",
+        preview: true,
+        fields: &[SID_ANY, TOKEN_ANY],
+        variants: &[],
+        removed: &[],
+        null_params: true,
+    },
+    MethodSpec {
+        method: "environment.remove",
+        preview: true,
+        fields: &[SID_ANY, TOKEN_ANY, opt("environment_id", Ty::Any)],
+        variants: &[],
+        removed: &[],
+        null_params: false,
+    },
+];
+
+fn spec_for(method: &str) -> Option<&'static MethodSpec> {
+    METHODS.iter().find(|spec| spec.method == method)
+}
+
+// ── Validation ─────────────────────────────────────────────────────────────────
+
+/// A location in a request. It borrows its segments, so a valid request allocates no path.
+#[derive(Clone, Copy)]
+enum Path<'a> {
+    Root,
+    Key(&'a Path<'a>, &'a str),
+    Index(&'a Path<'a>, usize),
+}
+
+impl Path<'_> {
+    /// The RFC 6901 pointer to this location. Callers build it only for an error.
+    fn pointer(&self) -> String {
+        let mut out = String::new();
+        self.write_pointer(&mut out);
+        out
+    }
+
+    fn write_pointer(&self, out: &mut String) {
+        match self {
+            Path::Root => {}
+            Path::Key(parent, key) => {
+                parent.write_pointer(out);
+                out.push_str(&json_pointer(&[*key]));
+            }
+            Path::Index(parent, idx) => {
+                parent.write_pointer(out);
+                out.push('/');
+                out.push_str(&idx.to_string());
+            }
+        }
+    }
+}
+
+fn wrong_type(path: &Path<'_>, expected: &str) -> StrictValidationError {
+    let fp = path.pointer();
+    StrictValidationError::new(
+        fp.clone(),
+        reason::INVALID_TYPE,
+        format!("expected {expected} at `{fp}`"),
+    )
+}
+
+fn missing(path: &Path<'_>) -> StrictValidationError {
+    let fp = path.pointer();
+    StrictValidationError::new(
+        fp.clone(),
+        reason::MISSING_FIELD,
+        format!("missing required field at `{fp}`"),
+    )
+}
+
+fn validate_strict_capabilities(val: &Value, path: &Path<'_>) -> Result<(), StrictValidationError> {
+    let Some(arr) = val.as_array() else {
+        return Err(wrong_type(path, "array"));
+    };
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(wrong_type(&Path::Index(path, idx), "string"));
+        };
+        if let Err(err) = RuntimeCapability::parse_str_strict(s) {
+            let item_path = Path::Index(path, idx).pointer();
+            return Err(match err {
+                axp_core::Error::UnknownGrant { grant, .. } => StrictValidationError::new(
+                    item_path,
+                    reason::UNKNOWN_GRANT,
+                    format!("unknown capability grant `{grant}`"),
+                ),
+                axp_core::Error::InvalidGrant {
+                    grant, reason: why, ..
+                } => StrictValidationError::new(
+                    item_path,
+                    reason::INVALID_GRANT,
+                    format!("invalid capability grant `{grant}`: {why}"),
+                ),
+                other => StrictValidationError::new(
+                    path.pointer(),
+                    reason::INVALID_GRANT,
+                    other.to_string(),
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_type(val: &Value, ty: Ty, path: &Path<'_>) -> Result<(), StrictValidationError> {
+    match ty {
+        Ty::Any => Ok(()),
+        Ty::Str => val
+            .is_string()
+            .then_some(())
+            .ok_or_else(|| wrong_type(path, "string")),
+        Ty::Bool => val
+            .is_boolean()
+            .then_some(())
+            .ok_or_else(|| wrong_type(path, "boolean")),
+        Ty::SafeU64 => check_safe_u64_at(val, || path.pointer()),
+        Ty::StrArray => {
+            let Some(items) = val.as_array() else {
+                return Err(wrong_type(path, "array"));
+            };
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_string() {
+                    return Err(wrong_type(&Path::Index(path, idx), "string"));
+                }
+            }
+            Ok(())
+        }
+        Ty::Grants => validate_strict_capabilities(val, path),
+        Ty::Resources => {
+            let Some(items) = val.as_array() else {
+                return Err(wrong_type(path, "array"));
+            };
+            for (idx, item) in items.iter().enumerate() {
+                validate_type(item, Ty::Resource, &Path::Index(path, idx))?;
+            }
+            Ok(())
+        }
+        Ty::Resource => {
+            let Some(obj) = val.as_object() else {
+                return Err(wrong_type(path, "object"));
+            };
+            validate_object(obj, path, &[RESOURCE_FIELDS])
+        }
+        Ty::Enum(allowed) => {
+            let Some(s) = val.as_str() else {
+                return Err(wrong_type(path, "string"));
+            };
+            if allowed.contains(&s) {
+                return Ok(());
+            }
+            let fp = path.pointer();
+            Err(StrictValidationError::new(
+                fp.clone(),
+                reason::UNKNOWN_VALUE,
+                format!("unknown value `{s}` at `{fp}`"),
+            ))
+        }
+        Ty::StrArrayMap => {
+            let Some(obj) = val.as_object() else {
+                return Err(wrong_type(path, "object"));
+            };
+            for (name, members) in obj {
+                validate_type(members, Ty::StrArray, &Path::Key(path, name))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Check one object against the fields of every group. A key that no group names
+/// and that does not start with `x-` is an unknown field.
+fn validate_object(
+    obj: &Map<String, Value>,
+    prefix: &Path<'_>,
+    groups: &[&[Field]],
 ) -> Result<(), StrictValidationError> {
+    let fields = || groups.iter().flat_map(|group| group.iter());
     for key in obj.keys() {
-        if is_extension_key(key) || allowed.contains(&key.as_str()) {
+        if is_extension_key(key) || fields().any(|f| f.name == key.as_str()) {
             continue;
         }
-        let mut path = Vec::with_capacity(prefix.len() + 1);
-        path.extend_from_slice(prefix);
-        path.push(key.as_str());
         return Err(StrictValidationError::new(
-            json_pointer(&path),
-            "unknown_field",
+            Path::Key(prefix, key).pointer(),
+            reason::UNKNOWN_FIELD,
             format!("unknown field `{key}`"),
         ));
     }
-    Ok(())
-}
-
-fn validate_resource_ref_array(
-    val: &serde_json::Value,
-    field: &str,
-) -> Result<(), StrictValidationError> {
-    if val.is_null() {
-        return Ok(());
-    }
-    let Some(arr) = val.as_array() else {
-        return Err(StrictValidationError::new(
-            json_pointer(&[field]),
-            "invalid_type",
-            format!("expected array at `{}`", json_pointer(&[field])),
-        ));
-    };
-    for (idx, item) in arr.iter().enumerate() {
-        let idx_str = idx.to_string();
-        let Some(obj) = item.as_object() else {
-            return Err(StrictValidationError::new(
-                json_pointer(&[field, &idx_str]),
-                "invalid_type",
-                format!("expected object at `{}`", json_pointer(&[field, &idx_str])),
-            ));
+    for field in fields() {
+        let path = Path::Key(prefix, field.name);
+        let present = obj
+            .get(field.name)
+            .filter(|v| field.ty == Ty::Any || !v.is_null());
+        let Some(value) = present else {
+            if field.required {
+                return Err(missing(&path));
+            }
+            continue;
         };
-        validate_allowed_object_keys(obj, &[field, &idx_str], &["host", "kind", "id"])?;
+        if field.required && field.ty == Ty::Str && value.as_str() == Some("") {
+            return Err(missing(&path));
+        }
+        validate_type(value, field.ty, &path)?;
     }
     Ok(())
 }
 
-fn validate_resource_ref_object(
-    val: &serde_json::Value,
-    field: &str,
+fn validate_method(
+    spec: &MethodSpec,
+    obj: &Map<String, Value>,
 ) -> Result<(), StrictValidationError> {
-    if val.is_null() {
-        return Ok(());
-    }
-    let Some(obj) = val.as_object() else {
-        return Err(StrictValidationError::new(
-            json_pointer(&[field]),
-            "invalid_type",
-            format!("expected object at `{}`", json_pointer(&[field])),
-        ));
-    };
-    validate_allowed_object_keys(obj, &[field], &["host", "kind", "id"])
-}
-
-fn validate_strict_capabilities(
-    val: &serde_json::Value,
-    field: &str,
-) -> Result<(), StrictValidationError> {
-    if val.is_null() {
-        return Ok(());
-    }
-    let Some(arr) = val.as_array() else {
-        return Err(StrictValidationError::new(
-            json_pointer(&[field]),
-            "invalid_type",
-            format!("expected array at `{}`", json_pointer(&[field])),
-        ));
-    };
-    let mut wire = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        let Some(s) = item.as_str() else {
-            let idx_str = idx.to_string();
-            return Err(StrictValidationError::new(
-                json_pointer(&[field, &idx_str]),
-                "invalid_type",
-                format!("expected string at `{}`", json_pointer(&[field, &idx_str])),
-            ));
-        };
-        wire.push(Capability(s.to_owned()));
-    }
-    let base_path = json_pointer(&[field]);
-    if let Err(err) = CapabilitySet::from_wire_strict_indexed(&wire, &base_path) {
-        return match err {
-            axp_core::Error::UnknownGrant { grant, field_path } => Err(StrictValidationError::new(
-                field_path.unwrap_or(base_path),
-                "unknown_grant",
-                format!("unknown capability grant `{grant}`"),
-            )),
-            axp_core::Error::InvalidGrant {
-                grant,
-                reason,
-                field_path,
-            } => Err(StrictValidationError::new(
-                field_path.unwrap_or(base_path),
-                "invalid_grant",
-                format!("invalid capability grant `{grant}`: {reason}"),
-            )),
-            other => Err(StrictValidationError::new(
-                base_path,
-                "invalid_grant",
-                other.to_string(),
-            )),
-        };
-    }
-    Ok(())
-}
-
-fn validate_string_enum(
-    val: &serde_json::Value,
-    field: &str,
-    allowed: &[&str],
-) -> Result<(), StrictValidationError> {
-    if val.is_null() {
-        return Ok(());
-    }
-    let fp = json_pointer(&[field]);
-    let Some(s) = val.as_str() else {
-        return Err(StrictValidationError::new(
-            fp.clone(),
-            "invalid_type",
-            format!("expected string at `{fp}`"),
-        ));
-    };
-    if !allowed.contains(&s) {
-        return Err(StrictValidationError::new(
-            fp,
-            "unknown_value",
-            format!("unknown value `{s}` for `{field}`"),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_session_open(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), StrictValidationError> {
-    const ALLOWED: &[&str] = &[
-        "protocol_version",
-        "sandbox_tier",
-        "capabilities",
-        "resources",
-        "profiles",
-        "required_profiles",
-        "required_guarantees",
-    ];
     for key in obj.keys() {
-        if key == "workspace" || key == "features" {
+        if spec.removed.contains(&key.as_str()) {
             return Err(StrictValidationError::new(
                 json_pointer(&[key]),
-                "version_field_mismatch",
+                reason::VERSION_FIELD_MISMATCH,
                 format!("field `{key}` is not supported in protocol_version 1.x"),
             ));
         }
-        if is_extension_key(key) || ALLOWED.contains(&key.as_str()) {
-            continue;
-        }
-        return Err(StrictValidationError::new(
-            json_pointer(&[key]),
-            "unknown_field",
-            format!("unknown field `{key}`"),
-        ));
     }
-    if let Some(tier) = obj.get("sandbox_tier") {
-        validate_string_enum(
-            tier,
-            "sandbox_tier",
-            &["kernel-lsm", "process-token", "container", "dev-none"],
-        )?;
+    if spec.variants.is_empty() {
+        return validate_object(obj, &Path::Root, &[spec.fields]);
     }
-    if let Some(resources) = obj.get("resources") {
-        validate_resource_ref_array(resources, "resources")?;
-    }
-    if let Some(capabilities) = obj.get("capabilities") {
-        validate_strict_capabilities(capabilities, "capabilities")?;
-    }
-    Ok(())
-}
-
-fn validate_job_start(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), StrictValidationError> {
-    const COMMON: &[&str] = &[
-        "session_id",
-        "cap_token",
-        "kind",
-        "cwd",
-        "capabilities",
-        "idempotency_key",
-        "dry_run",
-        "expected_revision",
-        "wait_ms",
-    ];
-    let kind_specific: &[&str] = match obj.get("kind") {
-        Some(kind_val) => {
-            let Some(kind_str) = kind_val.as_str() else {
-                return Err(StrictValidationError::new(
-                    json_pointer(&["kind"]),
-                    "invalid_type",
-                    "expected string at `/kind`",
-                ));
-            };
-            match kind_str {
-                "command" => &["command"],
-                "code" => &["code", "lang"],
-                "capability" => &["name", "params"],
-                other => {
-                    return Err(StrictValidationError::new(
-                        json_pointer(&["kind"]),
-                        "unknown_value",
-                        format!("unknown job kind `{other}`"),
-                    ));
-                }
-            }
-        }
-        None => &[],
+    let kind_path = Path::Key(&Path::Root, "kind");
+    let kind = match obj.get("kind").filter(|v| !v.is_null()) {
+        None => return Err(missing(&kind_path)),
+        Some(v) => v.as_str().ok_or_else(|| wrong_type(&kind_path, "string"))?,
     };
-    for key in obj.keys() {
-        if is_extension_key(key)
-            || COMMON.contains(&key.as_str())
-            || kind_specific.contains(&key.as_str())
-        {
-            continue;
-        }
+    let Some(variant) = spec.variants.iter().find(|v| v.kind == kind) else {
         return Err(StrictValidationError::new(
-            json_pointer(&[key]),
-            "unknown_field",
-            format!("unknown field `{key}`"),
+            kind_path.pointer(),
+            reason::UNKNOWN_VALUE,
+            format!("unknown `kind` value `{kind}` for `{}`", spec.method),
         ));
-    }
-    if let Some(wait_ms) = obj.get("wait_ms")
-        && !wait_ms.is_null()
-    {
-        check_safe_u64(wait_ms, &["wait_ms"])?;
-    }
-    if let Some(capabilities) = obj.get("capabilities") {
-        validate_strict_capabilities(capabilities, "capabilities")?;
-    }
-    Ok(())
-}
-
-fn validate_job_attach_ticket(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), StrictValidationError> {
-    const COMMON: &[&str] = &["session_id", "cap_token", "kind"];
-    let kind_specific: &[&str] = match obj.get("kind") {
-        Some(kind_val) => {
-            let Some(kind_str) = kind_val.as_str() else {
-                return Err(StrictValidationError::new(
-                    json_pointer(&["kind"]),
-                    "invalid_type",
-                    "expected string at `/kind`",
-                ));
-            };
-            match kind_str {
-                "job" => &["job_id"],
-                "state_subscribe" => &["prefix"],
-                "channel" => &["channel_id", "role"],
-                other => {
-                    return Err(StrictValidationError::new(
-                        json_pointer(&["kind"]),
-                        "unknown_value",
-                        format!("unknown attach ticket target kind `{other}`"),
-                    ));
-                }
-            }
-        }
-        None => &[],
     };
-    for key in obj.keys() {
-        if is_extension_key(key)
-            || COMMON.contains(&key.as_str())
-            || kind_specific.contains(&key.as_str())
-        {
-            continue;
-        }
-        return Err(StrictValidationError::new(
-            json_pointer(&[key]),
-            "unknown_field",
-            format!("unknown field `{key}`"),
-        ));
-    }
-    Ok(())
+    validate_object(obj, &Path::Root, &[spec.fields, variant.fields])
 }
 
 /// Validate raw JSON-RPC `params` under strict `1.x` rules (RFC 0010 §4).
@@ -467,26 +869,18 @@ pub(crate) fn validate_rpc_params_v1(
     params: &serde_json::Value,
     supported_versions_for_open: Option<&[String]>,
 ) -> Result<(), StrictValidationError> {
-    let empty_obj = serde_json::Map::new();
+    let Some(spec) = spec_for(method) else {
+        return Ok(());
+    };
+    let empty_obj = Map::new();
     let obj = if let Some(obj) = params.as_object() {
         obj
-    } else if params.is_null()
-        && matches!(
-            method,
-            "session.open"
-                | "session.close"
-                | "session.audit"
-                | "axp.index"
-                | "state.list"
-                | "channel.list"
-                | "environment.list"
-        )
-    {
+    } else if params.is_null() && spec.null_params {
         &empty_obj
     } else {
         let err = StrictValidationError::new(
             String::new(),
-            "invalid_type",
+            reason::INVALID_TYPE,
             "params must be a JSON object",
         );
         return Err(if method == "session.open" {
@@ -495,201 +889,7 @@ pub(crate) fn validate_rpc_params_v1(
             err
         });
     };
-
-    let res = match method {
-        "session.open" => validate_session_open(obj),
-        "session.delegate" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &[
-                    "session_id",
-                    "cap_token",
-                    "capabilities",
-                    "ttl_secs",
-                    "allow_in_process_providers",
-                    "resources",
-                ],
-            )?;
-            if let Some(ttl) = obj.get("ttl_secs")
-                && !ttl.is_null()
-            {
-                check_safe_u64(ttl, &["ttl_secs"])?;
-            }
-            if let Some(resources) = obj.get("resources") {
-                validate_resource_ref_array(resources, "resources")?;
-            }
-            if let Some(capabilities) = obj.get("capabilities") {
-                validate_strict_capabilities(capabilities, "capabilities")?;
-            }
-            Ok(())
-        }
-        "session.close" | "session.audit" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token"])
-        }
-        "axp.index" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &[
-                    "session_id",
-                    "cap_token",
-                    "namespace",
-                    "query",
-                    "limit",
-                    "cursor",
-                ],
-            )?;
-            if let Some(limit) = obj.get("limit")
-                && !limit.is_null()
-            {
-                check_safe_u64(limit, &["limit"])?;
-            }
-            Ok(())
-        }
-        "axp.describe" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "name"])
-        }
-        "axp.describe_batch" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "names"])
-        }
-        "state.list" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "prefix"])
-        }
-        "state.read" => validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "uri"]),
-        "state.read_batch" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "uris"])
-        }
-        "job.start" => validate_job_start(obj),
-        "job.status" | "job.cancel" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "job_id"])
-        }
-        "job.respond" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &[
-                    "session_id",
-                    "cap_token",
-                    "job_id",
-                    "approval_id",
-                    "decision",
-                    "input",
-                ],
-            )?;
-            if let Some(decision) = obj.get("decision") {
-                validate_string_enum(decision, "decision", &["approve", "reject"])?;
-            }
-            Ok(())
-        }
-        "job.attach_ticket" => validate_job_attach_ticket(obj),
-        "channel.open" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &[
-                    "session_id",
-                    "cap_token",
-                    "kind",
-                    "resource",
-                    "params",
-                    "bindings",
-                    "idempotency_key",
-                ],
-            )?;
-            if let Some(resource) = obj.get("resource") {
-                validate_resource_ref_object(resource, "resource")?;
-            }
-            Ok(())
-        }
-        "channel.status" | "channel.close" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "channel_id"])
-        }
-        "channel.list" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "kind"])
-        }
-        "channel.attach_ticket" => validate_allowed_object_keys(
-            obj,
-            &[],
-            &["session_id", "cap_token", "channel_id", "role"],
-        ),
-        "lease.acquire" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &[
-                    "session_id",
-                    "cap_token",
-                    "channel_id",
-                    "mode",
-                    "ttl_ms",
-                    "actor",
-                    "note",
-                ],
-            )?;
-            if let Some(ttl_ms) = obj.get("ttl_ms")
-                && !ttl_ms.is_null()
-            {
-                check_safe_u64(ttl_ms, &["ttl_ms"])?;
-            }
-            Ok(())
-        }
-        "lease.renew" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &["session_id", "cap_token", "lease_id", "ttl_ms"],
-            )?;
-            if let Some(ttl_ms) = obj.get("ttl_ms")
-                && !ttl_ms.is_null()
-            {
-                check_safe_u64(ttl_ms, &["ttl_ms"])?;
-            }
-            Ok(())
-        }
-        "lease.release" => validate_allowed_object_keys(
-            obj,
-            &[],
-            &["session_id", "cap_token", "lease_id", "restore"],
-        ),
-        "environment.create" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &[
-                    "session_id",
-                    "cap_token",
-                    "template",
-                    "capabilities",
-                    "required_guarantees",
-                    "idempotency_key",
-                ],
-            )?;
-            if let Some(capabilities) = obj.get("capabilities") {
-                validate_strict_capabilities(capabilities, "capabilities")?;
-            }
-            Ok(())
-        }
-        "environment.status" => {
-            validate_allowed_object_keys(
-                obj,
-                &[],
-                &["session_id", "cap_token", "environment_id", "wait_ms"],
-            )?;
-            if let Some(wait_ms) = obj.get("wait_ms")
-                && !wait_ms.is_null()
-            {
-                check_safe_u64(wait_ms, &["wait_ms"])?;
-            }
-            Ok(())
-        }
-        "environment.list" => validate_allowed_object_keys(obj, &[], &["session_id", "cap_token"]),
-        "environment.remove" => {
-            validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "environment_id"])
-        }
-        _ => Ok(()),
-    };
-
+    let res = validate_method(spec, obj);
     if method == "session.open" {
         res.map_err(|e| e.with_supported_versions(supported_versions_for_open))
     } else {
@@ -697,94 +897,73 @@ pub(crate) fn validate_rpc_params_v1(
     }
 }
 
-/// Validate `GET /job/attach` query parameters under strict `1.x` rules.
-pub(crate) fn validate_job_attach_query_v1(
+fn validate_query(
     pairs: &[(String, String)],
+    spec: &MethodSpec,
 ) -> Result<(), StrictValidationError> {
-    const ALLOWED: &[&str] = &["session_id", "cap_token", "ticket", "job_id", "from_offset"];
     for (key, value) in pairs {
         if is_extension_key(key) {
             continue;
         }
-        if !ALLOWED.contains(&key.as_str()) {
+        let Some(field) = spec.fields.iter().find(|f| f.name == key.as_str()) else {
             return Err(StrictValidationError::new(
                 json_pointer(&[key]),
-                "unknown_field",
+                reason::UNKNOWN_FIELD,
                 format!("unknown query parameter `{key}`"),
             ));
+        };
+        if field.ty == Ty::SafeU64 {
+            check_safe_u64_query_str(value, key)?;
         }
-        if key == "from_offset" {
-            check_safe_u64_query_str(value, "from_offset")?;
+    }
+    for field in spec.fields.iter().filter(|f| f.required) {
+        if !pairs
+            .iter()
+            .any(|(key, value)| key.as_str() == field.name && !value.is_empty())
+        {
+            return Err(missing(&Path::Key(&Path::Root, field.name)));
         }
     }
     Ok(())
+}
+
+fn validate_body(body: &serde_json::Value, spec: &MethodSpec) -> Result<(), StrictValidationError> {
+    let Some(obj) = body.as_object() else {
+        return Err(StrictValidationError::new(
+            String::new(),
+            reason::INVALID_TYPE,
+            "request body must be a JSON object",
+        ));
+    };
+    validate_object(obj, &Path::Root, &[spec.fields])
+}
+
+/// Validate `GET /job/attach` query parameters under strict `1.x` rules.
+pub(crate) fn validate_job_attach_query_v1(
+    pairs: &[(String, String)],
+) -> Result<(), StrictValidationError> {
+    validate_query(pairs, &JOB_ATTACH)
 }
 
 /// Validate `POST /job/attach` JSON body under strict `1.x` rules.
 pub(crate) fn validate_job_attach_body_v1(
     body: &serde_json::Value,
 ) -> Result<(), StrictValidationError> {
-    let Some(obj) = body.as_object() else {
-        return Err(StrictValidationError::new(
-            String::new(),
-            "invalid_type",
-            "request body must be a JSON object",
-        ));
-    };
-    validate_allowed_object_keys(
-        obj,
-        &[],
-        &["session_id", "cap_token", "job_id", "from_offset"],
-    )?;
-    if let Some(from_offset) = obj.get("from_offset")
-        && !from_offset.is_null()
-    {
-        check_safe_u64(from_offset, &["from_offset"])?;
-    }
-    Ok(())
+    validate_body(body, &JOB_ATTACH)
 }
 
 /// Validate `GET /state/subscribe` query parameters under strict `1.x` rules.
 pub(crate) fn validate_state_subscribe_query_v1(
     pairs: &[(String, String)],
 ) -> Result<(), StrictValidationError> {
-    const ALLOWED: &[&str] = &["session_id", "cap_token", "ticket", "prefix", "from_seq"];
-    for (key, value) in pairs {
-        if is_extension_key(key) {
-            continue;
-        }
-        if !ALLOWED.contains(&key.as_str()) {
-            return Err(StrictValidationError::new(
-                json_pointer(&[key]),
-                "unknown_field",
-                format!("unknown query parameter `{key}`"),
-            ));
-        }
-        if key == "from_seq" {
-            check_safe_u64_query_str(value, "from_seq")?;
-        }
-    }
-    Ok(())
+    validate_query(pairs, &STATE_SUBSCRIBE)
 }
 
 /// Validate `POST /state/subscribe` JSON body under strict `1.x` rules.
 pub(crate) fn validate_state_subscribe_body_v1(
     body: &serde_json::Value,
 ) -> Result<(), StrictValidationError> {
-    let Some(obj) = body.as_object() else {
-        return Err(StrictValidationError::new(
-            String::new(),
-            "invalid_type",
-            "request body must be a JSON object",
-        ));
-    };
-    validate_allowed_object_keys(obj, &[], &["session_id", "cap_token", "prefix", "from_seq"])?;
-    if let Some(from_seq) = obj.get("from_seq")
-        && !from_seq.is_null()
-    {
-        check_safe_u64(from_seq, &["from_seq"])?;
-    }
-    Ok(())
+    validate_body(body, &STATE_SUBSCRIBE)
 }
 
 #[cfg(test)]
@@ -799,6 +978,8 @@ mod tests {
 
     #[test]
     fn check_safe_u64_enforces_range_and_type() {
+        let check_safe_u64 =
+            |val: &Value, path: &[&str]| check_safe_u64_at(val, || json_pointer(path));
         assert!(check_safe_u64(&serde_json::json!(0), &["limit"]).is_ok());
         assert!(check_safe_u64(&serde_json::json!(MAX_SAFE_INTEGER), &["limit"]).is_ok());
 
@@ -1059,5 +1240,211 @@ mod tests {
             "x-vendor": { "anything": 1 }
         });
         assert!(validate_rpc_params_v1("channel.open", &channel_ok, None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn schema(spec: &MethodSpec) -> Value {
+        let file = format!("{}.request.json", spec.method.replace('/', "."));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/v1.0")
+            .join(&file);
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {file}: {e}"))
+    }
+
+    fn keys(schema: &Value) -> BTreeSet<String> {
+        schema["properties"]
+            .as_object()
+            .map(|p| p.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn required(schema: &Value) -> BTreeSet<String> {
+        schema["required"]
+            .as_array()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.as_str().expect("required name").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn names(groups: &[&[Field]]) -> BTreeSet<String> {
+        groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .map(|f| f.name.to_owned())
+            .collect()
+    }
+
+    fn required_names(groups: &[&[Field]]) -> BTreeSet<String> {
+        groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|f| f.required)
+            .map(|f| f.name.to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn every_stable_method_has_a_schema_with_the_same_fields_and_required_set() {
+        for spec in METHODS.iter().filter(|s| !s.preview) {
+            let doc = schema(spec);
+            let method = spec.method;
+            let stable: Vec<&Variant> = spec.variants.iter().filter(|v| !v.preview).collect();
+            if spec.variants.is_empty() {
+                assert_eq!(keys(&doc), names(&[spec.fields]), "{method}: fields");
+                assert_eq!(
+                    required(&doc),
+                    required_names(&[spec.fields]),
+                    "{method}: required"
+                );
+                continue;
+            }
+            let branches = doc["oneOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{method}: oneOf branches"));
+            let branch_kinds: BTreeSet<String> = branches
+                .iter()
+                .map(|b| {
+                    b["properties"]["kind"]["const"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{method}: branch without kind const"))
+                        .to_owned()
+                })
+                .collect();
+            let table_kinds: BTreeSet<String> = stable.iter().map(|v| v.kind.to_owned()).collect();
+            assert_eq!(branch_kinds, table_kinds, "{method}: kinds");
+
+            let mut schema_fields = keys(&doc);
+            let mut table_fields = names(&[spec.fields]);
+            for variant in &stable {
+                let branch = branches
+                    .iter()
+                    .find(|b| b["properties"]["kind"]["const"] == variant.kind)
+                    .expect("branch of a stable kind");
+                schema_fields.extend(keys(branch));
+                table_fields.extend(names(&[variant.fields]));
+                let mut schema_required = required(&doc);
+                schema_required.extend(required(branch));
+                assert_eq!(
+                    schema_required,
+                    required_names(&[spec.fields, variant.fields]),
+                    "{method} kind `{}`: required",
+                    variant.kind
+                );
+            }
+            assert_eq!(schema_fields, table_fields, "{method}: fields");
+        }
+    }
+
+    #[test]
+    fn required_field_is_reported_as_missing_field() {
+        let cases = [
+            ("session.open", json!({}), "/protocol_version"),
+            (
+                "state.read",
+                json!({ "session_id": "s", "cap_token": "t" }),
+                "/uri",
+            ),
+            (
+                "state.read",
+                json!({ "session_id": "s", "cap_token": "t", "uri": "" }),
+                "/uri",
+            ),
+            (
+                "job.start",
+                json!({ "session_id": "s", "cap_token": "t" }),
+                "/kind",
+            ),
+            (
+                "job.start",
+                json!({ "session_id": "s", "cap_token": "t", "kind": "command" }),
+                "/command",
+            ),
+            (
+                "job.start",
+                json!({ "session_id": "s", "cap_token": "t", "kind": "capability", "name": "x" }),
+                "/params",
+            ),
+            (
+                "job.attach_ticket",
+                json!({ "session_id": "s", "cap_token": "t", "kind": "job" }),
+                "/job_id",
+            ),
+            (
+                "session.delegate",
+                json!({
+                    "session_id": "s", "cap_token": "t",
+                    "resources": [{ "kind": "workspace" }]
+                }),
+                "/resources/0/id",
+            ),
+        ];
+        for (method, params, path) in cases {
+            let err = validate_rpc_params_v1(method, &params, None)
+                .expect_err(&format!("{method} {params} must fail"));
+            assert_eq!(err.reason, reason::MISSING_FIELD, "{method} {params}");
+            assert_eq!(err.field_path, path, "{method} {params}");
+        }
+        let ok = json!({
+            "session_id": "s", "cap_token": "t", "kind": "capability",
+            "name": "x", "params": null
+        });
+        assert!(validate_rpc_params_v1("job.start", &ok, None).is_ok());
+    }
+
+    #[test]
+    fn malformed_resource_entries_carry_a_reason() {
+        let base =
+            |resources: Value| json!({ "protocol_version": "1.0.0", "resources": resources });
+        let cases = [
+            (base(json!("x")), reason::INVALID_TYPE, "/resources"),
+            (base(json!(["x"])), reason::INVALID_TYPE, "/resources/0"),
+            (
+                base(json!([{ "kind": 1, "id": "a" }])),
+                reason::INVALID_TYPE,
+                "/resources/0/kind",
+            ),
+            (
+                base(json!([{ "kind": "workspace", "id": "a", "host": 3 }])),
+                reason::INVALID_TYPE,
+                "/resources/0/host",
+            ),
+            (
+                base(json!([{ "id": "a" }])),
+                reason::MISSING_FIELD,
+                "/resources/0/kind",
+            ),
+        ];
+        for (params, expected, path) in cases {
+            let err = validate_rpc_params_v1("session.open", &params, None)
+                .expect_err(&format!("{params} must fail"));
+            assert_eq!(err.reason, expected, "{params}");
+            assert_eq!(err.field_path, path, "{params}");
+        }
+    }
+
+    #[test]
+    fn job_attach_routes_require_job_id() {
+        let err = validate_job_attach_query_v1(&[("from_offset".to_owned(), "1".to_owned())])
+            .expect_err("job_id is required");
+        assert_eq!(err.reason, reason::MISSING_FIELD);
+        assert_eq!(err.field_path, "/job_id");
+        let err = validate_job_attach_body_v1(&json!({ "session_id": "s" }))
+            .expect_err("job_id is required");
+        assert_eq!(err.reason, reason::MISSING_FIELD);
+        assert_eq!(err.field_path, "/job_id");
+        assert!(validate_state_subscribe_body_v1(&json!({})).is_ok());
     }
 }

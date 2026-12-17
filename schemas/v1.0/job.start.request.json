@@ -2,16 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/job.start.request.json",
   "title": "AXP v1.0 job.start Request",
+  "description": "Covers the command and capability kinds of the stable profiles. The code kind belongs to the axp.code preview and is left out on purpose. The fields that a request can carry depend on kind: a command job with a code field fails with unknown_field. The params of a capability job are free-form, and the schema of the capability describes them.",
   "type": "object",
   "required": ["session_id", "cap_token", "kind"],
   "properties": {
     "session_id": { "$ref": "common.json#/$defs/session_id" },
     "cap_token": { "type": "string", "minLength": 1 },
+    "kind": { "enum": ["command", "capability"] },
     "cwd": { "type": ["string", "null"] },
-    "capabilities": {
-      "type": ["array", "null"],
-      "items": { "type": "string", "minLength": 1 }
-    },
+    "capabilities": { "$ref": "common.json#/$defs/grant_list" },
     "idempotency_key": { "type": ["string", "null"] },
     "dry_run": { "type": "boolean" },
     "expected_revision": { "type": ["string", "null"] },
@@ -31,7 +30,7 @@
       }
     },
     {
-      "required": ["name"],
+      "required": ["name", "params"],
       "properties": {
         "kind": { "const": "capability" },
         "name": { "type": "string", "minLength": 1 },

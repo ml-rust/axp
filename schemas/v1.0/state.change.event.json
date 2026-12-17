@@ -2,16 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/state.change.event.json",
   "title": "AXP v1.0 StateChangeEvent",
+  "description": "One event of the state stream. Open set: kind. 1.0 defines updated, removed and unknown. A client that meets another kind reads the URI again.",
   "type": "object",
   "required": ["seq", "uri", "revision", "kind", "ts_millis"],
   "properties": {
     "seq": { "$ref": "common.json#/$defs/safe_u64" },
     "uri": { "type": "string" },
     "revision": { "$ref": "common.json#/$defs/safe_u64" },
-    "kind": {
-      "type": "string",
-      "enum": ["updated", "removed", "unknown"]
-    },
+    "kind": { "type": "string", "minLength": 1 },
     "ts_millis": { "$ref": "common.json#/$defs/safe_u64" },
     "content_type": { "type": ["string", "null"] }
   },

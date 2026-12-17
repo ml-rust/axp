@@ -421,7 +421,7 @@ async fn point1a_open_session_binding_invariant_and_redaction() {
     let (rt, _) = setup_runtime_with_host_env(false, Some("ok\n"), dir.path()).await;
 
     // Missing fs.read(dir), WITH environment.observe -> uncovered is Some(...)
-    let caps_obs = CapabilitySet::from_wire(&[
+    let caps_obs = CapabilitySet::from_wire_lenient(&[
         Capability("environment.bind(shared-env)".into()),
         Capability("environment.observe(shared-env)".into()),
     ])
@@ -442,7 +442,8 @@ async fn point1a_open_session_binding_invariant_and_redaction() {
 
     // Missing fs.read(dir), with environment.bind only (bind implies observe per RFC 0006 §3) -> uncovered is Some(...)
     let caps_bind_only =
-        CapabilitySet::from_wire(&[Capability("environment.bind(shared-env)".into())]).unwrap();
+        CapabilitySet::from_wire_lenient(&[Capability("environment.bind(shared-env)".into())])
+            .unwrap();
     let err = rt
         .open_session(
             None,
@@ -462,7 +463,7 @@ async fn point1a_open_session_binding_invariant_and_redaction() {
     }
 
     // With covering grant -> open succeeds and stamps bound_environment
-    let caps_ok = CapabilitySet::from_wire(&[
+    let caps_ok = CapabilitySet::from_wire_lenient(&[
         Capability("environment.bind(shared-env)".into()),
         Capability(format!("fs.read({})", dir.path().display())),
     ])
@@ -487,7 +488,7 @@ async fn point1b_2_3_and_errors_in_bound_and_unbound_container() {
         .open_session(
             None,
             EnforcementTier::Container,
-            CapabilitySet::from_wire(&[Capability("proc.spawn".into())]).unwrap(),
+            CapabilitySet::from_wire_lenient(&[Capability("proc.spawn".into())]).unwrap(),
             v02_env_options(vec![]),
         )
         .unwrap();
@@ -508,7 +509,7 @@ async fn point1b_2_3_and_errors_in_bound_and_unbound_container() {
         .open_session(
             None,
             EnforcementTier::DevNone,
-            CapabilitySet::from_wire(&[
+            CapabilitySet::from_wire_lenient(&[
                 Capability("environment.create(base)".into()),
                 Capability(format!("fs.read({})", dir.path().display())),
                 Capability("proc.spawn".into()),
@@ -632,7 +633,7 @@ async fn point4_5_6_channel_attach_lease_and_handoff() {
     let dir = tempfile::tempdir().unwrap();
     let (rt, _) = setup_runtime_with_host_env(true, None, dir.path()).await;
 
-    let full_caps = CapabilitySet::from_wire(&[
+    let full_caps = CapabilitySet::from_wire_lenient(&[
         Capability("environment.bind(shared-env)".into()),
         Capability("environment.observe(shared-env)".into()),
         Capability(format!("fs.read({})", dir.path().display())),
@@ -681,7 +682,7 @@ async fn point4_5_6_channel_attach_lease_and_handoff() {
     // Open a delegated DevNone child session under holder WITHOUT fs.read(dir) or environment.* grants
     // so it can reach `ch` but cannot observe `shared-env` (uncovered must be None).
     let other_sid = axp_proto::SessionId("other-no-env".to_owned());
-    let other_caps = CapabilitySet::from_wire(&[
+    let other_caps = CapabilitySet::from_wire_lenient(&[
         Capability(format!("channel.control(terminal,{})", ch.channel_id.0)),
         Capability(format!("channel.observe(terminal,{})", ch.channel_id.0)),
         Capability(format!("channel.takeover(terminal,{})", ch.channel_id.0)),
@@ -751,7 +752,7 @@ async fn owner_close_and_provider_lost_lifecycle_and_state_visibility() {
         .open_session(
             None,
             EnforcementTier::DevNone,
-            CapabilitySet::from_wire(&[
+            CapabilitySet::from_wire_lenient(&[
                 Capability("environment.create(base)".into()),
                 Capability(format!("fs.read({})", dir.path().display())),
                 Capability("proc.spawn".into()),
@@ -877,7 +878,7 @@ async fn owner_close_and_provider_lost_lifecycle_and_state_visibility() {
         .open_session(
             None,
             EnforcementTier::Container,
-            CapabilitySet::from_wire(&[
+            CapabilitySet::from_wire_lenient(&[
                 Capability("environment.bind(shared-env)".into()),
                 Capability(format!("fs.read({})", dir.path().display())),
                 Capability("proc.spawn".into()),

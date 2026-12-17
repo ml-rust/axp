@@ -93,6 +93,9 @@ pub(crate) async fn state_subscribe_sse(
     let ticket = query_get(&pairs, "ticket").map(str::to_owned);
     let prefix = query_get(&pairs, "prefix").map(str::to_owned);
 
+    // A matching ticket is consumed only after every other check passes, so a refused
+    // request leaves it usable. A mismatched ticket is consumed at once.
+    let mut pending_ticket = None;
     let sid = if let Some(ticket) = ticket {
         if headers.contains_key(header::AUTHORIZATION) {
             return Err(SubscribeError::from(TransportError::Unauthorized));
@@ -111,9 +114,11 @@ pub(crate) async fn state_subscribe_sse(
         let target = axp_proto::AttachTicketTarget::StateSubscribe {
             prefix: prefix.clone(),
         };
-        state
-            .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
-            .ok_or_else(|| SubscribeError::from(TransportError::Unauthorized))?
+        let sid = state
+            .check_attach_ticket_consuming_mismatch(&ticket, expected_session.as_ref(), &target)
+            .ok_or_else(|| SubscribeError::from(TransportError::Unauthorized))?;
+        pending_ticket = Some((ticket, expected_session, target));
+        sid
     } else {
         let cap_token = match crate::router::extract_bearer_token(&headers) {
             Some(bearer) => bearer.to_owned(),
@@ -181,6 +186,13 @@ pub(crate) async fn state_subscribe_sse(
         .and_then(|s| s.parse::<u64>().ok())
         .map(|id| id.saturating_add(1))
         .unwrap_or(query_from_seq);
+
+    let sid = match pending_ticket {
+        Some((ticket, expected_session, target)) => state
+            .redeem_attach_ticket(&ticket, expected_session.as_ref(), &target)
+            .ok_or_else(|| SubscribeError::from(TransportError::Unauthorized))?,
+        None => sid,
+    };
 
     stream_state_subscribe(&state, sid, prefix, from_seq)
 }

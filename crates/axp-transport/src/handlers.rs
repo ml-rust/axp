@@ -199,7 +199,7 @@ fn negotiate_or_refuse_protocol_version(
         axp_proto::supported_versions_for_min(min_version, axp_proto::MAX_V1_MINOR);
     Err(TransportError::StrictValidation {
         field_path: "/protocol_version".to_owned(),
-        reason: "unsupported_protocol_version",
+        reason: crate::error::reason::UNSUPPORTED_PROTOCOL_VERSION,
         message: format!("unsupported protocol_version `{requested}`"),
         supported_versions: Some(supported_versions),
     })
@@ -277,11 +277,24 @@ fn negotiate_profiles(
     let is_v1 = axp_proto::is_v1_version(protocol_version);
     if let Some(map) = requested {
         for (name, versions) in map {
-            for version in versions {
+            for (idx, version) in versions.iter().enumerate() {
                 if !is_valid_profile_version(version) {
-                    return Err(TransportError::InvalidParams(format!(
+                    let message = format!(
                         "invalid version `{version}` for profile `{name}`: expected `<major>.<minor>`"
-                    )));
+                    );
+                    if is_v1 {
+                        return Err(crate::strict_validate::StrictValidationError::new(
+                            crate::strict_validate::json_pointer(&[
+                                "profiles",
+                                name,
+                                &idx.to_string(),
+                            ]),
+                            crate::error::reason::UNKNOWN_VALUE,
+                            message,
+                        )
+                        .into());
+                    }
+                    return Err(TransportError::InvalidParams(message));
                 }
             }
         }
@@ -795,7 +808,16 @@ pub(crate) async fn open_session_with_durability(
         .sandbox_tier
         .or(env_default_tier)
         .or(state.policy.default_sandbox_tier)
-        .ok_or_else(|| TransportError::InvalidParams("missing sandbox_tier".into()))?;
+        .ok_or_else(|| -> TransportError {
+            if is_v1 {
+                crate::strict_validate::StrictValidationError::missing_without_default(
+                    "sandbox_tier",
+                )
+                .into()
+            } else {
+                TransportError::InvalidParams("missing sandbox_tier".into())
+            }
+        })?;
 
     if sandbox_tier == EnforcementTier::DevNone && !state.policy.allow_dev_none {
         return Err(TransportError::PolicyDenied(
@@ -846,7 +868,7 @@ pub(crate) async fn open_session_with_durability(
                 if is_v1 {
                     CapabilitySet::from_wire_strict_indexed(wire_caps, "/capabilities")?
                 } else {
-                    CapabilitySet::from_wire(wire_caps)?
+                    CapabilitySet::from_wire_lenient(wire_caps)?
                 }
             }
             None => state
@@ -3960,13 +3982,10 @@ mod tests {
         let outside_path = outside_dir.path().canonicalize().expect("canonicalize");
         let outside_str = outside_path.to_string_lossy().into_owned();
 
-        let max_caps = axp_core::CapabilitySet::from_wire(&[axp_proto::Capability(
-            "fs.read($workspace)".to_owned(),
-        )])
-        .expect("parse max_capabilities");
         let policy = crate::ServerPolicy::default()
             .with_allow_dev_none(true)
-            .with_max_capabilities(max_caps);
+            .with_max_capabilities_wire([axp_proto::Capability("fs.read($workspace)".to_owned())])
+            .expect("parse max_capabilities");
         let state = AppState::new().with_policy(policy);
 
         // Requesting the resolved workspace path directly must be permitted once
@@ -4345,14 +4364,13 @@ mod tests {
     #[tokio::test]
     async fn max_capabilities_with_pty_open_permits_terminal_session_open() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let max_caps = axp_core::CapabilitySet::from_wire(&[
-            axp_proto::Capability("pty.open".to_owned()),
-            axp_proto::Capability("proc.spawn".to_owned()),
-        ])
-        .expect("parse ceiling");
         let policy = crate::ServerPolicy::default()
             .with_allow_dev_none(true)
-            .with_max_capabilities(max_caps);
+            .with_max_capabilities_wire([
+                axp_proto::Capability("pty.open".to_owned()),
+                axp_proto::Capability("proc.spawn".to_owned()),
+            ])
+            .expect("parse ceiling");
         let state = AppState::new().with_policy(policy);
 
         let opened = call(

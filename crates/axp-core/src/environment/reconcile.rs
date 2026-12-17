@@ -259,7 +259,7 @@ impl EnvironmentRegistry {
         let (resolved_grants, shares) = match tpl_cfg
             .max_capabilities
             .iter()
-            .map(|c| RuntimeCapability::parse_str(&c.0))
+            .map(|c| RuntimeCapability::parse_str_strict(&c.0))
             .collect::<Result<Vec<_>>>()
             .and_then(|caps| resolve_and_pin_shares(&caps, None, false))
         {
@@ -314,8 +314,11 @@ impl EnvironmentRegistry {
                     return;
                 }
                 let template = tpl_cfg.to_template();
-                let cap_set = CapabilitySet::from_wire(&tpl_cfg.max_capabilities)
-                    .unwrap_or_else(|_| CapabilitySet::new(Vec::new()));
+                let cap_set = CapabilitySet::from_wire_strict_indexed(
+                    &tpl_cfg.max_capabilities,
+                    "/max_capabilities",
+                )
+                .unwrap_or_else(|_| CapabilitySet::new(Vec::new()));
                 let grants_reports = crate::capability::evaluate_grants_with_context(
                     &cap_set,
                     probe.tier,
@@ -770,7 +773,10 @@ impl EnvironmentRegistry {
                 cause: Some("share_identity_unsupported".to_owned()),
             });
         }
-        let max_caps = CapabilitySet::from_wire(&tpl_cfg.max_capabilities)?;
+        let max_caps = CapabilitySet::from_wire_strict_indexed(
+            &tpl_cfg.max_capabilities,
+            "/max_capabilities",
+        )?;
         let uncovered = check_grants_cover_environment(&max_caps, None, &pinned.resolved_grants);
         if !uncovered.is_empty() {
             return Err(Error::EnvironmentPolicyDenied {
@@ -1205,7 +1211,7 @@ mod tests {
                 observer_sid.clone(),
                 None,
                 EnforcementTier::Container,
-                CapabilitySet::from_wire(&[
+                CapabilitySet::from_wire_lenient(&[
                     Capability("environment.bind(agent-box)".into()),
                     Capability("environment.remove(agent-box)".into()),
                 ])

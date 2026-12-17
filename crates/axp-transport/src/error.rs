@@ -5,6 +5,127 @@ use crate::jsonrpc::{
     PARSE_ERROR, UNAUTHORIZED,
 };
 
+/// Where a client reads a `details.reason`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// `error.data.details.reason` of a JSON-RPC or HTTP error. `to_error_detail` builds it.
+    Error,
+    /// `details.reason` of an `error` control frame on a channel WebSocket.
+    ControlFrame,
+    /// `detail.details.reason` of a failed job.
+    JobDetail,
+}
+
+/// One `details.reason` that the server emits.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReasonSpec {
+    pub reason: &'static str,
+    /// `ErrorDetail.kind` that carries the reason.
+    pub kind: axp_proto::ErrorKind,
+    /// JSON-RPC `code`. `None` where the reason does not travel in a JSON-RPC error.
+    pub code: Option<i64>,
+    /// The reason belongs to a preview profile.
+    pub preview: bool,
+    pub origin: Origin,
+    /// Source file, relative to `src/`, that holds the literal of a reason that
+    /// `to_error_detail` does not build.
+    pub literal_in: Option<&'static str>,
+}
+
+/// Declares the reason constants and the table that lists them, so that the two
+/// cannot differ. The error mapping uses the constants and never a string literal.
+macro_rules! reasons {
+    ($( $name:ident, $wire:literal, $kind:ident, $code:expr, $preview:expr, $origin:expr, $literal_in:expr; )*) => {
+        /// Wire names of every `details.reason`. Some are built outside this crate's error
+        /// mapping, so not every constant has a user here.
+        #[allow(dead_code)]
+        pub(crate) mod reason {
+            $( pub(crate) const $name: &str = $wire; )*
+        }
+
+        /// Every `details.reason` that the server emits. The tests compare it with the
+        /// published catalog.
+        #[cfg(test)]
+        pub(crate) const REASONS: &[ReasonSpec] = &[
+            $( ReasonSpec {
+                reason: $wire,
+                kind: axp_proto::ErrorKind::$kind,
+                code: $code,
+                preview: $preview,
+                origin: $origin,
+                literal_in: $literal_in,
+            } ),*
+        ];
+    };
+}
+
+reasons! {
+    // Strict `1.x` request checks.
+    UNKNOWN_FIELD, "unknown_field", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    UNKNOWN_VALUE, "unknown_value", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    INVALID_TYPE, "invalid_type", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    MISSING_FIELD, "missing_field", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    INTEGER_OUT_OF_RANGE, "integer_out_of_range", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    UNKNOWN_GRANT, "unknown_grant", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    INVALID_GRANT, "invalid_grant", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    VERSION_FIELD_MISMATCH, "version_field_mismatch", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    UNSUPPORTED_PROTOCOL_VERSION, "unsupported_protocol_version", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    // Session, grants and resources.
+    PROFILE_UNAVAILABLE, "profile_unavailable", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    TIER_UNAVAILABLE, "tier_unavailable", Forbidden, Some(DENIED), false, Origin::Error, None;
+    GRANT_UNIMPLEMENTED, "grant_unimplemented", Forbidden, Some(DENIED), false, Origin::Error, None;
+    GRANT_UNENFORCED, "grant_unenforced", Forbidden, Some(DENIED), false, Origin::Error, None;
+    GUARANTEE_UNAVAILABLE, "guarantee_unavailable", Forbidden, Some(DENIED), false, Origin::Error, None;
+    RESOURCE_KIND_UNSUPPORTED, "resource_kind_unsupported", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    RESOURCE_LIMIT, "resource_limit", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    RESOURCE_UNAVAILABLE, "resource_unavailable", Conflict, Some(CONFLICT), false, Origin::Error, None;
+    WORKSPACE_REQUIRED, "workspace_required", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    DELEGATION_WIDENS, "delegation_widens", Forbidden, Some(DENIED), false, Origin::Error, None;
+    // Jobs, state and lookups.
+    REVISION_CONFLICT, "revision_conflict", Conflict, Some(CONFLICT), false, Origin::Error, None;
+    IDEMPOTENCY_CONFLICT, "idempotency_conflict", Conflict, Some(CONFLICT), false, Origin::Error, None;
+    REPLAY_GAP, "replay_gap", Conflict, Some(CONFLICT), false, Origin::Error, None;
+    NOT_FOUND, "not_found", InvalidParams, Some(NOT_FOUND), false, Origin::Error, None;
+    NOT_IMPLEMENTED, "not_implemented", InvalidParams, Some(NOT_IMPLEMENTED), false, Origin::Error, None;
+    // Windows command jobs.
+    PATH_RESERVED, "path_reserved", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    BATCH_PROGRAM, "batch_program", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    COMMAND_MULTILINE, "command_multiline", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    COMMAND_TOO_LONG, "command_too_long", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    PROGRAM_NOT_FOUND, "program_not_found", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
+    CPU_TIME_LIMIT, "cpu_time_limit", Timeout, None, false, Origin::JobDetail, Some("../../axp-core/src/job/engine.rs");
+    // Channel and lease previews.
+    CHANNEL_KIND_UNSUPPORTED, "channel_kind_unsupported", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    BINDING_UNSUPPORTED, "binding_unsupported", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    CHANNEL_CONTROLLER_BUSY, "channel_controller_busy", Conflict, Some(CONFLICT), true, Origin::Error, None;
+    CHANNEL_CLOSED, "channel_closed", Conflict, Some(CONFLICT), true, Origin::Error, None;
+    LEASE_NOT_HELD, "lease_not_held", Conflict, Some(CONFLICT), true, Origin::Error, None;
+    LEASE_UNSUPPORTED, "lease_unsupported", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    RATE_LIMITED, "rate_limited", RateLimited, None, true, Origin::ControlFrame, Some("channel_attach.rs");
+    UP_WINDOW_FULL, "up_window_full", Conflict, None, true, Origin::ControlFrame, Some("channel_attach.rs");
+    SLOW_CONSUMER, "slow_consumer", Conflict, None, true, Origin::ControlFrame, Some("channel_attach.rs");
+    CONTROL_TAKEN, "control_taken", Conflict, None, true, Origin::ControlFrame, Some("channel_attach.rs");
+    // Environment preview.
+    ENVIRONMENT_TEMPLATE_UNKNOWN, "environment_template_unknown", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_GRANT_CLASS, "environment_grant_class", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_PATH_RESERVED, "environment_path_reserved", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_SHARE_INVALID, "environment_share_invalid", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_WRITE_WITHOUT_READ, "environment_write_without_read", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_CWD_INVALID, "environment_cwd_invalid", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_TIER_MISMATCH, "environment_tier_mismatch", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_REQUIRED, "environment_required", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_JOB_UNSUPPORTED, "environment_job_unsupported", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
+    ENVIRONMENT_GRANT_MISMATCH, "environment_grant_mismatch", Forbidden, Some(DENIED), true, Origin::Error, None;
+    ENVIRONMENT_POLICY_DENIED, "environment_policy_denied", Forbidden, Some(DENIED), true, Origin::Error, None;
+    ENVIRONMENT_HOST_MANAGED, "environment_host_managed", Forbidden, Some(DENIED), true, Origin::Error, None;
+    ENVIRONMENT_BACKEND_UNAVAILABLE, "environment_backend_unavailable", Forbidden, Some(DENIED), true, Origin::Error, None;
+    ENVIRONMENT_NOT_READY, "environment_not_ready", Conflict, Some(CONFLICT), true, Origin::Error, None;
+    ENVIRONMENT_VALIDATION_FAILED, "environment_validation_failed", Internal, Some(INTERNAL_ERROR), true, Origin::Error, None;
+    ENVIRONMENT_AGENT_PROTOCOL, "environment_agent_protocol", Internal, Some(INTERNAL_ERROR), true, Origin::Error, None;
+}
+
 /// Failure modes for the transport layer.
 ///
 /// Marked `#[non_exhaustive]` to allow future variants without a breaking
@@ -98,12 +219,12 @@ impl TransportError {
                 | CoreError::ApprovalNotFound { .. }
                 | CoreError::StateNotFound { .. }
                 | CoreError::ChannelNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "not_found" })),
+                    .with_details(serde_json::json!({ "reason": reason::NOT_FOUND })),
                 CoreError::RevisionConflict { expected, current } => {
                     ErrorDetail::new(ErrorKind::Conflict)
                         .with_retryable(true)
                         .with_details(serde_json::json!({
-                            "reason": "revision_conflict",
+                            "reason": reason::REVISION_CONFLICT,
                             "expected": expected,
                             "current": current,
                         }))
@@ -111,13 +232,13 @@ impl TransportError {
                 CoreError::CapabilityDenied { required } => ErrorDetail::new(ErrorKind::Forbidden)
                     .with_details(serde_json::json!({ "required": required })),
                 CoreError::NotImplemented(_) => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "not_implemented" })),
+                    .with_details(serde_json::json!({ "reason": reason::NOT_IMPLEMENTED })),
                 CoreError::SchemaValidation { field_path, .. } => {
                     ErrorDetail::new(ErrorKind::InvalidParams).with_field_path(field_path.clone())
                 }
                 CoreError::UnknownGrant { field_path, .. } => {
                     let mut detail = ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "unknown_grant" }));
+                        .with_details(serde_json::json!({ "reason": reason::UNKNOWN_GRANT }));
                     if let Some(fp) = field_path {
                         detail = detail.with_field_path(fp.clone());
                     }
@@ -125,7 +246,7 @@ impl TransportError {
                 }
                 CoreError::InvalidGrant { field_path, .. } => {
                     let mut detail = ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "invalid_grant" }));
+                        .with_details(serde_json::json!({ "reason": reason::INVALID_GRANT }));
                     if let Some(fp) = field_path {
                         detail = detail.with_field_path(fp.clone());
                     }
@@ -133,53 +254,54 @@ impl TransportError {
                 }
                 CoreError::TierUnavailable { tier, .. } => ErrorDetail::new(ErrorKind::Forbidden)
                     .with_details(serde_json::json!({
-                        "reason": "tier_unavailable",
+                        "reason": reason::TIER_UNAVAILABLE,
                         "tier": serde_json::to_value(tier)
                             .unwrap_or_else(|_| serde_json::Value::String("unknown".to_owned())),
                     })),
                 CoreError::IntegerOutOfRange { field_path, .. } => {
                     ErrorDetail::new(ErrorKind::InvalidParams)
                         .with_field_path(field_path.clone())
-                        .with_details(serde_json::json!({ "reason": "integer_out_of_range" }))
+                        .with_details(serde_json::json!({ "reason": reason::INTEGER_OUT_OF_RANGE }))
                 }
-                CoreError::UnsupportedProtocolVersion { .. } => ErrorDetail::new(
+                CoreError::UnsupportedProtocolVersion { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(
+                        serde_json::json!({ "reason": reason::UNSUPPORTED_PROTOCOL_VERSION }),
+                    )
+                }
+                CoreError::VersionFieldMismatch { .. } => ErrorDetail::new(
                     ErrorKind::InvalidParams,
                 )
-                .with_details(serde_json::json!({ "reason": "unsupported_protocol_version" })),
-                CoreError::VersionFieldMismatch { .. } => {
-                    ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "version_field_mismatch" }))
-                }
+                .with_details(serde_json::json!({ "reason": reason::VERSION_FIELD_MISMATCH })),
                 CoreError::ProfileUnavailable { missing } => {
                     ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
-                        "reason": "profile_unavailable",
+                        "reason": reason::PROFILE_UNAVAILABLE,
                         "missing": missing,
                     }))
                 }
                 CoreError::ResourceUnavailable { .. } => ErrorDetail::new(ErrorKind::Conflict)
-                    .with_details(serde_json::json!({ "reason": "resource_unavailable" })),
+                    .with_details(serde_json::json!({ "reason": reason::RESOURCE_UNAVAILABLE })),
                 CoreError::KeeperNotReady { .. } => ErrorDetail::new(ErrorKind::Conflict)
                     .with_retryable(true)
-                    .with_details(serde_json::json!({ "reason": "resource_unavailable" })),
-                CoreError::ResourceKindUnsupported { .. } => {
-                    ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "resource_kind_unsupported" }))
-                }
+                    .with_details(serde_json::json!({ "reason": reason::RESOURCE_UNAVAILABLE })),
+                CoreError::ResourceKindUnsupported { .. } => ErrorDetail::new(
+                    ErrorKind::InvalidParams,
+                )
+                .with_details(serde_json::json!({ "reason": reason::RESOURCE_KIND_UNSUPPORTED })),
                 CoreError::ResourceLimit { limit, .. } => {
                     ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
-                        "reason": "resource_limit",
+                        "reason": reason::RESOURCE_LIMIT,
                         "limit": limit,
                     }))
                 }
                 CoreError::WorkspaceRequired => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "workspace_required" })),
+                    .with_details(serde_json::json!({ "reason": reason::WORKSPACE_REQUIRED })),
                 CoreError::DelegationWidens { uncovered, .. } => {
                     ErrorDetail::new(ErrorKind::Forbidden).with_details(match uncovered {
                         Some(uncovered) => serde_json::json!({
-                            "reason": "delegation_widens",
+                            "reason": reason::DELEGATION_WIDENS,
                             "uncovered": uncovered,
                         }),
-                        None => serde_json::json!({ "reason": "delegation_widens" }),
+                        None => serde_json::json!({ "reason": reason::DELEGATION_WIDENS }),
                     })
                 }
                 CoreError::GrantUnenforced {
@@ -191,7 +313,7 @@ impl TransportError {
                     let mut map = serde_json::Map::new();
                     map.insert(
                         "reason".to_owned(),
-                        serde_json::Value::String("grant_unenforced".to_owned()),
+                        serde_json::Value::String(reason::GRANT_UNENFORCED.to_owned()),
                     );
                     if let Some(c) = cause {
                         map.insert("cause".to_owned(), serde_json::Value::String(c.clone()));
@@ -206,48 +328,48 @@ impl TransportError {
                         .with_details(serde_json::Value::Object(map))
                 }
                 CoreError::PathReserved { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "path_reserved" })),
+                    .with_details(serde_json::json!({ "reason": reason::PATH_RESERVED })),
                 CoreError::BatchProgram { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "batch_program" })),
+                    .with_details(serde_json::json!({ "reason": reason::BATCH_PROGRAM })),
                 CoreError::CommandMultiline => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "command_multiline" })),
+                    .with_details(serde_json::json!({ "reason": reason::COMMAND_MULTILINE })),
                 CoreError::CommandTooLong { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "command_too_long" })),
+                    .with_details(serde_json::json!({ "reason": reason::COMMAND_TOO_LONG })),
                 CoreError::ProgramNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "program_not_found" })),
+                    .with_details(serde_json::json!({ "reason": reason::PROGRAM_NOT_FOUND })),
                 CoreError::GrantUnimplemented { .. } => ErrorDetail::new(ErrorKind::Forbidden)
-                    .with_details(serde_json::json!({ "reason": "grant_unimplemented" })),
+                    .with_details(serde_json::json!({ "reason": reason::GRANT_UNIMPLEMENTED })),
                 CoreError::GuaranteeUnavailable { missing } => {
                     ErrorDetail::new(ErrorKind::Forbidden).with_details(serde_json::json!({
-                        "reason": "guarantee_unavailable",
+                        "reason": reason::GUARANTEE_UNAVAILABLE,
                         "missing": missing,
                     }))
                 }
                 CoreError::IdempotencyConflict => ErrorDetail::new(ErrorKind::Conflict)
-                    .with_details(serde_json::json!({ "reason": "idempotency_conflict" })),
+                    .with_details(serde_json::json!({ "reason": reason::IDEMPOTENCY_CONFLICT })),
                 CoreError::ReplayGap {
                     earliest_seq,
                     latest_seq,
                 } => ErrorDetail::new(ErrorKind::Conflict).with_details(serde_json::json!({
-                    "reason": "replay_gap",
+                    "reason": reason::REPLAY_GAP,
                     "earliest_seq": earliest_seq,
                     "latest_seq": latest_seq,
                 })),
                 CoreError::ChannelKindUnsupported { kind } => {
                     ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
-                        "reason": "channel_kind_unsupported",
+                        "reason": reason::CHANNEL_KIND_UNSUPPORTED,
                         "kind": kind,
                     }))
                 }
                 CoreError::BindingUnsupported { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "binding_unsupported" })),
+                    .with_details(serde_json::json!({ "reason": reason::BINDING_UNSUPPORTED })),
                 CoreError::ChannelControllerBusy {
                     attached_at_millis,
                     lease,
                     ..
                 } => {
                     let mut details = serde_json::json!({
-                        "reason": "channel_controller_busy",
+                        "reason": reason::CHANNEL_CONTROLLER_BUSY,
                         "attached_at_millis": attached_at_millis,
                     });
                     if let Some(lease) = lease
@@ -258,94 +380,102 @@ impl TransportError {
                     ErrorDetail::new(ErrorKind::Conflict).with_details(details)
                 }
                 CoreError::LeaseNotHeld { .. } => ErrorDetail::new(ErrorKind::Conflict)
-                    .with_details(serde_json::json!({ "reason": "lease_not_held" })),
+                    .with_details(serde_json::json!({ "reason": reason::LEASE_NOT_HELD })),
                 CoreError::LeaseUnsupported { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "lease_unsupported" })),
+                    .with_details(serde_json::json!({ "reason": reason::LEASE_UNSUPPORTED })),
                 CoreError::LeaseNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "not_found" })),
+                    .with_details(serde_json::json!({ "reason": reason::NOT_FOUND })),
                 CoreError::ChannelClosed { .. } => ErrorDetail::new(ErrorKind::Conflict)
-                    .with_details(serde_json::json!({ "reason": "channel_closed" })),
+                    .with_details(serde_json::json!({ "reason": reason::CHANNEL_CLOSED })),
                 CoreError::InvalidWorkspace { .. }
                 | CoreError::CapabilityParse { .. }
                 | CoreError::InvalidCodePayload { .. }
                 | CoreError::WorkspaceViolation { .. }
                 | CoreError::InvalidPagination { .. }
                 | CoreError::InvalidParams { .. } => ErrorDetail::new(ErrorKind::InvalidParams),
-                CoreError::EnvironmentTemplateUnknown { .. } => ErrorDetail::new(
+                CoreError::EnvironmentTemplateUnknown { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(
+                        serde_json::json!({ "reason": reason::ENVIRONMENT_TEMPLATE_UNKNOWN }),
+                    )
+                }
+                CoreError::EnvironmentGrantClass { .. } => ErrorDetail::new(
                     ErrorKind::InvalidParams,
                 )
-                .with_details(serde_json::json!({ "reason": "environment_template_unknown" })),
-                CoreError::EnvironmentGrantClass { .. } => {
-                    ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "environment_grant_class" }))
-                }
-                CoreError::EnvironmentPathReserved { .. } => {
-                    ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "environment_path_reserved" }))
-                }
+                .with_details(serde_json::json!({ "reason": reason::ENVIRONMENT_GRANT_CLASS })),
+                CoreError::EnvironmentPathReserved { .. } => ErrorDetail::new(
+                    ErrorKind::InvalidParams,
+                )
+                .with_details(serde_json::json!({ "reason": reason::ENVIRONMENT_PATH_RESERVED })),
                 CoreError::EnvironmentShareInvalid { cause, .. } => {
                     ErrorDetail::new(ErrorKind::InvalidParams).with_details(serde_json::json!({
-                        "reason": "environment_share_invalid",
+                        "reason": reason::ENVIRONMENT_SHARE_INVALID,
                         "cause": cause,
                     }))
                 }
-                CoreError::EnvironmentWriteWithoutRead { .. } => ErrorDetail::new(
+                CoreError::EnvironmentWriteWithoutRead { .. } => {
+                    ErrorDetail::new(ErrorKind::InvalidParams).with_details(
+                        serde_json::json!({ "reason": reason::ENVIRONMENT_WRITE_WITHOUT_READ }),
+                    )
+                }
+                CoreError::EnvironmentCwdInvalid { .. } => ErrorDetail::new(
                     ErrorKind::InvalidParams,
                 )
-                .with_details(serde_json::json!({ "reason": "environment_write_without_read" })),
-                CoreError::EnvironmentCwdInvalid { .. } => {
-                    ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "environment_cwd_invalid" }))
-                }
-                CoreError::EnvironmentTierMismatch { .. } => {
-                    ErrorDetail::new(ErrorKind::InvalidParams)
-                        .with_details(serde_json::json!({ "reason": "environment_tier_mismatch" }))
-                }
+                .with_details(serde_json::json!({ "reason": reason::ENVIRONMENT_CWD_INVALID })),
+                CoreError::EnvironmentTierMismatch { .. } => ErrorDetail::new(
+                    ErrorKind::InvalidParams,
+                )
+                .with_details(serde_json::json!({ "reason": reason::ENVIRONMENT_TIER_MISMATCH })),
                 CoreError::EnvironmentRequired => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "environment_required" })),
+                    .with_details(serde_json::json!({ "reason": reason::ENVIRONMENT_REQUIRED })),
                 CoreError::EnvironmentJobUnsupported { .. } => ErrorDetail::new(
                     ErrorKind::InvalidParams,
                 )
-                .with_details(serde_json::json!({ "reason": "environment_job_unsupported" })),
+                .with_details(serde_json::json!({ "reason": reason::ENVIRONMENT_JOB_UNSUPPORTED })),
                 CoreError::EnvironmentGrantMismatch { uncovered } => {
                     ErrorDetail::new(ErrorKind::Forbidden).with_details(match uncovered {
                         Some(uncovered) => serde_json::json!({
-                            "reason": "environment_grant_mismatch",
+                            "reason": reason::ENVIRONMENT_GRANT_MISMATCH,
                             "uncovered": uncovered,
                         }),
                         None => serde_json::json!({
-                            "reason": "environment_grant_mismatch",
+                            "reason": reason::ENVIRONMENT_GRANT_MISMATCH,
                         }),
                     })
                 }
                 CoreError::EnvironmentPolicyDenied { .. } => ErrorDetail::new(ErrorKind::Forbidden)
-                    .with_details(serde_json::json!({ "reason": "environment_policy_denied" })),
+                    .with_details(
+                        serde_json::json!({ "reason": reason::ENVIRONMENT_POLICY_DENIED }),
+                    ),
                 CoreError::EnvironmentHostManaged { .. } => ErrorDetail::new(ErrorKind::Forbidden)
-                    .with_details(serde_json::json!({ "reason": "environment_host_managed" })),
+                    .with_details(
+                        serde_json::json!({ "reason": reason::ENVIRONMENT_HOST_MANAGED }),
+                    ),
                 CoreError::EnvironmentBackendUnavailable { cause, .. } => {
                     let details = match cause {
                         Some(c) => serde_json::json!({
-                            "reason": "environment_backend_unavailable",
+                            "reason": reason::ENVIRONMENT_BACKEND_UNAVAILABLE,
                             "cause": c,
                         }),
                         None => serde_json::json!({
-                            "reason": "environment_backend_unavailable",
+                            "reason": reason::ENVIRONMENT_BACKEND_UNAVAILABLE,
                         }),
                     };
                     ErrorDetail::new(ErrorKind::Forbidden).with_details(details)
                 }
                 CoreError::EnvironmentNotReady { .. } => ErrorDetail::new(ErrorKind::Conflict)
-                    .with_details(serde_json::json!({ "reason": "environment_not_ready" })),
+                    .with_details(serde_json::json!({ "reason": reason::ENVIRONMENT_NOT_READY })),
                 CoreError::EnvironmentNotFound { .. } => ErrorDetail::new(ErrorKind::InvalidParams)
-                    .with_details(serde_json::json!({ "reason": "not_found" })),
+                    .with_details(serde_json::json!({ "reason": reason::NOT_FOUND })),
                 CoreError::EnvironmentValidationFailed { check, .. } => {
                     ErrorDetail::new(ErrorKind::Internal).with_details(serde_json::json!({
-                        "reason": "environment_validation_failed",
+                        "reason": reason::ENVIRONMENT_VALIDATION_FAILED,
                         "check": check,
                     }))
                 }
                 CoreError::EnvironmentAgentProtocol { .. } => ErrorDetail::new(ErrorKind::Internal)
-                    .with_details(serde_json::json!({ "reason": "environment_agent_protocol" })),
+                    .with_details(
+                        serde_json::json!({ "reason": reason::ENVIRONMENT_AGENT_PROTOCOL }),
+                    ),
                 _ => ErrorDetail::new(ErrorKind::Internal),
             },
         }
@@ -1273,5 +1403,349 @@ mod tests {
             d_oor.details,
             Some(serde_json::json!({ "reason": "integer_out_of_range" }))
         );
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use std::collections::BTreeSet;
+
+    use axp_core::Error as CoreError;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn source_before_tests(src: &str) -> &str {
+        src.split("#[cfg(test)]").next().unwrap_or(src)
+    }
+
+    fn catalog() -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/v1.0/error-reasons.json");
+        let raw = std::fs::read_to_string(&path).expect("read error-reasons.json");
+        serde_json::from_str(&raw).expect("parse error-reasons.json")
+    }
+
+    fn spec_of(reason: &str) -> &'static ReasonSpec {
+        REASONS
+            .iter()
+            .find(|spec| spec.reason == reason)
+            .unwrap_or_else(|| panic!("reason `{reason}` is not in REASONS"))
+    }
+
+    /// One error per core variant that carries a `details.reason`.
+    fn core_samples() -> Vec<CoreError> {
+        let cid = || axp_proto::ChannelId("c_1".into());
+        let lid = || axp_proto::LeaseId("l_1".into());
+        vec![
+            CoreError::SessionNotFound(axp_proto::SessionId("s_1".into())),
+            CoreError::JobNotFound(axp_proto::JobId("j_1".into())),
+            CoreError::CapabilityNotFound { name: "x".into() },
+            CoreError::ApprovalNotFound {
+                job_id: axp_proto::JobId("j_1".into()),
+                approval_id: "a_1".into(),
+            },
+            CoreError::StateNotFound {
+                uri: "state://x".into(),
+            },
+            CoreError::ChannelNotFound { channel_id: cid() },
+            CoreError::LeaseNotFound { lease_id: lid() },
+            CoreError::EnvironmentNotFound {
+                environment_id: "e".into(),
+            },
+            CoreError::RevisionConflict {
+                expected: "r1".into(),
+                current: None,
+            },
+            CoreError::NotImplemented("x"),
+            CoreError::UnknownGrant {
+                grant: "x".into(),
+                field_path: None,
+            },
+            CoreError::InvalidGrant {
+                grant: "fs.read".into(),
+                reason: "x".into(),
+                field_path: None,
+            },
+            CoreError::TierUnavailable {
+                tier: axp_proto::EnforcementTier::KernelLsm,
+                reason: "x".into(),
+            },
+            CoreError::IntegerOutOfRange {
+                field_path: "/x".into(),
+                value: axp_proto::MAX_SAFE_INTEGER + 1,
+            },
+            CoreError::UnsupportedProtocolVersion {
+                version: "2.0.0".into(),
+            },
+            CoreError::VersionFieldMismatch { reason: "x".into() },
+            CoreError::ProfileUnavailable {
+                missing: vec!["axp.state".into()],
+            },
+            CoreError::ResourceUnavailable { reason: "x".into() },
+            CoreError::KeeperNotReady { channel_id: cid() },
+            CoreError::ResourceKindUnsupported { kind: "x".into() },
+            CoreError::resource_limit("max_workspaces_per_session", "x"),
+            CoreError::WorkspaceRequired,
+            CoreError::DelegationWidens {
+                reason: "x".into(),
+                uncovered: None,
+            },
+            CoreError::grant_unenforced("fs.read($workspace)"),
+            CoreError::PathReserved { path: "CON".into() },
+            CoreError::BatchProgram {
+                program: "a.bat".into(),
+            },
+            CoreError::CommandMultiline,
+            CoreError::CommandTooLong { len: 2, max: 1 },
+            CoreError::ProgramNotFound {
+                program: "x".into(),
+            },
+            CoreError::GrantUnimplemented { grant: "x".into() },
+            CoreError::GuaranteeUnavailable {
+                missing: vec!["fs.write_scope".into()],
+            },
+            CoreError::IdempotencyConflict,
+            CoreError::ReplayGap {
+                earliest_seq: 1,
+                latest_seq: 2,
+            },
+            CoreError::ChannelKindUnsupported { kind: "x".into() },
+            CoreError::BindingUnsupported { reason: "x".into() },
+            CoreError::ChannelControllerBusy {
+                channel_id: cid(),
+                attached_at_millis: 1,
+                lease: None,
+            },
+            CoreError::LeaseNotHeld { lease_id: lid() },
+            CoreError::LeaseUnsupported { channel_id: cid() },
+            CoreError::ChannelClosed { channel_id: cid() },
+            CoreError::EnvironmentTemplateUnknown {
+                template: "x".into(),
+            },
+            CoreError::EnvironmentGrantClass { grant: "x".into() },
+            CoreError::EnvironmentPathReserved { path: "/x".into() },
+            CoreError::EnvironmentShareInvalid {
+                path: "/x".into(),
+                cause: "x".into(),
+            },
+            CoreError::EnvironmentWriteWithoutRead { path: "/x".into() },
+            CoreError::EnvironmentCwdInvalid { cwd: "..".into() },
+            CoreError::EnvironmentTierMismatch {
+                requested: axp_proto::EnforcementTier::KernelLsm,
+                environment: axp_proto::EnforcementTier::Container,
+            },
+            CoreError::EnvironmentRequired,
+            CoreError::EnvironmentJobUnsupported { kind: "x".into() },
+            CoreError::EnvironmentGrantMismatch { uncovered: None },
+            CoreError::EnvironmentPolicyDenied { reason: "x".into() },
+            CoreError::EnvironmentHostManaged {
+                environment_id: "e".into(),
+            },
+            CoreError::EnvironmentBackendUnavailable {
+                reason: "x".into(),
+                cause: None,
+            },
+            CoreError::EnvironmentNotReady {
+                environment_id: "e".into(),
+            },
+            CoreError::EnvironmentValidationFailed {
+                check: "c".into(),
+                reason: "x".into(),
+            },
+            CoreError::EnvironmentAgentProtocol { reason: "x".into() },
+        ]
+    }
+
+    /// Wrong `1.x` requests, one per reason that the strict checks emit.
+    fn strict_probes() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "axp.index",
+                json!({ "session_id": "s", "cap_token": "t", "bogus": 1 }),
+            ),
+            (
+                "job.respond",
+                json!({
+                    "session_id": "s", "cap_token": "t", "job_id": "j",
+                    "approval_id": "a", "decision": "maybe"
+                }),
+            ),
+            (
+                "axp.index",
+                json!({ "session_id": "s", "cap_token": "t", "limit": "10" }),
+            ),
+            ("state.read", json!({ "session_id": "s", "cap_token": "t" })),
+            (
+                "axp.index",
+                json!({ "session_id": "s", "cap_token": "t", "limit": 9_007_199_254_740_992_u64 }),
+            ),
+            (
+                "session.open",
+                json!({ "protocol_version": "1.0.0", "capabilities": ["read_file"] }),
+            ),
+            (
+                "session.open",
+                json!({
+                    "protocol_version": "1.0.0",
+                    "capabilities": ["net.connect(https://example.com)"]
+                }),
+            ),
+            (
+                "session.open",
+                json!({ "protocol_version": "1.0.0", "workspace": "/x" }),
+            ),
+        ]
+    }
+
+    fn emitted_error_reasons() -> BTreeSet<&'static str> {
+        let mut emitted = BTreeSet::new();
+        for core in core_samples() {
+            let err = TransportError::Runtime(core);
+            let rpc = err.to_jsonrpc_error();
+            let detail = err.to_error_detail();
+            let wire = detail
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("sample `{}` has no details.reason", rpc.message));
+            let spec = spec_of(wire);
+            assert_eq!(spec.origin, Origin::Error, "{wire}");
+            assert_eq!(spec.kind, detail.kind, "kind of `{wire}`");
+            assert_eq!(spec.code, Some(rpc.code), "code of `{wire}`");
+            emitted.insert(spec.reason);
+        }
+        for (method, params) in strict_probes() {
+            let strict = crate::strict_validate::validate_rpc_params_v1(method, &params, None)
+                .expect_err("probe must fail");
+            let err = TransportError::from(strict);
+            let rpc = err.to_jsonrpc_error();
+            let detail = err.to_error_detail();
+            let spec = spec_of(match &err {
+                TransportError::StrictValidation { reason, .. } => reason,
+                other => panic!("unexpected {other:?}"),
+            });
+            assert_eq!(spec.origin, Origin::Error, "{}", spec.reason);
+            assert_eq!(spec.kind, detail.kind, "kind of `{}`", spec.reason);
+            assert_eq!(spec.code, Some(rpc.code), "code of `{}`", spec.reason);
+            emitted.insert(spec.reason);
+        }
+        emitted
+    }
+
+    #[test]
+    fn production_code_never_writes_a_reason_literal() {
+        let prod = source_before_tests(include_str!("error.rs"));
+        assert!(
+            !prod.contains("\"reason\": \""),
+            "build every details.reason from a `reason::` constant"
+        );
+        let strict = source_before_tests(include_str!("strict_validate.rs"));
+        for spec in REASONS {
+            assert!(
+                !strict.contains(&format!("\"{}\"", spec.reason)),
+                "strict_validate.rs writes the literal `{}`; use `reason::`",
+                spec.reason
+            );
+        }
+    }
+
+    #[test]
+    fn reasons_are_unique() {
+        let names: BTreeSet<&str> = REASONS.iter().map(|s| s.reason).collect();
+        assert_eq!(names.len(), REASONS.len(), "duplicate reason in REASONS");
+    }
+
+    #[test]
+    fn every_error_reason_is_emitted_and_every_emitted_reason_is_listed() {
+        let emitted = emitted_error_reasons();
+        for spec in REASONS.iter().filter(|s| s.origin == Origin::Error) {
+            assert!(
+                emitted.contains(spec.reason),
+                "`{}` is listed but no sample emits it",
+                spec.reason
+            );
+        }
+    }
+
+    #[test]
+    fn reasons_built_outside_the_mapping_appear_in_their_source_file() {
+        for spec in REASONS.iter().filter(|s| s.origin != Origin::Error) {
+            let rel = spec
+                .literal_in
+                .unwrap_or_else(|| panic!("`{}` needs literal_in", spec.reason));
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join(rel);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert!(
+                text.contains(&format!("\"reason\": \"{}\"", spec.reason)),
+                "{} does not emit `{}`",
+                rel,
+                spec.reason
+            );
+            assert_eq!(spec.code, None, "`{}` has no JSON-RPC code", spec.reason);
+        }
+    }
+
+    #[test]
+    fn schema_catalog_equals_the_reason_table_in_both_directions() {
+        let doc = catalog();
+        let entries = doc["reasons"].as_array().expect("reasons array");
+        let listed: BTreeSet<&str> = entries
+            .iter()
+            .map(|e| e["reason"].as_str().expect("reason string"))
+            .collect();
+        let coded: BTreeSet<&str> = REASONS.iter().map(|s| s.reason).collect();
+        assert_eq!(
+            listed.len(),
+            entries.len(),
+            "error-reasons.json repeats a reason"
+        );
+        assert_eq!(
+            listed.difference(&coded).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "listed in error-reasons.json, not emitted by the server"
+        );
+        assert_eq!(
+            coded.difference(&listed).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "emitted by the server, missing from error-reasons.json"
+        );
+        for entry in entries {
+            let name = entry["reason"].as_str().expect("reason");
+            let spec = spec_of(name);
+            assert_eq!(
+                entry["kind"],
+                serde_json::to_value(spec.kind).expect("kind"),
+                "kind of `{name}`"
+            );
+            assert_eq!(
+                entry["jsonrpc_code"],
+                json!(spec.code),
+                "jsonrpc_code of `{name}`"
+            );
+            assert_eq!(
+                entry["stability"],
+                if spec.preview { "preview" } else { "stable" },
+                "stability of `{name}`"
+            );
+            let origin = match spec.origin {
+                Origin::Error => "error",
+                Origin::ControlFrame => "control_frame",
+                Origin::JobDetail => "job_detail",
+            };
+            assert_eq!(entry["origin"], origin, "origin of `{name}`");
+            assert!(
+                entry["methods"].as_array().is_some_and(|m| !m.is_empty()),
+                "`{name}` lists no method"
+            );
+            assert!(
+                entry["when"].as_str().is_some_and(|c| !c.is_empty()),
+                "`{name}` has no `when`"
+            );
+        }
     }
 }

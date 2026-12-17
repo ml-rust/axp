@@ -116,7 +116,7 @@ pub fn check_loopback_host_and_origin(headers: &HeaderMap) -> std::result::Resul
 ///
 /// Chain additional [`ServerPolicy`] builders (such as `with_title`, `with_summary`,
 /// `with_default_workspace_shared`, `with_default_sandbox_tier`, or
-/// `with_default_capabilities`) before passing to [`build_loopback_router_with_policy`].
+/// `with_default_capabilities_wire`) before passing to [`build_loopback_router_with_policy`].
 ///
 /// # Errors
 ///

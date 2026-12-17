@@ -2,11 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/job.attach_ticket.request.json",
   "title": "AXP v1.0 job.attach_ticket Request",
+  "description": "Covers the job and state_subscribe targets of the stable profiles. The channel target belongs to the axp.channel preview and is left out on purpose.",
   "type": "object",
   "required": ["session_id", "cap_token", "kind"],
   "properties": {
     "session_id": { "$ref": "common.json#/$defs/session_id" },
-    "cap_token": { "type": "string", "minLength": 1 }
+    "cap_token": { "type": "string", "minLength": 1 },
+    "kind": { "enum": ["job", "state_subscribe"] }
   },
   "oneOf": [
     {

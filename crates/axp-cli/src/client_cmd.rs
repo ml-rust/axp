@@ -692,6 +692,41 @@ pub async fn describe(args: DescribeArgs) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// A job that exited with a non-zero `code`. `axp run` exits with `code` when it is 1 to 255.
+#[derive(Debug)]
+pub struct JobExited {
+    /// Job identifier.
+    pub job_id: String,
+    /// Exit code the job reported.
+    pub code: i32,
+}
+
+impl std::fmt::Display for JobExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "job {} exited with code {}", self.job_id, self.code)
+    }
+}
+
+impl std::error::Error for JobExited {}
+
+impl JobExited {
+    /// Process exit code for this job: its own code from 1 to 255, else `1`.
+    pub fn process_exit_code(&self) -> std::process::ExitCode {
+        match u8::try_from(self.code) {
+            Ok(code) if code != 0 => std::process::ExitCode::from(code),
+            _ => std::process::ExitCode::FAILURE,
+        }
+    }
+}
+
+/// Process exit code for an `axp run` error: the job's own code when it exited, else `1`.
+pub fn run_exit_code(err: &(dyn std::error::Error + 'static)) -> std::process::ExitCode {
+    err.downcast_ref::<JobExited>().map_or(
+        std::process::ExitCode::FAILURE,
+        JobExited::process_exit_code,
+    )
+}
+
 /// Execute `axp run`.
 pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let params_val: serde_json::Value = serde_json::from_str(&args.params)?;
@@ -786,7 +821,7 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
                     final_status = Some(status);
                     break;
                 }
-                JobEventFrame::Progress { .. } | _ => {}
+                _ => {}
             }
         }
     }
@@ -831,9 +866,11 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
 
     match final_status {
         Some(JobStatusProto::Exited { code: 0 }) => Ok(()),
-        Some(JobStatusProto::Exited { code }) => {
-            Err(format!("job {} exited with code {code}", started.job_id.0).into())
+        Some(JobStatusProto::Exited { code }) => Err(JobExited {
+            job_id: started.job_id.0.clone(),
+            code,
         }
+        .into()),
         Some(JobStatusProto::Failed { reason, .. }) => {
             Err(format!("job {} failed: {reason}", started.job_id.0).into())
         }
@@ -1109,5 +1146,37 @@ mod tests {
     #[test]
     fn check_transport_security_allows_unix_scheme() {
         assert!(check_transport_security("unix:///tmp/axp.sock", false).is_ok());
+    }
+
+    fn same_exit(actual: std::process::ExitCode, expected: u8) -> bool {
+        format!("{actual:?}") == format!("{:?}", std::process::ExitCode::from(expected))
+    }
+
+    #[test]
+    fn run_exits_with_the_job_exit_code_from_1_to_255() {
+        for (code, expected) in [
+            (1, 1),
+            (2, 2),
+            (42, 42),
+            (255, 255),
+            (0, 1),
+            (256, 1),
+            (-1, 1),
+        ] {
+            let err: Box<dyn std::error::Error> = Box::new(JobExited {
+                job_id: "j_1".to_owned(),
+                code,
+            });
+            assert!(
+                same_exit(run_exit_code(err.as_ref()), expected),
+                "job code {code} must give exit code {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_exits_with_1_for_errors_that_are_not_a_job_exit() {
+        let err: Box<dyn std::error::Error> = "connection refused".into();
+        assert!(same_exit(run_exit_code(err.as_ref()), 1));
     }
 }

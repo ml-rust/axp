@@ -25,7 +25,7 @@ use axp_core::environment::{
     EnvironmentTemplateConfig, ExitStatus, HostEnvironmentConfig, ImagePullPolicy,
     InstanceValidation, ProbeReport, ProcessOutput, ProcessSignal, RootfsMode, TerminalSize,
 };
-use axp_core::{AxpRuntime, CapabilitySet, EnvironmentFailureCause};
+use axp_core::{AxpRuntime, EnvironmentFailureCause};
 use axp_proto::{
     Capability, EnforcementTier, EnvironmentCreateRequest, EnvironmentListRequest,
     EnvironmentRemoveRequest, EnvironmentState, EnvironmentStatusRequest, SessionOpenRequest,
@@ -616,15 +616,14 @@ async fn rfc0006_02_authorization_and_delegation() {
         .register_provider(Arc::new(MockProvider::new("mock", Arc::clone(&ctrl))))
         .expect("register_provider");
 
-    let max_caps = CapabilitySet::from_wire(&[
+    let max_caps = vec![
         Capability(format!("fs.read({share_path})")),
         Capability(format!("fs.write({share_path})")),
         Capability("environment.create(tpl_1)".to_owned()),
         Capability("environment.bind(host_env_1)".to_owned()),
         Capability("environment.observe(host_env_1)".to_owned()),
         Capability("proc.spawn".to_owned()),
-    ])
-    .expect("valid max_caps");
+    ];
 
     let policy = ServerPolicy::default()
         .with_allow_dev_none(true)
@@ -637,8 +636,10 @@ async fn rfc0006_02_authorization_and_delegation() {
             &share_path,
         )])
         .with_environment_allow_create(true)
-        .with_max_capabilities(max_caps.clone())
-        .with_default_capabilities(max_caps);
+        .with_max_capabilities_wire(max_caps.clone())
+        .expect("valid max_caps")
+        .with_default_capabilities_wire(&max_caps)
+        .expect("valid max_caps");
 
     let srv = TestServer::start(runtime, policy).await;
 
@@ -841,7 +842,7 @@ async fn rfc0006_03_binding_invariant_and_grants() {
         .register_provider(Arc::new(MockProvider::new("mock", Arc::clone(&ctrl))))
         .expect("register_provider");
 
-    let max_caps = CapabilitySet::from_wire(&[
+    let max_caps = vec![
         Capability(format!("fs.read({share_path})")),
         Capability(format!("fs.write({share_path})")),
         Capability(format!("fs.read({outside_path})")),
@@ -850,8 +851,7 @@ async fn rfc0006_03_binding_invariant_and_grants() {
         Capability("environment.bind(host_env_2)".to_owned()),
         Capability("environment.observe(host_env_1)".to_owned()),
         Capability("proc.spawn".to_owned()),
-    ])
-    .expect("valid max_caps");
+    ];
 
     let policy = ServerPolicy::default()
         .with_allow_dev_none(true)
@@ -865,8 +865,10 @@ async fn rfc0006_03_binding_invariant_and_grants() {
         )])
         .with_environment_allow_create(true)
         .with_environment_create_rate_per_minute(2)
-        .with_max_capabilities(max_caps.clone())
-        .with_default_capabilities(max_caps);
+        .with_max_capabilities_wire(max_caps.clone())
+        .expect("valid max_caps")
+        .with_default_capabilities_wire(&max_caps)
+        .expect("valid max_caps");
 
     let srv = TestServer::start(runtime, policy).await;
     let (owner_sid, owner_tok) = open_session(&srv, json!({})).await;
@@ -1190,15 +1192,14 @@ async fn rfc0006_04_lifecycle_state_and_client_roundtrip() {
         .register_provider(Arc::new(MockProvider::new("mock", Arc::clone(&ctrl))))
         .expect("register_provider");
 
-    let max_caps = CapabilitySet::from_wire(&[
+    let max_caps = vec![
         Capability(format!("fs.read({share_path})")),
         Capability(format!("fs.write({share_path})")),
         Capability("environment.create(tpl_1)".to_owned()),
         Capability("environment.bind(host_env_1)".to_owned()),
         Capability("environment.observe(host_env_1)".to_owned()),
         Capability("proc.spawn".to_owned()),
-    ])
-    .expect("valid max_caps");
+    ];
 
     let policy = ServerPolicy::default()
         .with_allow_dev_none(true)
@@ -1206,8 +1207,10 @@ async fn rfc0006_04_lifecycle_state_and_client_roundtrip() {
         .with_default_workspace_empty()
         .with_environment_templates(vec![sample_template_cfg("tpl_1", &share_path)])
         .with_environment_allow_create(true)
-        .with_max_capabilities(max_caps.clone())
-        .with_default_capabilities(max_caps);
+        .with_max_capabilities_wire(max_caps.clone())
+        .expect("valid max_caps")
+        .with_default_capabilities_wire(&max_caps)
+        .expect("valid max_caps");
 
     let srv = TestServer::start(runtime, policy).await;
     let client = srv.axp_client();
@@ -1488,7 +1491,7 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         .register_provider(provider)
         .expect("register_provider");
 
-    let max_caps = CapabilitySet::from_wire(&[
+    let max_caps = vec![
         Capability(format!("fs.read({ro_path})")),
         Capability(format!("fs.read({rw_path})")),
         Capability(format!("fs.write({rw_path})")),
@@ -1496,8 +1499,7 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         Capability("environment.bind(host_env_1)".to_owned()),
         Capability("environment.observe(host_env_1)".to_owned()),
         Capability("proc.spawn".to_owned()),
-    ])
-    .expect("valid max_caps");
+    ];
 
     let template_cfg = EnvironmentTemplateConfig {
         name: "oci_alpine".to_owned(),
@@ -1529,8 +1531,10 @@ async fn rfc0006_05_oci_live_podman_isolation() {
         .with_default_workspace_empty()
         .with_environment_templates(vec![template_cfg])
         .with_environment_allow_create(true)
-        .with_max_capabilities(max_caps.clone())
-        .with_default_capabilities(max_caps);
+        .with_max_capabilities_wire(max_caps.clone())
+        .expect("valid max_caps")
+        .with_default_capabilities_wire(&max_caps)
+        .expect("valid max_caps");
 
     let srv = TestServer::start(runtime, policy).await;
     let client = srv.axp_client();

@@ -7,10 +7,7 @@
   "properties": {
     "session_id": { "$ref": "common.json#/$defs/session_id" },
     "cap_token": { "type": "string", "minLength": 1 },
-    "capabilities": {
-      "type": ["array", "null"],
-      "items": { "type": "string", "minLength": 1 }
-    },
+    "capabilities": { "$ref": "common.json#/$defs/grant_list" },
     "ttl_secs": {
       "oneOf": [
         { "$ref": "common.json#/$defs/safe_u64" },
