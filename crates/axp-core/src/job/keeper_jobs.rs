@@ -13,12 +13,10 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 #[cfg(any(unix, windows))]
-use axp_proto::{EnforcementTier, JobEventFrame, JobStartRequest};
+use axp_proto::{EnforcementTier, JobStartRequest};
 use axp_proto::{JobId, SessionId};
 #[cfg(any(unix, windows))]
 use axp_sandbox::SandboxPolicy;
-#[cfg(any(unix, windows))]
-use base64::{Engine as _, engine::general_purpose};
 use tokio::sync::oneshot;
 
 #[cfg(unix)]
@@ -40,8 +38,6 @@ use crate::egress::EgressOwner;
 use crate::egress::{EgressProxyHandle, generate_proxy_password};
 #[cfg(any(unix, windows))]
 use crate::job::AppendLogEvent;
-#[cfg(any(unix, windows))]
-use crate::job::LogStream;
 use crate::job::log::InMemoryJobReplayLog;
 use crate::job::{Job, JobStatus};
 #[cfg(any(unix, windows))]
@@ -696,30 +692,13 @@ impl JobEngine {
                     reason: format!("tail sync seq gap: expected {expected}, found {}", ev.seq),
                 });
             }
-            let ts_millis = ev
-                .timestamp
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-            let stream_proto = match ev.stream {
-                LogStream::Stdout => axp_proto::LogStreamProto::Stdout,
-                LogStream::Stderr => axp_proto::LogStreamProto::Stderr,
-            };
-            let raw_copy = ev.data.clone();
             job.replay_log.append(AppendLogEvent {
                 stream: ev.stream,
-                data: ev.data,
+                data: ev.data.clone(),
                 timestamp: ev.timestamp,
             })?;
             if ev.seq >= job.log_frame_count {
-                let encoded = general_purpose::STANDARD.encode(&raw_copy);
-                job.push_structured_event(|jid, seq, _| JobEventFrame::Log {
-                    job_id: jid.clone(),
-                    seq,
-                    ts_millis,
-                    stream: stream_proto,
-                    data: encoded,
-                });
+                job.push_structured_log(&ev);
             }
         }
         Ok(())

@@ -982,6 +982,8 @@ impl AxpRuntime {
                 let is_interrupted = final_status == JobStatus::Interrupted;
                 job.status = final_status;
                 job.finished_at = Some(SystemTime::now());
+                // The keeper logged on while no server ran.
+                job.push_missing_structured_logs();
                 let term_status = proto_status.clone();
                 job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Terminal {
                     job_id: job_id.clone(),

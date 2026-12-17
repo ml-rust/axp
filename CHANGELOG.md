@@ -45,9 +45,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - A corrupt or truncated state database stops the server with an error. It no longer starts with empty state.
+- The output of a job that ended while the server was down is in the structured event stream after a restart.
 - Dropping an egress proxy closes its open tunnels.
 - A terminal channel closes and frees its lease when its keeper link fails during a reconnect.
-- macOS: jobs under `process-token` can start programs from the workspace and load their libraries.
+- macOS: jobs under `process-token` start. Before, every one failed with `Invalid argument`. macOS has no memory limit for jobs.
 - macOS: a sandbox start error names the step that failed and the system error.
 
 ### Security

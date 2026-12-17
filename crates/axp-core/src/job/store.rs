@@ -6,7 +6,9 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axp_proto::{JobEventFrame, JobId, JobPayload, SessionId};
+use base64::{Engine as _, engine::general_purpose};
 
+use super::engine::stream_to_proto;
 use super::log::JobReplayLog;
 use crate::{Error, Result, job::JobStatus, workspace::Workspace};
 
@@ -171,6 +173,38 @@ impl Job {
         self.structured_events.push(frame);
         self.structured_notify.notify_waiters();
         seq
+    }
+
+    /// Push the structured `log` frame of one raw log event that a keeper wrote. The frame keeps
+    /// the time of the event.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn push_structured_log(&mut self, event: &super::log::LogEvent) {
+        let at = system_time_to_millis(event.timestamp);
+        let stream = stream_to_proto(event.stream);
+        let data = general_purpose::STANDARD.encode(&event.data);
+        self.push_structured_event(|job_id, seq, _| JobEventFrame::Log {
+            job_id: job_id.clone(),
+            seq,
+            ts_millis: at,
+            stream,
+            data,
+        });
+    }
+
+    /// Push the structured frames of raw log events that have none yet.
+    ///
+    /// A keeper writes only the raw log. Output from the time when no server ran reaches the
+    /// structured stream here. Call it before the terminal frame.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn push_missing_structured_logs(&mut self) {
+        let missing = self
+            .replay_log
+            .replay_from(self.log_frame_count)
+            .events()
+            .to_vec();
+        for event in &missing {
+            self.push_structured_log(event);
+        }
     }
 
     /// Replace the structured frames, as a restore does, and recount the

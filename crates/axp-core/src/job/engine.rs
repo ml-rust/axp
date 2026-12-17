@@ -2382,7 +2382,7 @@ pub(crate) fn build_sandbox_policy(
 }
 
 /// Convert a runtime [`LogStream`] to its wire form.
-fn stream_to_proto(s: LogStream) -> axp_proto::LogStreamProto {
+pub(super) fn stream_to_proto(s: LogStream) -> axp_proto::LogStreamProto {
     match s {
         LogStream::Stdout => axp_proto::LogStreamProto::Stdout,
         LogStream::Stderr => axp_proto::LogStreamProto::Stderr,
