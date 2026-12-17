@@ -288,7 +288,7 @@ jobs:
         run: cargo nextest run --no-fail-fast -p axp-core -E 'test(kernel_lsm_on_non_linux_fails_job_start)'
       - name: Run Windows keeper restart tests
         if: matrix.os == 'windows-latest' && !cancelled()
-        run: cargo nextest run -p axp-cli --test reattach_windows --no-capture
+        run: cargo nextest run --no-fail-fast -p axp-cli --test reattach_windows --no-capture
 
   server-conformance:
     name: Server conformance over TCP (${{ matrix.os }})
