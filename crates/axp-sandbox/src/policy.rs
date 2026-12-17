@@ -2,7 +2,8 @@
 use crate::{EnforcementTier, SandboxError};
 use std::path::PathBuf;
 
-/// Per-child resource limits enforced via `setrlimit` on Linux.
+/// Per-child resource limits. Linux and macOS apply them with `setrlimit`, Windows with a job
+/// object.
 ///
 /// `RLIMIT_NPROC` is omitted intentionally. Linux enforces `RLIMIT_NPROC` per
 /// real UID across all user processes. Setting it can break unrelated jobs
@@ -17,7 +18,8 @@ pub struct ResourceLimits {
     pub fsize_bytes: Option<u64>,
     /// Maximum core dump size in bytes (`RLIMIT_CORE`).
     pub core_bytes: Option<u64>,
-    /// Maximum data segment size in bytes (`RLIMIT_DATA`).
+    /// Maximum memory in bytes: `RLIMIT_DATA` on Linux, the job memory limit on Windows. macOS
+    /// accepts no such limit, so it has no effect there.
     pub data_bytes: Option<u64>,
 }
 
