@@ -402,7 +402,10 @@ impl PtyHandle {
         on_handoff(&mut cmd, &handoff);
 
         let child = cmd.spawn().map_err(|e| SandboxError::Apply {
-            reason: format!("failed to spawn PTY child: {e}"),
+            reason: format!(
+                "failed to spawn PTY child: {}",
+                handoff.describe_spawn_error(&e)
+            ),
         })?;
         // Drop `cmd` explicitly so the parent's `Stdio` slave fds are closed
         // immediately after spawn.
