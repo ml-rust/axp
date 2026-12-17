@@ -543,9 +543,14 @@ async fn crash_keeps_a_job_and_a_terminal_that_still_takes_input() {
         server.job_end(&session, &job).await,
         JobStatusProto::Exited { code: 9 }
     );
-    // The session is `1.0.0`, so the log comes as structured events with 1-based sequence
-    // numbers and base64 log data. A client of a restarted server has no version on record
-    // and sends no `format`, which is what `1.x` needs.
+    assert_eq!(output(&server, &session, &job).await, "one\ntwo\n");
+}
+
+/// The whole output of an ended job, from its structured events.
+///
+/// The session is `1.0.0`: 1-based sequence numbers and base64 log data. A client of a
+/// restarted server has no version on record and sends no `format`, which is what `1.x` needs.
+async fn output(server: &Server, session: &Session, job: &JobId) -> String {
     let mut stream = server
         .client
         .attach_job_events_stream(&session.with(json!({ "job_id": job, "from_offset": 0 })))
@@ -564,7 +569,35 @@ async fn crash_keeps_a_job_and_a_terminal_that_still_takes_input() {
         }
     }
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
-    assert_eq!(String::from_utf8_lossy(&text), "one\ntwo\n");
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+/// A job that also ends while no server runs: the next server reads the output and the exit
+/// code from the files of the keeper.
+#[tokio::test(flavor = "multi_thread")]
+async fn job_that_ends_with_no_server_keeps_its_output_and_exit() {
+    let host = Host::new();
+    let server = host.start(60, &[]).await;
+    let session = server.open(&host).await;
+    let job = server
+        .start_job(
+            &session,
+            json!({
+                "command": "echo one; while [ ! -e go ]; do sleep 0.02; done; echo two; exit 9",
+            }),
+        )
+        .await;
+    let keeper = host.keeper_pid(job.as_str());
+    server.crash();
+    host.touch("go");
+    eventually("the keeper ends while no server runs", || !alive(keeper)).await;
+
+    let server = host.start(60, &[]).await;
+    assert_eq!(
+        server.job_end(&session, &job).await,
+        JobStatusProto::Exited { code: 9 }
+    );
+    assert_eq!(output(&server, &session, &job).await, "one\ntwo\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]
