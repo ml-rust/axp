@@ -120,7 +120,7 @@
       "kind": "forbidden",
       "jsonrpc_code": -32002,
       "methods": ["session.open", "job.start"],
-      "when": "The host cannot run the requested sandbox_tier. details.tier names the tier."
+      "when": "The host cannot run the requested sandbox_tier, or its operator does not allow it. details.tier names the tier."
     },
     {
       "reason": "grant_unimplemented",
@@ -228,7 +228,7 @@
       "kind": "invalid_params",
       "jsonrpc_code": -32001,
       "methods": ["*"],
-      "when": "The job, capability, approval or state URI does not exist, or the session cannot see it. An unknown session or a wrong token is unauthorized and carries no reason."
+      "when": "The job, capability, approval, artifact or state URI does not exist, or the session cannot see it. An unknown session or a wrong token is unauthorized and carries no reason."
     },
     {
       "reason": "not_implemented",

@@ -7,7 +7,8 @@
 //! fail closed with structured JSON Pointer `field_path` and `reason` metadata.
 //!
 //! `METHODS` is the one source of the field list of every method. The published
-//! request schemas in `schemas/v1.0/` must list the same fields.
+//! request schemas in `schemas/v1.0/` must list the same fields. The borrowed reader
+//! in `raw_params` reads the same table, so a field is never listed twice.
 
 use axp_core::RuntimeCapability;
 use axp_proto::MAX_SAFE_INTEGER;
@@ -179,7 +180,7 @@ fn check_safe_u64_query_str(raw: &str, key: &str) -> Result<(), StrictValidation
     ))
 }
 
-fn is_extension_key(key: &str) -> bool {
+pub(crate) fn is_extension_key(key: &str) -> bool {
     key.starts_with("x-")
 }
 
@@ -640,7 +641,7 @@ pub(crate) const METHODS: &[MethodSpec] = &[
     },
 ];
 
-fn spec_for(method: &str) -> Option<&'static MethodSpec> {
+pub(crate) fn spec_for(method: &str) -> Option<&'static MethodSpec> {
     METHODS.iter().find(|spec| spec.method == method)
 }
 
