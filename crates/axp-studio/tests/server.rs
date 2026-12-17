@@ -199,19 +199,20 @@ async fn loopback_router_runs_in_process_tools_streams_activity_state_and_omits_
             "jsonrpc": "2.0",
             "id": 1,
             "method": "session.open",
-            "params": {}
+            "params": {
+                "protocol_version": "1.0.0"
+            }
         }))
         .send()
         .await?
         .json()
         .await?;
     assert!(open.get("error").is_none(), "session.open failed: {open}");
-    let features = open["result"]["features"]
-        .as_array()
-        .expect("features array");
-    assert!(features.iter().any(|f| f == "discovery"));
-    assert!(features.iter().any(|f| f == "state-subscribe"));
-    assert!(features.iter().any(|f| f == "wait-ms"));
+    let profiles = open["result"]["profiles"]
+        .as_object()
+        .expect("profiles object");
+    assert!(profiles.contains_key("axp.state"));
+    assert!(profiles.contains_key("axp.execution"));
     let sid = open["result"]["session_id"].as_str().expect("sid");
     let tok = open["result"]["cap_token"].as_str().expect("tok");
 

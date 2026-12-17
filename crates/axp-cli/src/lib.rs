@@ -58,6 +58,10 @@ pub enum StateCommand {
         /// Durable host state directory.
         #[arg(long = "state-dir", value_name = "PATH")]
         state_dir: std::path::PathBuf,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -81,6 +85,18 @@ pub struct ServeArgs {
     /// Allow sessions to request the `dev-none` (unsandboxed) enforcement tier.
     #[arg(long = "allow-dev-none")]
     pub allow_dev_none: bool,
+
+    /// [preview] Allow sessions to submit `code` jobs.
+    #[arg(long = "allow-code-jobs")]
+    pub allow_code_jobs: bool,
+
+    /// Minimum protocol version accepted during session negotiation (e.g. `0.2.0` or `1.0.0`).
+    #[arg(
+        long = "min-protocol-version",
+        value_name = "VERSION",
+        default_value = axp_proto::PROTOCOL_VERSION_0_2
+    )]
+    pub min_protocol_version: String,
 
     /// Restrict session workspaces to this root directory (repeatable).
     #[arg(long = "workspace-root", value_name = "PATH")]
@@ -138,7 +154,7 @@ pub struct ServeArgs {
     #[arg(long = "mcp-config")]
     pub mcp_config: Option<std::path::PathBuf>,
 
-    /// JSON environment templates and host environments config file.
+    /// [preview] JSON environment templates and host environments config file.
     #[arg(long = "env-config", value_name = "PATH")]
     pub env_config: Option<std::path::PathBuf>,
 
@@ -219,20 +235,36 @@ pub fn run() -> std::process::ExitCode {
             }
         },
         Some(Command::State { command }) => match command {
-            StateCommand::Stop { state_dir } => run_current_thread("state error", async move {
-                let report = axp_core::keeper::restart::stop_state_dir(&state_dir)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                println!(
-                    "stopped {} keeper(s), killed {} process group(s), finalized {} job(s) and {} channel(s) in {}",
-                    report.stopped_keepers,
-                    report.killed_groups,
-                    report.finalized_jobs,
-                    report.finalized_channels,
-                    state_dir.display()
-                );
-                Ok::<(), String>(())
-            }),
+            StateCommand::Stop { state_dir, json } => {
+                run_current_thread("state error", async move {
+                    let report = axp_core::keeper::restart::stop_state_dir(&state_dir)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if json {
+                        let payload = serde_json::json!({
+                            "state_dir": state_dir.display().to_string(),
+                            "stopped_keepers": report.stopped_keepers,
+                            "killed_groups": report.killed_groups,
+                            "finalized_jobs": report.finalized_jobs,
+                            "finalized_channels": report.finalized_channels,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "stopped {} keeper(s), killed {} process group(s), finalized {} job(s) and {} channel(s) in {}",
+                            report.stopped_keepers,
+                            report.killed_groups,
+                            report.finalized_jobs,
+                            report.finalized_channels,
+                            state_dir.display()
+                        );
+                    }
+                    Ok::<(), String>(())
+                })
+            }
         },
         Some(Command::Demo(args)) => run_async("demo error", demo::run(args)),
     }
@@ -578,8 +610,20 @@ fn build_server_policy_with_env(
 
     let bootstrap_token = resolve_bootstrap_token(args.bootstrap_token_file.as_deref(), env_token)?;
 
+    if !axp_proto::validate_min_protocol_version(
+        &args.min_protocol_version,
+        axp_proto::MAX_V1_MINOR,
+    ) {
+        return Err(invalid_input(format!(
+            "invalid --min-protocol-version `{}`: expected `0.2.0` or `1.x.y`",
+            args.min_protocol_version
+        )));
+    }
+
     let mut policy = axp_transport::ServerPolicy::default()
         .with_allow_dev_none(args.allow_dev_none)
+        .with_allow_code_jobs(args.allow_code_jobs)
+        .with_min_protocol_version(args.min_protocol_version.clone())
         .with_workspace_roots(&args.workspace_roots)
         .map_err(invalid_input)?
         .with_allowed_hosts(&args.allow_hosts)
@@ -616,9 +660,11 @@ fn build_server_policy_with_env(
             .cloned()
             .map(axp_proto::Capability)
             .collect();
-        policy = policy
-            .with_default_capabilities_wire(&wire)
-            .map_err(invalid_input)?;
+        policy = policy.with_default_capabilities_wire(&wire).map_err(|e| {
+            invalid_input(format!(
+                "invalid --default-capability ({e}); use `tool:<name>` for tool capabilities"
+            ))
+        })?;
     }
 
     if let Some(env_config_path) = &args.env_config {
@@ -1291,5 +1337,70 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn min_protocol_version_accepts_0_2_and_1_0_and_rejects_0_1() {
+        for ver in ["0.2.0", "1.0.0"] {
+            let cli = Cli::try_parse_from(["axp", "serve", "--min-protocol-version", ver])
+                .expect("parse serve");
+            let Some(Command::Serve(args)) = cli.command else {
+                panic!("expected serve");
+            };
+            let policy = build_server_policy(&args).expect("valid min protocol version");
+            assert_eq!(policy.min_protocol_version, ver);
+        }
+
+        let cli = Cli::try_parse_from(["axp", "serve", "--min-protocol-version", "0.1.0"])
+            .expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let err = build_server_policy(&args).expect_err("0.1.0 must be rejected");
+        assert!(err.to_string().contains("0.1.0"));
+    }
+
+    #[test]
+    fn allow_code_jobs_defaults_false_and_wires_to_policy() {
+        let cli = Cli::try_parse_from(["axp", "serve"]).expect("parse default serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        assert!(!args.allow_code_jobs);
+        let policy = build_server_policy(&args).expect("default policy");
+        assert!(!policy.allow_code_jobs);
+
+        let cli = Cli::try_parse_from(["axp", "serve", "--allow-code-jobs"])
+            .expect("parse serve with --allow-code-jobs");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        assert!(args.allow_code_jobs);
+        let policy = build_server_policy(&args).expect("policy with allow_code_jobs");
+        assert!(policy.allow_code_jobs);
+    }
+
+    #[test]
+    fn default_capability_bare_tool_name_fails_naming_tool_prefix() {
+        let cli = Cli::try_parse_from(["axp", "serve", "--default-capability", "bash"])
+            .expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let err = build_server_policy(&args).expect_err("bare tool name must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("--default-capability"));
+        assert!(msg.contains("tool:<name>"));
+    }
+
+    #[test]
+    fn serve_help_marks_preview_flags() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let serve = cmd.find_subcommand_mut("serve").expect("serve subcommand");
+        let help = serve.render_long_help().to_string();
+        assert!(help.contains("--allow-code-jobs"));
+        assert!(help.contains("--env-config"));
+        assert!(help.contains("[preview]"));
     }
 }

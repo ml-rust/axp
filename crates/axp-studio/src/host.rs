@@ -350,7 +350,7 @@ fn default_v0_2_options(resources: Vec<ResourceRef>) -> SessionOptions {
     ] {
         negotiated_profiles.insert(
             profile.to_owned(),
-            NegotiatedProfile::new("0.2").with_optional(if profile == PROFILE_EXECUTION {
+            NegotiatedProfile::new("1.0").with_optional(if profile == PROFILE_EXECUTION {
                 vec!["capability".to_owned()]
             } else {
                 Vec::new()
