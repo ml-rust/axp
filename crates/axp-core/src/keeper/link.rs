@@ -13,6 +13,11 @@ const CHALLENGE_FILE: &str = "challenge";
 /// keeper (RFC 0009 §6).
 pub const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a test waits for a keeper to answer a reconnect. The keeper writes to disk before it
+/// answers, and a busy disk can take longer than [`DEFAULT_LOGIN_TIMEOUT`]. Production retries.
+#[cfg(all(test, unix))]
+pub(crate) const TEST_RECONNECT_WAIT: Duration = Duration::from_secs(60);
+
 /// Return `true` when `err` represents a keeper protocol version mismatch
 /// returned during handshake negotiation.
 #[must_use]
