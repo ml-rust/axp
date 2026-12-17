@@ -15,14 +15,16 @@ We discuss the report and the fix with you in that private thread. We publish an
 
 ## Supported versions
 
-Security support follows RFC 0010 §11:
+Security support follows RFC 0010 §11. AXP `1.0` is in public beta, so the `1.x` rows start with `1.0.0`.
 
 | Release line | Security fixes |
 | ------------ | -------------- |
 | Latest `1.x` minor (including its runtime crates, e.g. `axp-core` `0.x`) | Yes |
 | Older `1.x` minors | No (upgrade within `1.x` is compatible) |
 | Last `1.x` minor after `2.0.0` | 12 months after `2.0.0` |
-| `0.10.x` and older | No |
+| `0.10.x` | Until `1.0.0` is released |
+| `0.9.x` and older | No |
+| Pre-releases of `1.0.0` | In the next pre-release. Upgrade to it. |
 
 Published advisories are on the [advisories page](https://github.com/ml-rust/axp/security/advisories). The `Security` sections of the [changelog](CHANGELOG.md) list every security fix.
 

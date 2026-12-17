@@ -1,0 +1,51 @@
+name: Beta report
+description: Something in the AXP 1.0 beta does not work, is unclear or is missing.
+labels: ["beta"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing the beta. Do not report a vulnerability here: [report it privately](https://github.com/ml-rust/axp/security/advisories/new).
+  - type: dropdown
+    id: area
+    attributes:
+      label: What do you use?
+      options:
+        - axp serve or the axp command line
+        - The Rust client (axp-client)
+        - The Rust runtime inside my application
+        - My own client in another language
+        - My own server in another language
+        - The documentation or the specification
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: AXP version
+      description: The output of `axp --version`, or the crate versions. Say which version you came from, if you upgraded.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and sandbox tier
+      placeholder: macOS 26, process-token
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps or code that show it
+      description: A request and its answer help most. Remove tokens first.
+  - type: textarea
+    id: conformance
+    attributes:
+      label: Conformance report
+      description: For your own server or client, paste the output of `axp-conformance`.

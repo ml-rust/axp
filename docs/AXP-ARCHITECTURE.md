@@ -6,7 +6,7 @@
 >
 > **Relationship to MCP.** MCP standardizes how agents discover and call tools. AXP adds sessions, sandboxed execution, streaming jobs, host state and delegation. The two compose in both directions (see §8).
 
-This document describes the protocol's boundaries, object model, layers and security design. It is a working draft and changes through an open RFC process.
+This document describes the protocol's boundaries, object model, layers and security design. The accepted RFCs and `schemas/v1.0/` decide when this document differs from them.
 
 ### Versioning
 
@@ -346,11 +346,11 @@ AXP works alongside the existing MCP ecosystem without coupling core internals t
 
 // 5. attach or reattach via GET /job/attach?session_id=s_91&job_id=j_5&from_offset=0
 //    (header: Authorization: Bearer ct_...; 1.x always emits structured JobEventFrame)
-← id: 0
-← data: {"kind":"log","job_id":"j_5","seq":0,"ts_millis":1700000000000,"stream":"stdout","data":"ZGlmZg=="}
-
 ← id: 1
-← data: {"kind":"terminal","job_id":"j_5","seq":1,"ts_millis":1700000000100,"status":{"status":"exited","code":0}}
+← data: {"kind":"log","job_id":"j_5","seq":1,"ts_millis":1700000000000,"stream":"stdout","data":"ZGlmZg=="}
+
+← id: 2
+← data: {"kind":"terminal","job_id":"j_5","seq":2,"ts_millis":1700000000100,"status":{"status":"exited","code":0}}
 ```
 
 ---

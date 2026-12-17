@@ -1,6 +1,8 @@
 # Production deployment guide
 
-This guide covers deploying `axp serve` (AXP `1.0.0`) in production.
+This guide covers running `axp serve` on a server.
+
+AXP `1.0` is in public beta. Test your setup with the beta, and wait for `1.0.0` before you depend on it for production work.
 
 ## 1. Trust domains
 
@@ -50,6 +52,10 @@ axp serve \
 | `--allow-dev-none` | Omitted (`false`) | Refuses unsandboxed `dev-none` sessions. Never enable in production. |
 | `--default-capability` | Strict `tool:<name>` | `1.0.0` validates operator defaults at startup and exits non-zero on bare tool names. |
 
+MCP clients need the bootstrap token too. An embedder can turn on MCP sessions without a token (`ServerPolicy::with_allow_unauthenticated_mcp_auto_session`, off by default, no `axp serve` flag). The server then accepts only connections from the same machine with a loopback `Host` and no `Origin`. Every program on that machine can connect, so leave it off on a shared host.
+
+**Resource limits:** a sandboxed job has limits for CPU time, open files, file size and core dumps. Linux and Windows also limit memory. macOS has no working memory limit for a process, so a job there can use up the memory of the machine. Run jobs that you do not trust in a virtual machine (`axp.environment` with `env-vz`), or on Linux.
+
 ## 4. Durability and keeper reattachment
 
 Pass `--state-dir <PATH>` to persist sessions, SHA-256 token digests, job records, idempotency keys, and artifacts across restarts:
@@ -61,6 +67,30 @@ Pass `--state-dir <PATH>` to persist sessions, SHA-256 token digests, job record
 ```bash
 axp state stop --state-dir /var/lib/axp/state
 ```
+
+### What a restart keeps
+
+Without `--state-dir`, a restart ends every session and job. With `--state-dir` and `--reattach-window-secs 0` (the default), `session.open` reports `lifecycle.durable: true`. Unfinished jobs and open terminal channels then end as `interrupted` at restart or shutdown. With `--reattach-window-secs <N>` (`N > 0`), command jobs and terminal channels keep running for up to `N` seconds without a server:
+
+| Before the restart | After the restart |
+| ------------------ | ----------------- |
+| Open session | Continues with the same id and token. |
+| Closed, expired or idle-timed-out session | Stays ended. Its token fails. |
+| Finished job | Keeps its status and logs. |
+| Running or waiting job | Reports `interrupted` when `--reattach-window-secs 0`; keeper-backed command jobs keep running when `> 0`. |
+| `job.start` with a known `idempotency_key` | Returns the recorded job. A changed request under the same key fails with `idempotency_conflict`. |
+| Open terminal channel | Reports `closed` (`close_reason: "interrupted"`) when `--reattach-window-secs 0`; keeper-backed terminals keep running when `> 0`. |
+| Artifact | Readable by id. |
+
+Session, job and channel ids are never issued twice. MCP sessions end at a restart. Time the server is down counts toward a session's idle timeout.
+
+On Linux and macOS, a crash can leave the processes of a job or terminal running. The next start kills them. Each process records itself in the state directory before it runs any command, so a crash at any moment leaves no process unrecorded. On Windows, a job's processes end with the server.
+
+A clean shutdown also marks running jobs `interrupted`. A second server on the same state directory stops with an error. So does a server whose host id differs from the one the directory was created with. On Unix, the server sets the state directory to mode `0700` and its files to `0600`.
+
+With `--reattach-window-secs <N>` (`N > 0`), `session.open` reports `lifecycle.reattach_running: true`, and `job.status` includes `reattachable`. Each command job and terminal channel runs under its own small keeper process. The keeper stores the output while no server runs. This works on Linux, macOS and Windows, and in `oci` environments.
+
+`axp state stop` does not reach into an `oci` environment: a job there ends when the window passes.
 
 ## 5. `systemd` unit
 
@@ -105,4 +135,33 @@ cp -a /var/lib/axp/state "/var/lib/axp/state.bak.$(date +%Y%m%d%H%M%S)"
 
 - A `1.x` server opens and migrates the state directory of the last `0.x` release and earlier `1.x` releases.
 - The conversion goes one way. An older binary refuses to start on a converted state directory and leaves it untouched. To downgrade, stop the server, restore the backup, and start the older binary.
-- Restored `0.1.0` sessions (always) and `0.2.0` sessions (when `--min-protocol-version 1.0.0` is set) are terminated at startup along with their jobs.
+- Sessions that used protocol `0.1.0` (always) and `0.2.0` sessions (when `--min-protocol-version 1.0.0` is set) end at the first start of the new version, with their jobs.
+
+## 7. All options
+
+| Flag | Default | Purpose |
+| ---- | ------- | ------- |
+| `--socket <PATH>` | `<runtime_dir>/axp.sock` (Unix) | Unix socket path. |
+| `--addr <socket-addr>` | None (required on non-Unix) | Listen on TCP. Requires `--bootstrap-token-file` (or `AXP_BOOTSTRAP_TOKEN`) and `--workspace-root`. |
+| `--base-path <PATH>` | `/` | HTTP mount prefix for all routes, for example `/axp`. |
+| `--title <TEXT>` | `AXP Runtime` | Display title in discovery responses. |
+| `--summary <TEXT>` | Generic AXP summary | One-line summary in discovery responses. |
+| `--allow-non-loopback` | `false` | Allow binding to a non-loopback IP address. |
+| `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier, which has no sandbox. |
+| `--allow-code-jobs` | `false` | `[preview]` Allow sessions to submit `code` jobs (`axp.code` `0.1`). The code runs inside the server process. |
+| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted protocol version (`0.2.0` or `1.0.0`). Use `1.0.0` to refuse the deprecated `0.2.0`. No value accepts `0.1.0`. |
+| `--workspace-root <PATH>` | None | Restrict session workspaces to this directory (repeatable). |
+| `--default-workspace <PATH>` | None | Each session that names no workspace gets a new empty directory under this path. The server removes it when the session ends. |
+| `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
+| `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). Name a tool as `tool:<name>`. The server does not start with a bare tool name. |
+| `--bootstrap-token-file <PATH>` | None | File with the bootstrap token for `session.open` and MCP sessions. |
+| `--allow-host <HOST>` | None | Extra HTTP `Host` header value to accept (repeatable). |
+| `--mcp-provider <id>` | None | Provider id for one static MCP tool. Use with the other three `--mcp-*` flags. |
+| `--mcp-tool <name>` | None | Tool name for one static MCP tool. |
+| `--mcp-desc <text>` | None | Description for one static MCP tool. |
+| `--mcp-bridge <program>` | None | Program that runs the tool. |
+| `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
+| `--env-config <path>` | None | JSON file configuring execution environment providers (requires `--features env-oci`, `env-vz`, or `env-hcs`). |
+| `--state-dir <PATH>` | None | Keep sessions, jobs and artifacts across a restart. Must lie outside every workspace root. |
+| `--reattach-window-secs <N>` | `0` | Seconds kept job and terminal keepers wait for a restarting server (max `86400`; requires `--state-dir`). |
+| `--max-keepers <N>` | `256` | Maximum concurrent keeper processes when `--reattach-window-secs` is nonzero. |

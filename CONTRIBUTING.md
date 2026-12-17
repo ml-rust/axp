@@ -13,6 +13,8 @@ protocol change needs an RFC.
   reviewable. See *RFC process* below.
 - **Prototype.** Experimental clients, providers, sandbox backends, or SDKs are great even if rough —
   real implementations surface real problems.
+- **Test the beta.** Run your application, server or client on AXP `1.0` and
+  [open a beta report](https://github.com/ml-rust/axp/issues/new?template=beta-report.yml).
 - **Improve docs.** Clarifications, examples, and corrections to `docs/` are appreciated.
 
 Report a vulnerability privately, never in a public issue or pull request. See [SECURITY.md](SECURITY.md).
@@ -77,9 +79,9 @@ A release runs in this order:
 | Tag | `axp-proto`, `axp-client`, `axp-cli` | Other published crates |
 | --- | ------------------------------------ | ---------------------- |
 | `v1.0.0` | `1.0.0` | `0.M.P` from the manifests |
-| `v1.0.0-rc.1` | `1.0.0-rc.1` | `0.M.P-rc.1` |
+| `v1.0.0-beta.1` | `1.0.0-beta.1` | `0.M.P-beta.1` |
 
-A tag with a label is a GitHub pre-release and is never the latest release. `cargo install axp-cli` skips it. Install it with `cargo install axp-cli --version 1.0.0-rc.1`. The stamp of a pre-release makes `Cargo.lock` stale for the workspace crates, so run `cargo update --workspace` before a `--locked` build of a stamped tree.
+A tag with a label is a GitHub pre-release and is never the latest release. `cargo install axp-cli` skips it. Install it with `cargo install axp-cli --version 1.0.0-beta.1`. The stamp of a pre-release makes `Cargo.lock` stale for the workspace crates, so run `cargo update --workspace` before a `--locked` build of a stamped tree.
 
 ## Code of conduct
 
@@ -94,5 +96,5 @@ Use `git commit -s` to add a sign-off.
 
 ## Questions
 
-Open an issue. If you're not sure whether something is worth raising — raise it. Early input is
-especially valuable while the design is still forming.
+Open an issue, or ask on [Discord](https://discord.gg/jBhFk9kHPg). If you are not sure whether
+something is worth raising, raise it. AXP `1.0` is in public beta, so a report now can still change it.

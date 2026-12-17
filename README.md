@@ -10,7 +10,36 @@ AXP is a protocol layer. It is not an agent harness, a remote desktop product or
 
 AXP works alongside MCP. An agent reads a compact tool index and loads a tool's schema only when it selects that tool, so tool lists cost little context.
 
-Protocol `1.0.0` freezes four stable profiles (`axp.core`, `axp.execution`, `axp.state`, `axp.artifact`), published in [`schemas/v1.0/`](schemas/v1.0/) and verified by `axp-conformance`. Preview profiles (`axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment`) remain `0.x` and require explicit opt-in in `profiles`.
+## Public beta
+
+AXP `1.0` is in public beta. The protocol, its [JSON Schemas](schemas/v1.0/) and the Rust server and client are complete and ready to try. Use the beta to build and test. A defect that a tester finds can still change the protocol before `1.0.0`.
+
+You can help in three ways:
+
+- **Build on it.** [Install](#install) the beta and connect an agent or an application.
+- **Move an existing project.** [docs/UPGRADING.md](docs/UPGRADING.md) lists what changes from `0.x`.
+- **Write your own server or client**, in any language. `axp-conformance` checks it against the specification. See [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
+
+Tell us what breaks, what is unclear and what is missing: [open a beta report](https://github.com/ml-rust/axp/issues/new?template=beta-report.yml). Report a vulnerability [privately](SECURITY.md).
+
+`1.0.0` follows when the conditions in [RFC 0010](rfcs/0010-v1-scope-and-compatibility.md#13-conditions-for-100) are met. Two of them need people outside this repository: a security review, and an application that runs on a pre-release.
+
+## Built with AXP
+
+| Application | What it does | How it uses AXP |
+| ----------- | ------------ | --------------- |
+| [Calibr](https://github.com/ml-rust/calibr) | 3D CAD, simulation, drawings and CNC | Embeds the runtime. Its design functions are AXP capabilities. |
+| [AEC Studio](https://github.com/ml-rust/aec-studio) | Building design (BIM) on the desktop | Embeds the runtime through its engine, [aecr](https://github.com/ml-rust/aecr). |
+| [Gliderun](https://github.com/ml-rust/gliderun) | Desktop agent for voice and text | Sees and controls the desktop through [axp-cu](https://github.com/ml-rust/axp-cu), a computer-use engine on AXP. |
+
+These applications use AXP `0.x` releases today.
+
+## Stable and preview
+
+| Part | Profiles | Promise |
+| ---- | -------- | ------- |
+| Stable `1.0` | `axp.core`, `axp.execution`, `axp.state`, `axp.artifact` | From `1.0.0` on, no `1.x` release breaks them. Only a security fix can. |
+| Preview `0.1` | `axp.code`, `axp.channel`, `axp.terminal`, `axp.lease`, `axp.environment` | Can change in any minor release. A session gets one only when it names it in `profiles`. |
 
 ## Protocol areas
 
@@ -27,9 +56,9 @@ Protocol `1.0.0` freezes four stable profiles (`axp.core`, `axp.execution`, `axp
 | Delegation | Child sessions with fewer grants. Closing a parent ends its children. | `session.delegate` |
 | Transport | JSON-RPC over HTTP with SSE streams, on a Unix socket or TCP | `axp serve`, `axp-client` |
 
-Every grant in a `session.open` response names who enforces it: the operating system, the AXP runtime, or a transport check. A host never reports an unenforced grant as enforced. It stops `session.open` with an error instead.
+Every grant in a `session.open` response names who enforces it: the operating system, the AXP runtime, or a transport check. A host never reports an unenforced grant as enforced. It stops `session.open` with an error. Only the `dev-none` tier, which the operator must allow, opens a session without enforcement, and it reports `none`.
 
-The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIME-API.md). Production setup is in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The design and its boundaries are in [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md).
+The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIME-API.md). Production setup is in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). What each guarantee covers, and its gaps, is in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md). The design and its boundaries are in [docs/AXP-ARCHITECTURE.md](docs/AXP-ARCHITECTURE.md).
 
 ## Execution environments
 
@@ -48,12 +77,12 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 Rust 1.88 or later is required.
 
 ```bash
-cargo install axp-cli
+cargo install axp-cli --version 1.0.0-beta.1
 ```
 
-This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo skips pre-releases. To install one, name it: `cargo install axp-cli --version 1.0.0-rc.1`.
+This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo never picks a pre-release by itself, so name the version.
 
-The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
+The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). The beta is marked as a pre-release there. Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS-axp     # macOS: shasum -a 256
@@ -63,8 +92,8 @@ gh attestation verify axp-linux-x86_64 -R ml-rust/axp # needs a recent GitHub CL
 To embed AXP or call it from Rust, add the crates you need:
 
 ```bash
-cargo add axp-core axp-transport   # runtime and HTTP server
-cargo add axp-client               # client
+cargo add axp-core@0.11.0-beta.1 axp-transport@0.11.0-beta.1   # runtime and HTTP server
+cargo add axp-client@1.0.0-beta.1                              # client
 ```
 
 | Crate | Version | Default features | Optional features |
@@ -165,60 +194,16 @@ AXP_BOOTSTRAP_TOKEN=dev-secret axp serve \
   --workspace-root /absolute/path/to/project
 ```
 
-| Flag | Default | Purpose |
-| ---- | ------- | ------- |
-| `--socket <PATH>` | `<runtime_dir>/axp.sock` (Unix) | Unix socket path. |
-| `--addr <socket-addr>` | None (required on non-Unix) | Listen on TCP. Requires `--bootstrap-token-file` (or `AXP_BOOTSTRAP_TOKEN`) and `--workspace-root`. |
-| `--base-path <PATH>` | `/` | HTTP mount prefix for all routes, for example `/axp`. |
-| `--title <TEXT>` | `AXP Runtime` | Display title in discovery responses. |
-| `--summary <TEXT>` | Generic AXP summary | One-line summary in discovery responses. |
-| `--allow-non-loopback` | `false` | Allow binding to a non-loopback IP address. |
-| `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier, which has no sandbox. |
-| `--allow-code-jobs` | `false` | `[preview]` Allow sessions to submit `code` jobs (`axp.code` `0.1`). The code runs inside the server process. |
-| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted protocol version (`0.2.0` or `1.0.0`). Use `1.0.0` to refuse the deprecated `0.2.0`. No value accepts `0.1.0`. |
-| `--workspace-root <PATH>` | None | Restrict session workspaces to this directory (repeatable). |
-| `--default-workspace <PATH>` | None | Each session that names no workspace gets a new empty directory under this path. The server removes it when the session ends. |
-| `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
-| `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). Name a tool as `tool:<name>`. The server does not start with a bare tool name. |
-| `--bootstrap-token-file <PATH>` | None | File with the bootstrap token for `session.open` and MCP sessions. |
-| `--allow-host <HOST>` | None | Extra HTTP `Host` header value to accept (repeatable). |
-| `--mcp-provider <id>` | None | Provider id for one static MCP tool. Use with the other three `--mcp-*` flags. |
-| `--mcp-tool <name>` | None | Tool name for one static MCP tool. |
-| `--mcp-desc <text>` | None | Description for one static MCP tool. |
-| `--mcp-bridge <program>` | None | Program that runs the tool. |
-| `--mcp-config <path>` | None | JSON file that mounts one or more tools. Do not combine with the other `--mcp-*` flags. |
-| `--env-config <path>` | None | JSON file configuring execution environment providers (requires `--features env-oci`, `env-vz`, or `env-hcs`). |
-| `--state-dir <PATH>` | None | Keep sessions, jobs and artifacts across a restart. Must lie outside every workspace root. |
-| `--reattach-window-secs <N>` | `0` | Seconds kept job and terminal keepers wait for a restarting server (max `86400`; requires `--state-dir`). |
-| `--max-keepers <N>` | `256` | Maximum concurrent keeper processes when `--reattach-window-secs` is nonzero. |
+Useful options:
 
-### Keeping sessions across a restart
+| Flag | Purpose |
+| ---- | ------- |
+| `--min-protocol-version 1.0.0` | Refuse clients that still use the deprecated protocol `0.2.0`. |
+| `--state-dir <PATH>` | Keep sessions, jobs and artifacts across a restart. |
+| `--reattach-window-secs <N>` | Keep running jobs and terminals alive while the server restarts. |
+| `--mcp-config <PATH>` | Mount MCP tools from a JSON file. |
 
-**Upgrade from `0.10.x`:** the first `1.x` server that opens a `--state-dir` converts it to a new format. The conversion goes one way. Before the upgrade, copy the whole state directory while the server is stopped. A `0.10.x` server refuses the converted directory, so a downgrade needs your copy. Sessions that use protocol `0.1.0` end at the upgrade.
-
-Without `--state-dir`, a restart ends every session and job. With `--state-dir` and `--reattach-window-secs 0` (the default), `session.open` reports `lifecycle.durable: true`. Unfinished jobs and open terminal channels then end as `interrupted` at restart or shutdown. With `--reattach-window-secs <N>` (`N > 0`), command jobs and terminal channels keep running for up to `N` seconds without a server:
-
-| Before the restart | After the restart |
-| ------------------ | ----------------- |
-| Open session | Continues with the same id and token. |
-| Closed, expired or idle-timed-out session | Stays ended. Its token fails. |
-| Finished job | Keeps its status and logs. |
-| Running or waiting job | Reports `interrupted` when `--reattach-window-secs 0`; keeper-backed command jobs keep running when `> 0`. |
-| `job.start` with a known `idempotency_key` | Returns the recorded job. A changed request under the same key fails with `idempotency_conflict`. |
-| Open terminal channel | Reports `closed` (`close_reason: "interrupted"`) when `--reattach-window-secs 0`; keeper-backed terminals keep running when `> 0`. |
-| Artifact | Readable by id. |
-
-Session, job and channel ids are never issued twice. MCP sessions end at a restart. Time the server is down counts toward a session's idle timeout.
-
-On Linux and macOS, a crash can leave the processes of a job or terminal running. The next start kills them. Each process records itself in the state directory before it runs any command, so a crash at any moment leaves no process unrecorded. On Windows, a job's processes end with the server.
-
-A clean shutdown also marks running jobs `interrupted`. A second server on the same state directory stops with an error. So does a server whose host id differs from the one the directory was created with. On Unix, the server sets the state directory to mode `0700` and its files to `0600`.
-
-Grants overlapping `--state-dir` fail `session.open` and `job.start` with `grant_unenforced` (`reserved_path`) on every tier, including `dev-none`.
-
-With `--reattach-window-secs <N>` (`N > 0`), `session.open` reports `lifecycle.reattach_running: true`, and `job.status` includes `reattachable`. Each command job and terminal channel runs under its own small keeper process. The keeper stores the output while no server runs. This works on Linux, macOS and Windows, and in `oci` environments.
-
-To end everything that still runs, stop the server and run `axp state stop --state-dir <PATH>`. It does not reach into an `oci` environment: a job there ends when the window passes.
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) lists every option and covers TLS, `systemd`, restarts, upgrades and hardening.
 
 ## Sandbox tiers
 
@@ -280,8 +265,10 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 
 ## Not available yet
 
-- Non-terminal interactive channel profiles are not specified yet (interactive terminal channels ship under `axp.channel` `0.1` + `axp.terminal` `0.1` on Linux, macOS, and Windows).
 - Client libraries in languages other than Rust.
+- A memory limit for jobs on macOS.
+- Network access for jobs under `process-token` on Windows. `net.connect` stops `session.open` with an error there.
+- Interactive channels other than terminals.
 
 ## Versions
 
