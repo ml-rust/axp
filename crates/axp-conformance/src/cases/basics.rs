@@ -1,0 +1,190 @@
+//! `axp.core` positive paths (RFC 0010 section 3).
+
+use serde_json::{Value, json};
+
+use crate::check::{UNAUTHORIZED, Want};
+use crate::ctx::{Ctx, case, session_from, spec, with_session};
+use crate::report::Stop;
+
+pub(super) async fn run(ctx: &mut Ctx<'_>) {
+    case!(
+        ctx,
+        spec(
+            "core",
+            "session_open_reports_workspace_and_grants",
+            "axp.core",
+            "0010 s3"
+        ),
+        {
+            let s = ctx.open(&["proc.spawn", "fs.read($workspace)"]).await?;
+            ctx.close(&s).await;
+            let resources = s
+                .open
+                .get("resources")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !resources
+                .iter()
+                .any(|r| r.get("kind").and_then(Value::as_str) == Some("workspace"))
+            {
+                return Err(
+                    format!("the bound workspace is missing from resources: {}", s.open).into(),
+                );
+            }
+            let grants = s
+                .open
+                .get("grants")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            // A server can report the path that `$workspace` stands for.
+            for (want, prefix) in [
+                ("proc.spawn", "proc.spawn"),
+                ("fs.read($workspace)", "fs.read("),
+            ] {
+                if !grants.iter().any(|g| {
+                    g.get("grant")
+                        .and_then(Value::as_str)
+                        .is_some_and(|g| g.starts_with(prefix))
+                }) {
+                    return Err(format!(
+                        "grant `{want}` is missing from the grant report: {}",
+                        s.open
+                    )
+                    .into());
+                }
+            }
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec("core", "index_and_describe", "axp.core", "0010 s3"),
+        {
+            // The index lists only what the session can use (RUNTIME-API
+            // `axp.index`), so a session without a `tool:<name>` grant sees
+            // nothing. With a configured tool the session holds its grant, and
+            // an index without the tool is an error, not a gap in the run.
+            let tool = ctx
+                .cfg
+                .tool
+                .as_ref()
+                .map(|t| t.name.clone())
+                .or_else(|| ctx.cfg.read_tool.as_ref().map(|r| r.name.clone()));
+            let grant = tool.as_ref().map(|name| format!("tool:{name}"));
+            let grants: Vec<&str> = grant.iter().map(String::as_str).collect();
+            with_session!(ctx, s, ctx.open(&grants), {
+                let index = ctx
+                    .call_ok(&s, "axp.index", json!({}), "axp.index.response.json")
+                    .await?;
+                ctx.call_err(
+                    &s,
+                    "axp.describe",
+                    json!({ "name": "conformance.no-such-name" }),
+                    &Want::reason("not_found"),
+                )
+                .await?;
+                let listed: Vec<String> = index
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|e| e.get("name").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let name = match &tool {
+                    Some(name) => {
+                        if !listed.contains(name) {
+                            return Err(format!(
+                                "the session holds `tool:{name}`, but the index does not list `{name}`: {index}"
+                            )
+                            .into());
+                        }
+                        name.clone()
+                    }
+                    None => {
+                        let Some(first) = listed.first() else {
+                            return Err(Stop::skip_optional(
+                                "no tool is configured and the index is empty, so there is nothing to describe",
+                            ));
+                        };
+                        first.clone()
+                    }
+                };
+                ctx.call_ok(
+                    &s,
+                    "axp.describe",
+                    json!({ "name": name }),
+                    "axp.describe.response.json",
+                )
+                .await?;
+                ctx.call_ok(
+                    &s,
+                    "axp.describe_batch",
+                    json!({ "names": [name] }),
+                    "axp.describe_batch.response.json",
+                )
+                .await?;
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec("core", "delegate_audit_close", "axp.core", "0010 s3 s5"),
+        {
+            let s = ctx.open(&["proc.spawn"]).await?;
+            let outcome: Result<(), String> = async {
+                let result = ctx
+                    .call_ok(
+                        &s,
+                        "session.delegate",
+                        json!({ "capabilities": [] }),
+                        "session.delegate.response.json",
+                    )
+                    .await?;
+                let child = session_from(result)?;
+                ctx.call_ok(&child, "axp.index", json!({}), "axp.index.response.json")
+                    .await?;
+                ctx.call_ok(
+                    &child,
+                    "session.close",
+                    json!({}),
+                    "session.close.response.json",
+                )
+                .await?;
+                let events = ctx.audit_events(&s).await?;
+                if !events
+                    .iter()
+                    .any(|e| e.get("event").and_then(Value::as_str) == Some("session_opened"))
+                {
+                    return Err(format!(
+                        "the audit log has no session_opened event: {events:?}"
+                    ));
+                }
+                Ok(())
+            }
+            .await;
+            let closed = ctx
+                .call_ok(
+                    &s,
+                    "session.close",
+                    json!({}),
+                    "session.close.response.json",
+                )
+                .await;
+            outcome?;
+            closed?;
+            let again = ctx.call(&s, "session.close", json!({})).await?;
+            ctx.err(&again, &Want::code(UNAUTHORIZED))?;
+            Ok(())
+        }
+    );
+}
