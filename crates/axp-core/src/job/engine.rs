@@ -5935,35 +5935,39 @@ mod tests {
         assert_ne!(status, JobStatus::Exited { code: 0 });
     }
 
-    /// On non-Linux hosts, `KernelLsm` must FAIL job start with
-    /// `SandboxUnavailable` — never run unconfined.
+    /// On non-Linux hosts, `KernelLsm` fails the job start and never runs unconfined. A `1.x`
+    /// session gets `TierUnavailable`, and a `0.2.0` session keeps `SandboxUnavailable`.
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn kernel_lsm_on_non_linux_fails_job_start() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ws = Workspace::new(dir.path()).expect("workspace");
-        let sessions = SessionStore::new();
-        let session_id = SessionId("s_lsm_nl".into());
-        sessions
-            .open(
-                session_id.clone(),
-                Some(ws),
-                EnforcementTier::KernelLsm,
-                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
-                fresh_token(),
-            )
-            .expect("open session");
-        let engine = JobEngine::new(
-            sessions,
-            JobStore::new(),
-            std::sync::Arc::new(std::sync::RwLock::new(crate::ProviderRegistry::new())),
-        );
-        let req = command_req(&session_id, "echo hi");
-        let result = engine.start(&req).await;
-        assert!(
-            matches!(result, Err(Error::SandboxUnavailable { .. })),
-            "expected SandboxUnavailable on non-Linux, got {result:?}"
-        );
+        for version in [axp_proto::PROTOCOL_VERSION, axp_proto::PROTOCOL_VERSION_0_2] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ws = Workspace::new(dir.path()).expect("workspace");
+            let sessions = SessionStore::new();
+            let session_id = SessionId("s_lsm_nl".into());
+            sessions
+                .open_with_options(
+                    session_id.clone(),
+                    Some(ws),
+                    EnforcementTier::KernelLsm,
+                    CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                    fresh_token(),
+                    crate::SessionOptions::for_protocol_version(version),
+                )
+                .expect("open session");
+            let engine = JobEngine::new(
+                sessions,
+                JobStore::new(),
+                std::sync::Arc::new(std::sync::RwLock::new(crate::ProviderRegistry::new())),
+            );
+            let result = engine.start(&command_req(&session_id, "echo hi")).await;
+            let refused = if axp_proto::is_v1_version(version) {
+                matches!(result, Err(Error::TierUnavailable { .. }))
+            } else {
+                matches!(result, Err(Error::SandboxUnavailable { .. }))
+            };
+            assert!(refused, "{version}: got {result:?}");
+        }
     }
 
     #[tokio::test]
