@@ -55,6 +55,7 @@ The first stable protocol. It is in public beta as `1.0.0-beta.N`. To move from 
 - Dropping an egress proxy closes its open tunnels.
 - A terminal channel closes and frees its lease when its keeper link fails during a reconnect.
 - macOS: jobs under `process-token` start. Before, every one failed with `Invalid argument`. macOS has no memory limit for jobs.
+- The Linux program on the releases page runs on Ubuntu 22.04 and Debian 12. Up to `1.0.0-beta.1` it needs glibc 2.38.
 - macOS: a sandbox start error names the step that failed and the system error.
 
 ### Security

@@ -82,7 +82,7 @@ cargo install axp-cli --version 1.0.0-beta.1
 
 This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo never picks a pre-release by itself, so name the version.
 
-The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). The beta is marked as a pre-release there. Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
+The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). The beta is marked as a pre-release there. The Linux program of `1.0.0-beta.1` needs glibc 2.38 or later, such as Ubuntu 24.04 or Debian 13. On an older system, use `cargo install`. Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS-axp     # macOS: shasum -a 256

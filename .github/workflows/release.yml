@@ -501,7 +501,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # The oldest Ubuntu runner. A Linux program needs at least the glibc of
+          # the system that built it, so a newer runner locks out older systems.
+          - os: ubuntu-22.04
             base_features: env-oci
             vm_feature: ""
             bin_name: axp
