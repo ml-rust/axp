@@ -196,7 +196,11 @@ pub struct SessionOpenRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// Requested sandbox enforcement tier; when omitted, uses server default if configured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::tier::deserialize_request_tier"
+    )]
     pub sandbox_tier: Option<EnforcementTier>,
     /// Requested capability grants (least-privilege, attenuable).
     ///
@@ -1905,6 +1909,30 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         let resp2: SessionOpenResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, resp2);
+    }
+
+    #[test]
+    fn request_refuses_an_unknown_tier_and_response_tolerates_one() {
+        let err = serde_json::from_str::<SessionOpenRequest>(r#"{"sandbox_tier":"kernel-lms"}"#)
+            .expect_err("unknown tier in a request must fail")
+            .to_string();
+        assert!(
+            err.contains(
+                "unknown variant `kernel-lms`, expected one of `kernel-lsm`, `container`, `process-token`, `dev-none`"
+            ),
+            "{err}"
+        );
+        let ok: SessionOpenRequest =
+            serde_json::from_str(r#"{"sandbox_tier":"dev-none"}"#).unwrap();
+        assert_eq!(ok.sandbox_tier, Some(EnforcementTier::DevNone));
+        let omitted: SessionOpenRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.sandbox_tier, None);
+
+        let resp: SessionOpenResponse = serde_json::from_str(
+            r#"{"session_id":"s_1","granted_tier":"hypervisor-v2","cap_token":"t"}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.granted_tier, EnforcementTier::Unknown);
     }
 
     #[test]

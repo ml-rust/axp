@@ -1,5 +1,5 @@
 //! Sandbox enforcement tier.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The sandbox enforcement guarantee a session runs under.
 ///
@@ -25,6 +25,41 @@ pub enum EnforcementTier {
     /// Unrecognized enforcement tier from a newer protocol version.
     #[serde(other)]
     Unknown,
+}
+
+/// The tiers a request can name. It has no catch-all, so serde refuses an unknown
+/// value with the message that lists every accepted one.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RequestTier {
+    KernelLsm,
+    Container,
+    ProcessToken,
+    DevNone,
+}
+
+impl From<RequestTier> for EnforcementTier {
+    fn from(tier: RequestTier) -> Self {
+        match tier {
+            RequestTier::KernelLsm => Self::KernelLsm,
+            RequestTier::Container => Self::Container,
+            RequestTier::ProcessToken => Self::ProcessToken,
+            RequestTier::DevNone => Self::DevNone,
+        }
+    }
+}
+
+/// Reads an optional tier in a request and refuses a value that AXP does not define.
+///
+/// Responses keep the tolerant `EnforcementTier` so a client survives a newer server.
+/// A request has no such need: a misspelled tier must fail, never open a session.
+pub(crate) fn deserialize_request_tier<'de, D>(
+    deserializer: D,
+) -> Result<Option<EnforcementTier>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<RequestTier>::deserialize(deserializer)?.map(EnforcementTier::from))
 }
 
 #[cfg(test)]
@@ -74,5 +109,29 @@ mod tests {
     fn unknown_tier_deserializes_to_unknown() {
         let decoded: EnforcementTier = serde_json::from_str(r#""hypervisor-v2""#).unwrap();
         assert_eq!(decoded, EnforcementTier::Unknown);
+    }
+
+    #[test]
+    fn request_tier_refuses_unknown_value_with_the_variant_list() {
+        #[derive(Debug, Deserialize)]
+        struct Probe {
+            #[serde(default, deserialize_with = "deserialize_request_tier")]
+            tier: Option<EnforcementTier>,
+        }
+        let err = serde_json::from_str::<Probe>(r#"{"tier":"kernel-lms"}"#)
+            .expect_err("unknown tier must fail")
+            .to_string();
+        assert!(
+            err.contains(
+                "unknown variant `kernel-lms`, expected one of `kernel-lsm`, `container`, `process-token`, `dev-none`"
+            ),
+            "{err}"
+        );
+        let ok: Probe = serde_json::from_str(r#"{"tier":"container"}"#).unwrap();
+        assert_eq!(ok.tier, Some(EnforcementTier::Container));
+        let none: Probe = serde_json::from_str(r#"{"tier":null}"#).unwrap();
+        assert_eq!(none.tier, None);
+        let missing: Probe = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.tier, None);
     }
 }
