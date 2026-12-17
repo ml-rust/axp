@@ -289,6 +289,15 @@ jobs:
       - name: Run Windows keeper restart tests
         if: matrix.os == 'windows-latest' && !cancelled()
         run: cargo nextest run --no-fail-fast -p axp-cli --test reattach_windows --no-capture
+      # Last, because it changes the manifests. The release job stamps the tag
+      # version on each system, so an error here must show before a tag exists.
+      - name: Stamp a pre-release version
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          bash scripts/ci/stamp_version.sh 98.0.0-ci.1 0.98.0-ci.1
+          cargo update --workspace
+          cargo metadata --locked --format-version=1 > /dev/null
 
   server-conformance:
     name: Server conformance over TCP (${{ matrix.os }})

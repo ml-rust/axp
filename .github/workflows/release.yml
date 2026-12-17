@@ -125,13 +125,23 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
+      # The stamp script comes from the commit of this workflow. A fix to the
+      # script then reaches a tag that is already published.
+      - name: Fetch the release scripts of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: /scripts/ci/
+          sparse-checkout-cone-mode: false
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - name: Set version from tag
-        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
+        run: bash .release-tools/scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
@@ -360,11 +370,21 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
+      # The stamp script comes from the commit of this workflow. A fix to the
+      # script then reaches a tag that is already published.
+      - name: Fetch the release scripts of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: /scripts/ci/
+          sparse-checkout-cone-mode: false
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
       - name: Set version from tag
-        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
+        run: bash .release-tools/scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
 
       # Each crate is skipped when its version is already published, so a
       # partial run resumes cleanly at the first unpublished crate.
@@ -506,12 +526,22 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
+      # The stamp script comes from the commit of this workflow. A fix to the
+      # script then reaches a tag that is already published.
+      - name: Fetch the release scripts of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: /scripts/ci/
+          sparse-checkout-cone-mode: false
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
       - name: Set version from tag
         shell: bash
-        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
+        run: bash .release-tools/scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}" "${{ needs.validate-version.outputs.internal_version }}"
 
       - name: Build axp-cli release binary
         shell: bash
