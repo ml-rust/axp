@@ -30,6 +30,10 @@ fn static_mcp_bridge_args() -> Vec<String> {
 /// Default maximum HTTP request body size accepted by the router (8 MiB).
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+/// Version that a vendor profile has on a `0.2.0` session when the operator registered no
+/// version list for it, as in release 0.10.2. A `1.x` session never gets it.
+pub const VENDOR_PROFILE_VERSION_ON_0_2_0: &str = "0.2";
+
 /// Default workspace mode used when `session.open` (or MCP auto-session) omits `workspace` / `resources`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultWorkspace {
@@ -148,13 +152,20 @@ pub struct ServerPolicy {
     /// values (defaults to `"local"`).
     pub host_id: String,
 
-    /// Minimum accepted AXP protocol version (defaults to `"0.1.0"`).
-    /// Valid values are `"0.1.0"` or `"0.2.0"`; invalid values fail closed in `session.open`.
+    /// Minimum accepted AXP protocol version (defaults to `"0.2.0"`).
+    /// Valid values are `"0.2.0"` or `"1.<m>.0"`; start-up validation refuses any other value.
     pub min_protocol_version: String,
 
     /// Policy-enabled v0.2 protocol profile identifiers (defaults to all profiles in
     /// [`axp_proto::SUPPORTED_PROFILES`]).
     pub enabled_profiles: Vec<String>,
+
+    /// Versions that each enabled vendor profile (`x-<vendor>.<name>`) offers, as
+    /// canonical `<major>.<minor>` strings. A vendor profile with no entry offers
+    /// [`VENDOR_PROFILE_VERSION_ON_0_2_0`] on a `0.2.0` session and nothing on a `1.x` session.
+    /// [`ServerPolicy::validate_startup`] refuses a bad name, an empty or malformed list, and a
+    /// profile that is not in `enabled_profiles`.
+    pub vendor_profile_versions: std::collections::BTreeMap<String, Vec<String>>,
 
     /// Optional sliding inactivity timeout applied to opened AXP sessions.
     pub session_idle_timeout: Option<Duration>,
@@ -261,6 +272,7 @@ impl Default for ServerPolicy {
                 .filter(|profile| **profile != axp_proto::PROFILE_ENVIRONMENT)
                 .map(|profile| (*profile).to_owned())
                 .collect(),
+            vendor_profile_versions: std::collections::BTreeMap::new(),
             session_idle_timeout: None,
             lease_managed_kinds: vec!["terminal".to_owned()],
             egress_private_hosts: Vec::new(),
@@ -507,8 +519,8 @@ impl ServerPolicy {
         self
     }
 
-    /// Configure the minimum accepted AXP protocol version (`"0.1.0"` or `"0.2.0"`; invalid values
-    /// fail closed in `session.open`).
+    /// Configure the minimum accepted AXP protocol version (`"0.2.0"` or `"1.<m>.0"`; start-up
+    /// validation refuses any other value).
     pub fn with_min_protocol_version(mut self, version: impl Into<String>) -> Self {
         self.min_protocol_version = version.into();
         self
@@ -524,6 +536,29 @@ impl ServerPolicy {
             .into_iter()
             .map(|p| p.as_ref().to_owned())
             .collect();
+        self
+    }
+
+    /// Register the versions that the vendor profile `name` offers.
+    ///
+    /// Negotiation picks the highest version that the client also lists.
+    /// [`ServerPolicy::validate_startup`] checks the name and the versions.
+    pub fn with_vendor_profile_versions<I, S>(
+        mut self,
+        name: impl Into<String>,
+        versions: I,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.vendor_profile_versions.insert(
+            name.into(),
+            versions
+                .into_iter()
+                .map(|v| v.as_ref().to_owned())
+                .collect(),
+        );
         self
     }
 
@@ -905,6 +940,35 @@ impl ServerPolicy {
         Ok(())
     }
 
+    fn validate_vendor_profiles(&self) -> Result<(), String> {
+        for (name, versions) in &self.vendor_profile_versions {
+            let valid_name = is_vendor_profile_name(name);
+            if !valid_name {
+                return Err(format!(
+                    "vendor_profile_versions contains invalid profile name `{name}`: expected `x-<vendor>.<name>`"
+                ));
+            }
+            if versions.is_empty() {
+                return Err(format!(
+                    "vendor_profile_versions for `{name}` is empty: list at least one `<major>.<minor>` version"
+                ));
+            }
+            for version in versions {
+                if !is_canonical_profile_version(version) {
+                    return Err(format!(
+                        "vendor_profile_versions for `{name}` contains invalid version `{version}`: expected `<major>.<minor>` with no leading zeros"
+                    ));
+                }
+            }
+            if !self.enabled_profiles.iter().any(|p| p == name) {
+                return Err(format!(
+                    "vendor_profile_versions names `{name}`, which is not in enabled_profiles and is never offered"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate startup invariants before serving requests.
     ///
     /// When the server allows sandboxed tiers, rejects any `Legacy` `net.connect`
@@ -922,6 +986,7 @@ impl ServerPolicy {
             ));
         }
         self.validate_state_dir()?;
+        self.validate_vendor_profiles()?;
         for (field_name, raw_caps) in [
             (
                 "default_capabilities",
@@ -986,6 +1051,32 @@ impl ServerPolicy {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// `x-<vendor>.<name>` with ASCII letters, digits, `-`, `_` and `.` only.
+pub(crate) fn is_vendor_profile_name(name: &str) -> bool {
+    name.strip_prefix("x-").is_some_and(|rest| {
+        rest.split_once('.').is_some_and(|(vendor, local)| {
+            !vendor.is_empty()
+                && !local.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+    })
+}
+
+/// `<major>.<minor>` in ASCII digits, with no leading zeros, so `1.01` and `1.1` cannot both exist.
+pub(crate) fn is_canonical_profile_version(version: &str) -> bool {
+    let canonical = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+            && part.parse::<u64>().is_ok()
+    };
+    version
+        .split_once('.')
+        .is_some_and(|(major, minor)| canonical(major) && canonical(minor))
 }
 
 fn validate_strict_capability_wire(setting: &str, raw: &str) -> Result<(), String> {
@@ -2081,6 +2172,57 @@ mod tests {
                 .validate_startup()
                 .expect_err("a state_dir behind a link into a root is refused");
             assert!(linked.contains("inside workspace root"), "err={linked}");
+        }
+    }
+
+    #[test]
+    fn validate_startup_checks_vendor_profile_versions() {
+        let base = || ServerPolicy::default().with_enabled_profiles(["axp.core", "x-acme.cad"]);
+        base()
+            .with_vendor_profile_versions("x-acme.cad", ["0.1", "1.10", "0.0"])
+            .validate_startup()
+            .expect("canonical versions must pass");
+
+        let cases: Vec<(ServerPolicy, Vec<&str>)> = vec![
+            (
+                base().with_vendor_profile_versions("acme.cad", ["0.1"]),
+                vec!["acme.cad", "x-<vendor>.<name>"],
+            ),
+            (
+                ServerPolicy::default()
+                    .with_enabled_profiles(["axp.core", "x-acme"])
+                    .with_vendor_profile_versions("x-acme", ["0.1"]),
+                vec!["x-acme", "x-<vendor>.<name>"],
+            ),
+            (
+                base().with_vendor_profile_versions("x-acme.cad", Vec::<String>::new()),
+                vec!["x-acme.cad", "empty"],
+            ),
+            (
+                base().with_vendor_profile_versions("x-acme.cad", ["1"]),
+                vec!["x-acme.cad", "`1`", "<major>.<minor>"],
+            ),
+            (
+                base().with_vendor_profile_versions("x-acme.cad", ["1.01"]),
+                vec!["x-acme.cad", "`1.01`", "<major>.<minor>"],
+            ),
+            (
+                base().with_vendor_profile_versions("x-acme.cad", ["1.0", "v1.2"]),
+                vec!["x-acme.cad", "`v1.2`", "<major>.<minor>"],
+            ),
+            (
+                ServerPolicy::default()
+                    .with_enabled_profiles(["axp.core"])
+                    .with_vendor_profile_versions("x-acme.cad", ["0.1"]),
+                vec!["x-acme.cad", "enabled_profiles"],
+            ),
+        ];
+        for (policy, needles) in cases {
+            let err = policy.validate_startup().expect_err("must refuse");
+            assert!(err.contains("vendor_profile_versions"), "{err}");
+            for needle in needles {
+                assert!(err.contains(needle), "{needle} missing in {err}");
+            }
         }
     }
 

@@ -1214,8 +1214,8 @@ async fn index_without_cap_token_field_errors() {
         .expect("error.code must be an integer");
     assert_eq!(
         code,
-        axp_transport::UNAUTHORIZED,
-        "missing cap_token must yield UNAUTHORIZED, got code: {code} in: {resp}"
+        axp_transport::INVALID_PARAMS,
+        "missing cap_token must yield INVALID_PARAMS, got code: {code} in: {resp}"
     );
 }
 

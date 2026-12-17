@@ -185,6 +185,15 @@ impl Server {
 
     /// Open a session that also holds the `extra` capabilities.
     async fn open_with(&self, host: &Host, extra: &[&str]) -> Session {
+        self.open_profiles(host, extra, false).await
+    }
+
+    /// Like `open_with`, and also asks for `axp.code`. The server needs `--allow-code-jobs`.
+    async fn open_with_code(&self, host: &Host, extra: &[&str]) -> Session {
+        self.open_profiles(host, extra, true).await
+    }
+
+    async fn open_profiles(&self, host: &Host, extra: &[&str], code: bool) -> Session {
         let mut capabilities = vec![
             "fs.read($workspace)",
             "fs.write($workspace)",
@@ -194,6 +203,18 @@ impl Server {
             "channel.observe(terminal)",
         ];
         capabilities.extend(extra);
+        let mut profiles = json!({
+            "axp.core": ["1.0"],
+            "axp.execution": ["1.0"],
+            "axp.state": ["1.0"],
+            "axp.artifact": ["1.0"],
+            "axp.channel": ["0.1"],
+            "axp.terminal": ["0.1"],
+            "axp.lease": ["0.1"],
+        });
+        if code {
+            profiles["axp.code"] = json!(["0.1"]);
+        }
         let open = self
             .client
             .open_session(&from(json!({
@@ -201,16 +222,7 @@ impl Server {
                 "resources": [{ "kind": "workspace", "id": host.path("ws") }],
                 "sandbox_tier": "dev-none",
                 "capabilities": capabilities,
-                "profiles": {
-                    "axp.core": ["1.0"],
-                    "axp.execution": ["1.0"],
-                    "axp.state": ["1.0"],
-                    "axp.artifact": ["1.0"],
-                    "axp.channel": ["0.1"],
-                    "axp.terminal": ["0.1"],
-                    "axp.lease": ["0.1"],
-                    "axp.code": ["0.1"],
-                },
+                "profiles": profiles,
             })))
             .await
             .expect("session.open");
@@ -531,14 +543,27 @@ async fn crash_keeps_a_job_and_a_terminal_that_still_takes_input() {
         server.job_end(&session, &job).await,
         JobStatusProto::Exited { code: 9 }
     );
-    let frames = server
+    // The session is `1.0.0`, so the log comes as structured events with 1-based sequence
+    // numbers and base64 log data. A client of a restarted server has no version on record
+    // and sends no `format`, which is what `1.x` needs.
+    let mut stream = server
         .client
-        .attach_job(&session.with(json!({ "job_id": job, "from_offset": 0 })))
+        .attach_job_events_stream(&session.with(json!({ "job_id": job, "from_offset": 0 })))
         .await
         .expect("job log");
-    let seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
-    assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
-    let text: Vec<u8> = frames.into_iter().flat_map(|f| f.data).collect();
+    let mut seqs = Vec::new();
+    let mut text = Vec::new();
+    while let Some(frame) = stream.next_event().await.expect("job event") {
+        seqs.push(frame.seq());
+        if let axp_proto::JobEventFrame::Log { data, .. } = frame {
+            text.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .expect("base64 log data"),
+            );
+        }
+    }
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
     assert_eq!(String::from_utf8_lossy(&text), "one\ntwo\n");
 }
 
@@ -1588,7 +1613,7 @@ async fn code_job_has_no_keeper_and_ends_with_the_server() {
         &bridge,
     ];
     let server = host.start(120, &mcp).await;
-    let session = server.open_with(&host, &["tool:slow"]).await;
+    let session = server.open_with_code(&host, &["tool:slow"]).await;
     let component = wat::parse_str(WAITING_COMPONENT).expect("component");
     let code = base64::engine::general_purpose::STANDARD.encode(component);
     let job = server

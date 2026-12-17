@@ -444,7 +444,6 @@ impl ChannelRegistry {
         ws: &Workspace,
         tier: EnforcementTier,
         capabilities: &CapabilitySet,
-        is_v0_2: bool,
         owner_has_lease_profile: bool,
         resource: Option<ResourceRef>,
         selected_binding: ChannelBindingSpec,
@@ -463,10 +462,8 @@ impl ChannelRegistry {
         use crate::keeper::terminal_runner::spawn_keeper_terminal;
 
         let egress_state = Arc::clone(&self.egress_state.read().unwrap_or_else(|p| p.into_inner()));
-        let implicit_workspace_read = !is_v0_2;
         let sandbox_policy =
-            crate::job::build_sandbox_policy(tier, Some(ws), capabilities, implicit_workspace_read)
-                .with_tty(true);
+            crate::job::build_sandbox_policy(tier, Some(ws), capabilities).with_tty(true);
 
         // Windows trees reach the network through their AppContainer
         // capabilities. The loopback egress proxy is Unix-only.

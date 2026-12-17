@@ -333,7 +333,6 @@ pub(crate) fn spawn_terminal_pty(
     workspace: &Workspace,
     tier: EnforcementTier,
     capabilities: &CapabilitySet,
-    is_v0_2: bool,
     validated: &ValidatedTerminalParams,
     egress_policy: &EgressPolicy,
     egress_state: &EgressRuntimeState,
@@ -343,14 +342,8 @@ pub(crate) fn spawn_terminal_pty(
     PtyHandle,
     Option<PreparedTerminalProxy>,
 )> {
-    let implicit_workspace_read = !is_v0_2;
-    let policy = crate::job::build_sandbox_policy(
-        tier,
-        Some(workspace),
-        capabilities,
-        implicit_workspace_read,
-    )
-    .with_tty(true);
+    let policy =
+        crate::job::build_sandbox_policy(tier, Some(workspace), capabilities).with_tty(true);
 
     let use_egress = policy.egress_proxy && tier != EnforcementTier::DevNone;
     let (fd_guard, password) = if use_egress {
@@ -556,7 +549,6 @@ pub(crate) async fn spawn_terminal_pty(
     workspace: &Workspace,
     tier: EnforcementTier,
     capabilities: &CapabilitySet,
-    is_v0_2: bool,
     validated: &ValidatedTerminalParams,
     _egress_policy: &EgressPolicy,
     _egress_state: &EgressRuntimeState,
@@ -567,15 +559,9 @@ pub(crate) async fn spawn_terminal_pty(
     Arc<std::sync::Mutex<Option<TerminalSignal>>>,
 )> {
     const GRANT: &str = "channel.open(terminal)";
-    let implicit_workspace_read = !is_v0_2;
     let resolved_cwd = validated.cwd.clone();
-    let policy = crate::job::build_sandbox_policy(
-        tier,
-        Some(workspace),
-        capabilities,
-        implicit_workspace_read,
-    )
-    .with_tty(true);
+    let policy =
+        crate::job::build_sandbox_policy(tier, Some(workspace), capabilities).with_tty(true);
     crate::job::require_windows_tier(tier)?;
     let argv = resolve_windows_argv(&validated.argv, &resolved_cwd)?;
     let application_name = PathBuf::from(&argv[0]);

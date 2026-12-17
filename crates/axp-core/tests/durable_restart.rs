@@ -18,10 +18,7 @@ use axp_proto::{EnforcementTier, NegotiatedProfile, SessionId};
 use axp_proto::{JobId, JobPayload, JobStartRequest, JobStatusProto};
 
 fn v02_options() -> SessionOptions {
-    SessionOptions {
-        protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
-        ..SessionOptions::default()
-    }
+    SessionOptions::for_protocol_version(axp_proto::PROTOCOL_VERSION_0_2)
 }
 
 const HOST_ID: &str = "durable-test-host";
@@ -658,17 +655,13 @@ fn v01_session_ends_on_restore_and_cascades_children() {
 
     let (v01_parent, v01_token, v01_child, v01_child_token, ok_02, ok_02_token) =
         boot(dir.path(), |runtime, _| async move {
-            let (v01_parent, v01_token) = spawn_session(
-                &runtime,
-                ws_path,
-                SessionOptions {
-                    protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
-                    ..SessionOptions::default()
-                },
-            );
+            // A runtime refuses to open a 0.1.0 session, so the host opens a current one
+            // and the test rewrites its stored record to 0.1.0 before the restart.
+            let (v01_parent, v01_token) =
+                spawn_session(&runtime, ws_path, SessionOptions::default());
             let (v01_child, _, v01_child_token) = runtime
                 .delegate_session(&v01_parent, &[], None, None)
-                .expect("delegate 0.1.0 child");
+                .expect("delegate child");
             #[cfg(unix)]
             {
                 let jid = runtime
@@ -691,6 +684,29 @@ fn v01_session_ends_on_restore_and_cascades_children() {
                 ok_02_token,
             )
         });
+
+    {
+        let store = DurableStore::open(dir.path().join("state"), HOST_ID).expect("reopen store");
+        for (id, parent, token) in [
+            (&v01_parent, None, &v01_token),
+            (&v01_child, Some(v01_parent.clone()), &v01_child_token),
+        ] {
+            let (mut record, _) = seeded_session(
+                id.as_str(),
+                parent,
+                ws_path,
+                axp_proto::PROTOCOL_VERSION_0_1,
+                Default::default(),
+                Vec::new(),
+            );
+            record.token_digest = TokenDigest::of(&CapToken::from_raw(token).expect("token"))
+                .as_hex()
+                .to_owned();
+            store
+                .insert_session_for_test(&record)
+                .expect("rewrite stored session as 0.1.0");
+        }
+    }
 
     let (v1_child_rec, v1_child_token) = seeded_session(
         "s_1001",

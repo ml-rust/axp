@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{
     CapabilityDescriptor, CapabilitySet, Error, NativeProvider, ProviderRegistry, Result,
-    RuntimeCapability, Workspace,
+    RuntimeCapability,
     provider::{CapabilityArg, ExecutionSpec},
 };
 
@@ -26,14 +26,12 @@ pub fn builtin_registry() -> ProviderRegistry {
 ///
 /// Relative paths are resolved against `cwd`. Returns [`Error::WorkspaceViolation`]
 /// with `raw_path` when canonicalization fails, avoiding host-path leaks. Returns
-/// [`Error::CapabilityDenied`] unless the canonical path is inside `workspace` or
-/// explicitly covered by an `fs.read(...)` grant in `capabilities`.
+/// [`Error::CapabilityDenied`] unless an `fs.read(...)` grant in `capabilities` covers the
+/// canonical path. A session never reads its workspace without a grant.
 pub(crate) fn validate_read_file_path(
     raw_path: &str,
-    workspace: &Workspace,
     cwd: &Path,
     capabilities: &CapabilitySet,
-    implicit_workspace_read: bool,
 ) -> Result<PathBuf> {
     let requested = Path::new(raw_path);
     let candidate = if requested.is_absolute() {
@@ -48,8 +46,7 @@ pub(crate) fn validate_read_file_path(
     };
     // A Windows grant can name a drive path with or without its `\\?\` prefix.
     let granted = |path: PathBuf| capabilities.permits(&RuntimeCapability::FsRead(path));
-    if (implicit_workspace_read && workspace.contains(&canonical))
-        || granted(canonical.clone())
+    if granted(canonical.clone())
         || (cfg!(windows) && std::fs::canonicalize(&canonical).is_ok_and(granted))
     {
         Ok(canonical)
@@ -122,7 +119,7 @@ fn native_provider() -> NativeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
+    use crate::{Error, Workspace};
 
     #[test]
     fn builtin_registry_index_contains_git_diff_and_git_log() {
@@ -220,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_read_file_path_allows_workspace_and_resolves_relative_against_cwd() {
+    fn validate_read_file_path_allows_granted_workspace_and_resolves_relative_against_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
@@ -229,9 +226,9 @@ mod tests {
 
         let ws = Workspace::new(dir.path()).unwrap();
         let cwd = std::fs::canonicalize(&sub).unwrap();
-        let caps = CapabilitySet::default();
+        let caps = CapabilitySet::new(vec![RuntimeCapability::FsRead(ws.root().to_path_buf())]);
 
-        let resolved = validate_read_file_path("note.txt", &ws, &cwd, &caps, true).unwrap();
+        let resolved = validate_read_file_path("note.txt", &cwd, &caps).unwrap();
         assert_eq!(resolved, crate::workspace::canonicalize(&file).unwrap());
     }
 
@@ -247,8 +244,7 @@ mod tests {
         let cwd = ws.root().to_path_buf();
         let raw = secret_canon.to_string_lossy().into_owned();
 
-        let denied =
-            validate_read_file_path(&raw, &ws, &cwd, &CapabilitySet::default(), true).unwrap_err();
+        let denied = validate_read_file_path(&raw, &cwd, &CapabilitySet::default()).unwrap_err();
         assert!(
             matches!(denied, Error::CapabilityDenied { ref required } if required == &format!("fs.read({raw})")),
             "unexpected error: {denied:?}"
@@ -257,7 +253,7 @@ mod tests {
         let with_grant = CapabilitySet::new(vec![RuntimeCapability::FsRead(
             std::fs::canonicalize(outside.path()).unwrap(),
         )]);
-        let allowed = validate_read_file_path(&raw, &ws, &cwd, &with_grant, true).unwrap();
+        let allowed = validate_read_file_path(&raw, &cwd, &with_grant).unwrap();
         assert_eq!(
             allowed,
             crate::workspace::canonicalize(&secret_canon).unwrap()
@@ -277,14 +273,8 @@ mod tests {
         std::os::unix::fs::symlink(&secret_canon, &link).unwrap();
 
         let ws = Workspace::new(dir.path()).unwrap();
-        let err = validate_read_file_path(
-            "escape_link",
-            &ws,
-            ws.root(),
-            &CapabilitySet::default(),
-            true,
-        )
-        .unwrap_err();
+        let err = validate_read_file_path("escape_link", ws.root(), &CapabilitySet::default())
+            .unwrap_err();
         match err {
             Error::CapabilityDenied { required } => {
                 assert_eq!(required, "fs.read(escape_link)");
@@ -298,14 +288,8 @@ mod tests {
     fn validate_read_file_path_nonexistent_returns_workspace_violation_without_cwd_leak() {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::new(dir.path()).unwrap();
-        let err = validate_read_file_path(
-            "missing.txt",
-            &ws,
-            ws.root(),
-            &CapabilitySet::default(),
-            true,
-        )
-        .unwrap_err();
+        let err = validate_read_file_path("missing.txt", ws.root(), &CapabilitySet::default())
+            .unwrap_err();
         match err {
             Error::WorkspaceViolation { path } => {
                 assert_eq!(path, PathBuf::from("missing.txt"));
@@ -315,15 +299,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_read_file_path_rejects_workspace_without_implicit_read_unless_granted() {
+    fn validate_read_file_path_rejects_workspace_without_a_grant_and_allows_with_one() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.txt");
         std::fs::write(&file, "hello").unwrap();
         let ws = Workspace::new(dir.path()).unwrap();
 
         let denied =
-            validate_read_file_path("note.txt", &ws, ws.root(), &CapabilitySet::default(), false)
-                .unwrap_err();
+            validate_read_file_path("note.txt", ws.root(), &CapabilitySet::default()).unwrap_err();
         assert!(
             matches!(denied, Error::CapabilityDenied { ref required } if required == "fs.read(note.txt)"),
             "unexpected error: {denied:?}"
@@ -331,8 +314,7 @@ mod tests {
 
         let with_grant =
             CapabilitySet::new(vec![RuntimeCapability::FsRead(ws.root().to_path_buf())]);
-        let allowed =
-            validate_read_file_path("note.txt", &ws, ws.root(), &with_grant, false).unwrap();
+        let allowed = validate_read_file_path("note.txt", ws.root(), &with_grant).unwrap();
         assert_eq!(allowed, crate::workspace::canonicalize(&file).unwrap());
     }
 }

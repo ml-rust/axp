@@ -1527,14 +1527,21 @@ mod tests {
                     Some(Workspace::new(ws.path()).expect("workspace")),
                     EnforcementTier::DevNone,
                     CapabilitySet::default(),
-                    SessionOptions {
-                        protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
-                        ..SessionOptions::default()
-                    },
+                    SessionOptions::default(),
                 )
-                .expect("open 0.1.0 session")
+                .expect("open session")
                 .0;
             let store = runtime.sessions().durable().expect("store").clone();
+            // A runtime refuses to open a 0.1.0 session, so rewrite the stored record.
+            let mut stored = runtime
+                .sessions()
+                .get(&sid)
+                .expect("session")
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .to_record();
+            stored.protocol_version = axp_proto::PROTOCOL_VERSION_0_1.to_owned();
+            store.put_session(&stored).expect("rewrite as 0.1.0");
 
             let keeper_dir = state_dir.join("keepers").join("j_905");
             std::fs::create_dir_all(&keeper_dir).expect("keeper dir");

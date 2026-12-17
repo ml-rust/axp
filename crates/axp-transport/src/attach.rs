@@ -480,6 +480,16 @@ mod tests {
     /// session was opened with — the same value every authenticated call (and
     /// the SSE attach endpoint) must present.
     async fn finished_job() -> (AppState, SessionId, String, JobId, tempfile::TempDir) {
+        finished_job_on(axp_proto::PROTOCOL_VERSION).await
+    }
+
+    /// Both session shapes: `1.0.0` streams structured events, `0.2.0` streams log frames.
+    const VERSIONS: [&str; 2] = [axp_proto::PROTOCOL_VERSION, axp_proto::PROTOCOL_VERSION_0_2];
+
+    /// Like `finished_job`, on a session that negotiated `version`.
+    async fn finished_job_on(
+        version: &str,
+    ) -> (AppState, SessionId, String, JobId, tempfile::TempDir) {
         let state = AppState::new();
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::new(dir.path()).expect("workspace");
@@ -490,12 +500,13 @@ mod tests {
         let token = cap_token.expose().to_owned();
         state
             .sessions
-            .open(
+            .open_with_options(
                 sid.clone(),
                 Some(ws),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 cap_token,
+                axp_core::SessionOptions::for_protocol_version(version),
             )
             .expect("open session");
         let req = JobStartRequest::new(
@@ -510,26 +521,55 @@ mod tests {
         (state, sid, token, jid, dir)
     }
 
-    fn collected_frames(body: &str) -> Vec<axp_proto::LogEventFrame> {
-        let mut frames = Vec::new();
-        for line in body.lines() {
-            if let Some(json) = line.strip_prefix("data:")
-                && let Ok(frame) = serde_json::from_str::<axp_proto::LogEventFrame>(json.trim())
-            {
-                frames.push(frame);
-            }
-        }
-        frames
+    /// One decoded log chunk of an attach stream.
+    #[derive(Debug)]
+    struct Chunk {
+        seq: u64,
+        data: Vec<u8>,
     }
 
-    /// Parse an SSE response body, decode each `data:` line back into a
-    /// `LogEventFrame`, and concatenate the raw log bytes. This validates the
-    /// real wire contract (frame `data` is a `Vec<u8>` serialized as a JSON
-    /// number array), not an incidental text substring.
+    /// Decode every log chunk of an SSE body, in either wire shape. A `0.2.0` frame carries
+    /// `data` as a JSON number array. A `1.x` event has `kind: "log"` and base64 `data`.
+    /// Events of any other kind carry no log bytes and are skipped.
+    fn collected_frames(body: &str) -> Vec<Chunk> {
+        use base64::Engine as _;
+        let mut chunks = Vec::new();
+        for line in body.lines() {
+            let Some(json) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+                continue;
+            };
+            if value.get("kind").is_some_and(|k| k != "log") {
+                continue;
+            }
+            let Some(seq) = value.get("seq").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let data = match value.get("data") {
+                Some(serde_json::Value::String(text)) => {
+                    base64::engine::general_purpose::STANDARD.decode(text).ok()
+                }
+                Some(array @ serde_json::Value::Array(_)) => {
+                    serde_json::from_value::<Vec<u8>>(array.clone()).ok()
+                }
+                _ => None,
+            };
+            let Some(data) = data else {
+                continue;
+            };
+            chunks.push(Chunk { seq, data });
+        }
+        chunks
+    }
+
+    /// Parse an SSE response body, decode each `data:` line and concatenate the raw log
+    /// bytes. This checks the real wire contract of both shapes, not a text substring.
     fn collected_log_bytes(body: &str) -> Vec<u8> {
         collected_frames(body)
             .into_iter()
-            .flat_map(|frame| frame.data)
+            .flat_map(|chunk| chunk.data)
             .collect()
     }
 
@@ -556,7 +596,13 @@ mod tests {
 
     #[tokio::test]
     async fn attach_streams_terminal_job_as_sse() {
-        let (state, sid, token, jid, _dir) = finished_job().await;
+        for version in VERSIONS {
+            attach_streams_terminal_job_as_sse_on(version).await;
+        }
+    }
+
+    async fn attach_streams_terminal_job_as_sse_on(version: &str) {
+        let (state, sid, token, jid, _dir) = finished_job_on(version).await;
         let router = build_router(state);
         let uri = format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0);
         let resp = router
@@ -766,7 +812,13 @@ mod tests {
 
     #[tokio::test]
     async fn attach_malformed_last_event_id_falls_back_to_from_offset() {
-        let (state, sid, token, jid, _dir) = finished_job().await;
+        for version in VERSIONS {
+            attach_malformed_last_event_id_falls_back_to_from_offset_on(version).await;
+        }
+    }
+
+    async fn attach_malformed_last_event_id_falls_back_to_from_offset_on(version: &str) {
+        let (state, sid, token, jid, _dir) = finished_job_on(version).await;
         let router = build_router(state);
         let uri = format!(
             "/job/attach?session_id={}&job_id={}&from_offset=0",
@@ -923,7 +975,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attach_last_event_id_zero_skips_seq_zero_and_replays_from_one() {
+    async fn attach_last_event_id_skips_the_seen_event_and_replays_the_next() {
+        for version in VERSIONS {
+            attach_last_event_id_skips_the_seen_event_and_replays_the_next_on(version).await;
+        }
+    }
+
+    async fn attach_last_event_id_skips_the_seen_event_and_replays_the_next_on(version: &str) {
+        use base64::Engine as _;
+
+        // A `0.2.0` log counts from 0 and a `1.x` event stream from 1.
+        let first_seq: u64 = if version == axp_proto::PROTOCOL_VERSION_0_2 {
+            0
+        } else {
+            1
+        };
         let state = AppState::new();
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::new(dir.path()).expect("workspace");
@@ -932,12 +998,13 @@ mod tests {
         let token = cap_token.expose().to_owned();
         state
             .sessions
-            .open(
+            .open_with_options(
                 sid.clone(),
                 Some(ws.clone()),
                 EnforcementTier::DevNone,
                 CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
                 cap_token,
+                axp_core::SessionOptions::for_protocol_version(version),
             )
             .expect("open session");
 
@@ -960,6 +1027,17 @@ mod tests {
             ws.root().to_path_buf(),
             Box::new(log),
         );
+        // The engine writes both records for a real job. This job is built by hand, so fill the
+        // event list that a `1.x` stream replays.
+        for chunk in [b"frame-zero\n".as_slice(), b"frame-one\n", b"frame-two\n"] {
+            job.push_structured_event(|job_id, seq, ts_millis| axp_proto::JobEventFrame::Log {
+                job_id: job_id.clone(),
+                seq,
+                ts_millis,
+                stream: axp_proto::LogStreamProto::Stdout,
+                data: base64::engine::general_purpose::STANDARD.encode(chunk),
+            });
+        }
         job.status = JobStatus::Exited { code: 0 };
         job.finished_at = Some(SystemTime::now());
         state.engine.jobs().insert(job);
@@ -975,7 +1053,7 @@ mod tests {
                     .uri(uri)
                     .header(header::HOST, "localhost")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                    .header("last-event-id", "0")
+                    .header("last-event-id", first_seq.to_string())
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -986,16 +1064,26 @@ mod tests {
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         let body = String::from_utf8_lossy(&bytes);
         let frames = collected_frames(&body);
-        assert_eq!(frames.len(), 2, "expected seq 1 and 2 only: {frames:?}");
-        assert_eq!(frames[0].seq, 1);
+        assert_eq!(
+            frames.len(),
+            2,
+            "{version}: expected the last two only: {frames:?}"
+        );
+        assert_eq!(frames[0].seq, first_seq + 1);
         assert_eq!(frames[0].data, b"frame-one\n");
-        assert_eq!(frames[1].seq, 2);
+        assert_eq!(frames[1].seq, first_seq + 2);
         assert_eq!(frames[1].data, b"frame-two\n");
     }
 
     #[tokio::test]
     async fn attach_bearer_only_auth_streams_sse() {
-        let (state, sid, token, jid, _dir) = finished_job().await;
+        for version in VERSIONS {
+            attach_bearer_only_auth_streams_sse_on(version).await;
+        }
+    }
+
+    async fn attach_bearer_only_auth_streams_sse_on(version: &str) {
+        let (state, sid, token, jid, _dir) = finished_job_on(version).await;
         let router = build_router(state);
         let uri = format!("/job/attach?session_id={}&job_id={}", sid.0, jid.0);
         let resp = router
@@ -1090,7 +1178,13 @@ mod tests {
 
     #[tokio::test]
     async fn attach_header_only_session_and_bearer_auth_streams_sse() {
-        let (state, sid, token, jid, _dir) = finished_job().await;
+        for version in VERSIONS {
+            attach_header_only_session_and_bearer_auth_streams_sse_on(version).await;
+        }
+    }
+
+    async fn attach_header_only_session_and_bearer_auth_streams_sse_on(version: &str) {
+        let (state, sid, token, jid, _dir) = finished_job_on(version).await;
         let router = build_router(state);
 
         let resp = router
