@@ -278,11 +278,11 @@ pub struct Session {
     pub capabilities: CapabilitySet,
     /// Whether this session permits invoking `TrustedInProcess` providers.
     pub allow_in_process_providers: bool,
-    /// Negotiated AXP protocol version (`"0.1.0"` or `"0.2.0"`).
+    /// Negotiated AXP protocol version (`"0.2.0"` or a `1.x` version).
     pub protocol_version: String,
-    /// Negotiated v0.2 profiles keyed by profile name.
+    /// Negotiated profiles keyed by profile name.
     pub negotiated_profiles: BTreeMap<String, NegotiatedProfile>,
-    /// Bound v0.2 resource references for this session.
+    /// Bound resource references for this session.
     pub resources: Vec<ResourceRef>,
     /// Whether workspace paths must remain opaque (`$workspace`) on the wire.
     pub opaque_workspace: bool,
@@ -344,8 +344,8 @@ impl Session {
             tier,
             capabilities,
             allow_in_process_providers: false,
-            protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
-            negotiated_profiles: BTreeMap::new(),
+            protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+            negotiated_profiles: stable_session_profiles(axp_proto::PROTOCOL_VERSION),
             resources: Vec::new(),
             opaque_workspace: false,
             current_revision: None,
@@ -516,14 +516,16 @@ impl Session {
     }
 
     /// Returns `true` when `profile` is enabled for this session.
+    ///
+    /// A version that is neither `0.2.0` nor `1.x` has no profiles. It never counts as an older one.
     pub fn has_profile(&self, profile: &str) -> bool {
-        !self.is_v0_2_or_later() || self.negotiated_profiles.contains_key(profile)
+        self.is_v0_2_or_later() && self.negotiated_profiles.contains_key(profile)
     }
 
     /// Returns `true` when `member` is advertised under `axp.execution`.
     pub fn supports_execution_member(&self, member: &str) -> bool {
-        !self.is_v0_2_or_later()
-            || self
+        self.is_v0_2_or_later()
+            && self
                 .negotiated_profiles
                 .get(axp_proto::PROFILE_EXECUTION)
                 .is_some_and(|p| p.optional.iter().any(|m| m == member))
@@ -686,11 +688,11 @@ impl Session {
 pub struct SessionOptions {
     /// Permit invoking [`crate::ExecutionTrust::TrustedInProcess`] providers in this session.
     pub allow_in_process_providers: bool,
-    /// Negotiated AXP protocol version (`"0.1.0"` or `"0.2.0"`).
+    /// Negotiated AXP protocol version (`"0.2.0"` or a `1.x` version).
     pub protocol_version: String,
-    /// Negotiated v0.2 profiles keyed by profile name.
+    /// Negotiated profiles keyed by profile name.
     pub negotiated_profiles: BTreeMap<String, NegotiatedProfile>,
-    /// Bound v0.2 resource references for this session.
+    /// Bound resource references for this session.
     pub resources: Vec<ResourceRef>,
     /// Whether workspace paths must remain opaque (`$workspace`) on the wire.
     pub opaque_workspace: bool,
@@ -708,12 +710,54 @@ pub struct SessionOptions {
     pub durable: bool,
 }
 
+/// The stable profiles of a session at `protocol_version`, with the members that
+/// `axp.execution` has by default. No preview profile is included.
+pub fn stable_session_profiles(protocol_version: &str) -> BTreeMap<String, NegotiatedProfile> {
+    axp_proto::STABLE_PROFILES
+        .iter()
+        .filter_map(|name| {
+            let version = axp_proto::profile_version_for_protocol(name, protocol_version)?;
+            let mut profile = NegotiatedProfile::new(version);
+            if *name == axp_proto::PROFILE_EXECUTION {
+                profile =
+                    profile.with_optional(vec!["command".to_owned(), "capability".to_owned()]);
+            }
+            Some(((*name).to_owned(), profile))
+        })
+        .collect()
+}
+
+/// Refuses a protocol version that is neither `0.2.0` nor a supported `1.x`.
+///
+/// `0.1.0` gave read access to the workspace without a grant, so no session has it.
+pub(crate) fn require_supported_protocol_version(version: &str) -> Result<()> {
+    if axp_proto::validate_min_protocol_version(version, axp_proto::MAX_V1_MINOR) {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedProtocolVersion {
+            version: version.to_owned(),
+        })
+    }
+}
+
+impl SessionOptions {
+    /// Options for a session at `protocol_version` with its stable profiles negotiated.
+    pub fn for_protocol_version(protocol_version: &str) -> Self {
+        Self {
+            protocol_version: protocol_version.to_owned(),
+            negotiated_profiles: stable_session_profiles(protocol_version),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for SessionOptions {
+    /// A current (`1.x`) session with the stable profiles and no preview profile.
     fn default() -> Self {
         Self {
             allow_in_process_providers: false,
-            protocol_version: axp_proto::PROTOCOL_VERSION_0_1.to_owned(),
-            negotiated_profiles: BTreeMap::new(),
+            protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+            negotiated_profiles: stable_session_profiles(axp_proto::PROTOCOL_VERSION),
             resources: Vec::new(),
             opaque_workspace: false,
             idle_timeout: None,
@@ -923,6 +967,7 @@ impl SessionStore {
     }
 
     fn open_internal(&self, init: SessionInit) -> Result<Arc<RwLock<Session>>> {
+        require_supported_protocol_version(&init.options.protocol_version)?;
         let durable = self
             .durable
             .get()
@@ -1623,7 +1668,7 @@ mod tests {
                 token(),
                 SessionOptions {
                     allow_in_process_providers: false,
-                    protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+                    protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
                     negotiated_profiles: profiles,
                     resources: Vec::new(),
                     opaque_workspace: true,
@@ -1644,6 +1689,111 @@ mod tests {
         assert!(!session.has_profile(axp_proto::PROFILE_STATE));
         assert!(session.supports_execution_member("capability"));
         assert!(!session.supports_execution_member("command"));
+    }
+
+    #[test]
+    fn unknown_protocol_version_has_no_profiles_or_members() {
+        let profiles = stable_session_profiles(axp_proto::PROTOCOL_VERSION);
+        for version in [axp_proto::PROTOCOL_VERSION_0_1, "2.0.0", "1.01.0", ""] {
+            let mut session = Session::new(
+                sid("s_unknown"),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                TokenDigest::of(&token()),
+            );
+            session.protocol_version = version.to_owned();
+            session.negotiated_profiles = profiles.clone();
+            assert!(
+                !session.has_profile(axp_proto::PROFILE_EXECUTION),
+                "version {version:?} must have no profiles"
+            );
+            assert!(
+                !session.supports_execution_member("command"),
+                "version {version:?} must have no execution members"
+            );
+        }
+    }
+
+    #[test]
+    fn default_options_open_a_current_session_with_exactly_the_stable_profiles() {
+        let options = SessionOptions::default();
+        assert_eq!(options.protocol_version, axp_proto::PROTOCOL_VERSION);
+        assert_eq!(options.protocol_version, "1.0.0");
+        let names: Vec<&str> = options
+            .negotiated_profiles
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut expected = axp_proto::STABLE_PROFILES.to_vec();
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+        for profile in options.negotiated_profiles.values() {
+            assert_eq!(profile.version, "1.0");
+        }
+        assert_eq!(
+            options.negotiated_profiles[axp_proto::PROFILE_EXECUTION].optional,
+            vec!["command".to_owned(), "capability".to_owned()]
+        );
+
+        let store = make_store();
+        let handle = store
+            .open_with_options(
+                sid("s_default"),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+                options,
+            )
+            .expect("open default session");
+        let session = handle.read().unwrap();
+        assert!(session.is_v1());
+        assert!(session.has_profile(axp_proto::PROFILE_EXECUTION));
+        assert!(session.supports_execution_member("command"));
+        assert!(!session.has_profile(axp_proto::PROFILE_CHANNEL));
+        assert!(!session.has_profile(axp_proto::PROFILE_TERMINAL));
+        assert!(!session.has_profile(axp_proto::PROFILE_ENVIRONMENT));
+    }
+
+    #[test]
+    fn store_refuses_an_unsupported_protocol_version() {
+        let store = make_store();
+        for version in [
+            axp_proto::PROTOCOL_VERSION_0_1,
+            "2.0.0",
+            "1.01.0",
+            "1.1.0",
+            "",
+        ] {
+            let err = store
+                .open_with_options(
+                    sid("s_refused"),
+                    None,
+                    EnforcementTier::DevNone,
+                    CapabilitySet::default(),
+                    token(),
+                    SessionOptions {
+                        protocol_version: version.to_owned(),
+                        ..SessionOptions::default()
+                    },
+                )
+                .expect_err("unsupported version must be refused");
+            assert!(
+                matches!(err, Error::UnsupportedProtocolVersion { .. }),
+                "{version:?}: {err:?}"
+            );
+        }
+        store
+            .open_with_options(
+                sid("s_v02"),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                token(),
+                SessionOptions::for_protocol_version(axp_proto::PROTOCOL_VERSION_0_2),
+            )
+            .expect("0.2.0 is supported");
     }
 
     #[test]

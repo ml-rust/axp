@@ -90,20 +90,40 @@ fn require_session_profile(
     Ok(())
 }
 
+/// Reads a credential from `params` and refuses one that is absent, null or not a string.
+///
+/// This is a shape check only. It runs before any session lookup, so its answer never
+/// depends on whether a session exists.
+fn credential_field<'a>(
+    params: &'a serde_json::Value,
+    name: &str,
+) -> Result<&'a str, TransportError> {
+    let Some(obj) = params.as_object() else {
+        return Err(TransportError::InvalidParams(
+            "params must be an object".into(),
+        ));
+    };
+    match obj.get(name) {
+        None => Err(TransportError::InvalidParams(format!(
+            "missing field `{name}`"
+        ))),
+        Some(serde_json::Value::Null) => Err(TransportError::InvalidParams(format!(
+            "field `{name}` must not be null"
+        ))),
+        Some(serde_json::Value::String(value)) => Ok(value),
+        Some(_) => Err(TransportError::InvalidParams(format!(
+            "field `{name}` must be a string"
+        ))),
+    }
+}
+
 fn authorize_raw_session(
     state: &AppState,
     params: &serde_json::Value,
     required_profile: Option<&str>,
 ) -> Result<(SessionId, bool), TransportError> {
-    let session_id = params
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .map(|s| SessionId(s.to_owned()))
-        .ok_or(TransportError::Unauthorized)?;
-    let cap_token = params
-        .get("cap_token")
-        .and_then(|v| v.as_str())
-        .ok_or(TransportError::Unauthorized)?;
+    let session_id = SessionId(credential_field(params, "session_id")?.to_owned());
+    let cap_token = credential_field(params, "cap_token")?;
     let (is_v1, is_closing_or_expired, has_profile) = state
         .sessions
         .authorize_and_read(&session_id, cap_token, |guard| {
@@ -219,6 +239,35 @@ fn execution_optional_members(policy: &crate::ServerPolicy, is_v1: bool) -> Vec<
     optional
 }
 
+/// Picks the highest version of a vendor profile that the server offers and the client lists.
+///
+/// `wanted` is `None` when the client sent no `profiles`, so every offered version counts.
+/// A vendor profile with no registered versions is offered only on `0.2.0`, as in release
+/// 0.10.2. On `1.x` the vendor defines the versions, so the server offers nothing.
+fn highest_vendor_version(
+    policy: &crate::ServerPolicy,
+    name: &str,
+    is_v1: bool,
+    wanted: Option<&[String]>,
+) -> Option<String> {
+    let legacy = [crate::state::VENDOR_PROFILE_VERSION_ON_0_2_0.to_owned()];
+    let offered = match policy.vendor_profile_versions.get(name) {
+        Some(versions) => versions.as_slice(),
+        None if is_v1 => &[],
+        None => &legacy[..],
+    };
+    offered
+        .iter()
+        .filter(|v| wanted.is_none_or(|w| w.contains(v)))
+        .filter(|v| crate::state::is_canonical_profile_version(v))
+        .filter_map(|v| {
+            let (major, minor) = v.split_once('.')?;
+            Some(((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?), v))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, v)| v.clone())
+}
+
 fn negotiate_profiles(
     policy: &crate::ServerPolicy,
     protocol_version: &str,
@@ -261,23 +310,24 @@ fn negotiate_profiles(
         NegotiatedProfile::new(core_version),
     );
 
+    // Release 0.10.2 took any `x-` name, also one without a dot. `0.2.0` keeps that.
     let is_vendor_profile = |name: &str| -> bool {
-        name.starts_with("x-")
-            && name.len() > 2
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        crate::state::is_vendor_profile_name(name)
+            || (!is_v1
+                && name.len() > 2
+                && name.starts_with("x-")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
     };
 
-    let supported_version = |name: &str| -> Option<String> {
+    // Built-in profiles follow the protocol version. A vendor profile offers the versions that
+    // the operator registered, and the client's list picks the highest common one.
+    let supported_version = |name: &str, wanted: Option<&[String]>| -> Option<String> {
         if let Some(version) = axp_proto::profile_version_for_protocol(name, protocol_version) {
             Some(version)
         } else if is_vendor_profile(name) {
-            Some(if is_v1 {
-                "1.0".to_owned()
-            } else {
-                "0.2".to_owned()
-            })
+            highest_vendor_version(policy, name, is_v1, wanted)
         } else {
             None
         }
@@ -285,7 +335,9 @@ fn negotiate_profiles(
 
     let code_enabled = is_v1 && policy.allow_code_jobs && cfg!(feature = "codemode");
 
-    let insert_supported = |negotiated: &mut BTreeMap<String, NegotiatedProfile>, name: &str| {
+    let insert_supported = |negotiated: &mut BTreeMap<String, NegotiatedProfile>,
+                            name: &str,
+                            wanted: Option<&[String]>| {
         if name == PROFILE_CORE
             || (name == axp_proto::PROFILE_CODE && !code_enabled)
             || (!SUPPORTED_PROFILES.contains(&name)
@@ -294,7 +346,7 @@ fn negotiate_profiles(
         {
             return;
         }
-        let Some(version) = supported_version(name) else {
+        let Some(version) = supported_version(name, wanted) else {
             return;
         };
         let optional = if name == PROFILE_EXECUTION {
@@ -326,14 +378,14 @@ fn negotiate_profiles(
                 if is_v1 && !axp_proto::is_stable_profile(name) {
                     continue;
                 }
-                insert_supported(&mut negotiated, name);
+                insert_supported(&mut negotiated, name, None);
             }
             if !is_v1
                 && (negotiated.contains_key(PROFILE_TERMINAL)
                     || negotiated.contains_key(PROFILE_LEASE))
                 && !negotiated.contains_key(PROFILE_CHANNEL)
             {
-                insert_supported(&mut negotiated, PROFILE_CHANNEL);
+                insert_supported(&mut negotiated, PROFILE_CHANNEL, None);
             }
         }
         Some(map) => {
@@ -361,12 +413,14 @@ fn negotiate_profiles(
                     || (name == axp_proto::PROFILE_CODE && code_enabled);
                 let matches_version = if is_v1 && axp_proto::is_stable_profile(name) {
                     axp_proto::matches_stable_profile_request(versions)
+                } else if is_vendor_profile(name) {
+                    supported_version(name, Some(versions.as_slice())).is_some()
                 } else {
-                    supported_version(name)
+                    supported_version(name, None)
                         .is_some_and(|expected| versions.iter().any(|v| v == &expected))
                 };
                 if enabled && matches_version {
-                    insert_supported(&mut negotiated, name);
+                    insert_supported(&mut negotiated, name, Some(versions.as_slice()));
                 }
             }
             if is_v1 && !negotiated.contains_key(PROFILE_EXECUTION) {
@@ -814,7 +868,10 @@ pub(crate) async fn open_session_with_durability(
             }
             .into());
         }
-        if !negotiated_profiles.contains_key(axp_proto::PROFILE_CHANNEL)
+        // Release 0.10.2 never refused these grants for a missing profile, so a `0.2.0`
+        // session keeps accepting them. Only `1.x` ties them to their preview.
+        if is_v1
+            && !negotiated_profiles.contains_key(axp_proto::PROFILE_CHANNEL)
             && let Some(grant) = caps.grants().iter().find_map(|g| match g {
                 axp_core::RuntimeCapability::ChannelOpen { .. } => Some("channel.open"),
                 axp_core::RuntimeCapability::ChannelControl { .. } => Some("channel.control"),
@@ -828,7 +885,8 @@ pub(crate) async fn open_session_with_durability(
             }
             .into());
         }
-        if !negotiated_profiles.contains_key(axp_proto::PROFILE_ENVIRONMENT)
+        if is_v1
+            && !negotiated_profiles.contains_key(axp_proto::PROFILE_ENVIRONMENT)
             && let Some(grant) = caps.grants().iter().find_map(|g| match g {
                 axp_core::RuntimeCapability::EnvironmentCreate { .. } => Some("environment.create"),
                 axp_core::RuntimeCapability::EnvironmentObserve { .. } => {
@@ -1290,14 +1348,13 @@ pub(crate) async fn session_delegate(
             .await;
         return Err(err.into());
     }
-    let is_v0_2_or_later = delegated.is_v0_2;
     let mut resp = SessionDelegateResponse::new(
         delegated.session_id,
         delegated.granted_tier,
         delegated.cap_token.expose(),
     );
-    resp.resources = is_v0_2_or_later.then_some(delegated.resources);
-    resp.grants = is_v0_2_or_later.then_some(delegated.grants);
+    resp.resources = Some(delegated.resources);
+    resp.grants = Some(delegated.grants);
     to_value(&resp)
 }
 
@@ -1604,17 +1661,18 @@ pub(crate) async fn job_attach_ticket(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, TransportError> {
     let (session_id, is_v1) = authorize_raw_session(state, &params, None)?;
-    match params
-        .get("target")
-        .and_then(|t| t.get("kind"))
-        .and_then(|v| v.as_str())
-    {
-        Some("job") => require_session_profile(state, &session_id, PROFILE_EXECUTION)?,
-        Some("state_subscribe") => require_session_profile(state, &session_id, PROFILE_STATE)?,
-        Some("channel") => require_session_profile(state, &session_id, PROFILE_CHANNEL)?,
-        _ => {}
-    }
     if is_v1 {
+        // The target is flattened into `params`, so `kind` sits at the top level. The
+        // profile of the kind comes before the field checks. A `0.2.0` session keeps its
+        // order: parse first, then the profile.
+        match params.get("kind").and_then(|v| v.as_str()) {
+            Some("job") => require_session_profile(state, &session_id, PROFILE_EXECUTION)?,
+            Some("state_subscribe") => {
+                require_session_profile(state, &session_id, PROFILE_STATE)?;
+            }
+            Some("channel") => require_session_profile(state, &session_id, PROFILE_CHANNEL)?,
+            _ => {}
+        }
         crate::strict_validate::validate_rpc_params_v1("job.attach_ticket", &params, None)?;
     }
     let req = parse_params::<axp_proto::JobAttachTicketRequest>(params)?;
@@ -4460,8 +4518,8 @@ mod tests {
             "v0.2 parent grant must fail with reserved_path: {v02_parent}"
         );
 
-        // v0.1 with fs.read(<state_dir>/keepers/j_1/key)
-        let v01_child = call(
+        // 1.0.0 with fs.read(<state_dir>/keepers/j_1/key)
+        let v1_child = call(
             &state,
             "session.open",
             json!({
@@ -4475,12 +4533,12 @@ mod tests {
         )
         .await;
         assert_eq!(
-            v01_child["error"]["data"]["details"]["reason"], "grant_unenforced",
-            "v0.1 child grant must fail with grant_unenforced: {v01_child}"
+            v1_child["error"]["data"]["details"]["reason"], "grant_unenforced",
+            "1.0.0 grant must fail with grant_unenforced: {v1_child}"
         );
         assert_eq!(
-            v01_child["error"]["data"]["details"]["cause"], "reserved_path",
-            "v0.1 child grant must fail with reserved_path: {v01_child}"
+            v1_child["error"]["data"]["details"]["cause"], "reserved_path",
+            "1.0.0 grant must fail with reserved_path: {v1_child}"
         );
     }
 
@@ -4500,6 +4558,88 @@ mod tests {
         assert!(!omitted.contains_key(PROFILE_TERMINAL));
         assert!(!omitted.contains_key(PROFILE_LEASE));
         assert!(!omitted.contains_key(axp_proto::PROFILE_CODE));
+    }
+
+    #[test]
+    fn vendor_profile_takes_the_highest_common_version_that_the_vendor_registered() {
+        use std::collections::BTreeMap;
+
+        const VENDOR: &str = "x-acme.cad";
+        let policy = crate::ServerPolicy::default()
+            .with_enabled_profiles(["axp.core", VENDOR])
+            .with_vendor_profile_versions(VENDOR, ["0.1", "0.3", "2.0", "bad"]);
+        let ask = |versions: &[&str]| {
+            BTreeMap::from([(
+                VENDOR.to_owned(),
+                versions.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>(),
+            )])
+        };
+
+        for protocol in ["0.2.0", "1.0.0"] {
+            let both =
+                super::negotiate_profiles(&policy, protocol, Some(&ask(&["0.1", "0.3"])), None)
+                    .expect("negotiate");
+            assert_eq!(both[VENDOR].version, "0.3", "{protocol}");
+
+            let lower =
+                super::negotiate_profiles(&policy, protocol, Some(&ask(&["0.1", "0.4"])), None)
+                    .expect("negotiate");
+            assert_eq!(lower[VENDOR].version, "0.1", "{protocol}");
+
+            let numeric =
+                super::negotiate_profiles(&policy, protocol, Some(&ask(&["0.3", "2.0"])), None)
+                    .expect("negotiate");
+            assert_eq!(numeric[VENDOR].version, "2.0", "{protocol}");
+
+            let none_common =
+                super::negotiate_profiles(&policy, protocol, Some(&ask(&["1.0"])), None)
+                    .expect("negotiate");
+            assert!(!none_common.contains_key(VENDOR), "{protocol}");
+
+            let required = vec![VENDOR.to_owned()];
+            let err =
+                super::negotiate_profiles(&policy, protocol, Some(&ask(&["1.0"])), Some(&required))
+                    .expect_err("required vendor profile without a common version must fail");
+            assert!(matches!(
+                err,
+                TransportError::Runtime(axp_core::Error::ProfileUnavailable { .. })
+            ));
+        }
+
+        let dotless = crate::ServerPolicy::default().with_enabled_profiles(["axp.core", "x-acme"]);
+        let old = super::negotiate_profiles(&dotless, "0.2.0", None, None).expect("negotiate");
+        assert_eq!(old["x-acme"].version, "0.2");
+        let new = super::negotiate_profiles(&dotless, "1.0.0", None, None).expect("negotiate");
+        assert!(!new.contains_key("x-acme"));
+
+        // An unregistered vendor profile keeps `0.2` on `0.2.0` and is not offered on `1.x`.
+        let unregistered =
+            crate::ServerPolicy::default().with_enabled_profiles(["axp.core", VENDOR]);
+        let old =
+            super::negotiate_profiles(&unregistered, "0.2.0", Some(&ask(&["0.2", "1.0"])), None)
+                .expect("negotiate");
+        assert_eq!(old[VENDOR].version, "0.2");
+        let old_omitted =
+            super::negotiate_profiles(&unregistered, "0.2.0", None, None).expect("negotiate");
+        assert_eq!(old_omitted[VENDOR].version, "0.2");
+        let new =
+            super::negotiate_profiles(&unregistered, "1.0.0", Some(&ask(&["0.2", "1.0"])), None)
+                .expect("negotiate");
+        assert!(!new.contains_key(VENDOR));
+        let required = vec![VENDOR.to_owned()];
+        let err = super::negotiate_profiles(
+            &unregistered,
+            "1.0.0",
+            Some(&ask(&["0.2", "1.0"])),
+            Some(&required),
+        )
+        .expect_err("required unregistered vendor profile must fail on 1.x");
+        assert!(matches!(
+            err,
+            TransportError::Runtime(axp_core::Error::ProfileUnavailable { .. })
+        ));
+        let omitted = super::negotiate_profiles(&policy, "0.2.0", None, None).expect("negotiate");
+        assert_eq!(omitted[VENDOR].version, "2.0");
     }
 
     #[test]

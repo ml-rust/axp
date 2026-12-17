@@ -410,6 +410,21 @@ async fn zero_existence_oracle_across_runtime_and_http() {
             },
         )
         .expect("open session B");
+    // A `0.2.0` session of the same shape, for the legacy attach formats.
+    let (sid_b02, tok_b02) = runtime
+        .open_session(
+            Some(axp_core::Workspace::new(dir.path()).expect("workspace")),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("granted_tool".into()),
+                RuntimeCapability::ProcSpawn,
+            ]),
+            SessionOptions {
+                allow_in_process_providers: true,
+                ..SessionOptions::for_protocol_version(axp_proto::PROTOCOL_VERSION_0_2)
+            },
+        )
+        .expect("open session B on 0.2.0");
 
     let (closed_sid, closed_tok) = runtime
         .open_session(
@@ -662,31 +677,51 @@ async fn zero_existence_oracle_across_runtime_and_http() {
         );
     }
 
-    for suffix in ["", "&format=structured"] {
+    // A `1.x` session refuses the `format` query field, a `0.2.0` session accepts it. Either
+    // way the answer is the same for a foreign job and for a missing one. The strict check
+    // runs only after the credentials pass, so it cannot show whether a session exists.
+    for (sid, tok, suffix, expected) in [
+        (&sid_b, &tok_b, "", StatusCode::NOT_FOUND),
+        (
+            &sid_b,
+            &tok_b,
+            "&format=structured",
+            StatusCode::BAD_REQUEST,
+        ),
+        (&sid_b02, &tok_b02, "", StatusCode::NOT_FOUND),
+        (
+            &sid_b02,
+            &tok_b02,
+            "&format=structured",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
         let a_foreign = client
             .get(format!(
                 "{base}/job/attach?session_id={}&job_id={jid_a}{suffix}",
-                sid_b.0
+                sid.0
             ))
-            .header("authorization", format!("Bearer {}", tok_b.expose()))
+            .header("authorization", format!("Bearer {}", tok.expose()))
             .send()
             .await
             .expect("attach foreign");
         let a_missing = client
             .get(format!(
                 "{base}/job/attach?session_id={}&job_id=j_nonexistent{suffix}",
-                sid_b.0
+                sid.0
             ))
-            .header("authorization", format!("Bearer {}", tok_b.expose()))
+            .header("authorization", format!("Bearer {}", tok.expose()))
             .send()
             .await
             .expect("attach missing");
-        assert_eq!(a_foreign.status(), StatusCode::NOT_FOUND);
-        assert_eq!(a_missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(a_foreign.status(), expected, "foreign attach `{suffix}`");
+        assert_eq!(a_missing.status(), expected, "missing attach `{suffix}`");
         let j_foreign: Value = a_foreign.json().await.expect("foreign attach json");
         let j_missing: Value = a_missing.json().await.expect("missing attach json");
-        assert_eq!(j_foreign["error"]["code"], NOT_FOUND);
-        assert_eq!(j_missing["error"]["code"], NOT_FOUND);
+        if expected == StatusCode::NOT_FOUND {
+            assert_eq!(j_foreign["error"]["code"], NOT_FOUND);
+            assert_eq!(j_missing["error"]["code"], NOT_FOUND);
+        }
         assert_masked_error_eq(
             &j_foreign,
             &jid_a,
@@ -695,6 +730,20 @@ async fn zero_existence_oracle_across_runtime_and_http() {
             "<JOB>",
             "GET /job/attach error message",
         );
+    }
+
+    // Without valid credentials the strict field check never runs: an existing and a missing
+    // session both answer 401, even with the refused `format` field.
+    for sid in [sid_b.0.as_str(), "s_missing"] {
+        let resp = client
+            .get(format!(
+                "{base}/job/attach?session_id={sid}&job_id={jid_a}&format=structured"
+            ))
+            .header("authorization", "Bearer not-a-token")
+            .send()
+            .await
+            .expect("attach without credentials");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "session `{sid}`");
     }
 
     // 1C. Ungranted existing capability vs unknown capability.
@@ -905,9 +954,10 @@ async fn last_event_id_lossless_reconnect_legacy_and_structured() {
                 RuntimeCapability::ProcSpawn,
                 RuntimeCapability::Tool("structured_stream".into()),
             ]),
+            // The legacy log stream and `format=structured` both exist only on `0.2.0`.
             SessionOptions {
                 allow_in_process_providers: true,
-                ..SessionOptions::default()
+                ..SessionOptions::for_protocol_version(axp_proto::PROTOCOL_VERSION_0_2)
             },
         )
         .expect("open session");
@@ -1916,7 +1966,7 @@ async fn session_delegate_attenuation_ttl_and_recursive_revocation_over_http() {
     // Connect SSE to grandchild job before closing root.
     let mut gc_sse = client
         .get(format!(
-            "{base}/job/attach?session_id={grandchild_sid}&job_id={grandchild_jid}&format=structured"
+            "{base}/job/attach?session_id={grandchild_sid}&job_id={grandchild_jid}"
         ))
         .header("authorization", format!("Bearer {grandchild_tok}"))
         .send()
@@ -2254,7 +2304,7 @@ async fn hitl_awaiting_approval_approve_and_reject_runtime_and_http() {
             Duration::from_secs(10),
             client
                 .get(format!(
-                    "{base}/job/attach?session_id={}&job_id={jid}&format=structured",
+                    "{base}/job/attach?session_id={}&job_id={jid}",
                     sid.0
                 ))
                 .header("authorization", format!("Bearer {}", tok.expose()))
@@ -2568,9 +2618,10 @@ async fn session_close_kills_active_jobs_runtime_and_http() {
                 RuntimeCapability::ProcSpawn,
                 RuntimeCapability::Tool("wait_hold".into()),
             ]),
+            // This half reads the legacy log stream and `format=structured`, both `0.2.0` only.
             SessionOptions {
                 allow_in_process_providers: true,
-                ..SessionOptions::default()
+                ..SessionOptions::for_protocol_version(axp_proto::PROTOCOL_VERSION_0_2)
             },
         )
         .expect("open HTTP session");

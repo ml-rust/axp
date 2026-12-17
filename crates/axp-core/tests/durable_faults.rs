@@ -25,10 +25,7 @@ const JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("jobs");
 const IDEMPOTENCY: TableDefinition<&str, &[u8]> = TableDefinition::new("idempotency");
 
 fn v02_options() -> SessionOptions {
-    SessionOptions {
-        protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
-        ..SessionOptions::default()
-    }
+    SessionOptions::for_protocol_version(axp_proto::PROTOCOL_VERSION_0_2)
 }
 
 fn boot<T, F, Fut>(dir: &Path, body: F) -> T

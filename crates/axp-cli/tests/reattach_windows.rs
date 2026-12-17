@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use axp_client::{ChannelFrame, Client};
 use axp_proto::{
     ChannelControlFrame, ChannelDirection, ChannelId, ChannelRole, ChannelState, JobId,
-    JobStatusProto, JobStatusResponse, PROTOCOL_VERSION,
+    JobStatusProto, JobStatusResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_0_2,
 };
+use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -133,7 +134,10 @@ impl Server {
                         "channel.observe(terminal)",
                     ],
                     "profiles": {
-                        "axp.execution": ["0.2"],
+                        "axp.core": ["1.0"],
+                        "axp.execution": ["1.0"],
+                        "axp.state": ["1.0"],
+                        "axp.artifact": ["1.0"],
                         "axp.channel": ["0.1"],
                         "axp.terminal": ["0.1"],
                     },
@@ -173,14 +177,27 @@ impl Server {
     }
 
     async fn output(&self, session: &Session, id: &JobId) -> String {
-        let frames = self
+        // The session is `1.0.0`: structured events with 1-based sequence numbers and base64
+        // log data. A client of a restarted server has no version on record and sends no
+        // `format`, which is what `1.x` needs.
+        let mut stream = self
             .client
-            .attach_job(&session.with(json!({ "job_id": id, "from_offset": 0 })))
+            .attach_job_events_stream(&session.with(json!({ "job_id": id, "from_offset": 0 })))
             .await
             .expect("job log");
-        let seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
-        assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
-        let bytes: Vec<u8> = frames.into_iter().flat_map(|f| f.data).collect();
+        let mut seqs = Vec::new();
+        let mut bytes = Vec::new();
+        while let Some(frame) = stream.next_event().await.expect("job event") {
+            seqs.push(frame.seq());
+            if let axp_proto::JobEventFrame::Log { data, .. } = frame {
+                bytes.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .expect("base64 log data"),
+                );
+            }
+        }
+        assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
@@ -398,21 +415,17 @@ async fn tier_that_windows_cannot_enforce_starts_nothing() {
         let server = host.start(window_secs).await;
         for (tier, version) in [
             ("kernel-lsm", PROTOCOL_VERSION),
-            ("kernel-lsm", "0.1.0"),
+            ("kernel-lsm", PROTOCOL_VERSION_0_2),
             ("container", PROTOCOL_VERSION),
-            ("container", "0.1.0"),
+            ("container", PROTOCOL_VERSION_0_2),
         ] {
             let case = format!("{tier} {version}, window {window_secs}");
-            let mut request = json!({
+            let request = json!({
                 "protocol_version": version,
                 "sandbox_tier": tier,
+                "resources": [{ "kind": "workspace", "id": host.path("ws") }],
                 "capabilities": ["proc.spawn"],
             });
-            if version == PROTOCOL_VERSION {
-                request["resources"] = json!([{ "kind": "workspace", "id": host.path("ws") }]);
-            } else {
-                request["workspace"] = json!(host.path("ws"));
-            }
             let open = server
                 .client
                 .open_session_with_token(&from(request), TOKEN)

@@ -189,7 +189,6 @@ struct CodeJobParams {
     workspace: Workspace,
     tier: EnforcementTier,
     allow_in_process_providers: bool,
-    implicit_workspace_read: bool,
 }
 
 #[cfg(feature = "codemode")]
@@ -239,7 +238,6 @@ struct CodeCapabilityContext {
     in_process_semaphore: Arc<tokio::sync::Semaphore>,
     cancel_token: CancellationToken,
     deadline: Option<std::time::Instant>,
-    implicit_workspace_read: bool,
     /// Windows runs no egress proxy: it refuses `net.connect` at `process-token`.
     #[cfg(not(target_os = "windows"))]
     egress_policy: Arc<RwLock<EgressPolicy>>,
@@ -622,7 +620,6 @@ impl JobEngine {
             tier,
             allow_in_process_providers,
             current_revision,
-            is_v0_2,
             is_v1,
             opaque_workspace,
         ) = {
@@ -636,7 +633,6 @@ impl JobEngine {
                 s.tier,
                 s.allow_in_process_providers,
                 s.current_revision.clone(),
-                s.is_v0_2_or_later(),
                 s.is_v1(),
                 s.opaque_workspace,
             )
@@ -704,7 +700,6 @@ impl JobEngine {
                 }
             }
         };
-        let implicit_workspace_read = !is_v0_2;
 
         // 4. Enforce payload-level requirements against `effective_caps` and build
         //    the command + sandbox policy (or dispatch code/in-process jobs).
@@ -769,12 +764,7 @@ impl JobEngine {
                     let cmd_line =
                         axp_sandbox::windows::process::format_cmd_command_line(&cmd_exe, command)
                             .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
-                    let policy = build_sandbox_policy(
-                        tier,
-                        Some(ws),
-                        &effective_caps,
-                        implicit_workspace_read,
-                    );
+                    let policy = build_sandbox_policy(tier, Some(ws), &effective_caps);
                     let reattach_cfg = self
                         .reattach
                         .read()
@@ -820,12 +810,7 @@ impl JobEngine {
                 {
                     let mut cmd = tokio::process::Command::new("sh");
                     cmd.arg("-c").arg(command);
-                    let policy = build_sandbox_policy(
-                        tier,
-                        Some(ws),
-                        &effective_caps,
-                        implicit_workspace_read,
-                    );
+                    let policy = build_sandbox_policy(tier, Some(ws), &effective_caps);
                     (cmd, policy)
                 }
             }
@@ -858,7 +843,6 @@ impl JobEngine {
                         workspace: ws,
                         tier,
                         allow_in_process_providers,
-                        implicit_workspace_read,
                     },
                 );
             }
@@ -896,7 +880,6 @@ impl JobEngine {
                             tier,
                             cwd.as_deref(),
                             params,
-                            implicit_workspace_read,
                         )?;
                         if req.dry_run {
                             return self.finish_dry_run_job(
@@ -1261,7 +1244,6 @@ impl JobEngine {
             in_process_semaphore: self.in_process_semaphore.clone(),
             cancel_token: cancel_token.clone(),
             deadline,
-            implicit_workspace_read: code_job.implicit_workspace_read,
             #[cfg(not(target_os = "windows"))]
             egress_policy: Arc::clone(&self.egress_policy),
             #[cfg(not(target_os = "windows"))]
@@ -2344,20 +2326,16 @@ impl JobEngine {
 /// Build a [`SandboxPolicy`](axp_sandbox::SandboxPolicy) from a job's enforcement
 /// tier, its workspace, and the job's effective capabilities.
 ///
-/// The workspace root is always readable. Verbs are orthogonal: `fs.read` grants
-/// add read paths, `fs.write` grants add write paths. `proc.spawn`/`net.connect`
-/// grants set the coarse spawn/network flags (domain-level egress filtering is a
-/// later unit). `pty.open`/`tool` grants are not filesystem/sandbox concerns here.
+/// Nothing is readable without a grant, not even the workspace root. Verbs are
+/// orthogonal: `fs.read` grants add read paths, `fs.write` grants add write paths.
+/// `proc.spawn`/`net.connect` grants set the coarse spawn/network flags (domain-level
+/// egress filtering is a later unit). `pty.open`/`tool` grants are not filesystem/sandbox concerns here.
 pub(crate) fn build_sandbox_policy(
     tier: EnforcementTier,
     workspace: Option<&Workspace>,
     capabilities: &CapabilitySet,
-    implicit_workspace_read: bool,
 ) -> SandboxPolicy {
     let mut fs_read = Vec::new();
-    if implicit_workspace_read && let Some(ws) = workspace {
-        fs_read.push(ws.root().to_path_buf());
-    }
     let mut fs_write = Vec::new();
     let mut allow_proc_spawn = false;
     let mut egress_proxy = false;
@@ -2675,7 +2653,7 @@ fn spawn_sandboxed_command(
             Error::grant_unenforced_with_cause(&first_net_grant, "egress_setup_failed")
         } else {
             Error::JobSpawn {
-                reason: e.to_string(),
+                reason: handoff.describe_spawn_error(&e),
             }
         }
     })?;
@@ -2939,7 +2917,6 @@ fn prepare_subprocess_capability(
     tier: EnforcementTier,
     cwd: Option<&std::path::Path>,
     params: &serde_json::Value,
-    implicit_workspace_read: bool,
 ) -> Result<(ResolvedCommand, SandboxPolicy)> {
     let mut resolved = provider.resolve(meta.local_name, params)?;
     if meta.provider_id == "native" && meta.local_name == "read_file" {
@@ -2951,13 +2928,7 @@ fn prepare_subprocess_capability(
                 reason: "missing or non-string capability param".to_owned(),
             })?;
         let validated = match (workspace, cwd) {
-            (Some(ws), Some(cwd_path)) => validate_read_file_path(
-                raw_path,
-                ws,
-                cwd_path,
-                capabilities,
-                implicit_workspace_read,
-            )?,
+            (Some(_), Some(cwd_path)) => validate_read_file_path(raw_path, cwd_path, capabilities)?,
             _ => {
                 let requested = std::path::Path::new(raw_path);
                 if !requested.is_absolute() {
@@ -2992,7 +2963,7 @@ fn prepare_subprocess_capability(
 
     // Running a named tool spawns its single resolved program; `tool:<name>`
     // authorizes that spawn even without the broad `proc.spawn` grant.
-    let mut policy = build_sandbox_policy(tier, workspace, capabilities, implicit_workspace_read);
+    let mut policy = build_sandbox_policy(tier, workspace, capabilities);
     policy.allow_proc_spawn = true;
     Ok((resolved, policy))
 }
@@ -3169,7 +3140,6 @@ fn invoke_code_capability(
                 context.tier,
                 Some(&context.cwd),
                 &params,
-                context.implicit_workspace_read,
             )?;
 
             let job_id = context
@@ -3813,20 +3783,15 @@ impl JobEngine {
             .sessions
             .get(session_id)
             .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?;
-        let (workspace, caps, tier, is_v0_2) = {
+        let (workspace, caps, tier) = {
             let s = session.read().unwrap_or_else(|p| p.into_inner());
-            (
-                s.workspace.clone(),
-                s.capabilities.clone(),
-                s.tier,
-                s.is_v0_2_or_later(),
-            )
+            (s.workspace.clone(), s.capabilities.clone(), s.tier)
         };
         let mut sandbox = windows_profile::SessionSandbox::default();
         let mut owns_ephemeral = false;
         match tier {
             EnforcementTier::ProcessToken => {
-                let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps, !is_v0_2);
+                let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps);
                 let parent_profile = parent.and_then(|p| {
                     self.sandboxes
                         .lock()
@@ -4251,13 +4216,7 @@ impl JobEngine {
                     }
                     Some(Err(err)) => JobStatus::Failed {
                         reason: err.to_string(),
-                        detail: Some(axp_proto::ErrorDetail {
-                            kind: axp_proto::ErrorKind::Internal,
-                            retryable: false,
-                            retry_after_ms: None,
-                            field_path: None,
-                            details: None,
-                        }),
+                        detail: Some(axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Internal)),
                     },
                     None => JobStatus::Failed {
                         reason: "the process status was not available".to_owned(),
@@ -4365,17 +4324,16 @@ impl JobEngine {
                     .await;
                 continue;
             };
-            let (workspace, caps, tier, is_v0_2, parent) = {
+            let (workspace, caps, tier, parent) = {
                 let s = session.read().unwrap_or_else(|p| p.into_inner());
                 (
                     s.workspace.clone(),
                     s.capabilities.clone(),
                     s.tier,
-                    s.is_v0_2_or_later(),
                     s.parent_session_id.clone(),
                 )
             };
-            let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps, !is_v0_2);
+            let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps);
             let parent_profile = parent.and_then(|p| {
                 self.sandboxes
                     .lock()
@@ -5311,22 +5269,25 @@ mod tests {
                 Some(&ws),
             )
             .expect("attenuated caps");
-        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &effective, true);
+        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &effective);
 
         assert_eq!(
             policy.fs_read,
-            vec![
-                ws.root().to_path_buf(),
-                std::path::PathBuf::from("/outside/a/sub"),
-            ]
+            vec![std::path::PathBuf::from("/outside/a/sub")]
         );
         assert!(!policy.allow_proc_spawn);
         assert!(!policy.egress_proxy);
     }
 
     fn builtin_harness(caps: CapabilitySet) -> Harness {
+        builtin_harness_with(|_| caps)
+    }
+
+    /// Like `builtin_harness`, with grants that may name the workspace root.
+    fn builtin_harness_with(caps_for: impl FnOnce(&Workspace) -> CapabilitySet) -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::new(dir.path()).expect("workspace");
+        let caps = caps_for(&ws);
         let sessions = SessionStore::new();
         let session_id = SessionId("s_builtin".into());
         sessions
@@ -5395,15 +5356,21 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
     async fn read_file_injects_double_dash_and_reads_hyphen_prefixed_filename() {
-        let h = builtin_harness(CapabilitySet::new(vec![RuntimeCapability::Tool(
-            "read_file".into(),
-        )]));
+        let h = builtin_harness_with(|ws| {
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("read_file".into()),
+                RuntimeCapability::FsRead(ws.root().to_path_buf()),
+            ])
+        });
         let hyphen_file = h._dir.path().join("-n");
         std::fs::write(&hyphen_file, "hyphen-ok\n").expect("write -n");
         let expected_canon = std::fs::canonicalize(&hyphen_file).expect("canonicalize -n");
 
         let ws = Workspace::new(h._dir.path()).expect("workspace");
-        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("read_file".into())]);
+        let caps = CapabilitySet::new(vec![
+            RuntimeCapability::Tool("read_file".into()),
+            RuntimeCapability::FsRead(ws.root().to_path_buf()),
+        ]);
         let params = serde_json::json!({ "path": "-n" });
         let (provider, local_name) =
             resolve_validated_capability(&h.engine.registry, &caps, "read_file", &params)
@@ -5420,7 +5387,6 @@ mod tests {
             EnforcementTier::DevNone,
             Some(ws.root()),
             &params,
-            true,
         )
         .expect("prepare read_file");
         assert_eq!(resolved.program, "cat");
@@ -5861,9 +5827,12 @@ mod tests {
         sessions
             .open(
                 session_id.clone(),
-                Some(ws),
+                Some(ws.clone()),
                 EnforcementTier::KernelLsm,
-                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                CapabilitySet::new(vec![
+                    RuntimeCapability::ProcSpawn,
+                    RuntimeCapability::FsRead(ws.root().to_path_buf()),
+                ]),
                 fresh_token(),
             )
             .expect("open session");
@@ -5885,7 +5854,7 @@ mod tests {
             String::from_utf8_lossy(&out)
         );
 
-        // Positive: a file inside the workspace IS readable (workspace-root-always-readable).
+        // Positive: a file inside the workspace IS readable once `fs.read` names the workspace.
         let ok_file = dir.path().join("ok.txt");
         std::fs::write(&ok_file, "OK").expect("write ok file");
         let req2 = command_req(&session_id, &format!("cat {}", ok_file.display()));
@@ -5905,6 +5874,65 @@ mod tests {
             JobStatus::Exited { code: 0 },
             "workspace cat should exit 0 under KernelLsm"
         );
+    }
+
+    /// A default session holds no implicit read of its workspace: without an `fs.read`
+    /// grant, a `KernelLsm` command job cannot read a workspace file.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kernel_lsm_denies_workspace_read_without_fs_read() {
+        if !axp_sandbox::landlock_available() {
+            if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+                panic!(
+                    "kernel_lsm_denies_workspace_read_without_fs_read: Landlock unavailable with AXP_LINUX_SANDBOX_REQUIRED=1"
+                );
+            }
+            eprintln!("skipping: Landlock unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("workspace tempdir");
+        let ok_file = dir.path().join("ok.txt");
+        std::fs::write(&ok_file, "WORKSPACE-CONTENT").expect("write workspace file");
+
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_lsm_noread".into());
+        sessions
+            .open_with_options(
+                session_id.clone(),
+                Some(ws),
+                EnforcementTier::KernelLsm,
+                CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+                fresh_token(),
+                crate::session::SessionOptions::default(),
+            )
+            .expect("open default session");
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            std::sync::Arc::new(std::sync::RwLock::new(crate::ProviderRegistry::new())),
+        );
+
+        let req = command_req(&session_id, &format!("cat {}", ok_file.display()));
+        let id = engine.start(&req).await.expect("start under KernelLsm");
+        poll_terminal(&engine, &id).await;
+
+        let out = collected_bytes(&engine, &id, LogStream::Stdout);
+        assert!(
+            !out.windows(b"WORKSPACE-CONTENT".len())
+                .any(|w| w == b"WORKSPACE-CONTENT"),
+            "workspace file was readable without an fs.read grant: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let status = engine
+            .jobs()
+            .get(&id)
+            .expect("job present")
+            .read()
+            .unwrap()
+            .status
+            .clone();
+        assert_ne!(status, JobStatus::Exited { code: 0 });
     }
 
     /// On non-Linux hosts, `KernelLsm` must FAIL job start with
@@ -7182,16 +7210,20 @@ mod tests {
     }
 
     #[test]
-    fn v0_2_build_sandbox_policy_omits_implicit_workspace_read() {
+    fn build_sandbox_policy_omits_workspace_read_without_a_grant() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::new(dir.path()).expect("workspace");
         let caps = CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]);
 
-        let v01_policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps, true);
-        assert_eq!(v01_policy.fs_read, vec![ws.root().to_path_buf()]);
+        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps);
+        assert!(policy.fs_read.is_empty());
 
-        let v02_policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps, false);
-        assert!(v02_policy.fs_read.is_empty());
+        let granted = CapabilitySet::new(vec![
+            RuntimeCapability::ProcSpawn,
+            RuntimeCapability::FsRead(ws.root().to_path_buf()),
+        ]);
+        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &granted);
+        assert_eq!(policy.fs_read, vec![ws.root().to_path_buf()]);
     }
 
     #[tokio::test]
@@ -7325,7 +7357,7 @@ mod tests {
             RuntimeCapability::parse_str("proc.spawn").expect("cap"),
             RuntimeCapability::parse_str("net.connect(example.com:443)").expect("cap"),
         ]);
-        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps, false);
+        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps);
         assert!(policy.egress_proxy);
         let egress_policy = EgressPolicy::default();
         let egress_state = EgressRuntimeState::new(&egress_policy);
@@ -7576,11 +7608,11 @@ mod tests {
 
             let resp = h
                 .engine
-                .cancel(&axp_proto::JobCancelRequest {
-                    session_id: h.session_id.clone(),
-                    cap_token: "ct_test".into(),
-                    job_id: id.clone(),
-                })
+                .cancel(&axp_proto::JobCancelRequest::new(
+                    h.session_id.clone(),
+                    "ct_test",
+                    id.clone(),
+                ))
                 .expect("cancel");
             assert!(resp.ok, "cancel must return ok=true for a running code job");
             assert_eq!(poll_terminal(&h.engine, &id).await, JobStatus::Killed);

@@ -1572,7 +1572,10 @@ mod tests {
                 .expect("bytes"),
         )
         .expect("json");
-        assert_eq!(dup_hdr_json["error"]["code"], crate::jsonrpc::UNAUTHORIZED);
+        assert_eq!(
+            dup_hdr_json["error"]["code"],
+            crate::jsonrpc::INVALID_PARAMS
+        );
     }
 
     #[tokio::test]
@@ -2189,5 +2192,317 @@ mod tests {
         let _client = client_res.expect("connect");
 
         assert_eq!(accepted_io.nodelay().ok(), Some(true));
+    }
+
+    fn wire_router() -> axum::Router {
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_default_workspace_empty();
+        build_router(AppState::new().with_policy(policy))
+    }
+
+    async fn rpc_call(
+        router: &axum::Router,
+        headers: &[(&str, &str)],
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let resp = router
+            .clone()
+            .oneshot(builder.body(Body::from(body.to_string())).expect("request"))
+            .await
+            .expect("response");
+        serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.expect("bytes"))
+            .expect("json")
+    }
+
+    async fn open_wire_session(
+        router: &axum::Router,
+        version: &str,
+        extra: serde_json::Value,
+    ) -> (String, String) {
+        let mut params = json!({
+            "protocol_version": version,
+            "sandbox_tier": "dev-none",
+            "capabilities": []
+        });
+        if let (Some(target), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let opened = rpc_call(router, &[], "session.open", params).await;
+        let sid = opened["result"]["session_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session.open on {version} failed: {opened}"))
+            .to_owned();
+        let token = opened["result"]["cap_token"]
+            .as_str()
+            .expect("cap_token")
+            .to_owned();
+        (sid, token)
+    }
+
+    #[tokio::test]
+    async fn session_open_refuses_an_unknown_sandbox_tier_on_every_version() {
+        let router = wire_router();
+        let old = rpc_call(
+            &router,
+            &[],
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "kernel-lms",
+                "capabilities": []
+            }),
+        )
+        .await;
+        assert_eq!(
+            old["error"]["code"],
+            crate::jsonrpc::INVALID_PARAMS,
+            "{old}"
+        );
+        let message = old["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains(
+                "unknown variant `kernel-lms`, expected one of `kernel-lsm`, `container`, `process-token`, `dev-none`"
+            ),
+            "{message}"
+        );
+
+        let new = rpc_call(
+            &router,
+            &[],
+            "session.open",
+            json!({
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "kernel-lms",
+                "capabilities": []
+            }),
+        )
+        .await;
+        assert_eq!(
+            new["error"]["code"],
+            crate::jsonrpc::INVALID_PARAMS,
+            "{new}"
+        );
+        assert_eq!(new["error"]["data"]["details"]["reason"], "unknown_value");
+        assert_eq!(new["error"]["data"]["field_path"], "/sandbox_tier");
+    }
+
+    #[tokio::test]
+    async fn credentials_with_the_wrong_shape_answer_invalid_params_on_every_version() {
+        let router = wire_router();
+        for version in ["0.2.0", "1.0.0"] {
+            let (sid, token) = open_wire_session(&router, version, json!({})).await;
+            let cases = [
+                (json!({}), "missing field `session_id`"),
+                (json!({ "session_id": sid }), "missing field `cap_token`"),
+                (
+                    json!({ "session_id": null, "cap_token": token }),
+                    "field `session_id` must not be null",
+                ),
+                (
+                    json!({ "session_id": sid, "cap_token": null }),
+                    "field `cap_token` must not be null",
+                ),
+                (
+                    json!({ "session_id": 5, "cap_token": token }),
+                    "field `session_id` must be a string",
+                ),
+                (
+                    json!({ "session_id": sid, "cap_token": 7 }),
+                    "field `cap_token` must be a string",
+                ),
+                (
+                    json!({ "session_id": "s_nonexistent" }),
+                    "missing field `cap_token`",
+                ),
+            ];
+            for (params, expected) in cases {
+                let resp = rpc_call(&router, &[], "axp.index", params.clone()).await;
+                assert_eq!(
+                    resp["error"]["code"],
+                    crate::jsonrpc::INVALID_PARAMS,
+                    "{version} {params}: {resp}"
+                );
+                let message = resp["error"]["message"].as_str().expect("message");
+                assert!(message.contains(expected), "{version} {params}: {message}");
+            }
+
+            // An explicit null never falls back to a header credential.
+            let bearer = format!("Bearer {token}");
+            let resp = rpc_call(
+                &router,
+                &[
+                    ("authorization", bearer.as_str()),
+                    ("x-axp-session-id", sid.as_str()),
+                ],
+                "axp.index",
+                json!({ "session_id": null }),
+            )
+            .await;
+            assert_eq!(
+                resp["error"]["code"],
+                crate::jsonrpc::INVALID_PARAMS,
+                "{version}: {resp}"
+            );
+
+            // Well-formed but wrong credentials keep the unauthorized answer.
+            for (sid_arg, token_arg) in [(sid.as_str(), "ct_wrong"), ("s_nonexistent", "ct_wrong")]
+            {
+                let resp = rpc_call(
+                    &router,
+                    &[],
+                    "axp.index",
+                    json!({ "session_id": sid_arg, "cap_token": token_arg }),
+                )
+                .await;
+                assert_eq!(
+                    resp["error"]["code"],
+                    crate::jsonrpc::UNAUTHORIZED,
+                    "{version}: {resp}"
+                );
+            }
+
+            // Header credentials still merge into a request that omits them.
+            let resp = rpc_call(
+                &router,
+                &[
+                    ("authorization", bearer.as_str()),
+                    ("x-axp-session-id", sid.as_str()),
+                ],
+                "axp.index",
+                json!({}),
+            )
+            .await;
+            assert!(resp.get("result").is_some(), "{version}: {resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_ticket_kind_selects_the_profile_check_on_the_wire() {
+        let router = wire_router();
+
+        let (sid, token) = open_wire_session(
+            &router,
+            "1.0.0",
+            json!({ "profiles": { "axp.core": ["1.0"] } }),
+        )
+        .await;
+        // The profile of the kind comes before the field checks, so a ticket with no
+        // `job_id` still fails on the profile.
+        for kind in ["job", "channel", "state_subscribe"] {
+            let resp = rpc_call(
+                &router,
+                &[],
+                "job.attach_ticket",
+                json!({ "session_id": sid, "cap_token": token, "kind": kind }),
+            )
+            .await;
+            assert_eq!(
+                resp["error"]["code"],
+                crate::jsonrpc::NOT_IMPLEMENTED,
+                "1.0.0 {kind}: {resp}"
+            );
+        }
+        let unknown = rpc_call(
+            &router,
+            &[],
+            "job.attach_ticket",
+            json!({ "session_id": sid, "cap_token": token, "kind": "bogus" }),
+        )
+        .await;
+        assert_eq!(
+            unknown["error"]["code"],
+            crate::jsonrpc::INVALID_PARAMS,
+            "{unknown}"
+        );
+        assert_eq!(
+            unknown["error"]["data"]["details"]["reason"],
+            "unknown_value"
+        );
+        assert_eq!(unknown["error"]["data"]["field_path"], "/kind");
+
+        // `0.2.0` keeps its order: the request parses first, then the profile applies.
+        let (sid, token) = open_wire_session(
+            &router,
+            "0.2.0",
+            json!({ "profiles": { "axp.core": ["0.2"] } }),
+        )
+        .await;
+        let malformed = rpc_call(
+            &router,
+            &[],
+            "job.attach_ticket",
+            json!({ "session_id": sid, "cap_token": token, "kind": "job" }),
+        )
+        .await;
+        assert_eq!(
+            malformed["error"]["code"],
+            crate::jsonrpc::INVALID_PARAMS,
+            "{malformed}"
+        );
+        let well_formed = rpc_call(
+            &router,
+            &[],
+            "job.attach_ticket",
+            json!({ "session_id": sid, "cap_token": token, "kind": "job", "job_id": "j_1" }),
+        )
+        .await;
+        assert_eq!(
+            well_formed["error"]["code"],
+            crate::jsonrpc::NOT_IMPLEMENTED,
+            "{well_formed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_grants_need_their_profile_only_on_a_1x_session() {
+        let router = wire_router();
+        for grant in ["environment.create(alpine)", "channel.open(x-acme.cad)"] {
+            let old = rpc_call(
+                &router,
+                &[],
+                "session.open",
+                json!({
+                    "protocol_version": "0.2.0",
+                    "sandbox_tier": "dev-none",
+                    "capabilities": [grant],
+                    "profiles": { "axp.core": ["0.2"] }
+                }),
+            )
+            .await;
+            assert!(old.get("result").is_some(), "0.2.0 {grant}: {old}");
+
+            let new = rpc_call(
+                &router,
+                &[],
+                "session.open",
+                json!({
+                    "protocol_version": "1.0.0",
+                    "sandbox_tier": "dev-none",
+                    "capabilities": [grant],
+                    "profiles": { "axp.core": ["1.0"] }
+                }),
+            )
+            .await;
+            assert_eq!(
+                new["error"]["data"]["details"]["reason"], "grant_unimplemented",
+                "1.0.0 {grant}: {new}"
+            );
+        }
     }
 }

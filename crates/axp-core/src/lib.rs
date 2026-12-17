@@ -131,7 +131,7 @@ pub use runtime::{
 pub use schema::{SchemaValidationError, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS, Session,
-    SessionOptions, SessionStore,
+    SessionOptions, SessionStore, stable_session_profiles,
 };
 pub use state_store::{
     DEFAULT_STATE_EVENT_CAPACITY, HostStateStore, StateEventStream, StateProvider, StateUriFilter,

@@ -511,7 +511,7 @@ pub(crate) fn require_windows_tier(tier: axp_sandbox::EnforcementTier) -> Result
     use axp_sandbox::EnforcementTier;
     match tier {
         EnforcementTier::ProcessToken | EnforcementTier::DevNone => Ok(()),
-        EnforcementTier::KernelLsm | EnforcementTier::Container => Err(Error::SandboxUnavailable {
+        _ => Err(Error::SandboxUnavailable {
             source: axp_sandbox::SandboxError::Unavailable {
                 tier,
                 reason: "a process tree on Windows runs under process-token or dev-none".to_owned(),

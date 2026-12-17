@@ -50,6 +50,20 @@ enum IdempotencyEntry {
 
 type IdempotencyMap = HashMap<(SessionId, String), IdempotencyEntry>;
 
+/// Refuses the catch-all tier that response types use for a newer server.
+///
+/// An embedder skips the JSON layer, so this check stands in for the request parser.
+fn refuse_unknown_tier(tier: EnforcementTier) -> Result<()> {
+    if tier == EnforcementTier::Unknown {
+        return Err(Error::InvalidParams {
+            reason: "unknown variant `unknown`, expected one of `kernel-lsm`, `container`, \
+                     `process-token`, `dev-none`"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn lock_idempotency(mutex: &Mutex<IdempotencyMap>) -> MutexGuard<'_, IdempotencyMap> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -135,7 +149,6 @@ pub struct DelegatedSession {
     pub cap_token: CapToken,
     pub resources: Vec<axp_proto::ResourceRef>,
     pub grants: Vec<axp_proto::GrantReport>,
-    pub is_v0_2: bool,
 }
 
 /// Embeddable runtime owning session, job, provider, and artifact state.
@@ -577,6 +590,8 @@ impl AxpRuntime {
         capabilities: CapabilitySet,
         mut options: SessionOptions,
     ) -> Result<(SessionId, CapToken)> {
+        refuse_unknown_tier(tier)?;
+        crate::session::require_supported_protocol_version(&options.protocol_version)?;
         let capabilities = capabilities.resolve_workspace(workspace.as_ref())?;
         if let Some(durable) = self.sessions.durable() {
             crate::capability::check_grants_against_state_dir(
@@ -593,11 +608,9 @@ impl AxpRuntime {
             .filter(|r| r.kind == "environment")
             .collect();
         if !env_refs.is_empty() {
-            if (options.protocol_version == axp_proto::PROTOCOL_VERSION
-                || axp_proto::is_v1_version(&options.protocol_version))
-                && !options
-                    .negotiated_profiles
-                    .contains_key(axp_proto::PROFILE_ENVIRONMENT)
+            if !options
+                .negotiated_profiles
+                .contains_key(axp_proto::PROFILE_ENVIRONMENT)
             {
                 return Err(Error::ResourceKindUnsupported {
                     kind: "environment".to_owned(),
@@ -722,7 +735,6 @@ impl AxpRuntime {
             parent_has_terminal_profile,
             parent_resources,
             parent_opaque_workspace,
-            is_v0_2,
             parent_durable,
         ) = {
             let parent = self
@@ -745,20 +757,13 @@ impl AxpRuntime {
                 guard.has_profile(axp_proto::PROFILE_TERMINAL),
                 guard.resources.clone(),
                 guard.opaque_workspace,
-                guard.is_v0_2_or_later(),
                 guard.durable,
             )
         };
 
-        if !is_v0_2 && resources.is_some() {
-            return Err(Error::VersionFieldMismatch {
-                reason: "`resources` is only supported on protocol 0.2.0 sessions".to_owned(),
-            });
-        }
-
-        let (child_workspace, child_resources) = match (is_v0_2, resources) {
-            (false, _) | (true, None) => (parent_workspace, parent_resources),
-            (true, Some(req_refs)) => {
+        let (child_workspace, child_resources) = match resources {
+            None => (parent_workspace, parent_resources),
+            Some(req_refs) => {
                 let has_env_profile = parent_profiles.contains_key(axp_proto::PROFILE_ENVIRONMENT);
                 let default_host = parent_resources.first().and_then(|r| r.host.as_deref());
                 let mut bound = Vec::with_capacity(req_refs.len());
@@ -901,6 +906,7 @@ impl AxpRuntime {
         } else {
             (tier, None, None)
         };
+        refuse_unknown_tier(child_tier)?;
         // RFC 0003 §4: instance-scoped channel grants require the named channel
         // to be reachable from the parent when the grant is issued.
         for cap in child_caps.grants() {
@@ -939,7 +945,7 @@ impl AxpRuntime {
             (_, Some(allow)) => allow,
             (parent_allow, None) => parent_allow,
         };
-        let egress_avail = if !is_v0_2 || child_tier == EnforcementTier::DevNone {
+        let egress_avail = if child_tier == EnforcementTier::DevNone {
             crate::EgressAvailability::BackendUnavailable
         } else if self.egress_state.is_unavailable() {
             crate::EgressAvailability::DescriptorLimit
@@ -953,25 +959,21 @@ impl AxpRuntime {
         } else {
             crate::EgressAvailability::BackendUnavailable
         };
-        let grant_reports = if is_v0_2 {
-            let bound_ctx = env_snap.as_ref().map(|snap| BoundEnvironmentContext {
-                guarantees: &snap.guarantees,
-                grants_enforced: snap.grants_enforced,
-            });
-            crate::capability::evaluate_grants_with_context(
-                &child_caps,
-                child_tier,
-                child_workspace.as_ref(),
-                parent_opaque_workspace,
-                enforce_artifact_read_grant,
-                parent_has_terminal_profile,
-                &[],
-                egress_avail,
-                bound_ctx,
-            )?
-        } else {
-            Vec::new()
-        };
+        let bound_ctx = env_snap.as_ref().map(|snap| BoundEnvironmentContext {
+            guarantees: &snap.guarantees,
+            grants_enforced: snap.grants_enforced,
+        });
+        let grant_reports = crate::capability::evaluate_grants_with_context(
+            &child_caps,
+            child_tier,
+            child_workspace.as_ref(),
+            parent_opaque_workspace,
+            enforce_artifact_read_grant,
+            parent_has_terminal_profile,
+            &[],
+            egress_avail,
+            bound_ctx,
+        )?;
         let child_expires_at = compute_child_expiry(ttl_secs, parent_expires_at);
 
         let cap_token = CapToken::generate()?;
@@ -1027,7 +1029,6 @@ impl AxpRuntime {
             cap_token,
             resources: child_resources,
             grants: grant_reports,
-            is_v0_2,
         })
     }
 
@@ -2014,7 +2015,6 @@ impl AxpRuntime {
         reserved_id: Option<ChannelId>,
     ) -> Result<ChannelOpenResponse> {
         let (
-            is_v0_2,
             has_channel_profile,
             has_terminal_profile,
             has_lease_profile,
@@ -2027,7 +2027,6 @@ impl AxpRuntime {
             let session = self.active_session(session_id)?;
             let guard = session.read().unwrap_or_else(|p| p.into_inner());
             (
-                guard.is_v0_2_or_later(),
                 guard.has_profile(axp_proto::PROFILE_CHANNEL),
                 guard.has_profile(axp_proto::PROFILE_TERMINAL),
                 guard.has_profile(axp_proto::PROFILE_LEASE),
@@ -2126,7 +2125,6 @@ impl AxpRuntime {
                 workspace.as_ref(),
                 tier,
                 &capabilities,
-                is_v0_2,
                 opaque_workspace,
                 has_lease_profile,
                 resource,
@@ -4393,26 +4391,6 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let ws_id = ws.root().to_string_lossy().into_owned();
 
-        let (v01_parent, _) = runtime
-            .open_session(
-                Some(ws.clone()),
-                EnforcementTier::DevNone,
-                CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]),
-                SessionOptions::default(),
-            )
-            .expect("open v0.1 parent");
-        let v01_err = runtime
-            .delegate_session_with_resources(
-                &v01_parent,
-                &[Capability("tool:greet".into())],
-                Some(&[]),
-                None,
-                None,
-                true,
-            )
-            .expect_err("resources on v0.1 parent must fail with VersionFieldMismatch");
-        assert!(matches!(v01_err, Error::VersionFieldMismatch { .. }));
-
         let bound_ref = ResourceRef::workspace(ws_id.clone()).with_host("h_1");
         let (v02_parent, _) = runtime
             .open_session(
@@ -4650,5 +4628,83 @@ mod tests {
         })
         .await;
         assert!(drain.is_ok(), "child job stream should close on cascade");
+    }
+
+    #[test]
+    fn open_session_refuses_the_unknown_tier() {
+        let runtime = AxpRuntime::new();
+        let err = runtime
+            .open_session(
+                None,
+                EnforcementTier::Unknown,
+                CapabilitySet::default(),
+                SessionOptions {
+                    protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
+                    opaque_workspace: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect_err("unknown tier must be refused");
+        assert!(matches!(err, Error::InvalidParams { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn open_session_refuses_an_unsupported_protocol_version() {
+        let runtime = AxpRuntime::new();
+        for version in [axp_proto::PROTOCOL_VERSION_0_1, "2.0.0", ""] {
+            let err = runtime
+                .open_session(
+                    None,
+                    EnforcementTier::DevNone,
+                    CapabilitySet::default(),
+                    SessionOptions {
+                        protocol_version: version.to_owned(),
+                        opaque_workspace: true,
+                        ..SessionOptions::default()
+                    },
+                )
+                .expect_err("unsupported version must be refused");
+            assert!(
+                matches!(err, Error::UnsupportedProtocolVersion { .. }),
+                "{version:?}: {err:?}"
+            );
+        }
+        for version in [axp_proto::PROTOCOL_VERSION_0_2, axp_proto::PROTOCOL_VERSION] {
+            runtime
+                .open_session(
+                    None,
+                    EnforcementTier::DevNone,
+                    CapabilitySet::default(),
+                    SessionOptions {
+                        opaque_workspace: true,
+                        ..SessionOptions::for_protocol_version(version)
+                    },
+                )
+                .expect("supported version opens");
+        }
+    }
+
+    #[test]
+    fn environment_resource_needs_the_profile_on_every_supported_version() {
+        let runtime = AxpRuntime::new();
+        for version in [axp_proto::PROTOCOL_VERSION_0_2, axp_proto::PROTOCOL_VERSION] {
+            let err = runtime
+                .open_session(
+                    None,
+                    EnforcementTier::DevNone,
+                    CapabilitySet::default(),
+                    SessionOptions {
+                        protocol_version: version.to_owned(),
+                        resources: vec![ResourceRef::new("environment", "env_1")],
+                        opaque_workspace: true,
+                        ..SessionOptions::default()
+                    },
+                )
+                .expect_err("environment resource without the profile must be refused");
+            assert!(
+                matches!(err, Error::ResourceKindUnsupported { .. }),
+                "{version}: {err:?}"
+            );
+        }
     }
 }

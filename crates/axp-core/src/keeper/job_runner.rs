@@ -1649,7 +1649,7 @@ mod unix_runner {
 
         let mut child = cmd.spawn().map_err(|e| {
             let cause = egress_cause.filter(|_| handoff.namespace_hook_failed());
-            failed(e.to_string(), cause, None)
+            failed(handoff.describe_spawn_error(&e), cause, None)
         })?;
         let pgid = child.id();
         let stdout = child.stdout.take().map(|s| Box::new(s) as TreeReader);
