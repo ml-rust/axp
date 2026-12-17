@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/state.read.response.json",
+  "title": "AXP v1.0 state.read Response",
+  "type": "object",
+  "required": ["uri", "content_type", "revision", "value"],
+  "properties": {
+    "uri": { "type": "string" },
+    "content_type": { "type": "string" },
+    "revision": { "$ref": "common.json#/$defs/safe_u64" },
+    "value": {}
+  },
+  "additionalProperties": true
+}

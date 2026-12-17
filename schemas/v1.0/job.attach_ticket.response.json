@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/job.attach_ticket.response.json",
+  "title": "AXP v1.0 job.attach_ticket Response",
+  "type": "object",
+  "required": ["ticket", "expires_at_millis"],
+  "properties": {
+    "ticket": { "type": "string", "minLength": 1 },
+    "expires_at_millis": { "$ref": "common.json#/$defs/safe_u64" }
+  },
+  "additionalProperties": true
+}

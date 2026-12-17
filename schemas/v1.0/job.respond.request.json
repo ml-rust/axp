@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/job.respond.request.json",
+  "title": "AXP v1.0 job.respond Request",
+  "type": "object",
+  "required": ["session_id", "cap_token", "job_id", "approval_id", "decision"],
+  "properties": {
+    "session_id": { "$ref": "common.json#/$defs/session_id" },
+    "cap_token": { "type": "string", "minLength": 1 },
+    "job_id": { "$ref": "common.json#/$defs/job_id" },
+    "approval_id": { "type": "string", "minLength": 1 },
+    "decision": {
+      "type": "string",
+      "enum": ["approve", "reject"]
+    },
+    "input": {}
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false
+}

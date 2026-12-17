@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/job.start.request.json",
+  "title": "AXP v1.0 job.start Request",
+  "type": "object",
+  "required": ["session_id", "cap_token", "kind"],
+  "properties": {
+    "session_id": { "$ref": "common.json#/$defs/session_id" },
+    "cap_token": { "type": "string", "minLength": 1 },
+    "cwd": { "type": ["string", "null"] },
+    "capabilities": {
+      "type": ["array", "null"],
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "idempotency_key": { "type": ["string", "null"] },
+    "dry_run": { "type": "boolean" },
+    "expected_revision": { "type": ["string", "null"] },
+    "wait_ms": {
+      "oneOf": [
+        { "$ref": "common.json#/$defs/safe_u64" },
+        { "type": "null" }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "required": ["command"],
+      "properties": {
+        "kind": { "const": "command" },
+        "command": { "type": "string", "minLength": 1 }
+      }
+    },
+    {
+      "required": ["name"],
+      "properties": {
+        "kind": { "const": "capability" },
+        "name": { "type": "string", "minLength": 1 },
+        "params": {}
+      }
+    }
+  ],
+  "patternProperties": {
+    "^x-": {}
+  },
+  "unevaluatedProperties": false
+}

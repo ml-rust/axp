@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/session.delegate.request.json",
+  "title": "AXP v1.0 session.delegate Request",
+  "type": "object",
+  "required": ["session_id", "cap_token"],
+  "properties": {
+    "session_id": { "$ref": "common.json#/$defs/session_id" },
+    "cap_token": { "type": "string", "minLength": 1 },
+    "capabilities": {
+      "type": ["array", "null"],
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "ttl_secs": {
+      "oneOf": [
+        { "$ref": "common.json#/$defs/safe_u64" },
+        { "type": "null" }
+      ]
+    },
+    "allow_in_process_providers": { "type": ["boolean", "null"] },
+    "resources": {
+      "type": ["array", "null"],
+      "items": { "$ref": "common.json#/$defs/resource_ref" }
+    }
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false
+}

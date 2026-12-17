@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/job.attach_ticket.request.json",
+  "title": "AXP v1.0 job.attach_ticket Request",
+  "type": "object",
+  "required": ["session_id", "cap_token", "kind"],
+  "properties": {
+    "session_id": { "$ref": "common.json#/$defs/session_id" },
+    "cap_token": { "type": "string", "minLength": 1 }
+  },
+  "oneOf": [
+    {
+      "required": ["job_id"],
+      "properties": {
+        "kind": { "const": "job" },
+        "job_id": { "$ref": "common.json#/$defs/job_id" }
+      }
+    },
+    {
+      "properties": {
+        "kind": { "const": "state_subscribe" },
+        "prefix": { "type": ["string", "null"] }
+      }
+    }
+  ],
+  "patternProperties": {
+    "^x-": {}
+  },
+  "unevaluatedProperties": false
+}

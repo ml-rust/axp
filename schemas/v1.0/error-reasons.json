@@ -1,0 +1,232 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/error-reasons.json",
+  "title": "AXP v1.0 Stable Error Reasons Catalog",
+  "version": "1.0.0",
+  "reasons": [
+    {
+      "reason": "unknown_field",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["*"],
+      "condition": "Request object or query contains an unrecognized field not starting with `x-` (including `format` on `job/attach` in 1.x)."
+    },
+    {
+      "reason": "version_field_mismatch",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["session.open"],
+      "condition": "Request contains a field removed in the negotiated protocol version (`workspace` or `features` on `session.open` in 1.x)."
+    },
+    {
+      "reason": "integer_out_of_range",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["*"],
+      "condition": "AXP-defined integer field is negative, non-integer, or exceeds 9007199254740991 (2^53 - 1)."
+    },
+    {
+      "reason": "invalid_type",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["*"],
+      "condition": "Field value has an unexpected JSON type."
+    },
+    {
+      "reason": "unknown_value",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["*"],
+      "condition": "Enum field value is not one of the recognized stable values."
+    },
+    {
+      "reason": "unknown_grant",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "condition": "Capability grant string is not a recognized stable capability in strict 1.x validation."
+    },
+    {
+      "reason": "invalid_grant",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["session.open", "session.delegate", "job.start"],
+      "condition": "Capability grant string is malformed in strict 1.x validation."
+    },
+    {
+      "reason": "unsupported_protocol_version",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["session.open"],
+      "condition": "Requested `protocol_version` is not supported by the server."
+    },
+    {
+      "reason": "tier_unavailable",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "http_status": 403,
+      "methods": ["session.open"],
+      "condition": "Requested `sandbox_tier` is not available on this host."
+    },
+    {
+      "reason": "profile_unavailable",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["session.open"],
+      "condition": "Requested required profile is not supported by the server."
+    },
+    {
+      "reason": "grant_unimplemented",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "http_status": 403,
+      "methods": ["session.open", "session.delegate"],
+      "condition": "Requested capability grant is not implemented by this runtime."
+    },
+    {
+      "reason": "grant_unenforced",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "http_status": 403,
+      "methods": ["session.open", "session.delegate"],
+      "condition": "Requested capability grant cannot be enforced at the negotiated tier."
+    },
+    {
+      "reason": "guarantee_unavailable",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "http_status": 403,
+      "methods": ["session.open"],
+      "condition": "Requested required guarantee cannot be satisfied by the runtime."
+    },
+    {
+      "reason": "resource_kind_unsupported",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["session.open", "session.delegate"],
+      "condition": "Requested resource `kind` is not supported by the runtime."
+    },
+    {
+      "reason": "missing_field",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["*"],
+      "condition": "Required field is missing or empty."
+    },
+    {
+      "reason": "invalid_encoding",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32602,
+      "http_status": 400,
+      "methods": ["*"],
+      "condition": "Request body or query string is not valid UTF-8 or percent-encoding."
+    },
+    {
+      "reason": "invalid_json",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32700,
+      "http_status": 400,
+      "methods": ["*"],
+      "condition": "Request body is not valid JSON."
+    },
+    {
+      "reason": "payload_too_large",
+      "kind": "invalid_params",
+      "jsonrpc_code": -32600,
+      "http_status": 413,
+      "methods": ["*"],
+      "condition": "Request body exceeds the server's maximum payload size."
+    },
+    {
+      "reason": "replay_gap",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "http_status": 409,
+      "methods": ["job/attach", "state/subscribe"],
+      "condition": "Requested `from_offset` or `from_seq` is older than the retained replay window."
+    },
+    {
+      "reason": "revision_conflict",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "http_status": 409,
+      "methods": ["job.start"],
+      "condition": "Precondition `expected_revision` did not match current state."
+    },
+    {
+      "reason": "idempotency_conflict",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "http_status": 409,
+      "methods": ["job.start"],
+      "condition": "Provided `idempotency_key` was already used with different parameters."
+    },
+    {
+      "reason": "unauthorized",
+      "kind": "unauthorized",
+      "jsonrpc_code": -32004,
+      "http_status": 401,
+      "methods": ["*"],
+      "condition": "Missing, invalid, expired, or revoked `cap_token` or attach ticket."
+    },
+    {
+      "reason": "forbidden",
+      "kind": "forbidden",
+      "jsonrpc_code": -32002,
+      "http_status": 403,
+      "methods": ["*"],
+      "condition": "Caller lacks the required capability grant or scope for the requested operation."
+    },
+    {
+      "reason": "not_found",
+      "kind": "unknown",
+      "jsonrpc_code": -32001,
+      "http_status": 404,
+      "methods": ["*"],
+      "condition": "Target session, job, capability, state URI, or artifact does not exist or is not visible to this session."
+    },
+    {
+      "reason": "conflict",
+      "kind": "conflict",
+      "jsonrpc_code": -32005,
+      "http_status": 409,
+      "methods": ["job.start", "job.respond"],
+      "condition": "State conflict (e.g. job not in `awaiting_approval` state)."
+    },
+    {
+      "reason": "not_implemented",
+      "kind": "internal",
+      "jsonrpc_code": -32003,
+      "http_status": 501,
+      "methods": ["*"],
+      "condition": "Requested method or feature is not implemented by this server."
+    },
+    {
+      "reason": "rate_limited",
+      "kind": "rate_limited",
+      "jsonrpc_code": -32029,
+      "http_status": 429,
+      "methods": ["*"],
+      "condition": "Caller exceeded server rate or concurrency limits."
+    },
+    {
+      "reason": "timeout",
+      "kind": "timeout",
+      "jsonrpc_code": -32008,
+      "http_status": 504,
+      "methods": ["*"],
+      "condition": "Operation timed out before completion."
+    }
+  ]
+}

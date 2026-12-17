@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/discovery.json",
+  "title": "AXP v1.0 DiscoveryDocument",
+  "type": "object",
+  "required": [
+    "protocol",
+    "protocol_version",
+    "title",
+    "summary",
+    "spec_url",
+    "docs_url",
+    "endpoints",
+    "quickstart"
+  ],
+  "properties": {
+    "protocol": { "type": "string", "const": "axp" },
+    "protocol_version": { "type": "string" },
+    "supported_versions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "title": { "type": "string" },
+    "summary": { "type": "string" },
+    "spec_url": { "type": "string" },
+    "docs_url": { "type": "string" },
+    "endpoints": {
+      "type": "object",
+      "required": ["rpc", "attach", "artifacts", "artifact"],
+      "properties": {
+        "rpc": { "type": "string" },
+        "attach": { "type": "string" },
+        "artifacts": { "type": "string" },
+        "artifact": { "type": "string" },
+        "state_subscribe": { "type": ["string", "null"] },
+        "channel_attach": { "type": ["string", "null"] },
+        "mcp": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "quickstart": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": true
+}

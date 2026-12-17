@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/axp.describe.response.json",
+  "title": "AXP v1.0 axp.describe Response",
+  "type": "object",
+  "required": ["signature", "schema"],
+  "properties": {
+    "signature": { "type": "string" },
+    "schema": { "type": "object" },
+    "output_schema": { "type": ["object", "null"] },
+    "annotations": {
+      "type": "object",
+      "properties": {
+        "read_only": { "type": "boolean" },
+        "destructive": { "type": "boolean" },
+        "idempotent": { "type": "boolean" },
+        "requires_approval": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

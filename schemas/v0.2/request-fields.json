@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v0.2/request-fields.json",
+  "title": "AXP v0.2.0 Frozen Request Fields",
+  "protocol_version": "0.2.0",
+  "methods": {
+    "session.open": [
+      "workspace",
+      "sandbox_tier",
+      "capabilities",
+      "protocol_version",
+      "features",
+      "resources",
+      "profiles",
+      "required_profiles",
+      "required_guarantees"
+    ],
+    "session.delegate": [
+      "session_id",
+      "cap_token",
+      "capabilities",
+      "ttl_secs",
+      "allow_in_process_providers",
+      "resources"
+    ],
+    "session.close": ["session_id", "cap_token"],
+    "session.audit": ["session_id", "cap_token"],
+    "axp.index": ["session_id", "cap_token", "namespace", "query", "limit", "cursor"],
+    "axp.describe": ["session_id", "cap_token", "name"],
+    "axp.describe_batch": ["session_id", "cap_token", "names"],
+    "job.start": [
+      "session_id",
+      "cap_token",
+      "kind",
+      "command",
+      "code",
+      "lang",
+      "name",
+      "params",
+      "cwd",
+      "capabilities",
+      "idempotency_key",
+      "dry_run",
+      "expected_revision",
+      "wait_ms"
+    ],
+    "job.status": ["session_id", "cap_token", "job_id"],
+    "job.cancel": ["session_id", "cap_token", "job_id"],
+    "job.respond": ["session_id", "cap_token", "job_id", "approval_id", "decision", "input"],
+    "job.attach_ticket": ["session_id", "cap_token", "kind", "job_id", "prefix"],
+    "job/attach": ["session_id", "cap_token", "ticket", "job_id", "from_offset", "format"],
+    "state.list": ["session_id", "cap_token", "prefix"],
+    "state.read": ["session_id", "cap_token", "uri"],
+    "state.read_batch": ["session_id", "cap_token", "uris"],
+    "state/subscribe": ["session_id", "cap_token", "ticket", "prefix", "from_seq"]
+  }
+}

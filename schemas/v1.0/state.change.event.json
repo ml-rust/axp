@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/state.change.event.json",
+  "title": "AXP v1.0 StateChangeEvent",
+  "type": "object",
+  "required": ["seq", "uri", "revision", "kind", "ts_millis"],
+  "properties": {
+    "seq": { "$ref": "common.json#/$defs/safe_u64" },
+    "uri": { "type": "string" },
+    "revision": { "$ref": "common.json#/$defs/safe_u64" },
+    "kind": {
+      "type": "string",
+      "enum": ["updated", "removed", "unknown"]
+    },
+    "ts_millis": { "$ref": "common.json#/$defs/safe_u64" },
+    "content_type": { "type": ["string", "null"] }
+  },
+  "additionalProperties": true
+}

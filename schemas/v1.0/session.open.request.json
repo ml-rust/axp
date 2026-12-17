@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/session.open.request.json",
+  "title": "AXP v1.0 session.open Request",
+  "type": "object",
+  "properties": {
+    "protocol_version": { "type": ["string", "null"] },
+    "sandbox_tier": {
+      "oneOf": [
+        { "$ref": "common.json#/$defs/sandbox_tier" },
+        { "type": "null" }
+      ]
+    },
+    "capabilities": {
+      "type": ["array", "null"],
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "resources": {
+      "type": ["array", "null"],
+      "items": { "$ref": "common.json#/$defs/resource_ref" }
+    },
+    "profiles": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    },
+    "required_profiles": {
+      "type": ["array", "null"],
+      "items": { "type": "string" }
+    },
+    "required_guarantees": {
+      "type": ["array", "null"],
+      "items": { "type": "string" }
+    }
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false
+}

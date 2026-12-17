@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axp.dev/schemas/v1.0/axp.index.request.json",
+  "title": "AXP v1.0 axp.index Request",
+  "type": "object",
+  "required": ["session_id", "cap_token"],
+  "properties": {
+    "session_id": { "$ref": "common.json#/$defs/session_id" },
+    "cap_token": { "type": "string", "minLength": 1 },
+    "namespace": { "type": ["string", "null"] },
+    "query": { "type": ["string", "null"] },
+    "limit": {
+      "oneOf": [
+        { "$ref": "common.json#/$defs/safe_u64" },
+        { "type": "null" }
+      ]
+    },
+    "cursor": { "type": ["string", "null"] }
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false
+}
