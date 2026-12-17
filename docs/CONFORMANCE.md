@@ -92,6 +92,7 @@ The suite checks every response against `schemas/v1.0` and every `details.reason
 | Message | Fix |
 |---|---|
 | `the server refused a baseline session` | Check `--token`, that `--workspace` exists on the server host under its workspace root, and that the server offers `--sandbox-tier`. |
+| `granted path overlaps a reserved directory` | Windows only: keep the workspace outside the directory that holds the token file or a config file of the server. |
 | `no capability to call` | Pass `--builtin-tools`, `--tool` with `--tool-params`, or `--no-tools`. |
 | `unknown profile` | Use `axp.core`, `axp.execution`, `axp.state` or `axp.artifact`. |
 
