@@ -607,7 +607,23 @@ impl JobEngine {
     ///   capability payload's params fail to bind.
     /// - [`Error::SchemaValidation`] if capability parameters violate the schema.
     /// - [`Error::JobSpawn`] if the child process fails to spawn.
+    ///
+    /// A [`Error::CapabilityDenied`] refusal is recorded in the session audit
+    /// log as [`AuditEventKind::JobDenied`].
     pub async fn start(&self, req: &JobStartRequest) -> Result<JobId> {
+        let result = self.start_checked(req).await;
+        if let Err(Error::CapabilityDenied { required }) = &result {
+            self.record_session_audit(
+                &req.session_id,
+                AuditEventKind::JobDenied {
+                    required: required.clone(),
+                },
+            );
+        }
+        result
+    }
+
+    async fn start_checked(&self, req: &JobStartRequest) -> Result<JobId> {
         // 1. Resolve the session and clone out the bits we need under a short read
         //    lock, dropping the guard before any await.
         let session = self

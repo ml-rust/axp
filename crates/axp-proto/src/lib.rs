@@ -220,6 +220,9 @@ mod rkyv_tests {
             SessionAuditEventKind::JobStarted {
                 job_id: JobId("j_2".into()),
             },
+            SessionAuditEventKind::JobDenied {
+                required: "proc.spawn".into(),
+            },
             SessionAuditEventKind::JobFinished {
                 job_id: JobId("j_2".into()),
                 status: JobStatusProto::Exited { code: 0 },

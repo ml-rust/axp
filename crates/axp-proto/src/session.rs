@@ -863,6 +863,13 @@ pub enum SessionAuditEventKind {
         /// The id of the job that started.
         job_id: JobId,
     },
+    /// A `job.start` was refused because the session's grants do not cover it.
+    ///
+    /// No job exists, so the event has no `job_id`.
+    JobDenied {
+        /// The grant the job needed, as in the error's `required` detail.
+        required: String,
+    },
     /// A job reached a terminal status in this session.
     JobFinished {
         /// The id of the job that finished.
@@ -1082,6 +1089,9 @@ enum KnownSessionAuditEventKind {
     JobStarted {
         job_id: JobId,
     },
+    JobDenied {
+        required: String,
+    },
     JobFinished {
         job_id: JobId,
         status: JobStatusProto,
@@ -1226,6 +1236,7 @@ impl KnownSessionAuditEventKind {
                 labelled,
             },
             Self::JobStarted { job_id } => SessionAuditEventKind::JobStarted { job_id },
+            Self::JobDenied { required } => SessionAuditEventKind::JobDenied { required },
             Self::JobFinished { job_id, status } => {
                 SessionAuditEventKind::JobFinished { job_id, status }
             }
@@ -1431,6 +1442,9 @@ enum KnownSessionAuditEventKindRef<'a> {
     JobStarted {
         job_id: &'a JobId,
     },
+    JobDenied {
+        required: &'a str,
+    },
     JobFinished {
         job_id: &'a JobId,
         status: &'a JobStatusProto,
@@ -1583,6 +1597,9 @@ impl Serialize for SessionAuditEventKind {
             .serialize(serializer),
             Self::JobStarted { job_id } => {
                 KnownSessionAuditEventKindRef::JobStarted { job_id }.serialize(serializer)
+            }
+            Self::JobDenied { required } => {
+                KnownSessionAuditEventKindRef::JobDenied { required }.serialize(serializer)
             }
             Self::JobFinished { job_id, status } => {
                 KnownSessionAuditEventKindRef::JobFinished { job_id, status }.serialize(serializer)
@@ -2352,6 +2369,27 @@ mod tests {
                 id: "/tmp/ws".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn job_denied_audit_event_round_trips_serde() {
+        let denied = SessionAuditEvent {
+            ts_millis: 1_700_000_000_000,
+            kind: SessionAuditEventKind::JobDenied {
+                required: "proc.spawn".into(),
+            },
+        };
+        let value = serde_json::to_value(&denied).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ts_millis": 1_700_000_000_000_u64,
+                "event": "job_denied",
+                "required": "proc.spawn",
+            })
+        );
+        let back: SessionAuditEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(back, denied);
     }
 
     #[cfg(feature = "preview")]

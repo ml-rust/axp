@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `axp serve --max-capability <CAP>` (repeatable) sets the ceiling on the grants of a session. Before, only an embedder could set it, through `ServerPolicy::with_max_capabilities_wire`, and `--workspace-root` limited only the workspace: a client with the bootstrap token could ask for `fs.read` or `fs.write` on any path.
+- `session.audit` records a `job_denied` event, with the missing grant in `required`, when `job.start` fails because the session's grants do not cover the job. Before, a refused job left no audit entry.
 
 ### Fixed
 

@@ -582,6 +582,9 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
         AuditEventKind::JobStarted { job_id } => SessionAuditEventKind::JobStarted {
             job_id: job_id.clone(),
         },
+        AuditEventKind::JobDenied { required } => SessionAuditEventKind::JobDenied {
+            required: required.clone(),
+        },
         AuditEventKind::JobFinished { job_id, status } => SessionAuditEventKind::JobFinished {
             job_id: job_id.clone(),
             status: status.clone(),
@@ -2817,6 +2820,47 @@ mod tests {
                 .iter()
                 .all(|event| event["ts_millis"].as_u64().is_some()),
             "expected timestamps on audit events: {events:?}"
+        );
+        let _dir = dir;
+    }
+
+    #[tokio::test]
+    async fn session_audit_records_job_start_denied_by_grants() {
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sid, token) = open_session_with_capabilities(&state, &dir, &[]).await;
+
+        let denied = call(
+            &state,
+            "job.start",
+            json!({
+                "session_id": sid.0,
+                "cap_token": token,
+                "kind": "command",
+                "command": "printf denied"
+            }),
+        )
+        .await;
+        assert!(denied["error"].is_object(), "expected an error: {denied}");
+
+        let audit = call(
+            &state,
+            "session.audit",
+            json!({ "session_id": sid.0, "cap_token": token }),
+        )
+        .await;
+        let events = audit["result"]["events"]
+            .as_array()
+            .expect("events must be an array");
+        let denied_event = events
+            .iter()
+            .find(|event| event["event"] == "job_denied")
+            .unwrap_or_else(|| panic!("expected a job_denied event: {events:?}"));
+        assert_eq!(denied_event["required"], "proc.spawn", "{denied_event}");
+        assert!(
+            !events.iter().any(|event| event["event"] == "job_started"),
+            "a refused job must not be recorded as started: {events:?}"
         );
         let _dir = dir;
     }
