@@ -845,6 +845,8 @@ pub enum SessionAuditEventKind {
     SessionOpened,
     /// The session was closed.
     SessionClosed,
+    /// A durable host restored the session after a restart.
+    SessionRestored,
     /// A Windows AppContainer ACL grant walk skipped some non-regular entries.
     GrantAclPartial {
         /// The grant string that was partially applied.
@@ -1070,6 +1072,7 @@ pub enum SessionAuditEventKind {
 enum KnownSessionAuditEventKind {
     SessionOpened,
     SessionClosed,
+    SessionRestored,
     GrantAclPartial {
         grant: String,
         skipped_hard_links: u64,
@@ -1210,6 +1213,7 @@ impl KnownSessionAuditEventKind {
         match self {
             Self::SessionOpened => SessionAuditEventKind::SessionOpened,
             Self::SessionClosed => SessionAuditEventKind::SessionClosed,
+            Self::SessionRestored => SessionAuditEventKind::SessionRestored,
             Self::GrantAclPartial {
                 grant,
                 skipped_hard_links,
@@ -1417,6 +1421,7 @@ impl KnownSessionAuditEventKind {
 enum KnownSessionAuditEventKindRef<'a> {
     SessionOpened,
     SessionClosed,
+    SessionRestored,
     GrantAclPartial {
         grant: &'a str,
         skipped_hard_links: u64,
@@ -1560,6 +1565,9 @@ impl Serialize for SessionAuditEventKind {
             }
             Self::SessionClosed => {
                 KnownSessionAuditEventKindRef::SessionClosed.serialize(serializer)
+            }
+            Self::SessionRestored => {
+                KnownSessionAuditEventKindRef::SessionRestored.serialize(serializer)
             }
             Self::GrantAclPartial {
                 grant,

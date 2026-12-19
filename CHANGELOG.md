@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- `session.audit` on a session that a host with `--state-dir` restored after a restart failed with an internal error (`unsupported session audit event kind: SessionRestored`). It now returns the log, which starts with a `session_restored` event.
+
 ## [1.0.0] - Unreleased
 
 The first stable protocol. It is in public beta as `1.0.0-beta.N`. To move from `0.x`, read [docs/UPGRADING.md](https://github.com/ml-rust/axp/blob/main/docs/UPGRADING.md).

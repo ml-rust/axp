@@ -355,6 +355,64 @@ async fn rfc0009_02_reserved_state_dir_rejected_on_open_and_job_start() {
     );
 }
 
+/// A session restored from `--state-dir` still answers `session.audit`, and
+/// the log names the restore.
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_restored_session_answers_session_audit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+
+    let durable_state = |state_dir: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let store = loop {
+            match DurableStore::open(state_dir, "audit-host") {
+                Ok(store) => break store,
+                Err(err) => assert!(Instant::now() < deadline, "open DurableStore: {err}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let artifacts =
+            ArtifactStore::on_disk(state_dir.join("artifacts"), DEFAULT_ARTIFACT_MAX_BYTES)
+                .expect("ArtifactStore::on_disk");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        runtime.enable_durable(store).expect("enable_durable");
+        AppState::with_runtime(runtime).with_policy(
+            ServerPolicy::default()
+                .with_host_id("audit-host")
+                .with_allow_dev_none(true)
+                .with_state_dir(Some(state_dir.to_path_buf()))
+                .with_reserved_config_dirs(vec![state_dir.to_path_buf()]),
+        )
+    };
+
+    let server = TestServer::start(durable_state(&state_dir)).await;
+    let (sid, token, open_result) = open_dev_session(&server, &ws).await;
+    assert_eq!(open_result["lifecycle"]["durable"], true, "{open_result}");
+    server.shutdown_and_wait().await;
+
+    let server = TestServer::start(durable_state(&state_dir)).await;
+    let audit = server
+        .rpc(
+            "session.audit",
+            json!({ "session_id": sid, "cap_token": token }),
+        )
+        .await;
+    assert!(
+        audit.get("error").is_none(),
+        "session.audit on a restored session failed: {audit}"
+    );
+    let events = audit["result"]["events"]
+        .as_array()
+        .expect("events must be an array");
+    assert!(
+        events.iter().any(|e| e["event"] == "session_restored"),
+        "expected a session_restored event: {events:?}"
+    );
+    server.shutdown_and_wait().await;
+}
+
 #[cfg(unix)]
 #[test]
 fn keeper_subprocess_entry() {
