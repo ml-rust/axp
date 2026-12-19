@@ -6,70 +6,56 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added
-
-- `axp serve --max-capability <CAP>` (repeatable) sets the ceiling on the grants of a session. Before, only an embedder could set it, through `ServerPolicy::with_max_capabilities_wire`, and `--workspace-root` limited only the workspace: a client with the bootstrap token could ask for `fs.read` or `fs.write` on any path.
-- `session.audit` records a `job_denied` event, with the missing grant in `required`, when `job.start` fails because the session's grants do not cover the job. Before, a refused job left no audit entry.
-
-### Fixed
-
-- `session.audit` on a session that a host with `--state-dir` restored after a restart failed with an internal error (`unsupported session audit event kind: SessionRestored`). It now returns the log, which starts with a `session_restored` event.
-
 ## [1.0.0] - Unreleased
 
-The first stable protocol. It is in public beta as `1.0.0-beta.N`. To move from `0.x`, read [docs/UPGRADING.md](https://github.com/ml-rust/axp/blob/main/docs/UPGRADING.md).
+The first stable protocol release, currently in public beta as `1.0.0-beta.N`. For migration steps and Rust API changes, see [docs/UPGRADING.md](https://github.com/ml-rust/axp/blob/main/docs/UPGRADING.md).
 
-`axp-proto`, `axp-client` and `axp-cli` have version `1.0.0`. All other crates have version `0.11.0`.
+`axp-proto`, `axp-client`, and `axp-cli` are versioned `1.0.0`. All other crates are versioned `0.11.0`.
 
 ### Added
 
-- Protocol `1.0.0`. Send `"protocol_version": "1.0.0"` in `session.open`. The schemas are in `schemas/v1.0/`.
-- `axp-conformance` checks any AXP server or client, in any language. See `docs/CONFORMANCE.md`.
-- `schemas/v1.0/error-reasons.json` lists every `details.reason` the server emits.
-- `--min-protocol-version` on `axp serve` sets the oldest protocol version that a session can use. Pass `1.0.0` to refuse `0.2.0`.
-- `axp serve --allow-code-jobs` turns on `code` jobs.
-- The discovery document lists `supported_versions`.
-- `1.x` sessions refuse unknown request fields, repeated fields, unknown enum values and integers above `2^53 - 1`, and name the field.
-- `axp-client` has `Client::builder`, `open_session_with_options` and a `preview` feature for the `0.x` profiles.
+- Stable protocol `1.0.0` with published JSON schemas (`schemas/v1.0/`) and a catalog of all server error reasons (`schemas/v1.0/error-reasons.json`).
+- A language-agnostic conformance suite (`axp-conformance`) to test any AXP server or client. See [docs/CONFORMANCE.md](https://github.com/ml-rust/axp/blob/main/docs/CONFORMANCE.md).
+- `axp serve --min-protocol-version <VERSION>` to reject older protocol versions (for example, pass `1.0.0` to refuse `0.2.0` clients).
+- `axp serve --allow-code-jobs` to opt in to WebAssembly `code` jobs.
+- `axp serve --max-capability <CAP>` (repeatable) to cap the capabilities a session can request (for example, `--max-capability 'fs.read($workspace)'` keeps file reads inside the workspace).
+- Denied jobs now appear in the session audit log as `job_denied` events naming the missing capability.
+- The discovery document now advertises all supported protocol versions.
+- Strict request validation on `1.x` sessions: unknown fields, duplicate fields, unknown enum values, and integers above `2^53 - 1` are rejected with the offending field named.
+- A client builder API, per-session open options, and an opt-in `preview` feature in `axp-client` for `0.x` preview profiles.
 
 ### Changed
 
-- `code` jobs are off by default, and they run inside the server process. Pass `--allow-code-jobs` to use them. A restored session keeps its place and loses `axp.code`.
-- `tool:<name>` is the only way to grant a tool. A bare name in `--default-capability`, a config file or a template stops `axp serve` with an error. A `1.x` request with a bare name fails with `unknown_grant`, and `axp-client` refuses to send one.
-- A `session.open` with an unknown `sandbox_tier` fails and lists the accepted values.
-- The state directory has a new format, and the first `1.x` server that opens it converts it. The conversion goes one way. Before you upgrade, copy the state directory while the server is stopped. A downgrade needs that copy.
-- `axp run` exits with the exit code of the job, from 1 to 255. Any other error exits with `1`.
-- An embedder that uses the Rust crates must change its code:
-  - `axp_proto::PROTOCOL_VERSION` is `1.0.0`. `SUPPORTED_PROTOCOL_VERSIONS` no longer lists `0.1.0`.
-  - Wire structs and enums are `#[non_exhaustive]`. Build them with their constructors and match with a wildcard arm.
-  - `Client::with_http_client` is gone. Use `Client::builder`.
-  - `CapabilitySet::from_wire` is `from_wire_lenient` (client requests on `0.2.0`) or `from_wire_strict_indexed` (operator input).
-  - `ServerPolicy` no longer has public `default_capabilities` and `max_capabilities` fields. Set them with `with_default_capabilities_wire` and `with_max_capabilities_wire`, which parse strictly and return an error.
-  - `DelegatedSession` no longer has the `is_v0_2` field.
-  - `AxpRuntime::enable_durable_with_reattach_and_policy` takes a `RestorePolicy` that chooses which stored sessions survive a restore.
+- WebAssembly `code` jobs are disabled by default because they run inside the server process. Pass `--allow-code-jobs` to enable them. Restored sessions stay active without code-job access.
+- Tool capabilities now require the `tool:<name>` prefix everywhere (CLI flags, config files, templates, and `1.x` requests). Bare tool names are rejected at startup and on `1.x` requests.
+- Requesting an unknown sandbox tier now returns an error listing the supported tiers.
+- The durable state directory uses a new format and is upgraded automatically on first start with `1.x`. Because conversion is one-way, stop the server and back up the state directory before upgrading if you may need to downgrade.
+- `axp run` now forwards the job's exit code (`1`–`255`) and exits with `1` on other errors.
+- Rust library APIs were tightened for `1.0` stability (non-exhaustive wire types, strict operator capability parsing, client builder, and configurable restore policies). See [docs/UPGRADING.md](https://github.com/ml-rust/axp/blob/main/docs/UPGRADING.md) for the exact code changes.
 
 ### Deprecated
 
-- Protocol `0.2.0`. It still works. Move to `1.0.0`.
+- Protocol `0.2.0` is deprecated. It remains supported during `1.x`, but clients should migrate to `1.0.0`.
 
 ### Removed
 
-- Protocol `0.1.0`. A client must now send `protocol_version`. To move to `1.0.0`, put the workspace in `resources` and add `fs.read($workspace)` to `capabilities`.
-- Automatic read access to the workspace. Ask for `fs.read($workspace)`.
+- Protocol `0.1.0`. Clients must now specify a protocol version, pass workspaces in `resources`, and request `fs.read($workspace)` explicitly.
+- Implicit workspace read access; sessions must explicitly request `fs.read($workspace)`.
 
 ### Fixed
 
-- A corrupt or truncated state database stops the server with an error. It no longer starts with empty state.
-- The output of a job that ended while the server was down is in the structured event stream after a restart.
-- Dropping an egress proxy closes its open tunnels.
-- A terminal channel closes and frees its lease when its keeper link fails during a reconnect.
-- macOS: jobs under `process-token` start. Before, every one failed with `Invalid argument`. macOS has no memory limit for jobs.
-- The Linux program on the releases page runs on Ubuntu 22.04 and Debian 12. Up to `1.0.0-beta.1` it needs glibc 2.38.
-- macOS: a sandbox start error names the step that failed and the system error.
+- Starting the server against a corrupt or truncated state database now fails cleanly instead of starting with empty state.
+- Output from jobs that finished while the server was offline is now preserved and replayed after restart.
+- Reading the audit log of a session restored after a server restart no longer fails with an internal error; it now returns normally and includes a `session_restored` event.
+- Closing an egress proxy now tears down its active tunnels.
+- Terminal channels now close cleanly and release their control lease if reconnecting to a keeper fails.
+- Prebuilt Linux release binaries now run on Ubuntu 22.04 and Debian 12 (up to `1.0.0-beta.1` they required glibc 2.38).
+- macOS: jobs under `process-token` now start reliably instead of failing with `Invalid argument` (macOS does not enforce per-job memory limits), and sandbox startup errors now report the failing step and OS error.
 
 ### Security
 
-- The MCP mode without a token accepts only connections from the same machine. Do not put a reverse proxy in front of it.
+- Unauthenticated MCP mode now accepts only loopback connections from the same machine. Do not expose it behind a reverse proxy.
+- Updated `wasmtime` to `36.0.25` to fix two host-crash and heap-corruption vulnerabilities in WebAssembly `code` jobs (`RUSTSEC-2026-0691`, `RUSTSEC-2026-0693`).
 
 ## [0.10.2] - 2026-12-16
 
