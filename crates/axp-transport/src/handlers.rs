@@ -567,6 +567,7 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
     let kind = match &event.kind {
         AuditEventKind::SessionOpened => SessionAuditEventKind::SessionOpened,
         AuditEventKind::SessionClosed => SessionAuditEventKind::SessionClosed,
+        AuditEventKind::SessionRestored => SessionAuditEventKind::SessionRestored,
         AuditEventKind::GrantAclPartial {
             grant,
             skipped_hard_links,

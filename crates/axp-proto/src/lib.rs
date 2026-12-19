@@ -210,6 +210,7 @@ mod rkyv_tests {
         for kind in [
             SessionAuditEventKind::SessionOpened,
             SessionAuditEventKind::SessionClosed,
+            SessionAuditEventKind::SessionRestored,
             SessionAuditEventKind::GrantAclPartial {
                 grant: "fs.read(/proj)".into(),
                 skipped_hard_links: 1,
