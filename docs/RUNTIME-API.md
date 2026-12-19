@@ -267,6 +267,7 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 | `session_closed` | None |
 | `session_restored` | None. A host with `--state-dir` restored the session after a restart. |
 | `job_started` | `job_id` |
+| `job_denied` | `required` (the grant that `job.start` lacked) |
 | `job_finished` | `job_id`, `status` |
 | `approval_requested` | `job_id`, `approval_id`, `summary` |
 | `approval_responded` | `job_id`, `approval_id`, `decision` |

@@ -76,6 +76,11 @@ pub enum AuditEventKind {
         /// The id of the job that started.
         job_id: JobId,
     },
+    /// A `job.start` was refused because the session's grants do not cover it.
+    JobDenied {
+        /// The grant the job needed.
+        required: String,
+    },
     /// A job in this session reached a terminal state.
     JobFinished {
         /// The id of the job that finished.
