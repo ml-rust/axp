@@ -153,6 +153,7 @@ cp -a /var/lib/axp/state "/var/lib/axp/state.bak.$(date +%Y%m%d%H%M%S)"
 | `--workspace-root <PATH>` | None | Restrict session workspaces to this directory (repeatable). |
 | `--default-workspace <PATH>` | None | Each session that names no workspace gets a new empty directory under this path. The server removes it when the session ends. |
 | `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
+| `--max-capability <CAP>` | None | Ceiling on the grants of a session (repeatable). `session.open` fails when it asks for a grant that no listed capability covers. `$workspace` stands for the session's workspace, so `--max-capability 'fs.read($workspace)'` keeps reads inside it. `--workspace-root` limits only the workspace, not the other grants. |
 | `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). Name a tool as `tool:<name>`. The server does not start with a bare tool name. |
 | `--bootstrap-token-file <PATH>` | None | File with the bootstrap token for `session.open` and MCP sessions. |
 | `--allow-host <HOST>` | None | Extra HTTP `Host` header value to accept (repeatable). |
