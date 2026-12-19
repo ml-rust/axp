@@ -134,6 +134,11 @@ pub struct ServeArgs {
     #[arg(long = "default-capability", value_name = "CAP")]
     pub default_capabilities: Vec<String>,
 
+    /// Most a session may hold (repeatable). A `session.open` that asks for a grant no listed
+    /// capability covers fails. `$workspace` stands for the session's workspace.
+    #[arg(long = "max-capability", value_name = "CAP")]
+    pub max_capabilities: Vec<String>,
+
     /// Static MCP provider id to expose through the served runtime.
     #[arg(long = "mcp-provider")]
     pub mcp_provider: Option<String>,
@@ -678,6 +683,17 @@ fn build_server_policy_with_env(
         policy = policy
             .with_default_capabilities_wire(&wire)
             .map_err(|e| invalid_input(format!("invalid --default-capability: {e}")))?;
+    }
+    if !args.max_capabilities.is_empty() {
+        let wire: Vec<axp_proto::Capability> = args
+            .max_capabilities
+            .iter()
+            .cloned()
+            .map(axp_proto::Capability)
+            .collect();
+        policy = policy
+            .with_max_capabilities_wire(wire)
+            .map_err(|e| invalid_input(format!("invalid --max-capability: {e}")))?;
     }
 
     if let Some(env_config_path) = &args.env_config {
@@ -1404,6 +1420,19 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--default-capability"));
         assert!(msg.contains("tool:<name>"));
+    }
+
+    #[test]
+    fn max_capability_bare_tool_name_fails_naming_the_flag() {
+        let cli =
+            Cli::try_parse_from(["axp", "serve", "--max-capability", "bash"]).expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let err = build_server_policy(&args).expect_err("bare tool name must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("--max-capability"), "{msg}");
+        assert!(msg.contains("tool:<name>"), "{msg}");
     }
 
     #[test]

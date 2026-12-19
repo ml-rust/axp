@@ -326,6 +326,69 @@ async fn serve_rejects_dev_none_when_allow_dev_none_is_omitted() {
     ServerProcess { child }.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_max_capability_caps_grants_outside_the_workspace() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+    let addr = listener.local_addr().expect("reserved addr");
+    drop(listener);
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let token_dir = tempfile::tempdir().expect("token tempdir");
+    let token_file = token_dir.path().join("boot.token");
+    std::fs::write(&token_file, "ceiling-secret\n").expect("write token");
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_axp"))
+        .arg("serve")
+        .arg("--allow-dev-none")
+        .arg("--addr")
+        .arg(addr.to_string())
+        .arg("--workspace-root")
+        .arg(workspace.path())
+        .arg("--bootstrap-token-file")
+        .arg(&token_file)
+        .arg("--max-capability")
+        .arg("fs.read($workspace)")
+        .arg("--max-capability")
+        .arg("proc.spawn")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn axp serve");
+
+    let client = Client::new(format!("http://{addr}")).expect("client");
+    let within = open_session_when_ready(
+        &client,
+        &mut child,
+        &workspace,
+        &["fs.read($workspace)", "proc.spawn"],
+        "ceiling-secret",
+    )
+    .await;
+    assert!(!within.session_id.0.is_empty());
+
+    let outside_grant = format!("fs.read({})", outside.path().display());
+    let request = SessionOpenRequest::v1_0()
+        .with_workspace_resource(workspace.path().to_string_lossy().into_owned())
+        .with_sandbox_tier(EnforcementTier::DevNone)
+        .with_capabilities(vec![Capability(outside_grant)]);
+    match client
+        .open_session_with_token(&request, "ceiling-secret")
+        .await
+    {
+        Ok(session) => panic!("grant above the ceiling unexpectedly opened: {session:?}"),
+        Err(axp_client::Error::Rpc { code, message, .. }) => {
+            assert_eq!(code, axp_transport::DENIED);
+            assert!(
+                message.contains("ceiling"),
+                "expected a ceiling denial, got: {message}"
+            );
+        }
+        Err(other) => panic!("unexpected error from open_session: {other:?}"),
+    }
+
+    ServerProcess { child }.shutdown().await;
+}
+
 async fn open_session_when_ready(
     client: &Client,
     child: &mut Child,
