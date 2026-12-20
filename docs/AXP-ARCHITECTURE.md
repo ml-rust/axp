@@ -4,7 +4,7 @@
 
 > **What AXP is:** an open protocol for agents to discover and run work in applications, computers and services, under explicit permissions. AXP defines sessions, capabilities, execution, state, artifacts, authorization, delegation and transport. Providers connect it to execution environments. Protocol profiles add specialized interaction without changing the core.
 >
-> **Relationship to MCP.** MCP standardizes how agents discover and call tools. AXP adds sessions, sandboxed execution, streaming jobs, host state and delegation. The two compose in both directions (see §8).
+> **Two ways to use AXP.** Use **native AXP (recommended)** for compact on-demand schema loading, explicit session grants, OS sandboxing, streaming jobs, interactive approvals, durable sessions, and audit. For MCP-only clients, AXP also serves an **MCP server (`/mcp`)** compatibility bridge that keeps AXP's execution, sandboxing, and audit while trading away on-demand schema loading and streaming (see §8).
 
 This document describes the protocol's boundaries, object model, layers and security design. The accepted RFCs and `schemas/v1.0/` decide when this document differs from them.
 
@@ -172,7 +172,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 | **Resources** | Typed `Vec<ResourceRef>` bindings (e.g. `workspace` root). Paths use `$workspace` / `$workspace/<relpath>`; default-deny outside granted paths. A session reads its workspace root only with an explicit `fs.read($workspace)` grant. |
 | **Capability** | Unforgeable, attenuable grant: `fs.read(path)`, `fs.write(path)`, `net.connect(<host>[:<port>])`, `proc.spawn`, `pty.open`, `tool:<name>`, or `artifact.read(<sha256>|*)`. `pty.open` is implemented on Linux, macOS and Windows when `axp.terminal` `0.1` is negotiated (expanding to `channel.open(terminal)`, `channel.control(terminal)`, and `channel.observe(terminal)` with `terminal.group_teardown`, and failing closed with `grant_unimplemented` without `axp.terminal`). `net.connect` enforces `net.egress_scope` on `kernel-lsm` and `process-token` via a per-tree egress proxy and OS confinement, failing closed (`grant_unenforced`) when unavailable. A holder can derive a weaker child grant, never a stronger one. |
 | **SandboxTier** | Enforcement guarantee: `kernel-lsm`, `container`, `process-token`, or `dev-none`. Declared per session and never self-downgraded. |
-| **Provider** | Backend supplying capabilities: Native, CodeMode, MCP-Bridge, `McpStdioClientProvider`, or `InProcessProvider`. |
+| **Provider** | Backend supplying capabilities: Native, CodeMode, static bridge mounts (`McpToolProvider`), Rust-library-only `McpStdioClientProvider`, or `InProcessProvider`. |
 | **Job** | Structured async execution (`command`, `code`, or `capability`) with an ordered, resumable log stream. |
 | **CapabilityIndex** | Discovery surface listing `name: one-line description`. Full schemas load only on demand. |
 
@@ -186,7 +186,7 @@ Session ── bound to ──► Resources        (Vec<ResourceRef>, e.g. works
 | **L1 Control** | Handshake, auth, capability negotiation, sandbox tier | Stateful sessions with `cap_token`, bootstrap bearer auth, `1.0.0` profile/guarantee negotiation (strict unknown-field and `tool:<name>` grant checks), deprecated `0.2.0` compat (`--min-protocol-version`), and `session.delegate` attenuation. |
 | **L2 Discovery** | Lazy capability discovery | Compact `axp.index` catalog plus on-demand `axp.describe` and `axp.describe_batch`. Registration runs a description-quality check. |
 | **L3 Execution** | Run jobs, stream logs, reattach | Structured async jobs with durable replay buffer, `wait_ms` inline results, and `job.respond` approvals. |
-| **L4 Providers** | Supply capabilities | Native, CodeMode, `McpToolProvider`, `McpStdioClientProvider`, and `InProcessProvider` behind one `Provider` trait. |
+| **L4 Providers** | Supply capabilities | Native, CodeMode, `McpToolProvider` (static bridge mounts), `McpStdioClientProvider` (Rust library only, not wired in `axp serve`), and `InProcessProvider` behind one `Provider` trait. |
 | **L5 Security** | Enforce the boundary | Capability tokens, OS sandbox, process-group cleanup, HTTP host/origin checks, and session audit log. |
 
 **A note on token efficiency.** The model never sees L0 framing bytes. The parser discards them before tokenization. Wire format affects latency and bandwidth rather than model context. Context efficiency lives at L2, which controls what enters the model's context window.
@@ -293,14 +293,14 @@ In-OS sandboxes share the host kernel. Sandboxing limits **blast radius**. It do
 
 ---
 
-## 8. MCP interoperability: bidirectional integration
+## 8. Using AXP natively vs via the AXP MCP server (`/mcp`)
 
-AXP works alongside the existing MCP ecosystem without coupling core internals to MCP.
+There are two ways to connect an agent to AXP:
 
-1. **AXP-alone:** the agent runs against native capabilities, WebAssembly code mode, or CLIs with no MCP involved.
-2. **Static MCP mounts (`axp serve`):** mount static tool descriptors using `--mcp-provider`, `--mcp-tool`, `--mcp-desc`, and `--mcp-bridge`, or load multiple tools via `--mcp-config <path>`.
-3. **Live MCP stdio client (`axp-core`):** `McpStdioClientProvider` spawns an external MCP stdio server and exposes its tools as AXP capabilities.
-4. **Inbound MCP HTTP edge (`axp-transport`):** `POST <base>/mcp` and `DELETE <base>/mcp` serve `initialize`, `notifications/*`, `tools/list`, `tools/call`, `resources/list`, and `resources/read` (including `artifact://<id>`), supporting both explicit `x-axp-session-id` + `cap_token` mode and CSPRNG `Mcp-Session-Id` auto-sessions; `GET <base>/mcp` serves a browser HTML explainer while keeping `405` (`Allow: POST, DELETE`) for MCP/SSE clients.
+1. **Fully native AXP (recommended):** the agent speaks AXP directly (`POST <base>`, SSE job/state streams, WebSocket channels). This unlocks compact `axp.index` + on-demand `axp.describe`, explicit session grants, OS sandboxing, streaming jobs, interactive `job.respond` approvals, durable sessions, and `session.audit`.
+2. **AXP MCP server (`POST <base>/mcp` / `DELETE <base>/mcp`):** a compatibility bridge for MCP-only clients (such as Claude Code or ChatGPT). It serves `initialize`, `notifications/*`, `tools/list`, `tools/call`, `resources/list`, and `resources/read` (including `artifact://<id>`), supporting explicit `x-axp-session-id` + `cap_token` mode and CSPRNG `Mcp-Session-Id` auto-sessions; `GET <base>/mcp` serves a browser HTML explainer while keeping `405` (`Allow: POST, DELETE`) for MCP/SSE clients. Because MCP's wire model differs from native AXP, `/mcp` returns every authorized tool's full schema upfront on `tools/list`, buffers `tools/call` output until completion, cancels jobs that hit `AwaitingApproval` (`is_error: true`), and opens non-durable stable-profile-only auto-sessions.
+
+**Mounting external tools.** Inside `axp serve`, static tool descriptors backed by a user-supplied bridge program can be mounted via `--mcp-provider`/`--mcp-tool`/`--mcp-desc`/`--mcp-bridge` or `--mcp-config <path>`. Rust embedders using `axp-core` directly can also attach `McpStdioClientProvider` to spawn an outbound stdio MCP server (library-only; not wired in `axp serve`).
 
 ---
 

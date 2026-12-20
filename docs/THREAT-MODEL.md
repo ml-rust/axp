@@ -31,7 +31,7 @@ This document defines what AXP protects, what it does not protect, what each san
 - **Shared host kernel on OS sandboxes**: `kernel-lsm` (Linux Landlock/seccomp) and `process-token` (macOS Seatbelt, Windows AppContainer) share the host kernel and do not stop kernel exploits.
 - **Prompt injection**: sandboxes limit the blast radius of a prompt-injected agent; they do not prevent prompt injection itself.
 - **Local reverse proxy and unauthenticated MCP auto-session**: `allow_unauthenticated_mcp_auto_session` checks that the peer is local (loopback TCP or Unix socket) and `Host` is loopback. Placing a local reverse proxy in front of AXP makes every remote caller appear local to that check; do not enable unauthenticated MCP auto-session behind a local proxy.
-- **Outbound MCP stdio servers and `--mcp-bridge`**: external MCP stdio servers spawned by the host and `--mcp-bridge` processes run unsandboxed as the server's OS user.
+- **Outbound MCP stdio servers and `--mcp-bridge`**: external MCP stdio servers spawned by embedders (library-only `McpStdioClientProvider`) and `--mcp-bridge` processes run unsandboxed as the server's OS user.
 - **Keepers**: durable restart keepers (`axp-core` keeper processes) run unsandboxed as the server's OS user and add no new process-tree teardown guarantee beyond the underlying OS/tier.
 - **Hypervisor and device-emulation bugs**: `env.kernel_isolation` (VM providers `vz` and `hcs`) separates the guest kernel from the host kernel, but does not claim immunity from hypervisor or virtual-device bugs.
 

@@ -339,7 +339,7 @@ Job `status` is closed because a client decides from it whether a job ended. `ex
 
 - A new revision is a compatible change.
 - A minor release can drop a revision that it marked deprecated one minor release before.
-- A session that the edge opens has the server's highest `1.x` version. It gets the stable profiles and no preview, and no setting changes that. The edge offers only tools and resources, so such a session loses nothing.
+- A session that the edge opens has the server's highest `1.x` version. It gets the stable profiles and no preview, and no setting changes that. As a compatibility bridge for MCP-only clients, `/mcp` trades away native AXP's on-demand schema loading (`tools/list` returns full schemas upfront), live streaming (`tools/call` buffers output), interactive `job.respond` approvals (jobs hitting `awaiting_approval` are cancelled with `is_error: true`), and durable auto-sessions.
 - Tool arguments follow the schema of the capability.
 
 ### 9. Security exception

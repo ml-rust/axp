@@ -24,7 +24,7 @@ This page documents the AXP HTTP/JSON-RPC/SSE surface and the `axp` CLI. For the
 | -------- | ------- |
 | `POST <base>` | JSON-RPC 2.0 requests and responses (default `<base>` is `/`; non-root mounts such as `--base-path /axp` also accept `<base>/`). |
 | `GET` / `HEAD <base>` | Unauthenticated L0 endpoint discovery (`application/json`, `text/markdown`, `text/plain`, or `text/html` via `Accept`, with `Vary: Accept` and representation-scoped `ETag`). |
-| `POST <base>/mcp` | MCP JSON-RPC 2.0 edge (`initialize`, `tools/*`, `resources/*`). Supports explicit `x-axp-session-id` + `cap_token` mode or auto-opened CSPRNG `Mcp-Session-Id` sessions on `initialize` (when server defaults are configured). Optional; omitted when disabled via `ServerPolicy::with_mcp_edge(false)`. |
+| `POST <base>/mcp` | Compatibility MCP JSON-RPC 2.0 server (`initialize`, `tools/*`, `resources/*`) for MCP-only clients. Supports explicit `x-axp-session-id` + `cap_token` mode or auto-opened CSPRNG `Mcp-Session-Id` sessions on `initialize` (when server defaults are configured). Tradeoffs vs native AXP: `tools/list` returns every full tool schema upfront, `tools/call` buffers output, jobs hitting `AwaitingApproval` are cancelled (`is_error: true`), and auto-sessions are non-durable with stable profiles only. Optional; embedders can disable it via `ServerPolicy::with_mcp_edge(false)`. |
 | `DELETE <base>/mcp` | Terminate an auto-opened `Mcp-Session-Id` session and reclaim its ephemeral workspace (`204 No Content`). |
 | `GET` / `HEAD <base>/mcp` | Returns `405 Method Not Allowed` (`Allow: POST, DELETE`) for MCP/SSE/non-HTML clients, or a static HTML notice referencing MCP and AXP for browsers (`Accept: text/html`). |
 | `POST` / `GET <base>/job/attach` | Server-Sent Events stream of one job's log or structured frames. |
@@ -124,7 +124,7 @@ On `1.x` sessions, requests reject unknown fields (except `x-*` vendor fields), 
 `session.open` accepts `sandbox_tier` values `kernel-lsm`, `container`, `process-token`, and `dev-none` (`allow_dev_none` defaults to `false`). See [Sandbox tiers](../README.md#sandbox-tiers) in the README for what each tier enforces.
 
 On Windows, `process-token` runs commands and ConPTY terminal channels inside an AppContainer token bound to a Win32 Job Object (`proc.tree_teardown` on `proc.spawn`, also advertised on `dev-none`):
-- **LPAC vs Standard AppContainer:** `windows_appcontainer_mode` (`auto` or `standard`) controls whether Less Privileged AppContainer (LPAC) is probed. `fs.read_scope` and `fs.write_scope` are advertised only when LPAC is active.
+- **LPAC vs Standard AppContainer:** `windows_appcontainer_mode` (`auto`, `lpac`, or `standard`) controls whether Less Privileged AppContainer (LPAC) is probed (`lpac` fails closed instead of falling back to Standard AppContainer). `fs.read_scope` and `fs.write_scope` are advertised only when LPAC is active.
 - **ACL walk limit:** `max_grant_walk_objects` (default `1_000_000`, must be `> 0`) bounds AppContainer ACL labelling walks; skipped hard links or reparse points emit a `grant_acl_partial` audit event.
 - **Error reasons (`details.reason`):** `path_reserved`, `batch_program`, `command_multiline`, `command_too_long`, `program_not_found`, and `cpu_time_limit` (on `timeout` errors).
 
@@ -259,6 +259,8 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 
 ## Audit events
 
+`session.audit` accepts optional `after_seq` (integer `>= 0`) and `limit` (integer `1..=10000`) parameters for cursor pagination. Each returned entry carries a per-session monotonic `seq`, and the response includes `truncated` (true when older events were evicted by the retention cap) and `has_more` (true when additional events follow the returned page). Durable sessions (`--state-dir`) persist audit events across restarts.
+
 `session.audit` returns events of these kinds:
 
 | `event` | Extra fields |
@@ -266,6 +268,7 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 | `session_opened` | None |
 | `session_closed` | None |
 | `session_restored` | None. A host with `--state-dir` restored the session after a restart. |
+| `audit_truncated` | None. Earlier audit entries were evicted when the per-session retention cap was reached. |
 | `job_started` | `job_id` |
 | `job_denied` | `required` (the grant that `job.start` lacked) |
 | `job_finished` | `job_id`, `status` |
@@ -280,6 +283,8 @@ Jobs keep running when the client disconnects. Reattach with the job id and the 
 | `environment_denied` | `operation`, optional `template` or `environment_id`, `reason` |
 
 The audit log does not record file writes or file reads.
+
+Jobs gated by `requires_approval` or `axp serve --approve <CAP>` pause in `awaiting_approval` before spawning; rejecting finishes the job as `failed` with `details.reason = "approval_rejected"` (`forbidden`), and exceeding the approval wait timeout finishes with `details.reason = "approval_timeout"` (`timeout`).
 
 ## Error codes
 

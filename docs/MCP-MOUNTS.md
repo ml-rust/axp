@@ -1,6 +1,6 @@
 # Static MCP mounts
 
-`axp serve` mounts MCP tools as static AXP capabilities. AXP does not implement the MCP wire protocol. Each mounted tool runs through a bridge program that you supply. This repo does not ship a bridge program.
+`axp serve` mounts external tools as static AXP capabilities. `axp serve` does not implement an outbound MCP client wire protocol: each mounted tool runs through a bridge program that you supply (this repo does not ship a bridge program). Inbound MCP-only clients can connect to the compatibility MCP server at `POST <base>/mcp`, which sends full tool schemas upfront on `tools/list`.
 
 Mounts are static. `axp serve` does not discover tools from a running MCP server.
 

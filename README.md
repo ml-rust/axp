@@ -8,7 +8,10 @@ AXP (Agent Execution Protocol) is an open protocol for agents to discover and ru
 
 AXP is a protocol layer. It is not an agent harness, a remote desktop product or a VM manager. Those products build on AXP. An execution environment joins AXP through a provider. A new kind of interaction joins through an independently versioned protocol profile. The core protocol stays the same.
 
-AXP works alongside MCP. An agent reads a compact tool index and loads a tool's schema only when it selects that tool, so tool lists cost little context.
+There are two ways to use AXP:
+
+- **Native AXP (recommended):** the agent speaks AXP directly, reading a compact tool index and loading a tool's schema only on demand, with explicit session grants, OS sandboxing, streaming jobs, interactive approvals, durable sessions, and audit.
+- **AXP MCP server (`/mcp`):** a compatibility bridge for MCP-only clients (such as Claude Code or ChatGPT). It keeps AXP's execution, sandboxing, grants, and audit, while trading away on-demand schema loading and streaming because MCP pulls every tool schema upfront on `tools/list` and buffers `tools/call`.
 
 ## Public beta
 
@@ -66,7 +69,7 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 | ----------- | ------------------ |
 | Local processes | `command` jobs run under the OS sandbox: Landlock and seccomp on Linux, Seatbelt on macOS, AppContainer/LPAC, Job Object, and ConPTY on Windows (`process-token`). |
 | Native applications | The application embeds the runtime (`AxpRuntime`), registers its functions as capabilities (`InProcessProvider`), and publishes live state (`StateProvider`). |
-| External APIs | MCP servers and bridge programs mount as capabilities. See [MCP](#mcp). |
+| External APIs | `axp serve` mounts static tool descriptors backed by a bridge program you supply (`--mcp-*` / `--mcp-config`); Rust embedders can also connect to a stdio MCP server via `McpStdioClientProvider` in `axp-core`. See [Using AXP with MCP clients](#using-axp-with-mcp-clients). |
 | WebAssembly code | `code` jobs run WebAssembly components through `wasmtime`, inside the server process. The server offers them only when started with `--allow-code-jobs`. |
 | Remote hosts | `axp serve --addr` listens on TCP with a bootstrap token. The server speaks plain HTTP, so put a TLS proxy in front of it. `axp-client` connects over HTTPS. |
 | Containers | `axp.environment` `0.1` manages OCI containers through `axp-env-oci` (rootless Podman) and `axp-env-agent` (Linux PID-1 guest agent). |
@@ -77,12 +80,12 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 Rust 1.88 or later is required.
 
 ```bash
-cargo install axp-cli --version 1.0.0-beta.1
+cargo install axp-cli --version 1.0.0-beta.2
 ```
 
 This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo never picks a pre-release by itself, so name the version.
 
-The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). The beta is marked as a pre-release there. The Linux program of `1.0.0-beta.1` needs glibc 2.38 or later, such as Ubuntu 24.04 or Debian 13. On an older system, use `cargo install`. Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
+The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). The beta is marked as a pre-release there. The Linux program of `1.0.0-beta.2` needs glibc 2.38 or later, such as Ubuntu 24.04 or Debian 13. On an older system, use `cargo install`. Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS-axp     # macOS: shasum -a 256
@@ -92,8 +95,8 @@ gh attestation verify axp-linux-x86_64 -R ml-rust/axp # needs a recent GitHub CL
 To embed AXP or call it from Rust, add the crates you need:
 
 ```bash
-cargo add axp-core@0.11.0-beta.1 axp-transport@0.11.0-beta.1   # runtime and HTTP server
-cargo add axp-client@1.0.0-beta.1                              # client
+cargo add axp-core@0.11.0-beta.2 axp-transport@0.11.0-beta.2   # runtime and HTTP server
+cargo add axp-client@1.0.0-beta.2                              # client
 ```
 
 | Crate | Version | Default features | Optional features |
@@ -230,13 +233,17 @@ Paths in grants can use `$workspace` and `$workspace/<relpath>`. A job can reque
 
 Call `axp_sandbox::probe_capabilities()` to see which tiers a host enforces. A sandbox limits what a job can reach. It does not stop prompt injection.
 
-## MCP
+## Using AXP with MCP clients
 
-AXP connects to MCP in three ways:
+Native AXP is the recommended path. When an agent host only speaks MCP today, `axp serve` also exposes an **AXP MCP server** at `POST <base>/mcp` and `DELETE <base>/mcp` for tools, host state, and `artifact://<id>` reads.
 
-- **Static mounts:** `axp serve` mounts tool descriptors and runs your bridge program for each call.
-- **Live stdio client:** `McpStdioClientProvider` in `axp-core` connects to an MCP stdio server and exposes its tools as capabilities.
-- **Inbound HTTP edge:** `POST <base>/mcp` and `DELETE <base>/mcp` expose AXP tools, host state and `artifact://<id>` reads to MCP clients.
+Know the tradeoffs of the `/mcp` compatibility bridge:
+- `tools/list` returns every authorized tool's full JSON schema upfront (losing AXP's on-demand `axp.index` / `axp.describe` context savings).
+- `tools/call` buffers output until completion rather than streaming live frames.
+- Jobs that enter `AwaitingApproval` are cancelled and returned as `is_error: true` because MCP has no interactive approval round-trip.
+- Auto-opened `Mcp-Session-Id` sessions are non-durable and negotiate stable profiles only.
+
+To mount external tools inside `axp serve`, pass a static descriptor backed by a bridge program you supply (`--mcp-*` or `--mcp-config`; see below). Rust embedders can also connect to a stdio MCP server via `McpStdioClientProvider` in `axp-core` (library-only; not wired in `axp serve`).
 
 ```bash
 axp serve \

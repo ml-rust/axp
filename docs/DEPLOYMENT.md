@@ -86,6 +86,11 @@ Session, job and channel ids are never issued twice. MCP sessions end at a resta
 
 On Linux and macOS, a crash can leave the processes of a job or terminal running. The next start kills them. Each process records itself in the state directory before it runs any command, so a crash at any moment leaves no process unrecorded. On Windows, a job's processes end with the server.
 
+### Windows `process-token` host notes
+
+- **LPAC vs. Standard AppContainer:** `axp serve` runs startup self-checks in Less Privileged AppContainer (`lpac`) mode by default (`--windows-appcontainer-mode auto`). Windows 11 and Windows Server 2022/2025 pass LPAC and report `fs.read_scope` / `fs.write_scope`. Windows 10 (for example 22H2 build 19045) lacks `ALL RESTRICTED APPLICATION PACKAGES` system ACEs on console/shell objects, so LPAC checks fail and `auto` falls back to standard AppContainer (which omits `fs.read_scope` and `fs.write_scope` from `session.open` grants). Pass `--windows-appcontainer-mode lpac` to fail closed instead of falling back.
+- **Host-wide AppContainer directory:** Even when `--state-dir` is set, Windows keeps the per-user AppContainer ACL journal and content-addressed helper binary under `%LOCALAPPDATA%\axp\acl-journal` and `%LOCALAPPDATA%\axp\state\bin` so startup orphan sweeps cover every `axp` instance for that OS user. Stale `axp-<sha256>.exe` copies are swept automatically on startup when not held open by another running server.
+
 A clean shutdown also marks running jobs `interrupted`. A second server on the same state directory stops with an error. So does a server whose host id differs from the one the directory was created with. On Unix, the server sets the state directory to mode `0700` and its files to `0600`.
 
 With `--reattach-window-secs <N>` (`N > 0`), `session.open` reports `lifecycle.reattach_running: true`, and `job.status` includes `reattachable`. Each command job and terminal channel runs under its own small keeper process. The keeper stores the output while no server runs. This works on Linux, macOS and Windows, and in `oci` environments.
@@ -149,12 +154,14 @@ cp -a /var/lib/axp/state "/var/lib/axp/state.bak.$(date +%Y%m%d%H%M%S)"
 | `--allow-non-loopback` | `false` | Allow binding to a non-loopback IP address. |
 | `--allow-dev-none` | `false` | Allow sessions to request the `dev-none` tier, which has no sandbox. |
 | `--allow-code-jobs` | `false` | `[preview]` Allow sessions to submit `code` jobs (`axp.code` `0.1`). The code runs inside the server process. |
-| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted protocol version (`0.2.0` or `1.0.0`). Use `1.0.0` to refuse the deprecated `0.2.0`. No value accepts `0.1.0`. |
+| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted protocol version (`0.2.0` or `1.0.0`). Use `1.0.0` to refuse the deprecated `0.2.0`. `0.1.0` is always rejected regardless of this flag. |
 | `--workspace-root <PATH>` | None | Restrict session workspaces to this directory (repeatable). |
 | `--default-workspace <PATH>` | None | Each session that names no workspace gets a new empty directory under this path. The server removes it when the session ends. |
 | `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
 | `--max-capability <CAP>` | None | Ceiling on the grants of a session (repeatable). `session.open` fails when it asks for a grant that no listed capability covers. `$workspace` stands for the session's workspace, so `--max-capability 'fs.read($workspace)'` keeps reads inside it. `--workspace-root` limits only the workspace, not the other grants. |
 | `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). Name a tool as `tool:<name>`. The server does not start with a bare tool name. |
+| `--approve <CAP>` | None | Require pre-spawn `job.respond` approval for jobs that need a matching grant (repeatable). Supports `proc.spawn` (command jobs) and `tool:<name>` (capability jobs); other capability kinds are rejected at startup. |
+| `--windows-appcontainer-mode <MODE>` | `auto` | Windows only: AppContainer mode (`auto`, `lpac`, or `standard`). `lpac` requires Less Privileged AppContainer and fails closed instead of falling back to Standard AppContainer. |
 | `--bootstrap-token-file <PATH>` | None | File with the bootstrap token for `session.open` and MCP sessions. |
 | `--allow-host <HOST>` | None | Extra HTTP `Host` header value to accept (repeatable). |
 | `--mcp-provider <id>` | None | Provider id for one static MCP tool. Use with the other three `--mcp-*` flags. |
