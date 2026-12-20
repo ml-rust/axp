@@ -30,13 +30,18 @@
 //!   prepended BPF guard denying `nr >= 0x4000_0000` (x32 ABI) with `-EPERM`.
 //!
 //! Policy-gated rules:
-//! - `!policy.egress_proxy`: denies `socket` and `socketpair` when arg 0
-//!   (`Dword`) matches `AF_INET`, `AF_INET6`, `AF_PACKET`, `AF_NETLINK`, or
-//!   `AF_VSOCK`; `AF_UNIX` remains allowed.
+//! - `!policy.egress_proxy`: allows `socket` only for `AF_UNIX` when Landlock
+//!   ABI V9 (`AccessFs::ResolveUnix`) is available, and denies `socket`
+//!   unconditionally on older kernels (preventing connections to host pathname
+//!   Unix sockets); allows `socketpair` only for `AF_UNIX` (and on kernels
+//!   without ABI V9 denies `SOCK_DGRAM` so a connectionless pair cannot
+//!   `sendto`/`connect` a host pathname datagram socket). All other families
+//!   fail with `-EPERM`.
 //! - `policy.egress_proxy`: allows `socket` only for `AF_INET`, `AF_INET6`,
 //!   `AF_NETLINK` with `NETLINK_ROUTE` (`arg 2 == 0`), and (when Landlock ABI V9
-//!   is available) `AF_UNIX`; allows `socketpair` only for `AF_UNIX`. All other
-//!   families and netlink protocols fail with `-EPERM`.
+//!   is available) `AF_UNIX`; allows `socketpair` only for `AF_UNIX` (denying
+//!   `SOCK_DGRAM` on kernels without ABI V9). All other families and netlink
+//!   protocols fail with `-EPERM`.
 //! - Every policy: denies `clone` when `arg 0` sets any `CLONE_NEW*`
 //!   namespace flag, and installs a secondary filter on `clone3` returning
 //!   `-ENOSYS` so glibc falls back to `clone`, whose flags seccomp can read.
@@ -236,29 +241,74 @@ fn build_namespace_clone_rules() -> Result<Vec<SeccompRule>, SandboxError> {
 /// `NETLINK_ROUTE` protocol number from `<linux/netlink.h>`.
 const NETLINK_ROUTE: libc::c_int = 0;
 
-/// Build OR-bound rules matching blocked network address families in `arg 0`
-/// (`Dword` to defeat upper-32-bit padding bypasses).
-fn build_blocked_socket_rules() -> Result<Vec<SeccompRule>, SandboxError> {
-    const BLOCKED_FAMILIES: [libc::c_int; 5] = [
-        libc::AF_INET,
-        libc::AF_INET6,
-        libc::AF_PACKET,
-        libc::AF_NETLINK,
-        libc::AF_VSOCK,
-    ];
-    let mut rules = Vec::with_capacity(BLOCKED_FAMILIES.len());
-    for family in BLOCKED_FAMILIES {
-        let cond =
-            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family as u64)
-                .map_err(|e| SandboxError::Apply {
-                    reason: format!("seccomp socket condition failed: {e}"),
-                })?;
-        let rule = SeccompRule::new(vec![cond]).map_err(|e| SandboxError::Apply {
-            reason: format!("seccomp socket rule failed: {e}"),
+/// Bitmask for the base socket type in `socket(2)` / `socketpair(2)` `arg 1`
+/// (`SOCK_TYPE_MASK` in `<linux/net.h>`), stripping `SOCK_NONBLOCK`/`SOCK_CLOEXEC`.
+const SOCK_TYPE_MASK: u64 = 0xf;
+
+/// Build an allowlist deny rule matching `arg 0 (Dword) != AF_UNIX`.
+///
+/// Used for `socket(2)` on no-network trees when Landlock ABI V9
+/// (`AccessFs::ResolveUnix`) is active, and as the base rule for `socketpair(2)`.
+fn build_af_unix_only_rules(syscall_label: &str) -> Result<Vec<SeccompRule>, SandboxError> {
+    let cond = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        libc::AF_UNIX as u64,
+    )
+    .map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp {syscall_label} AF_UNIX condition failed: {e}"),
+    })?;
+    let rule = SeccompRule::new(vec![cond]).map_err(|e| SandboxError::Apply {
+        reason: format!("seccomp {syscall_label} AF_UNIX rule failed: {e}"),
+    })?;
+    Ok(vec![rule])
+}
+
+/// Build `socketpair(2)` allowlist deny rules.
+///
+/// Always denies any family other than `AF_UNIX`. When `allow_unix_dgram` is
+/// `false` (kernel lacks Landlock ABI V9 `AccessFs::ResolveUnix`), also denies
+/// `SOCK_DGRAM` (masked against `SOCK_TYPE_MASK` so `SOCK_CLOEXEC`/`SOCK_NONBLOCK`
+/// cannot bypass it): on Linux, a `SOCK_DGRAM` `AF_UNIX` pair is connectionless
+/// and could `sendto(2)`/`connect(2)` a host pathname datagram socket (such as
+/// `/dev/log` or `/run/systemd/journal/socket`), whereas `SOCK_STREAM` and
+/// `SOCK_SEQPACKET` pairs remain permanently connected to each other.
+fn build_socketpair_rules(allow_unix_dgram: bool) -> Result<Vec<SeccompRule>, SandboxError> {
+    let mut rules = build_af_unix_only_rules("socketpair")?;
+    if !allow_unix_dgram {
+        let dgram_cond = SeccompCondition::new(
+            1,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
+            libc::SOCK_DGRAM as u64,
+        )
+        .map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp socketpair SOCK_DGRAM condition failed: {e}"),
         })?;
-        rules.push(rule);
+        let dgram_rule = SeccompRule::new(vec![dgram_cond]).map_err(|e| SandboxError::Apply {
+            reason: format!("seccomp socketpair SOCK_DGRAM rule failed: {e}"),
+        })?;
+        rules.push(dgram_rule);
     }
     Ok(rules)
+}
+
+/// Build `socket(2)` allowlist deny rules for no-network trees
+/// (`egress_proxy = false`).
+///
+/// - When `allow_unix` is `false` (kernel lacks Landlock ABI V9
+///   `AccessFs::ResolveUnix`), returns an empty rule list so `socket(2)` is
+///   denied unconditionally with `-EPERM`, closing host pathname Unix socket
+///   access (`socketpair(AF_UNIX)` remains allowed for anonymous local IPC).
+/// - When `allow_unix` is `true` (Landlock ABI V9+ enforces `ResolveUnix`),
+///   allows ONLY `AF_UNIX` and denies every other address family with `-EPERM`.
+fn build_no_network_socket_rules(allow_unix: bool) -> Result<Vec<SeccompRule>, SandboxError> {
+    if allow_unix {
+        build_af_unix_only_rules("socket")
+    } else {
+        Ok(vec![])
+    }
 }
 
 /// Build `socket(2)` allowlist deny rules for proxied trees (`egress_proxy = true`).
@@ -341,23 +391,6 @@ fn build_proxied_socket_rules(allow_unix: bool) -> Result<Vec<SeccompRule>, Sand
     Ok(vec![family_rule, non_route_netlink])
 }
 
-/// Build `socketpair(2)` allowlist deny rule for proxied trees: allow ONLY `AF_UNIX`.
-fn build_proxied_socketpair_rules() -> Result<Vec<SeccompRule>, SandboxError> {
-    let cond = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::Ne,
-        libc::AF_UNIX as u64,
-    )
-    .map_err(|e| SandboxError::Apply {
-        reason: format!("seccomp socketpair AF_UNIX condition failed: {e}"),
-    })?;
-    let rule = SeccompRule::new(vec![cond]).map_err(|e| SandboxError::Apply {
-        reason: format!("seccomp proxied socketpair rule failed: {e}"),
-    })?;
-    Ok(vec![rule])
-}
-
 /// Build the primary `-EPERM` filter and the secondary `-ENOSYS` `clone3`
 /// fallback filter for `policy` in the parent process.
 #[allow(clippy::unnecessary_cast)]
@@ -381,21 +414,22 @@ fn build_filters(policy: &SandboxPolicy) -> Result<(BpfProgram, BpfProgram), San
         rules.insert(syscall, vec![]);
     }
 
+    let allow_unix = crate::linux::landlock_abi_v9_available();
     if policy.egress_proxy {
-        let allow_unix = crate::linux::landlock_abi_v9_available();
         rules.insert(
             libc::SYS_socket as i64,
             build_proxied_socket_rules(allow_unix)?,
         );
-        rules.insert(
-            libc::SYS_socketpair as i64,
-            build_proxied_socketpair_rules()?,
-        );
     } else {
-        for syscall in [libc::SYS_socket as i64, libc::SYS_socketpair as i64] {
-            rules.insert(syscall, build_blocked_socket_rules()?);
-        }
+        rules.insert(
+            libc::SYS_socket as i64,
+            build_no_network_socket_rules(allow_unix)?,
+        );
     }
+    rules.insert(
+        libc::SYS_socketpair as i64,
+        build_socketpair_rules(allow_unix)?,
+    );
 
     // `unshare` and `setns` are baseline-denied, so `clone` must not create
     // namespaces either. These rules apply on every policy.
@@ -515,10 +549,7 @@ pub fn build_env_tree_seccomp(allow_unix: bool) -> Result<EnvTreeSeccompFilter, 
         build_proxied_socket_rules(allow_unix)?,
     );
     if allow_unix {
-        rules.insert(
-            libc::SYS_socketpair as i64,
-            build_proxied_socketpair_rules()?,
-        );
+        rules.insert(libc::SYS_socketpair as i64, build_socketpair_rules(true)?);
     } else {
         rules.insert(libc::SYS_socketpair as i64, vec![]);
     }
@@ -616,13 +647,25 @@ mod tests {
     }
 
     #[test]
-    fn proxied_socket_rules_build_for_both_unix_modes() {
-        let with_unix = build_proxied_socket_rules(true).expect("with AF_UNIX");
+    fn socket_rules_build_for_both_unix_modes() {
+        let with_unix = build_proxied_socket_rules(true).expect("proxied with AF_UNIX");
         assert_eq!(with_unix.len(), 2);
-        let without_unix = build_proxied_socket_rules(false).expect("without AF_UNIX");
+        let without_unix = build_proxied_socket_rules(false).expect("proxied without AF_UNIX");
         assert_eq!(without_unix.len(), 2);
-        let pair_rules = build_proxied_socketpair_rules().expect("socketpair");
-        assert_eq!(pair_rules.len(), 1);
+
+        let no_net_with_unix = build_no_network_socket_rules(true).expect("no-net with AF_UNIX");
+        assert_eq!(no_net_with_unix.len(), 1);
+        let no_net_without_unix =
+            build_no_network_socket_rules(false).expect("no-net without AF_UNIX");
+        assert!(
+            no_net_without_unix.is_empty(),
+            "no-net without ABI V9 must deny socket(2) unconditionally"
+        );
+
+        let pair_with_dgram = build_socketpair_rules(true).expect("socketpair with dgram");
+        assert_eq!(pair_with_dgram.len(), 1);
+        let pair_without_dgram = build_socketpair_rules(false).expect("socketpair without dgram");
+        assert_eq!(pair_without_dgram.len(), 2);
     }
 
     /// The baseline deny set has no duplicate syscalls and matches the expected count.

@@ -13,6 +13,10 @@ use tempfile::tempdir;
 
 #[cfg(target_os = "linux")]
 const PROBE_ENV: &str = "AXP_SECCOMP_PROBE";
+#[cfg(target_os = "linux")]
+const PROBE_SOCK_ENV: &str = "AXP_SECCOMP_PROBE_SOCK";
+#[cfg(target_os = "linux")]
+const PROBE_DGRAM_SOCK_ENV: &str = "AXP_SECCOMP_PROBE_DGRAM_SOCK";
 
 #[cfg(target_os = "linux")]
 fn assert_eperm(label: &str, rc: libc::c_long) {
@@ -98,6 +102,12 @@ fn probe_network_denied() {
         ("socket(AF_NETLINK)", libc::AF_NETLINK, libc::SOCK_DGRAM),
         ("socket(AF_PACKET)", libc::AF_PACKET, libc::SOCK_DGRAM),
         ("socket(AF_VSOCK)", libc::AF_VSOCK, libc::SOCK_STREAM),
+        ("socket(AF_ALG)", libc::AF_ALG, libc::SOCK_SEQPACKET),
+        (
+            "socket(AF_BLUETOOTH)",
+            libc::AF_BLUETOOTH,
+            libc::SOCK_STREAM,
+        ),
     ] {
         // SAFETY: `socket` creates no state on denial; unexpected fds are closed.
         let fd = unsafe { libc::socket(domain, ty, 0) };
@@ -108,11 +118,22 @@ fn probe_network_denied() {
         assert_eperm(label, libc::c_long::from(fd));
     }
 
-    let mut blocked_sv = [-1i32; 2];
-    // SAFETY: `blocked_sv` points to writable 2-element stack storage.
-    let rc =
-        unsafe { libc::socketpair(libc::AF_INET, libc::SOCK_STREAM, 0, blocked_sv.as_mut_ptr()) };
-    assert_eperm("socketpair(AF_INET)", libc::c_long::from(rc));
+    for (label, domain, ty) in [
+        ("socketpair(AF_INET)", libc::AF_INET, libc::SOCK_STREAM),
+        ("socketpair(AF_ALG)", libc::AF_ALG, libc::SOCK_SEQPACKET),
+    ] {
+        let mut blocked_sv = [-1i32; 2];
+        // SAFETY: `blocked_sv` points to writable 2-element stack storage.
+        let rc = unsafe { libc::socketpair(domain, ty, 0, blocked_sv.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: unexpected success populated both fds; close before failing.
+            unsafe {
+                libc::close(blocked_sv[0]);
+                libc::close(blocked_sv[1]);
+            }
+        }
+        assert_eperm(label, libc::c_long::from(rc));
+    }
 
     #[cfg(target_pointer_width = "64")]
     {
@@ -142,6 +163,69 @@ fn probe_network_denied() {
     unsafe {
         libc::close(unix_sv[0]);
         libc::close(unix_sv[1]);
+    }
+
+    // Host pathname Unix socket connect must be denied:
+    // - On kernels < Landlock ABI 9: `socket(AF_UNIX)` fails with `EPERM`.
+    // - On kernels >= Landlock ABI 9: `connect()` to a host socket fails with `EACCES`/`EPERM`.
+    if let Ok(sock_path) = std::env::var(PROBE_SOCK_ENV) {
+        // SAFETY: `socket(AF_UNIX)` is either denied by seccomp or closed below.
+        let ufd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if ufd < 0 {
+            assert_eperm(
+                "socket(AF_UNIX) without ResolveUnix",
+                libc::c_long::from(ufd),
+            );
+        } else {
+            let connect_err = std::os::unix::net::UnixStream::connect(&sock_path)
+                .expect_err("connect to host pathname Unix socket must be denied");
+            // SAFETY: `ufd` is a valid fd owned by this probe.
+            unsafe { libc::close(ufd) };
+            assert!(
+                matches!(
+                    connect_err.raw_os_error(),
+                    Some(libc::EACCES) | Some(libc::EPERM)
+                ),
+                "expected EACCES or EPERM connecting to host Unix socket, got {connect_err:?}"
+            );
+        }
+    }
+
+    // Host pathname Unix datagram socket send must also be denied:
+    // - On kernels < Landlock ABI 9: `socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC)` fails with `EPERM`.
+    // - On kernels >= Landlock ABI 9: Landlock `ResolveUnix` denies `send_to()` with `EACCES`/`EPERM`.
+    if let Ok(dgram_path) = std::env::var(PROBE_DGRAM_SOCK_ENV) {
+        let mut dgram_sv = [-1i32; 2];
+        // SAFETY: `dgram_sv` points to writable 2-element stack storage.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                dgram_sv.as_mut_ptr(),
+            )
+        };
+        if rc < 0 {
+            assert_eperm(
+                "socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC) without ResolveUnix",
+                libc::c_long::from(rc),
+            );
+        } else {
+            // SAFETY: `socketpair` succeeded and populated both fds; close peer fd and wrap [0].
+            unsafe { libc::close(dgram_sv[1]) };
+            use std::os::fd::FromRawFd;
+            let sock = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(dgram_sv[0]) };
+            let send_err = sock
+                .send_to(b"probe", &dgram_path)
+                .expect_err("send_to host pathname Unix datagram socket must be denied");
+            assert!(
+                matches!(
+                    send_err.raw_os_error(),
+                    Some(libc::EACCES) | Some(libc::EPERM)
+                ),
+                "expected EACCES or EPERM sending to host Unix datagram socket, got {send_err:?}"
+            );
+        }
     }
 }
 
@@ -461,9 +545,11 @@ async fn seccomp_filter_active_under_kernel_lsm() {
     }
 }
 
-/// `egress_proxy == false` denies `AF_INET`, `AF_INET6`, `AF_NETLINK`,
-/// `AF_PACKET`, `AF_VSOCK`, `socketpair(AF_INET)`, and upper-32-bit bypasses
-/// with `EPERM`, while keeping `AF_UNIX` `socketpair` allowed.
+/// `egress_proxy == false` enforces a strict socket allowlist: denies all
+/// non-Unix families (`AF_INET`, `AF_INET6`, `AF_NETLINK`, `AF_PACKET`,
+/// `AF_VSOCK`, `AF_ALG`, `AF_BLUETOOTH`), upper-32-bit bypasses, and host
+/// pathname Unix stream/datagram sockets (even inside a granted workspace
+/// directory), while keeping `AF_UNIX` `SOCK_STREAM` `socketpair` allowed.
 #[tokio::test]
 async fn seccomp_denies_network_when_disallowed() {
     if !require_landlock("seccomp_denies_network_when_disallowed") {
@@ -472,7 +558,46 @@ async fn seccomp_denies_network_when_disallowed() {
 
     #[cfg(target_os = "linux")]
     {
-        run_kernel_lsm_probe(true, false, "net_deny", "SECCOMP_PROBE_NET_DENY_OK").await;
+        let ws = tempdir().expect("workspace tempdir");
+        let host_sock = ws.path().join("host.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&host_sock).expect("bind host unix socket");
+        let host_dgram = ws.path().join("host_dgram.sock");
+        let _dgram_listener = std::os::unix::net::UnixDatagram::bind(&host_dgram)
+            .expect("bind host unix dgram socket");
+
+        let exe = std::env::current_exe().expect("resolve current_exe");
+        let policy = SandboxPolicy::from_parts(
+            EnforcementTier::KernelLsm,
+            vec![ws.path().to_path_buf(), exe.clone()],
+            vec![ws.path().to_path_buf()],
+            true,
+            false,
+        );
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.arg("--exact")
+            .arg("seccomp_probe_child")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(PROBE_ENV, "net_deny")
+            .env(PROBE_SOCK_ENV, &host_sock)
+            .env(PROBE_DGRAM_SOCK_ENV, &host_dgram)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let handoff = policy.apply(&mut cmd).expect("apply policy");
+        let out = cmd.output().await.expect("spawn seccomp probe child");
+        let _listeners = handoff.finish();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child failed for mode net_deny: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        assert!(
+            stdout.contains("SECCOMP_PROBE_NET_DENY_OK"),
+            "missing marker in stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }
 

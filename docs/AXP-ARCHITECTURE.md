@@ -275,7 +275,7 @@ The agent requests capabilities **abstractly**. A trusted supervisor compiles th
 
 Operating systems provide no kernel primitive for domain allowlisting. On Linux `kernel-lsm` and macOS `process-token`, AXP enforces `net.connect(<host>[:<port>])` (`net.egress_scope` guarantee) by combining a per-tree HTTP/SOCKS5 egress proxy in the supervisor with OS network confinement:
 
-- **Linux (`kernel-lsm`):** isolates each proxied process tree in a user and network namespace with no external routes, applies Landlock ABI 9 Unix socket resolution restrictions (falling back to blocking `socket(AF_UNIX)` on older kernels) plus seccomp filtering, drops all capabilities after namespace setup, and hides `/etc/resolv.conf` and `/etc/hosts`.
+- **Linux (`kernel-lsm`):** applies Landlock ABI 9 Unix socket resolution restrictions (falling back to blocking `socket(AF_UNIX)` via seccomp on older kernels for all trees, whether or not `net.connect` is granted) plus seccomp socket-family allowlisting; isolates each proxied process tree in a user and network namespace with no external routes, drops all capabilities after namespace setup, and hides `/etc/resolv.conf` and `/etc/hosts`.
 - **macOS (`process-token`):** restricts Seatbelt profiles to loopback-only networking and a minimal non-networking `mach-lookup` allowlist.
 - **Windows (`process-token`):** no egress backend. `net.connect` fails closed with `grant_unenforced` and `details.cause` `egress_backend_unavailable`.
 
