@@ -60,6 +60,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Security
 
+- On Linux `kernel-lsm`, jobs without a `net.connect` grant can no longer connect to host pathname Unix sockets (such as container engine sockets, SSH agents, or `axp serve --socket`) on kernels before Linux 7.1 (Landlock ABI 9). Seccomp now uses a strict socket-family allowlist for all trees, blocking `socket(2)` on pre-ABI-9 kernels while keeping `socketpair(AF_UNIX)` available for local anonymous IPC.
 - The Rust client and the command line no longer follow redirects. A redirect to another host could expose your session token. You now get an error that shows the new address. If your server redirects, connect to its final address instead.
 - Unauthenticated MCP mode now accepts only loopback connections from the same machine. Do not expose it behind a reverse proxy.
 - Updated `wasmtime` to `36.0.25` to fix two host-crash and heap-corruption vulnerabilities in WebAssembly `code` jobs (`RUSTSEC-2026-0691`, `RUSTSEC-2026-0693`).
@@ -312,8 +313,8 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.3...HEAD
-[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.3
+[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.4...HEAD
+[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.4
 [0.10.2]: https://github.com/ml-rust/axp/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ml-rust/axp/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/axp/compare/v0.9.0...v0.10.0

@@ -80,7 +80,7 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 Rust 1.88 or later is required.
 
 ```bash
-cargo install axp-cli --version 1.0.0-beta.3
+cargo install axp-cli --version 1.0.0-beta.4
 ```
 
 This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo never picks a pre-release by itself, so name the version.
@@ -95,8 +95,8 @@ gh attestation verify axp-linux-x86_64 -R ml-rust/axp # needs a recent GitHub CL
 To embed AXP or call it from Rust, add the crates you need:
 
 ```bash
-cargo add axp-core@0.11.0-beta.3 axp-transport@0.11.0-beta.3   # runtime and HTTP server
-cargo add axp-client@1.0.0-beta.3                              # client
+cargo add axp-core@0.11.0-beta.4 axp-transport@0.11.0-beta.4   # runtime and HTTP server
+cargo add axp-client@1.0.0-beta.4                              # client
 ```
 
 | Crate | Version | Default features | Optional features |
