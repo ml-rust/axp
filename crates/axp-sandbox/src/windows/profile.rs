@@ -12,6 +12,64 @@ use crate::windows::WindowsSandboxError;
 /// Prefix of every AXP AppContainer profile name (RFC 0007 §2).
 pub const PROFILE_NAME_PREFIX: &str = "axp.";
 
+/// Minimum age before an `axp-*.tmp` staging file is considered abandoned and
+/// eligible for removal, avoiding races with concurrent `axp` startups between
+/// closing the temp file and renaming it into place.
+const STALE_HELPER_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Remove stale content-addressed helper binaries (`axp-*.exe`) and abandoned
+/// staging files (`axp-*.tmp` older than 5 minutes) from `bin_dir`, keeping
+/// `keep_file_name` and ignoring unrelated files or files held open by another
+/// running `axp` process.
+pub fn sweep_stale_helper_exes(bin_dir: &Path, keep_file_name: &str) -> usize {
+    sweep_stale_helper_exes_with_age(bin_dir, keep_file_name, STALE_HELPER_TMP_AGE)
+}
+
+fn sweep_stale_helper_exes_with_age(
+    bin_dir: &Path,
+    keep_file_name: &str,
+    tmp_min_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return 0;
+    };
+    let my_pid = std::process::id().to_string();
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == keep_file_name || !name.starts_with("axp-") {
+            continue;
+        }
+        if name.ends_with(".tmp") {
+            // Filename shape: `axp-<hash>.<pid>.<nonce>.tmp`. Skip files owned
+            // by our own live PID or modified more recently than `tmp_min_age`.
+            let parts: Vec<&str> = name.split('.').collect();
+            if parts.len() == 4 && parts[1] == my_pid {
+                continue;
+            }
+            let age_ok = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= tmp_min_age);
+            if !age_ok {
+                continue;
+            }
+        } else if !name.ends_with(".exe") {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Validated Windows AppContainer profile name of the form `axp.<12hex>.<32hex>`.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -1386,6 +1444,9 @@ mod win {
             && verify_file_matches_hash(&mut existing, &exe_hash).unwrap_or(false)
         {
             apply_dacl_to_path(&dest, false)?;
+            if let Some(keep_name) = dest.file_name().and_then(|n| n.to_str()) {
+                let _ = sweep_stale_helper_exes(&bin_dir, keep_name);
+            }
             return Ok(dest);
         }
 
@@ -1469,6 +1530,9 @@ mod win {
 
         // Verify the final destination via an open handle.
         let _held = verify_private_helper_exe(&dest)?;
+        if let Some(keep) = dest.file_name().and_then(|n| n.to_str()) {
+            let _ = sweep_stale_helper_exes(&bin_dir, keep);
+        }
         Ok(dest)
     }
 
@@ -1635,5 +1699,35 @@ mod tests {
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn sweep_stale_helper_exes_removes_old_helpers_and_preserves_fresh_tmp_and_current() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let current = dir.path().join("axp-current.exe");
+        let stale_exe = dir.path().join("axp-stale.exe");
+        let fresh_tmp = dir.path().join("axp-stale.999999.0001.tmp");
+        let unrelated = dir.path().join("notes.txt");
+        std::fs::write(&current, b"cur").unwrap();
+        std::fs::write(&stale_exe, b"old").unwrap();
+        std::fs::write(&fresh_tmp, b"tmp").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        // Default sweep preserves fresh `.tmp` files so concurrent startups cannot race.
+        let removed = sweep_stale_helper_exes(dir.path(), "axp-current.exe");
+        assert_eq!(removed, 1);
+        assert!(current.exists());
+        assert!(!stale_exe.exists());
+        assert!(fresh_tmp.exists());
+        assert!(unrelated.exists());
+
+        // With zero age threshold, `.tmp` owned by another PID is swept cleanly.
+        let removed_tmp = sweep_stale_helper_exes_with_age(
+            dir.path(),
+            "axp-current.exe",
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(removed_tmp, 1);
+        assert!(!fresh_tmp.exists());
     }
 }

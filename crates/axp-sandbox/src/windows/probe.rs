@@ -81,6 +81,15 @@ pub fn select_windows_probe_mode(
                 }
             }
         }
+        WindowsAppContainerMode::LpacOnly => {
+            if lpac_ok {
+                WindowsProbeMode::Lpac
+            } else {
+                WindowsProbeMode::Unavailable {
+                    dev_none_available: true,
+                }
+            }
+        }
         WindowsAppContainerMode::Standard => {
             if standard_ok {
                 WindowsProbeMode::Standard
@@ -2472,7 +2481,10 @@ mod win {
         let mut lpac_ok = false;
         let mut standard_ok = false;
 
-        if mode == WindowsAppContainerMode::Auto {
+        if matches!(
+            mode,
+            WindowsAppContainerMode::Auto | WindowsAppContainerMode::LpacOnly
+        ) {
             report.lpac_attempted = true;
             let (ok, failures) = run_appcontainer_pass(
                 true,
@@ -2485,15 +2497,22 @@ mod win {
             .await;
             lpac_ok = ok;
             if !ok {
-                eprintln!(
-                    "axp-sandbox: Windows LPAC startup checks failed ({}); falling back to standard AppContainer",
-                    failures.join("; ")
-                );
+                if mode == WindowsAppContainerMode::LpacOnly {
+                    eprintln!(
+                        "axp-sandbox: Windows LPAC startup checks failed ({}); failing closed because mode is `lpac`",
+                        failures.join("; ")
+                    );
+                } else {
+                    eprintln!(
+                        "axp-sandbox: Windows LPAC startup checks failed ({}); falling back to standard AppContainer",
+                        failures.join("; ")
+                    );
+                }
             }
             report.lpac_failed_checks = failures;
         }
 
-        if !lpac_ok {
+        if !lpac_ok && mode != WindowsAppContainerMode::LpacOnly {
             report.standard_attempted = true;
             let (ok, failures) = run_appcontainer_pass(
                 false,
@@ -3064,5 +3083,25 @@ mod tests {
         let out_parsed: CheckerSuiteOutput =
             serde_json::from_str(&out_json).expect("deserialize CheckerSuiteOutput");
         assert_eq!(out_parsed, out);
+    }
+
+    #[test]
+    fn select_windows_probe_mode_lpac_only_refuses_standard_fallback() {
+        assert_eq!(
+            select_windows_probe_mode(WindowsAppContainerMode::LpacOnly, true, true, true),
+            WindowsProbeMode::Lpac
+        );
+        assert_eq!(
+            select_windows_probe_mode(WindowsAppContainerMode::LpacOnly, false, true, true),
+            WindowsProbeMode::Unavailable {
+                dev_none_available: true
+            }
+        );
+        assert_eq!(
+            select_windows_probe_mode(WindowsAppContainerMode::LpacOnly, true, true, false),
+            WindowsProbeMode::Unavailable {
+                dev_none_available: false
+            }
+        );
     }
 }
