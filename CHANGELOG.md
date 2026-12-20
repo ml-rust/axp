@@ -19,6 +19,9 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - `axp serve --min-protocol-version <VERSION>` to reject older protocol versions (for example, pass `1.0.0` to refuse `0.2.0` clients).
 - `axp serve --allow-code-jobs` to opt in to WebAssembly `code` jobs.
 - `axp serve --max-capability <CAP>` (repeatable) to cap the capabilities a session can request (for example, `--max-capability 'fs.read($workspace)'` keeps file reads inside the workspace).
+- `axp serve --approve <CAP>` (repeatable) to require interactive approval before starting command jobs (`proc.spawn`) or specific tools (`tool:<name>`), in addition to tools marked `requires_approval`. Rejected or timed-out jobs fail cleanly without spawning a process, and `code` jobs cannot bypass approval gates.
+- `axp serve --windows-appcontainer-mode <auto|lpac|standard>` on Windows so operators can require Less Privileged AppContainer (`lpac`) and fail closed instead of falling back to Standard AppContainer.
+- Durable session audit logs (`--state-dir`) now persist across server restarts, record an `audit_truncated` marker and `truncated` flag when old entries roll off, and support cursor pagination via `after_seq` and `limit` (with per-event sequence numbers and `has_more`).
 - Denied jobs now appear in the session audit log as `job_denied` events naming the missing capability.
 - The discovery document now advertises all supported protocol versions.
 - Strict request validation on `1.x` sessions: unknown fields, duplicate fields, unknown enum values, and integers above `2^53 - 1` are rejected with the offending field named.
@@ -47,6 +50,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Starting the server against a corrupt or truncated state database now fails cleanly instead of starting with empty state.
 - Output from jobs that finished while the server was offline is now preserved and replayed after restart.
 - Reading the audit log of a session restored after a server restart no longer fails with an internal error; it now returns normally and includes a `session_restored` event.
+- Windows: startup now cleans up old cached helper binaries in `%LOCALAPPDATA%\axp\state\bin` so upgrades do not leave stale copies behind.
 - Closing an egress proxy now tears down its active tunnels.
 - Terminal channels now close cleanly and release their control lease if reconnecting to a keeper fails.
 - Prebuilt Linux release binaries now run on Ubuntu 22.04 and Debian 12 (up to `1.0.0-beta.1` they required glibc 2.38).
@@ -305,8 +309,8 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.2...HEAD
-[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.2
+[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.3...HEAD
+[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.3
 [0.10.2]: https://github.com/ml-rust/axp/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ml-rust/axp/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/axp/compare/v0.9.0...v0.10.0

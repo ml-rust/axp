@@ -80,12 +80,12 @@ The methods, parameters and error codes are in [docs/RUNTIME-API.md](docs/RUNTIM
 Rust 1.88 or later is required.
 
 ```bash
-cargo install axp-cli --version 1.0.0-beta.2
+cargo install axp-cli --version 1.0.0-beta.3
 ```
 
 This installs the `axp` binary: the server (`axp serve`) and a command-line client. Cargo never picks a pre-release by itself, so name the version.
 
-The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). The beta is marked as a pre-release there. The Linux program of `1.0.0-beta.2` needs glibc 2.38 or later, such as Ubuntu 24.04 or Debian 13. On an older system, use `cargo install`. Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
+The [releases page](https://github.com/ml-rust/axp/releases) has ready-made programs for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64). The beta is marked as a pre-release there. The Linux binary runs on Ubuntu 22.04 and Debian 12 or later. Releases after `0.10.1` also have the checksum file `SHA256SUMS-axp` and a signed build record for each program. Check a download before you run it:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS-axp     # macOS: shasum -a 256
@@ -95,8 +95,8 @@ gh attestation verify axp-linux-x86_64 -R ml-rust/axp # needs a recent GitHub CL
 To embed AXP or call it from Rust, add the crates you need:
 
 ```bash
-cargo add axp-core@0.11.0-beta.2 axp-transport@0.11.0-beta.2   # runtime and HTTP server
-cargo add axp-client@1.0.0-beta.2                              # client
+cargo add axp-core@0.11.0-beta.3 axp-transport@0.11.0-beta.3   # runtime and HTTP server
+cargo add axp-client@1.0.0-beta.3                              # client
 ```
 
 | Crate | Version | Default features | Optional features |
