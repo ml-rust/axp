@@ -10,8 +10,8 @@ AXP is a protocol layer. It is not an agent harness, a remote desktop product or
 
 There are two ways to use AXP:
 
-- **Native AXP (recommended):** the agent speaks AXP directly, reading a compact tool index and loading a tool's schema only on demand, with explicit session grants, OS sandboxing, streaming jobs, interactive approvals, durable sessions, and audit.
-- **AXP MCP server (`/mcp`):** a compatibility bridge for MCP-only clients (such as Claude Code or ChatGPT). It keeps AXP's execution, sandboxing, grants, and audit, while trading away on-demand schema loading and streaming because MCP pulls every tool schema upfront on `tools/list` and buffers `tools/call`.
+- **Native AXP (recommended):** connect directly via the AXP HTTP/JSON-RPC API or SDK — or, if the agent has a shell, use the **`axp` CLI**. You get a compact tool index with on-demand schema loading, explicit session grants, OS sandboxing, streaming jobs, interactive approvals, durable sessions, and audit.
+- **AXP MCP server (`/mcp`):** for environments without a shell or a native AXP client (such as hosted chat apps that only connect to tools over MCP). It keeps AXP's execution, sandboxing, grants, and audit, while trading away on-demand schema loading and streaming because MCP pulls every tool schema upfront on `tools/list` and buffers `tools/call`. If your agent has a shell, prefer the `axp` CLI.
 
 ## Public beta
 
@@ -235,7 +235,7 @@ Call `axp_sandbox::probe_capabilities()` to see which tiers a host enforces. A s
 
 ## Using AXP with MCP clients
 
-Native AXP is the recommended path. When an agent host only speaks MCP today, `axp serve` also exposes an **AXP MCP server** at `POST <base>/mcp` and `DELETE <base>/mcp` for tools, host state, and `artifact://<id>` reads.
+Native AXP (or the `axp` CLI when the agent has a shell) is the recommended path. For agents without a shell or native AXP client, `axp serve` also exposes an **AXP MCP server** at `POST <base>/mcp` and `DELETE <base>/mcp` for tools, host state, and `artifact://<id>` reads.
 
 Know the tradeoffs of the `/mcp` compatibility bridge:
 - `tools/list` returns every authorized tool's full JSON schema upfront (losing AXP's on-demand `axp.index` / `axp.describe` context savings).
