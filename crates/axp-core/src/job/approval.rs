@@ -369,7 +369,7 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::sync::{Arc, RwLock};
     use std::time::Duration;

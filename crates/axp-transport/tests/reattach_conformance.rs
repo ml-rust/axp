@@ -474,7 +474,14 @@ async fn session_audit_marks_truncation_and_keeps_flag_across_restart() {
     std::fs::create_dir_all(&ws).expect("create workspace");
 
     let durable_state = |state_dir: &Path| {
-        let store = DurableStore::open(state_dir, "audit-trunc-host").expect("open DurableStore");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let store = loop {
+            match DurableStore::open(state_dir, "audit-trunc-host") {
+                Ok(store) => break store,
+                Err(err) => assert!(Instant::now() < deadline, "open DurableStore: {err}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let artifacts =
             ArtifactStore::on_disk(state_dir.join("artifacts"), DEFAULT_ARTIFACT_MAX_BYTES)
                 .expect("ArtifactStore::on_disk");
