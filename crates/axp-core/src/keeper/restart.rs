@@ -448,6 +448,8 @@ mod tests {
             bound_environment: None,
             ephemeral_workspace: None,
             ended: false,
+            audit_truncated: false,
+            next_audit_seq: 0,
         }
     }
 

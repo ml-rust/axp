@@ -17,6 +17,7 @@ const SCHEMA_VERSION: u64 = 2;
 
 const DB_FILE: &str = "axp-state.redb";
 const JOBS_DIR: &str = "jobs";
+const SESSIONS_DIR: &str = "sessions";
 /// One spawn log per job or channel, named by its id. The leader of each
 /// process group the host starts writes its identity there before `exec`.
 const SPAWN_DIR: &str = "spawn";
@@ -311,6 +312,7 @@ impl DurableStore {
         let dir = dir.as_ref().to_path_buf();
         create_private_dir(&dir)?;
         create_private_dir(&dir.join(JOBS_DIR))?;
+        create_private_dir(&dir.join(SESSIONS_DIR))?;
         create_private_dir(&dir.join(SPAWN_DIR))?;
         let db_path = dir.join(DB_FILE);
         check_not_truncated_db(&db_path)?;
@@ -388,6 +390,7 @@ impl DurableStore {
         check_not_truncated_db(&db_path)?;
         create_private_dir(&dir)?;
         create_private_dir(&dir.join(JOBS_DIR))?;
+        create_private_dir(&dir.join(SESSIONS_DIR))?;
         create_private_dir(&dir.join(SPAWN_DIR))?;
         create_private_file(&db_path)?;
         let db = open_redb_catching_panic(&db_path, || Database::open(&db_path))?;
@@ -507,6 +510,31 @@ impl DurableStore {
     /// The path of a job's structured event file.
     pub(crate) fn job_events_path(&self, job_id: &JobId) -> Result<PathBuf> {
         self.job_file(job_id, "events")
+    }
+
+    /// The path of a session's durable audit log file.
+    pub(crate) fn session_audit_path(&self, session_id: &SessionId) -> Result<PathBuf> {
+        if !is_file_safe_id(session_id.as_str()) {
+            return Err(db_err(
+                &self.dir,
+                format!(
+                    "session id `{}` is not a safe file name",
+                    session_id.as_str()
+                ),
+            ));
+        }
+        Ok(self
+            .dir
+            .join(SESSIONS_DIR)
+            .join(format!("{}.audit", session_id.as_str())))
+    }
+
+    fn remove_session_audit_files(&self, ids: &[SessionId]) {
+        for id in ids {
+            if let Ok(path) = self.session_audit_path(id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     fn spawn_log_path(&self, owner: &str) -> Result<PathBuf> {
@@ -704,10 +732,10 @@ impl DurableStore {
         let path = self.db_path();
         let mut removed_jobs = Vec::new();
         let mut removed_channels = Vec::new();
+        let mut stored_sessions = std::collections::HashSet::new();
         let txn = self.begin()?;
         {
             let sessions = txn.open_table(SESSIONS).map_err(|e| db_err(&path, e))?;
-            let mut stored_sessions = std::collections::HashSet::new();
             for entry in sessions.iter().map_err(|e| db_err(&path, e))? {
                 let (k, _) = entry.map_err(|e| db_err(&path, e))?;
                 stored_sessions.insert(k.value().to_owned());
@@ -769,6 +797,17 @@ impl DurableStore {
         self.commit(txn)?;
         self.remove_job_files(&removed_jobs);
         self.remove_spawn_logs(removed_channels.iter().map(String::as_str));
+        if let Ok(entries) = std::fs::read_dir(self.dir.join(SESSIONS_DIR)) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str()
+                    && let Some(sid) = name.strip_suffix(".audit")
+                    && !stored_sessions.contains(sid)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
         Ok(removed_jobs)
     }
 
@@ -832,6 +871,7 @@ impl DurableStore {
             }
         }
         self.commit(txn)?;
+        self.remove_session_audit_files(ids);
         self.remove_job_files(&removed_jobs);
         self.remove_spawn_logs(removed_channels.iter().map(String::as_str));
         Ok(())
@@ -1238,6 +1278,8 @@ mod tests {
             bound_environment: None,
             ephemeral_workspace: None,
             ended: false,
+            audit_truncated: false,
+            next_audit_seq: 0,
         }
     }
 

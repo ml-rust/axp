@@ -334,6 +334,8 @@ async fn rfc0009_02_reserved_state_dir_rejected_on_open_and_job_start() {
             bound_environment: None,
             ephemeral_workspace: None,
             ended: false,
+            audit_truncated: false,
+            next_audit_seq: 0,
         };
         store
             .insert_session_for_test(&record)
@@ -407,9 +409,137 @@ async fn durable_restored_session_answers_session_audit() {
         .as_array()
         .expect("events must be an array");
     assert!(
+        events.iter().any(|e| e["event"] == "session_opened"),
+        "expected pre-restart session_opened event to survive restart: {events:?}"
+    );
+    assert!(
         events.iter().any(|e| e["event"] == "session_restored"),
         "expected a session_restored event: {events:?}"
     );
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|e| e["seq"].as_u64().expect("event must carry seq"))
+        .collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "expected strictly increasing seq across restart: {seqs:?}"
+    );
+
+    // Cursor pagination: page 1 with limit=1 returns has_more=true, then after_seq returns the rest.
+    let page1 = server
+        .rpc(
+            "session.audit",
+            json!({ "session_id": sid, "cap_token": token, "limit": 1 }),
+        )
+        .await;
+    assert_eq!(page1["result"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["result"]["has_more"], true);
+    let first_seq = page1["result"]["events"][0]["seq"].as_u64().unwrap();
+
+    let page2 = server
+        .rpc(
+            "session.audit",
+            json!({ "session_id": sid, "cap_token": token, "after_seq": first_seq }),
+        )
+        .await;
+    let p2_events = page2["result"]["events"].as_array().unwrap();
+    assert!(!p2_events.is_empty());
+    assert!(
+        p2_events
+            .iter()
+            .all(|e| e["seq"].as_u64().unwrap() > first_seq)
+    );
+    assert_ne!(page2["result"]["has_more"], true);
+
+    // limit=0 is rejected cleanly.
+    let bad_limit = server
+        .rpc(
+            "session.audit",
+            json!({ "session_id": sid, "cap_token": token, "limit": 0 }),
+        )
+        .await;
+    assert!(
+        bad_limit.get("error").is_some(),
+        "limit=0 must fail: {bad_limit}"
+    );
+
+    server.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_audit_marks_truncation_and_keeps_flag_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+
+    let durable_state = |state_dir: &Path| {
+        let store = DurableStore::open(state_dir, "audit-trunc-host").expect("open DurableStore");
+        let artifacts =
+            ArtifactStore::on_disk(state_dir.join("artifacts"), DEFAULT_ARTIFACT_MAX_BYTES)
+                .expect("ArtifactStore::on_disk");
+        let runtime = AxpRuntime::new().with_artifacts(artifacts);
+        runtime.enable_durable(store).expect("enable_durable");
+        AppState::with_runtime(runtime).with_policy(
+            ServerPolicy::default()
+                .with_host_id("audit-trunc-host")
+                .with_allow_dev_none(true)
+                .with_state_dir(Some(state_dir.to_path_buf()))
+                .with_reserved_config_dirs(vec![state_dir.to_path_buf()]),
+        )
+    };
+
+    let state = durable_state(&state_dir);
+    let runtime = state.runtime.clone();
+    let server = TestServer::start(state).await;
+    let (sid, token, _) = open_dev_session(&server, &ws).await;
+    {
+        let session = runtime
+            .sessions()
+            .get(&axp_proto::SessionId(sid.clone()))
+            .expect("session exists");
+        let guard = session.read().unwrap();
+        guard.set_max_audit_events(4);
+        for i in 0..6 {
+            guard.record_audit(axp_core::AuditEventKind::JobDenied {
+                required: format!("tool:t{i}"),
+            });
+        }
+    }
+    drop(runtime);
+
+    let before = server
+        .rpc(
+            "session.audit",
+            json!({ "session_id": sid, "cap_token": token }),
+        )
+        .await;
+    assert_eq!(before["result"]["truncated"], true, "{before}");
+    let before_events = before["result"]["events"].as_array().unwrap();
+    assert!(
+        before_events
+            .iter()
+            .any(|e| e["event"] == "audit_truncated"),
+        "expected audit_truncated sentinel: {before_events:?}"
+    );
+    let last_seq_before = before_events
+        .last()
+        .and_then(|e| e["seq"].as_u64())
+        .expect("last seq");
+    server.shutdown_and_wait().await;
+
+    let server = TestServer::start(durable_state(&state_dir)).await;
+    let after = server
+        .rpc(
+            "session.audit",
+            json!({ "session_id": sid, "cap_token": token, "after_seq": last_seq_before }),
+        )
+        .await;
+    assert_eq!(after["result"]["truncated"], true, "{after}");
+    let after_events = after["result"]["events"].as_array().unwrap();
+    assert_eq!(after_events.len(), 1, "{after_events:?}");
+    assert_eq!(after_events[0]["event"], "session_restored");
+    assert!(after_events[0]["seq"].as_u64().unwrap() > last_seq_before);
     server.shutdown_and_wait().await;
 }
 

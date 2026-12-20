@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://axp.dev/schemas/v1.0/session.audit.response.json",
   "title": "AXP v1.0 session.audit Response",
-  "description": "Open set: event. 1.0 defines session_opened, session_closed, session_restored, grant_acl_partial, job_started, job_denied, job_finished, approval_requested, approval_responded, egress_denied and egress_summary. A client keeps an entry with another event as unknown.",
+  "description": "Open set: event. 1.0 defines session_opened, session_closed, session_restored, audit_truncated, grant_acl_partial, job_started, job_denied, job_finished, approval_requested, approval_responded, egress_denied, egress_summary and egress_audit_truncated. A client keeps an entry with another event as unknown.",
   "type": "object",
   "required": ["events"],
   "properties": {
@@ -12,12 +12,15 @@
         "type": "object",
         "required": ["ts_millis", "event"],
         "properties": {
+          "seq": { "$ref": "common.json#/$defs/safe_u64" },
           "ts_millis": { "$ref": "common.json#/$defs/safe_u64" },
           "event": { "type": "string", "minLength": 1 }
         },
         "additionalProperties": true
       }
-    }
+    },
+    "truncated": { "type": "boolean" },
+    "has_more": { "type": "boolean" }
   },
   "additionalProperties": true
 }

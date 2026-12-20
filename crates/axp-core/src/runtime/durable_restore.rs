@@ -626,7 +626,30 @@ impl AxpRuntime {
                     .push((id.clone(), dir.clone()));
             }
             let expires_at = record.expires_at_ms.map(from_millis);
+            let persisted_next_seq = record.next_audit_seq;
+            let persisted_truncated = record.audit_truncated;
             let session = Session::from_record(record, workspace, caps, digest);
+            if let Ok(audit_path) = store.session_audit_path(&id) {
+                match crate::durable::SessionAuditFile::open_recovering(
+                    &audit_path,
+                    crate::DEFAULT_MAX_AUDIT_EVENTS,
+                ) {
+                    Ok((file, recovered)) => {
+                        session.restore_durable_audit(
+                            recovered,
+                            persisted_next_seq,
+                            persisted_truncated,
+                            file,
+                        );
+                    }
+                    Err(err) => {
+                        log_line(&format!(
+                            "cannot reopen audit log for session `{}`: {err}",
+                            id.as_str()
+                        ));
+                    }
+                }
+            }
             self.sessions.insert_restored(session)?;
             if let Some(exp) = expires_at {
                 self.schedule_expiry(id.clone(), exp);
@@ -1317,6 +1340,8 @@ mod tests {
                 bound_environment: None,
                 ephemeral_workspace: None,
                 ended: false,
+                audit_truncated: false,
+                next_audit_seq: 0,
             };
             store.insert_session_for_test(&record).expect("seed");
         }

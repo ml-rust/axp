@@ -24,11 +24,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use axp_proto::{
-    ApprovalDecision, ChannelCloseReason, ChannelId, ChannelRole, EnforcementTier, JobId,
-    JobStatusProto, NegotiatedProfile, ResourceRef, SessionId,
-};
+use axp_proto::{EnforcementTier, NegotiatedProfile, ResourceRef, SessionId};
 
+use crate::session_audit::SessionAuditLog;
+pub use crate::session_audit::{
+    AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
+};
 use crate::{
     Error, Result,
     auth::{CapToken, TokenDigest},
@@ -36,238 +37,7 @@ use crate::{
     workspace::Workspace,
 };
 
-// ── AuditEvent ────────────────────────────────────────────────────────────────
-
-/// A single immutable audit-log entry associated with a [`Session`].
-#[derive(Debug, Clone)]
-pub struct AuditEvent {
-    /// Wall-clock time when the event was recorded.
-    pub timestamp: SystemTime,
-    /// The kind of event.
-    pub kind: AuditEventKind,
-}
-
-/// The kind of audit event recorded against a session.
-///
-/// Marked `#[non_exhaustive]` so new event kinds can be added in future
-/// versions without breaking existing `match` expressions.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum AuditEventKind {
-    /// The session was opened (capabilities granted, workspace locked in).
-    SessionOpened,
-    /// The session was closed (capabilities revoked).
-    SessionClosed,
-    /// A durable host restored the session after a restart (RFC 0002 §5).
-    SessionRestored,
-    /// A Windows AppContainer ACL grant walk skipped some non-regular entries.
-    GrantAclPartial {
-        /// The grant string that was partially applied.
-        grant: String,
-        /// Number of hard-linked files skipped during the walk.
-        skipped_hard_links: u64,
-        /// Number of reparse points (symlinks/junctions) skipped during the walk.
-        skipped_reparse_points: u64,
-        /// Number of entries successfully labelled with the AppContainer ACL.
-        labelled: u64,
-    },
-    /// A job was started in this session.
-    JobStarted {
-        /// The id of the job that started.
-        job_id: JobId,
-    },
-    /// A `job.start` was refused because the session's grants do not cover it.
-    JobDenied {
-        /// The grant the job needed.
-        required: String,
-    },
-    /// A job in this session reached a terminal state.
-    JobFinished {
-        /// The id of the job that finished.
-        job_id: JobId,
-        /// The terminal status the job reached.
-        status: JobStatusProto,
-    },
-    /// A job in this session paused and requested approval.
-    ApprovalRequested {
-        /// The id of the job requesting approval.
-        job_id: JobId,
-        /// The identifier of the pending approval prompt.
-        approval_id: String,
-        /// Short summary of the pending action.
-        summary: String,
-    },
-    /// An approval prompt in this session received a response.
-    ApprovalResponded {
-        /// The id of the job that received the response.
-        job_id: JobId,
-        /// The identifier of the resolved approval prompt.
-        approval_id: String,
-        /// Decision recorded (`approve` or `reject`).
-        decision: ApprovalDecision,
-    },
-    /// A channel was opened in this session.
-    ChannelOpened {
-        /// The id of the channel that opened.
-        channel_id: ChannelId,
-        /// The channel kind (e.g. `"terminal"`).
-        kind: String,
-    },
-    /// A session attached to a channel.
-    ChannelAttached {
-        /// The id of the channel.
-        channel_id: ChannelId,
-        /// The attachment role (`observe` or `control`).
-        role: ChannelRole,
-        /// The session that attached to the channel.
-        attaching_session_id: SessionId,
-    },
-    /// A session detached from a channel.
-    ChannelDetached {
-        /// The id of the channel.
-        channel_id: ChannelId,
-        /// The attachment role (`observe` or `control`).
-        role: ChannelRole,
-        /// The session that detached from the channel.
-        attaching_session_id: SessionId,
-    },
-    /// A channel was closed.
-    ChannelClosed {
-        /// The id of the channel that closed.
-        channel_id: ChannelId,
-        /// The reason the channel closed.
-        close_reason: ChannelCloseReason,
-    },
-    /// A control lease was acquired on a channel.
-    LeaseAcquired {
-        /// The id of the channel.
-        channel_id: ChannelId,
-        /// The id of the acquired lease.
-        lease_id: axp_proto::LeaseId,
-        /// Acquisition mode, if acquired explicitly.
-        mode: Option<axp_proto::LeaseMode>,
-        /// How the lease was established.
-        origin: axp_proto::LeaseOrigin,
-        /// Optional actor kind of the lease holder.
-        actor: Option<axp_proto::LeaseActor>,
-    },
-    /// A control lease was requested on a channel.
-    LeaseRequested {
-        /// The id of the channel.
-        channel_id: ChannelId,
-        /// The id of the pending lease.
-        lease_id: axp_proto::LeaseId,
-        /// Optional actor kind of the requester.
-        actor: Option<axp_proto::LeaseActor>,
-    },
-    /// A control lease was taken over by another session.
-    LeaseTaken {
-        /// The id of the channel.
-        channel_id: ChannelId,
-        /// The id of the new lease.
-        lease_id: axp_proto::LeaseId,
-        /// The session that took control.
-        taker_session_id: SessionId,
-        /// The session that previously held control.
-        previous_holder_session_id: SessionId,
-        /// Optional actor kind of the taker.
-        actor: Option<axp_proto::LeaseActor>,
-    },
-    /// A control lease was passed between sessions.
-    LeasePassed {
-        /// The id of the channel.
-        channel_id: ChannelId,
-        /// The session passing control.
-        from_session_id: SessionId,
-        /// The session receiving control.
-        to_session_id: SessionId,
-        /// Why control was passed.
-        reason: axp_proto::LeasePassReason,
-    },
-    /// A control lease ended.
-    LeaseEnded {
-        /// The id of the channel.
-        channel_id: ChannelId,
-        /// The id of the ended lease.
-        lease_id: axp_proto::LeaseId,
-        /// Why the lease ended.
-        end_reason: axp_proto::LeaseEndReason,
-    },
-    /// An outbound network egress attempt was denied by policy.
-    EgressDenied {
-        /// The id of the job that attempted egress, if any.
-        job_id: Option<JobId>,
-        /// The id of the channel that attempted egress, if any.
-        channel_id: Option<ChannelId>,
-        /// Target hostname or IP literal.
-        host: String,
-        /// Target TCP port.
-        port: u16,
-        /// Machine-readable denial reason.
-        reason: String,
-    },
-    /// Aggregated outbound network egress summary emitted on session close or flush.
-    EgressSummary {
-        /// The id of the job associated with this summary, if any.
-        job_id: Option<JobId>,
-        /// The id of the channel associated with this summary, if any.
-        channel_id: Option<ChannelId>,
-        /// Per-destination traffic and decision counters.
-        destinations: Vec<axp_proto::EgressDestinationSummary>,
-        /// Whether destination entries were truncated due to per-summary limits.
-        truncated: bool,
-    },
-    /// Per-session egress audit cap was reached; subsequent egress audit events were dropped.
-    EgressAuditTruncated,
-    /// An environment was created.
-    EnvironmentCreated {
-        /// The id of the created environment.
-        environment_id: String,
-        /// The environment generation.
-        generation: u64,
-        /// The template used to create the environment.
-        template: String,
-    },
-    /// An environment failed.
-    EnvironmentFailed {
-        /// The id of the environment that failed.
-        environment_id: String,
-        /// The environment generation.
-        generation: u64,
-        /// Machine-readable failure cause.
-        cause: String,
-    },
-    /// An environment was removed.
-    EnvironmentRemoved {
-        /// The id of the removed environment.
-        environment_id: String,
-        /// The environment generation.
-        generation: u64,
-        /// Why the environment was removed.
-        reason: axp_proto::EnvironmentRemoveReason,
-        /// The session that removed the environment, if any.
-        by_session_id: Option<axp_proto::SessionId>,
-    },
-    /// An environment operation was denied by policy.
-    EnvironmentDenied {
-        /// The denied environment operation.
-        operation: axp_proto::EnvironmentOperation,
-        /// The template name, if applicable.
-        template: Option<String>,
-        /// The environment id, if applicable.
-        environment_id: Option<String>,
-        /// Human-readable denial reason.
-        reason: String,
-    },
-}
-
 // ── Session ───────────────────────────────────────────────────────────────────
-
-/// Default maximum number of audit events retained per session.
-pub const DEFAULT_MAX_AUDIT_EVENTS: usize = 10_000;
-
-/// Default maximum number of egress audit events recorded per session (RFC 0005 §9).
-pub const DEFAULT_MAX_EGRESS_AUDIT_EVENTS: usize = 1024;
 
 /// A live agent session binding an identity, workspace, enforcement tier, and
 /// capability grants into a single auditable unit.
@@ -312,25 +82,15 @@ pub struct Session {
     persisted_activity_ns: AtomicU64,
     /// Whether this session is in the process of closing (rejects new jobs).
     pub(crate) closing: bool,
-    /// Bounded ordered audit log (drops oldest events when full).
-    pub(crate) audit_events: std::sync::Mutex<VecDeque<AuditEvent>>,
-    /// Per-session audit caps and egress counters, guarded separately from
-    /// the main `Session` `RwLock` so `record_audit` only needs `&self`.
-    pub(crate) audit_meta: std::sync::Mutex<AuditMeta>,
+    /// Bounded ordered audit log with monotonic sequence numbers, truncation
+    /// tracking, and optional durable append-only persistence.
+    pub(crate) audit: SessionAuditLog,
     /// Bound execution environment `(environment_id, generation)` stamped at session open/delegate.
     pub bound_environment: Option<(String, u64)>,
     /// A directory the host created for this session alone and removes when it ends.
     pub ephemeral_workspace: Option<std::path::PathBuf>,
     /// Whether a durable host keeps this session across a restart.
     pub durable: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct AuditMeta {
-    max_audit_events: usize,
-    max_egress_audit_events: usize,
-    egress_audit_count: usize,
-    egress_audit_truncated: bool,
 }
 
 impl Session {
@@ -363,13 +123,7 @@ impl Session {
             last_activity_ns: AtomicU64::new(0),
             persisted_activity_ns: AtomicU64::new(0),
             closing: false,
-            audit_events: std::sync::Mutex::new(VecDeque::new()),
-            audit_meta: std::sync::Mutex::new(AuditMeta {
-                max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
-                max_egress_audit_events: DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
-                egress_audit_count: 0,
-                egress_audit_truncated: false,
-            }),
+            audit: SessionAuditLog::default(),
             bound_environment: None,
             ephemeral_workspace: None,
             durable: true,
@@ -411,14 +165,12 @@ impl Session {
                 .idle_timeout
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             last_activity_ms: to_millis(self.last_activity_at()),
-            max_egress_audit_events: self
-                .audit_meta
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .max_egress_audit_events,
+            max_egress_audit_events: self.audit.max_egress_audit_events(),
             bound_environment: self.bound_environment.clone(),
             ephemeral_workspace: self.ephemeral_workspace.clone(),
             ended: false,
+            audit_truncated: self.audit.is_truncated(),
+            next_audit_seq: self.audit.next_seq(),
         }
     }
 
@@ -470,10 +222,8 @@ impl Session {
         session.expires_at = record.expires_at_ms.map(from_millis);
         session.idle_timeout = record.idle_timeout_ms.map(Duration::from_millis);
         session
-            .audit_meta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .max_egress_audit_events = record.max_egress_audit_events;
+            .audit
+            .set_max_egress_audit_events(record.max_egress_audit_events);
         session.bound_environment = record.bound_environment;
         session.ephemeral_workspace = record.ephemeral_workspace;
         session.durable = true;
@@ -606,85 +356,59 @@ impl Session {
     /// Override the maximum number of retained audit events on this session,
     /// trimming the oldest entries if the log already exceeds `max`.
     pub fn set_max_audit_events(&self, max: usize) {
-        let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
-        meta.max_audit_events = max;
-        let mut events = self.audit_events.lock().unwrap_or_else(|p| p.into_inner());
-        while events.len() > meta.max_audit_events {
-            events.pop_front();
-        }
+        self.audit.set_max_audit_events(max);
     }
 
     /// Override the maximum number of egress audit events recorded on this session.
     pub fn set_max_egress_audit_events(&self, max: usize) {
-        self.audit_meta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .max_egress_audit_events = max;
+        self.audit.set_max_egress_audit_events(max);
+    }
+
+    /// Whether older audit entries were evicted because this session's audit
+    /// log reached its retention cap.
+    pub fn is_audit_truncated(&self) -> bool {
+        self.audit.is_truncated()
+    }
+
+    /// Attach a durable append-only audit file to this session and flush any
+    /// events already recorded in memory.
+    pub(crate) fn attach_durable_audit_file(&self, file: crate::durable::SessionAuditFile) {
+        self.audit.attach_durable_file(file, true);
+    }
+
+    /// Atomically snapshot a cursor-filtered page of audit events along with
+    /// `(truncated, has_more)`.
+    pub fn audit_snapshot(
+        &self,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> (Vec<AuditEvent>, bool, bool) {
+        self.audit.snapshot(after_seq, limit)
+    }
+
+    /// Restore bounded persisted audit entries and metadata from a durable
+    /// session's audit file and record.
+    pub(crate) fn restore_durable_audit(
+        &self,
+        recovered: crate::durable::RecoveredAuditLog,
+        persisted_next_seq: u64,
+        persisted_truncated: bool,
+        file: crate::durable::SessionAuditFile,
+    ) {
+        self.audit
+            .restore_from_durable(recovered, persisted_next_seq, persisted_truncated, file);
     }
 
     /// Append an audit event to this session's log, enforcing the per-session
     /// egress audit cap (RFC 0005 §9) and dropping the oldest entry when the
     /// overall log has reached `max_audit_events`.
     pub fn record_audit(&self, kind: AuditEventKind) {
-        let mut meta = self.audit_meta.lock().unwrap_or_else(|p| p.into_inner());
-        let max_audit_events = meta.max_audit_events;
-        if max_audit_events == 0 {
-            return;
-        }
-        let kind = match kind {
-            AuditEventKind::EgressDenied { .. } | AuditEventKind::EgressSummary { .. } => {
-                if meta.egress_audit_truncated {
-                    return;
-                }
-                if meta.egress_audit_count >= meta.max_egress_audit_events {
-                    meta.egress_audit_truncated = true;
-                    AuditEventKind::EgressAuditTruncated
-                } else {
-                    meta.egress_audit_count += 1;
-                    kind
-                }
-            }
-            AuditEventKind::EgressAuditTruncated => {
-                if meta.egress_audit_truncated {
-                    return;
-                }
-                meta.egress_audit_truncated = true;
-                kind
-            }
-            other => other,
-        };
-        fn is_egress_audit_kind(kind: &AuditEventKind) -> bool {
-            matches!(
-                kind,
-                AuditEventKind::EgressDenied { .. }
-                    | AuditEventKind::EgressSummary { .. }
-                    | AuditEventKind::EgressAuditTruncated
-            )
-        }
-
-        let mut events = self.audit_events.lock().unwrap_or_else(|p| p.into_inner());
-        if is_egress_audit_kind(&kind) {
-            while events.len() >= max_audit_events {
-                if let Some(idx) = events.iter().position(|e| is_egress_audit_kind(&e.kind)) {
-                    events.remove(idx);
-                } else {
-                    return;
-                }
-            }
-        } else {
-            while events.len() >= max_audit_events {
-                events.pop_front();
-            }
-        }
-        events.push_back(AuditEvent {
-            timestamp: SystemTime::now(),
-            kind,
-        });
+        self.audit.record(kind);
     }
 
     /// A read-only view of all audit events retained for this session.
     pub fn audit_events(&self) -> std::sync::MutexGuard<'_, VecDeque<AuditEvent>> {
-        self.audit_events.lock().unwrap_or_else(|p| p.into_inner())
+        self.audit.events()
     }
 }
 
@@ -1001,22 +725,35 @@ impl SessionStore {
         session.resources = init.options.resources;
         session.opaque_workspace = init.options.opaque_workspace;
         session
-            .audit_meta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .max_egress_audit_events = init.options.max_egress_audit_events;
+            .audit
+            .set_max_egress_audit_events(init.options.max_egress_audit_events);
         session.bound_environment = init.options.bound_environment;
         session.ephemeral_workspace = init.options.ephemeral_workspace;
         session.durable = init.options.durable && durable.is_some();
         session.record_audit(AuditEventKind::SessionOpened);
 
         // A durable session is stored before it becomes usable.
+        let mut created_audit_path: Option<std::path::PathBuf> = None;
         if let Some(store) = &durable {
-            store.put_session(&session.to_record())?;
+            if session.durable {
+                let audit_path = store.session_audit_path(&session.id)?;
+                let audit_file = crate::durable::SessionAuditFile::create(&audit_path)?;
+                session.attach_durable_audit_file(audit_file);
+                created_audit_path = Some(audit_path);
+            }
+            if let Err(err) = store.put_session(&session.to_record()) {
+                if let Some(path) = created_audit_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
+            }
         }
 
         let mut map = self.write_map();
         if map.contains_key(&init.id) {
+            if let Some(path) = created_audit_path {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(Error::DuplicateSession(init.id));
         }
         let handle = Arc::new(RwLock::new(session));
@@ -1185,7 +922,15 @@ impl SessionStore {
             .write_map()
             .remove(id)
             .ok_or_else(|| Error::SessionNotFound(id.clone()))?;
-        let stored = handle.read().unwrap_or_else(|p| p.into_inner()).durable;
+        // Record the close event on the session in memory before removing its
+        // durable state (avoiding a wasted disk append right before unlink).
+        let stored = {
+            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+            guard
+                .audit
+                .record_memory_only(AuditEventKind::SessionClosed);
+            guard.durable
+        };
         if let (Some(store), true) = (self.durable.get(), stored)
             && let Err(err) = store.remove_sessions(std::slice::from_ref(id))
         {
@@ -1194,13 +939,6 @@ impl SessionStore {
                 id.as_str()
             ));
         }
-
-        // Record the close event on the session.  Recover from poison for the
-        // same reason as the map lock.
-        handle
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_audit(AuditEventKind::SessionClosed);
 
         Ok(())
     }
@@ -1226,6 +964,7 @@ impl SessionStore {
 mod tests {
     use super::*;
     use axp_proto::EnforcementTier;
+    use axp_proto::JobId;
 
     fn make_workspace() -> Workspace {
         // The temp dir only needs to exist while `Workspace::new` canonicalizes
@@ -1525,20 +1264,19 @@ mod tests {
         });
 
         {
+            assert!(session.is_audit_truncated());
             let events = session.audit_events();
             assert_eq!(events.len(), 3);
             assert!(matches!(
                 &events[0].kind,
-                AuditEventKind::JobStarted { job_id } if job_id.0 == "j_1"
-            ));
-            assert!(matches!(
-                &events[1].kind,
                 AuditEventKind::JobStarted { job_id } if job_id.0 == "j_2"
             ));
+            assert!(matches!(&events[1].kind, AuditEventKind::AuditTruncated));
             assert!(matches!(
                 &events[2].kind,
                 AuditEventKind::JobStarted { job_id } if job_id.0 == "j_3"
             ));
+            assert!(events[0].seq < events[1].seq && events[1].seq < events[2].seq);
         }
 
         session.set_max_audit_events(0);
@@ -2058,6 +1796,8 @@ mod tests {
             bound_environment: Default::default(),
             ephemeral_workspace: None,
             ended: false,
+            audit_truncated: false,
+            next_audit_seq: 0,
         };
         let session = Session::from_record(record, None, CapabilitySet::default(), digest);
         // `last_activity` must not be in the future, so `remaining_lifetime`

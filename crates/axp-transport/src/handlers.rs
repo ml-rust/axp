@@ -568,6 +568,7 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
         AuditEventKind::SessionOpened => SessionAuditEventKind::SessionOpened,
         AuditEventKind::SessionClosed => SessionAuditEventKind::SessionClosed,
         AuditEventKind::SessionRestored => SessionAuditEventKind::SessionRestored,
+        AuditEventKind::AuditTruncated => SessionAuditEventKind::AuditTruncated,
         AuditEventKind::GrantAclPartial {
             grant,
             skipped_hard_links,
@@ -764,10 +765,11 @@ fn audit_event_to_wire(event: &AuditEvent) -> Result<SessionAuditEvent, Transpor
             )));
         }
     };
-    Ok(SessionAuditEvent::new(
-        system_time_to_millis(event.timestamp),
-        kind,
-    ))
+    let mut wire = SessionAuditEvent::new(system_time_to_millis(event.timestamp), kind);
+    if event.seq > 0 {
+        wire = wire.with_seq(event.seq);
+    }
+    Ok(wire)
 }
 
 // ── Method handlers ────────────────────────────────────────────────────────────
@@ -1519,19 +1521,39 @@ pub(crate) async fn session_audit(
         crate::strict_validate::validate_rpc_request_v1("session.audit", &params, raw, None)?;
     }
     let req = parse_params::<SessionAuditRequest>(params)?;
-    let events = {
+    let limit = match req.limit {
+        Some(0) => {
+            return Err(TransportError::InvalidParams(
+                "session.audit `limit` must be between 1 and 10000".to_owned(),
+            ));
+        }
+        Some(n) => {
+            let max = axp_core::DEFAULT_MAX_AUDIT_EVENTS as u64;
+            if n > max {
+                return Err(TransportError::InvalidParams(format!(
+                    "session.audit `limit` must be between 1 and {max}"
+                )));
+            }
+            Some(n as usize)
+        }
+        None => None,
+    };
+    let (events, truncated, has_more) = {
         let session = state
             .sessions
             .get(&req.session_id)
             .ok_or(TransportError::Unauthorized)?;
         let guard = session.read().unwrap_or_else(|p| p.into_inner());
-        guard
-            .audit_events()
+        let (page, truncated, has_more) = guard.audit_snapshot(req.after_seq, limit);
+        let out = page
             .iter()
             .map(audit_event_to_wire)
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>()?;
+        (out, truncated, has_more)
     };
-    Ok(SessionAuditResponse::new(events))
+    Ok(SessionAuditResponse::new(events)
+        .with_truncated(truncated)
+        .with_has_more(has_more))
 }
 
 /// Handle `axp.index`: return the capability catalog for a session.

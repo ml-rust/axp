@@ -594,6 +594,8 @@ fn enable_durable_ends_restored_session_with_grant_overlapping_state_dir() {
             bound_environment: None,
             ephemeral_workspace: None,
             ended: false,
+            audit_truncated: false,
+            next_audit_seq: 0,
         };
         store
             .insert_session_for_test(&record)
@@ -643,6 +645,8 @@ fn seeded_session(
         bound_environment: None,
         ephemeral_workspace: None,
         ended: false,
+        audit_truncated: false,
+        next_audit_seq: 0,
     };
     (record, token)
 }

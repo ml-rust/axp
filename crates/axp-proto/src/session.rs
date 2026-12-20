@@ -671,6 +671,12 @@ pub struct SessionAuditRequest {
     pub session_id: SessionId,
     /// Opaque capability token proving authority over the session.
     pub cap_token: String,
+    /// Return only events with `seq` strictly greater than `after_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    /// Maximum number of events to return in this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
 }
 
 impl SessionAuditRequest {
@@ -679,7 +685,21 @@ impl SessionAuditRequest {
         Self {
             session_id,
             cap_token: cap_token.into(),
+            after_seq: None,
+            limit: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_after_seq(mut self, after_seq: u64) -> Self {
+        self.after_seq = Some(after_seq);
+        self
+    }
+
+    #[must_use]
+    pub fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
     }
 }
 
@@ -688,6 +708,8 @@ impl std::fmt::Debug for SessionAuditRequest {
         f.debug_struct("SessionAuditRequest")
             .field("session_id", &self.session_id)
             .field("cap_token", &"[REDACTED]")
+            .field("after_seq", &self.after_seq)
+            .field("limit", &self.limit)
             .finish()
     }
 }
@@ -703,12 +725,34 @@ impl std::fmt::Debug for SessionAuditRequest {
 pub struct SessionAuditResponse {
     /// Ordered audit events recorded for the live session.
     pub events: Vec<SessionAuditEvent>,
+    /// True when earlier audit entries were evicted at the session's retention cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// True when more events follow this page (caller can pass the last event's `seq` as `after_seq`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
 }
 
 impl SessionAuditResponse {
     #[must_use]
     pub fn new(events: Vec<SessionAuditEvent>) -> Self {
-        Self { events }
+        Self {
+            events,
+            truncated: false,
+            has_more: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_truncated(mut self, truncated: bool) -> Self {
+        self.truncated = truncated;
+        self
+    }
+
+    #[must_use]
+    pub fn with_has_more(mut self, has_more: bool) -> Self {
+        self.has_more = has_more;
+        self
     }
 }
 
@@ -721,6 +765,9 @@ impl SessionAuditResponse {
 )]
 #[non_exhaustive]
 pub struct SessionAuditEvent {
+    /// Per-session 1-based monotonic sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     /// Milliseconds since the Unix epoch when the event was recorded.
     pub ts_millis: u64,
     /// Event-specific payload.
@@ -731,7 +778,17 @@ pub struct SessionAuditEvent {
 impl SessionAuditEvent {
     #[must_use]
     pub fn new(ts_millis: u64, kind: SessionAuditEventKind) -> Self {
-        Self { ts_millis, kind }
+        Self {
+            seq: None,
+            ts_millis,
+            kind,
+        }
+    }
+
+    #[must_use]
+    pub fn with_seq(mut self, seq: u64) -> Self {
+        self.seq = Some(seq);
+        self
     }
 }
 
@@ -847,6 +904,8 @@ pub enum SessionAuditEventKind {
     SessionClosed,
     /// A durable host restored the session after a restart.
     SessionRestored,
+    /// Earlier audit entries were evicted because the per-session retention cap was reached.
+    AuditTruncated,
     /// A Windows AppContainer ACL grant walk skipped some non-regular entries.
     GrantAclPartial {
         /// The grant string that was partially applied.
@@ -1080,6 +1139,7 @@ enum KnownSessionAuditEventKind {
     SessionOpened,
     SessionClosed,
     SessionRestored,
+    AuditTruncated,
     GrantAclPartial {
         grant: String,
         skipped_hard_links: u64,
@@ -1224,6 +1284,7 @@ impl KnownSessionAuditEventKind {
             Self::SessionOpened => SessionAuditEventKind::SessionOpened,
             Self::SessionClosed => SessionAuditEventKind::SessionClosed,
             Self::SessionRestored => SessionAuditEventKind::SessionRestored,
+            Self::AuditTruncated => SessionAuditEventKind::AuditTruncated,
             Self::GrantAclPartial {
                 grant,
                 skipped_hard_links,
@@ -1433,6 +1494,7 @@ enum KnownSessionAuditEventKindRef<'a> {
     SessionOpened,
     SessionClosed,
     SessionRestored,
+    AuditTruncated,
     GrantAclPartial {
         grant: &'a str,
         skipped_hard_links: u64,
@@ -1582,6 +1644,9 @@ impl Serialize for SessionAuditEventKind {
             }
             Self::SessionRestored => {
                 KnownSessionAuditEventKindRef::SessionRestored.serialize(serializer)
+            }
+            Self::AuditTruncated => {
+                KnownSessionAuditEventKindRef::AuditTruncated.serialize(serializer)
             }
             Self::GrantAclPartial {
                 grant,
@@ -2137,10 +2202,9 @@ mod tests {
 
     #[test]
     fn session_audit_request_round_trips() {
-        let req = SessionAuditRequest {
-            session_id: SessionId("s_91".into()),
-            cap_token: "tok_abc".into(),
-        };
+        let req = SessionAuditRequest::new(SessionId("s_91".into()), "tok_abc")
+            .with_after_seq(42)
+            .with_limit(50);
         let json = serde_json::to_string(&req).unwrap();
         let req2: SessionAuditRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(req, req2);
@@ -2148,13 +2212,13 @@ mod tests {
 
     #[test]
     fn session_audit_event_json_shape() {
-        let event = SessionAuditEvent {
-            ts_millis: 1_700_000_000_000,
-            kind: SessionAuditEventKind::JobFinished {
+        let event = SessionAuditEvent::new(
+            1_700_000_000_000,
+            SessionAuditEventKind::JobFinished {
                 job_id: JobId("j_1".into()),
                 status: JobStatusProto::Exited { code: 0 },
             },
-        };
+        );
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(
             value,
@@ -2210,15 +2274,15 @@ mod tests {
 
     #[test]
     fn session_audit_grant_acl_partial_round_trips() {
-        let ev = SessionAuditEvent {
-            ts_millis: 42,
-            kind: SessionAuditEventKind::GrantAclPartial {
+        let ev = SessionAuditEvent::new(
+            42,
+            SessionAuditEventKind::GrantAclPartial {
                 grant: "fs.read(/proj)".into(),
                 skipped_hard_links: 2,
                 skipped_reparse_points: 1,
                 labelled: 10,
             },
-        };
+        );
         let val = serde_json::to_value(&ev).unwrap();
         assert_eq!(val["event"], "grant_acl_partial");
         assert_eq!(val["grant"], "fs.read(/proj)");
@@ -2231,27 +2295,27 @@ mod tests {
 
     #[test]
     fn session_audit_approval_events_round_trip() {
-        let requested = SessionAuditEvent {
-            ts_millis: 10,
-            kind: SessionAuditEventKind::ApprovalRequested {
+        let requested = SessionAuditEvent::new(
+            10,
+            SessionAuditEventKind::ApprovalRequested {
                 job_id: JobId("j_1".into()),
                 approval_id: "apr_1".into(),
                 summary: "Write mesh".into(),
             },
-        };
+        );
         let req_val = serde_json::to_value(&requested).unwrap();
         assert_eq!(req_val["event"], "approval_requested");
         let req_back: SessionAuditEvent = serde_json::from_value(req_val).unwrap();
         assert_eq!(requested, req_back);
 
-        let responded = SessionAuditEvent {
-            ts_millis: 20,
-            kind: SessionAuditEventKind::ApprovalResponded {
+        let responded = SessionAuditEvent::new(
+            20,
+            SessionAuditEventKind::ApprovalResponded {
                 job_id: JobId("j_1".into()),
                 approval_id: "apr_1".into(),
                 decision: ApprovalDecision::Approve,
             },
-        };
+        );
         let resp_val = serde_json::to_value(&responded).unwrap();
         assert_eq!(resp_val["event"], "approval_responded");
         assert_eq!(resp_val["decision"], "approve");
@@ -2261,12 +2325,12 @@ mod tests {
 
     #[test]
     fn session_audit_response_round_trips() {
-        let resp = SessionAuditResponse {
-            events: vec![SessionAuditEvent {
-                ts_millis: 1,
-                kind: SessionAuditEventKind::SessionOpened,
-            }],
-        };
+        let resp = SessionAuditResponse::new(vec![
+            SessionAuditEvent::new(1, SessionAuditEventKind::SessionOpened).with_seq(1),
+            SessionAuditEvent::new(2, SessionAuditEventKind::AuditTruncated).with_seq(2),
+        ])
+        .with_truncated(true)
+        .with_has_more(true);
         let json = serde_json::to_string(&resp).unwrap();
         let resp2: SessionAuditResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, resp2);
@@ -2325,10 +2389,7 @@ mod tests {
             secret,
         );
         assert_debug_redacts_token(
-            &SessionAuditRequest {
-                session_id: SessionId("s_1".into()),
-                cap_token: secret.into(),
-            },
+            &SessionAuditRequest::new(SessionId("s_1".into()), secret),
             secret,
         );
     }
@@ -2373,12 +2434,12 @@ mod tests {
 
     #[test]
     fn job_denied_audit_event_round_trips_serde() {
-        let denied = SessionAuditEvent {
-            ts_millis: 1_700_000_000_000,
-            kind: SessionAuditEventKind::JobDenied {
+        let denied = SessionAuditEvent::new(
+            1_700_000_000_000,
+            SessionAuditEventKind::JobDenied {
                 required: "proc.spawn".into(),
             },
-        };
+        );
         let value = serde_json::to_value(&denied).unwrap();
         assert_eq!(
             value,
@@ -2395,25 +2456,25 @@ mod tests {
     #[cfg(feature = "preview")]
     #[test]
     fn egress_audit_events_round_trip_serde() {
-        let denied = SessionAuditEvent {
-            ts_millis: 1_700_000_000_000,
-            kind: SessionAuditEventKind::EgressDenied {
+        let denied = SessionAuditEvent::new(
+            1_700_000_000_000,
+            SessionAuditEventKind::EgressDenied {
                 job_id: Some(JobId("j_1".into())),
                 channel_id: None,
                 host: "example.com".into(),
                 port: 443,
                 reason: "not_granted".into(),
             },
-        };
+        );
         let denied_val = serde_json::to_value(&denied).unwrap();
         assert_eq!(denied_val["event"], "egress_denied");
         assert!(denied_val.get("channel_id").is_none());
         let denied_back: SessionAuditEvent = serde_json::from_value(denied_val).unwrap();
         assert_eq!(denied, denied_back);
 
-        let summary = SessionAuditEvent {
-            ts_millis: 1_700_000_000_100,
-            kind: SessionAuditEventKind::EgressSummary {
+        let summary = SessionAuditEvent::new(
+            1_700_000_000_100,
+            SessionAuditEventKind::EgressSummary {
                 job_id: None,
                 channel_id: Some(ChannelId("ch_1".into())),
                 destinations: vec![EgressDestinationSummary {
@@ -2426,17 +2487,17 @@ mod tests {
                 }],
                 truncated: false,
             },
-        };
+        );
         let summary_val = serde_json::to_value(&summary).unwrap();
         assert_eq!(summary_val["event"], "egress_summary");
         assert!(summary_val.get("job_id").is_none());
         let summary_back: SessionAuditEvent = serde_json::from_value(summary_val).unwrap();
         assert_eq!(summary, summary_back);
 
-        let trunc = SessionAuditEvent {
-            ts_millis: 1_700_000_000_200,
-            kind: SessionAuditEventKind::EgressAuditTruncated,
-        };
+        let trunc = SessionAuditEvent::new(
+            1_700_000_000_200,
+            SessionAuditEventKind::EgressAuditTruncated,
+        );
         let trunc_val = serde_json::to_value(&trunc).unwrap();
         assert_eq!(trunc_val["event"], "egress_audit_truncated");
         let trunc_back: SessionAuditEvent = serde_json::from_value(trunc_val).unwrap();
@@ -2448,49 +2509,49 @@ mod tests {
     fn environment_audit_events_round_trip() {
         let events = [
             (
-                SessionAuditEvent {
-                    ts_millis: 1_700_000_000_000,
-                    kind: SessionAuditEventKind::EnvironmentCreated {
+                SessionAuditEvent::new(
+                    1_700_000_000_000,
+                    SessionAuditEventKind::EnvironmentCreated {
                         environment_id: crate::EnvironmentId("env_1".into()),
                         generation: 1,
                         template: "rust-dev".into(),
                     },
-                },
+                ),
                 "environment_created",
             ),
             (
-                SessionAuditEvent {
-                    ts_millis: 1_700_000_000_100,
-                    kind: SessionAuditEventKind::EnvironmentFailed {
+                SessionAuditEvent::new(
+                    1_700_000_000_100,
+                    SessionAuditEventKind::EnvironmentFailed {
                         environment_id: crate::EnvironmentId("env_1".into()),
                         generation: 1,
                         cause: "oom".into(),
                     },
-                },
+                ),
                 "environment_failed",
             ),
             (
-                SessionAuditEvent {
-                    ts_millis: 1_700_000_000_200,
-                    kind: SessionAuditEventKind::EnvironmentRemoved {
+                SessionAuditEvent::new(
+                    1_700_000_000_200,
+                    SessionAuditEventKind::EnvironmentRemoved {
                         environment_id: crate::EnvironmentId("env_1".into()),
                         generation: 1,
                         reason: crate::EnvironmentRemoveReason::Client,
                         by_session_id: Some(SessionId("s_1".into())),
                     },
-                },
+                ),
                 "environment_removed",
             ),
             (
-                SessionAuditEvent {
-                    ts_millis: 1_700_000_000_300,
-                    kind: SessionAuditEventKind::EnvironmentDenied {
+                SessionAuditEvent::new(
+                    1_700_000_000_300,
+                    SessionAuditEventKind::EnvironmentDenied {
                         operation: crate::EnvironmentOperation::Create,
                         template: Some("rust-dev".into()),
                         environment_id: None,
                         reason: "not_granted".into(),
                     },
-                },
+                ),
                 "environment_denied",
             ),
         ];
@@ -2525,13 +2586,13 @@ mod tests {
     #[cfg(feature = "rkyv")]
     #[test]
     fn unknown_session_audit_event_round_trips_rkyv() {
-        let event = SessionAuditEvent {
-            ts_millis: 1_700_000_000_999,
-            kind: SessionAuditEventKind::Unknown {
+        let event = SessionAuditEvent::new(
+            1_700_000_000_999,
+            SessionAuditEventKind::Unknown {
                 event: "future_audit_event".into(),
                 data: serde_json::json!({"foo": "bar", "count": 42}),
             },
-        };
+        );
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
         let archived =
             rkyv::access::<ArchivedSessionAuditEvent, rkyv::rancor::Error>(&bytes).unwrap();

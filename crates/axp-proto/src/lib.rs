@@ -259,11 +259,9 @@ mod rkyv_tests {
                 channel_id: ChannelId("ch_1".into()),
                 close_reason: ChannelCloseReason::Client,
             },
+            SessionAuditEventKind::AuditTruncated,
         ] {
-            let event = SessionAuditEvent {
-                ts_millis: 1_700_000_000_123,
-                kind,
-            };
+            let event = SessionAuditEvent::new(1_700_000_000_123, kind).with_seq(7);
             let bytes = rkyv::to_bytes::<Error>(&event).expect("serialize SessionAuditEvent");
             let archived = rkyv::access::<ArchivedSessionAuditEvent, Error>(&bytes)
                 .expect("access SessionAuditEvent");

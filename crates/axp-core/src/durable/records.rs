@@ -75,6 +75,12 @@ pub struct SessionRecord {
     /// session as ended.
     #[serde(default)]
     pub ended: bool,
+    /// Whether this session's audit log has evicted older entries at its cap.
+    #[serde(default)]
+    pub audit_truncated: bool,
+    /// Next monotonic audit sequence number to assign for this session.
+    #[serde(default)]
+    pub next_audit_seq: u64,
 }
 
 /// Keeper metadata stored on a reattachable job or channel record (RFC 0009 §5).

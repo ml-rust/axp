@@ -42,6 +42,7 @@ mod registry;
 mod runtime;
 mod schema;
 mod session;
+mod session_audit;
 mod state_store;
 mod windows_host;
 mod workspace;
@@ -110,10 +111,10 @@ pub use environment::{
 };
 pub use error::{EnvironmentFailureCause, Error, Result};
 pub use job::{
-    AppendLogEvent, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_LOG_BYTE_CAP,
-    DEFAULT_MAX_RETAINED_JOBS_PER_SESSION, FileJobReplayLog, Job, JobEngine, JobEventStream,
-    JobLogStream, JobReplayLog, JobStatus, JobStore, LogBuffer, LogEvent, LogStream, Seq,
-    resolve_cwd,
+    AppendLogEvent, DEFAULT_APPROVAL_TIMEOUT, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT,
+    DEFAULT_LOG_BYTE_CAP, DEFAULT_MAX_RETAINED_JOBS_PER_SESSION, FileJobReplayLog, Job, JobEngine,
+    JobEventStream, JobLogStream, JobReplayLog, JobStatus, JobStore, LogBuffer, LogEvent,
+    LogStream, Seq, resolve_cwd,
 };
 pub use keeper::run_helper_if_requested;
 pub use mcp::{McpBridgeCommand, McpToolDescriptor, McpToolProvider};

@@ -360,7 +360,12 @@ pub(crate) const METHODS: &[MethodSpec] = &[
     MethodSpec {
         method: "session.audit",
         preview: false,
-        fields: &[SID, TOKEN],
+        fields: &[
+            SID,
+            TOKEN,
+            opt("after_seq", Ty::SafeU64),
+            opt("limit", Ty::SafeU64),
+        ],
         variants: &[],
         removed: &[],
         null_params: true,
