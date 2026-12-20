@@ -139,6 +139,17 @@ pub struct ServeArgs {
     #[arg(long = "max-capability", value_name = "CAP")]
     pub max_capabilities: Vec<String>,
 
+    /// Capabilities whose matching jobs require approval before running (repeatable).
+    /// Example: `--approve proc.spawn` or `--approve tool:deploy`.
+    #[arg(long = "approve", value_name = "CAP")]
+    pub approve_capabilities: Vec<String>,
+
+    /// Windows AppContainer confinement mode (`auto`, `lpac`, or `standard`).
+    /// `auto` tries LPAC first and falls back to standard AppContainer; `lpac` fails closed
+    /// when LPAC startup checks fail instead of falling back.
+    #[arg(long = "windows-appcontainer-mode", value_name = "MODE")]
+    pub windows_appcontainer_mode: Option<String>,
+
     /// Static MCP provider id to expose through the served runtime.
     #[arg(long = "mcp-provider")]
     pub mcp_provider: Option<String>,
@@ -694,6 +705,30 @@ fn build_server_policy_with_env(
         policy = policy
             .with_max_capabilities_wire(wire)
             .map_err(|e| invalid_input(format!("invalid --max-capability: {e}")))?;
+    }
+    if !args.approve_capabilities.is_empty() {
+        let wire: Vec<axp_proto::Capability> = args
+            .approve_capabilities
+            .iter()
+            .cloned()
+            .map(axp_proto::Capability)
+            .collect();
+        policy = policy
+            .with_approve_capabilities_wire(wire)
+            .map_err(|e| invalid_input(format!("invalid --approve: {e}")))?;
+    }
+    if let Some(raw_mode) = &args.windows_appcontainer_mode {
+        let mode = match raw_mode.trim().to_ascii_lowercase().as_str() {
+            "auto" => axp_core::WindowsAppContainerMode::Auto,
+            "lpac" => axp_core::WindowsAppContainerMode::LpacOnly,
+            "standard" => axp_core::WindowsAppContainerMode::Standard,
+            other => {
+                return Err(invalid_input(format!(
+                    "invalid --windows-appcontainer-mode `{other}`: expected `auto`, `lpac`, or `standard`"
+                )));
+            }
+        };
+        policy = policy.with_windows_appcontainer_mode(mode);
     }
 
     if let Some(env_config_path) = &args.env_config {
@@ -1433,6 +1468,67 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--max-capability"), "{msg}");
         assert!(msg.contains("tool:<name>"), "{msg}");
+    }
+
+    #[test]
+    fn approve_bare_tool_name_fails_naming_the_flag() {
+        let cli =
+            Cli::try_parse_from(["axp", "serve", "--approve", "deploy"]).expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let err = build_server_policy(&args).expect_err("bare tool name must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("--approve"), "{msg}");
+        assert!(msg.contains("tool:<name>"), "{msg}");
+    }
+
+    #[test]
+    fn approve_valid_grants_wire_to_server_policy() {
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--approve",
+            "proc.spawn",
+            "--approve",
+            "tool:deploy",
+        ])
+        .expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        build_server_policy(&args).expect("valid --approve grants should succeed");
+    }
+
+    #[test]
+    fn approve_unsupported_non_job_capability_fails_loudly() {
+        let cli = Cli::try_parse_from(["axp", "serve", "--approve", "pty.open"]).expect("parse");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let err = build_server_policy(&args).expect_err("pty.open must not silently fail open");
+        let msg = err.to_string();
+        assert!(msg.contains("--approve"), "{msg}");
+        assert!(msg.contains("proc.spawn"), "{msg}");
+    }
+
+    #[test]
+    fn windows_appcontainer_mode_flag_accepts_auto_lpac_standard_and_rejects_other() {
+        for mode in ["auto", "lpac", "standard"] {
+            let cli = Cli::try_parse_from(["axp", "serve", "--windows-appcontainer-mode", mode])
+                .expect("parse serve");
+            let Some(Command::Serve(args)) = cli.command else {
+                panic!("expected serve");
+            };
+            build_server_policy(&args).expect("valid mode should succeed");
+        }
+        let cli = Cli::try_parse_from(["axp", "serve", "--windows-appcontainer-mode", "bogus"])
+            .expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let err = build_server_policy(&args).expect_err("invalid mode must fail");
+        assert!(err.to_string().contains("--windows-appcontainer-mode"));
     }
 
     #[test]

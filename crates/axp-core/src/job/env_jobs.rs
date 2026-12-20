@@ -47,8 +47,147 @@ impl JobEngine {
         env: BoundEnvironmentInfo,
         env_cwd: std::path::PathBuf,
         command: &str,
+        pre_spawn_approval: Option<super::approval::ApprovalRequirement>,
     ) -> Result<JobId> {
         let binding = (env.environment_id.clone(), env.generation);
+        if let Some(approval) = pre_spawn_approval {
+            let cancel_token = crate::provider::CancellationToken::new();
+            let env_stop_mode = Arc::new(Mutex::new(None));
+            let admission = self.admit(req, &env_cwd, Some(binding.clone()))?;
+            let (task, cancel_rx, pending) = self.register_awaiting_approval_entry(
+                &admission,
+                req,
+                env_cwd.clone(),
+                Some(binding.clone()),
+                &approval,
+                |signal| CancelEntry {
+                    signal,
+                    #[cfg(feature = "codemode")]
+                    code_interrupt: None,
+                    #[cfg(feature = "codemode")]
+                    host_capability_cancel: None,
+                    cancel_token: Some(cancel_token.clone()),
+                    environment_binding: Some(binding.clone()),
+                    env_stop_mode: Some(Arc::clone(&env_stop_mode)),
+                },
+            )?;
+            admission.keep();
+            let id = task.job_id.clone();
+            let session_id = req.session_id.clone();
+            let command = command.to_owned();
+            let engine = self.clone();
+            tokio::spawn(async move {
+                if !engine
+                    .wait_pre_spawn_approval(&task, &cancel_token, pending)
+                    .await
+                {
+                    return;
+                }
+                // Re-verify the bound environment is still live at the same
+                // generation after the approval wait before spawning.
+                if let Some(session_handle) = engine.sessions.get(&session_id) {
+                    let (session_caps, session_ws) = {
+                        let s = session_handle.read().unwrap_or_else(|p| p.into_inner());
+                        (s.capabilities.clone(), s.workspace.clone())
+                    };
+                    if let Err(err) = env_reg.check_binding_invariant(
+                        &binding.0,
+                        &session_id,
+                        &session_caps,
+                        session_ws.as_ref(),
+                    ) {
+                        engine.finish_job(
+                            task.job_id,
+                            task.session_id,
+                            task.handle,
+                            JobStatus::Failed {
+                                reason: err.to_string(),
+                                detail: None,
+                            },
+                        );
+                        return;
+                    }
+                } else {
+                    engine.finish_job(task.job_id, task.session_id, task.handle, JobStatus::Killed);
+                    return;
+                }
+                let mut env_vars = Vec::new();
+                let (proxy_password, tree_guard) = if env.has_network {
+                    match env_reg.register_egress_tree(
+                        &env.environment_id,
+                        EgressOwner::Job(task.job_id.clone()),
+                        session_id.clone(),
+                    ) {
+                        Ok(Some((pw, guard))) => {
+                            env_vars.extend(
+                                proxy_env_vars(3128, &pw)
+                                    .into_iter()
+                                    .map(|(k, v)| (k.to_owned(), v)),
+                            );
+                            (Some(pw), Some(guard))
+                        }
+                        Ok(None) => (None, None),
+                        Err(err) => {
+                            engine.finish_job(
+                                task.job_id,
+                                task.session_id,
+                                task.handle,
+                                JobStatus::Failed {
+                                    reason: err.to_string(),
+                                    detail: None,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+                let exec_spec = EnvironmentExec {
+                    argv: vec!["sh".to_owned(), "-c".to_owned(), command],
+                    env: env_vars,
+                    cwd: env_cwd,
+                    tty: false,
+                    terminal_size: None,
+                    stdin: false,
+                    proxy_password,
+                };
+                let mut proc = match env.spawn(exec_spec).await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(guard) = tree_guard {
+                            guard.finish().await;
+                        }
+                        engine.finish_job(
+                            task.job_id,
+                            task.session_id,
+                            task.handle,
+                            JobStatus::Failed {
+                                reason: err.to_string(),
+                                detail: None,
+                            },
+                        );
+                        return;
+                    }
+                };
+                let (stdout, stderr) = match proc.output() {
+                    ProcessOutput::Pipes { stdout, stderr } => (Some(stdout), Some(stderr)),
+                    ProcessOutput::Terminal(term) => (Some(term), None),
+                };
+                engine
+                    .run_env_process_to_completion(
+                        task,
+                        proc,
+                        stdout,
+                        stderr,
+                        cancel_rx,
+                        env_stop_mode,
+                        tree_guard,
+                    )
+                    .await;
+            });
+            return Ok(id);
+        }
         let admission = self.admit(req, &env_cwd, Some(binding.clone()))?;
         let id = admission.id.clone();
         let mut env_vars = Vec::new();

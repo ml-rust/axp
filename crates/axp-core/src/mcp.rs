@@ -50,6 +50,7 @@ pub struct McpToolDescriptor {
 pub struct McpToolProvider {
     id: String,
     tools: HashMap<String, McpToolDescriptor>,
+    annotations: HashMap<String, axp_proto::CapabilityAnnotations>,
 }
 
 impl McpToolProvider {
@@ -82,7 +83,22 @@ impl McpToolProvider {
             }
         }
 
-        Ok(Self { id, tools: map })
+        Ok(Self {
+            id,
+            tools: map,
+            annotations: HashMap::new(),
+        })
+    }
+
+    /// Attach [`axp_proto::CapabilityAnnotations`] to a tool in this provider.
+    #[must_use]
+    pub fn with_annotations(
+        mut self,
+        local_name: impl Into<String>,
+        annotations: axp_proto::CapabilityAnnotations,
+    ) -> Self {
+        self.annotations.insert(local_name.into(), annotations);
+        self
     }
 }
 
@@ -106,10 +122,14 @@ impl Provider for McpToolProvider {
         self.tools
             .get(local_name)
             .map(|tool| {
-                axp_proto::CapabilityDetail::new(
+                let mut detail = axp_proto::CapabilityDetail::new(
                     mcp_tool_signature(&tool.name),
                     tool.schema.clone(),
-                )
+                );
+                if let Some(ann) = self.annotations.get(local_name) {
+                    detail = detail.with_annotations(*ann);
+                }
+                detail
             })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),

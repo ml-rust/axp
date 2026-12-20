@@ -535,6 +535,22 @@
       "jsonrpc_code": -32603,
       "methods": ["environment.create", "environment.status", "job.start"],
       "when": "The agent inside the environment broke the protocol."
+    },
+    {
+      "reason": "approval_rejected",
+      "stability": "stable",
+      "origin": "job_detail",
+      "kind": "forbidden",
+      "methods": ["job.start", "job.status", "job/attach"],
+      "when": "A job paused for pre-spawn approval was rejected via job.respond."
+    },
+    {
+      "reason": "approval_timeout",
+      "stability": "stable",
+      "origin": "job_detail",
+      "kind": "timeout",
+      "methods": ["job.start", "job.status", "job/attach"],
+      "when": "A job paused for pre-spawn approval timed out before receiving job.respond."
     }
   ]
 }

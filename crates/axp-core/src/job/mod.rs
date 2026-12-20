@@ -1,5 +1,6 @@
 //! Runtime job model: status, log buffering, and the in-memory job store.
 
+mod approval;
 mod engine;
 mod env_jobs;
 mod keeper_jobs;
@@ -16,6 +17,7 @@ pub(crate) use windows_profile::{
     held_sandbox, remove_keeper_profile, require_windows_tier,
 };
 
+pub use approval::DEFAULT_APPROVAL_TIMEOUT;
 #[cfg(any(unix, windows))]
 pub(crate) use engine::build_sandbox_policy;
 #[cfg(windows)]

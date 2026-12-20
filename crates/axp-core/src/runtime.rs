@@ -338,6 +338,19 @@ impl AxpRuntime {
         self
     }
 
+    /// Configure capabilities whose matching jobs require pre-spawn approval
+    /// (`axp serve --approve <CAP>`).
+    pub fn set_approve_capabilities(&self, caps: CapabilitySet) {
+        self.engine.set_approve_capabilities(caps);
+    }
+
+    /// Builder form of [`Self::set_approve_capabilities`].
+    #[must_use]
+    pub fn with_approve_capabilities(self, caps: CapabilitySet) -> Self {
+        self.set_approve_capabilities(caps);
+        self
+    }
+
     /// Replace the runtime's active [`ChannelLimitsPolicy`] for newly opened channels.
     pub fn set_channel_policy(&self, policy: ChannelLimitsPolicy) {
         self.channels.set_policy(policy);

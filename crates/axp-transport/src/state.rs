@@ -105,6 +105,9 @@ pub struct ServerPolicy {
     /// capability must be permitted by this set.
     /// Set only through [`ServerPolicy::with_max_capabilities_wire`], which parses strictly.
     pub(crate) max_capabilities: Option<CapabilitySet>,
+    /// Capabilities whose matching jobs pause for approval before starting
+    /// (`axp serve --approve <CAP>`).
+    pub(crate) approve_capabilities: Option<CapabilitySet>,
 
     /// Optional default sandbox tier used when `session.open` omits `sandbox_tier`.
     ///
@@ -248,6 +251,7 @@ impl Default for ServerPolicy {
             default_workspace: None,
             default_capabilities: None,
             max_capabilities: None,
+            approve_capabilities: None,
             default_sandbox_tier: None,
             allow_in_process_providers: false,
             enforce_artifact_read_grant: true,
@@ -641,6 +645,37 @@ impl ServerPolicy {
     ) -> Result<Self, TransportError> {
         let wire: Vec<axp_proto::Capability> = capabilities.into_iter().collect();
         self.max_capabilities = Some(parse_operator_grants("max_capabilities", &wire)?);
+        Ok(self)
+    }
+
+    /// Configure capabilities whose matching jobs require pre-spawn approval
+    /// (`axp serve --approve <CAP>`).
+    ///
+    /// Strict like [`ServerPolicy::with_default_capabilities_wire`].
+    pub fn with_approve_capabilities_wire(
+        mut self,
+        capabilities: impl IntoIterator<Item = axp_proto::Capability>,
+    ) -> Result<Self, TransportError> {
+        let wire: Vec<axp_proto::Capability> = capabilities.into_iter().collect();
+        let parsed = parse_operator_grants("approve_capabilities", &wire)?;
+        for raw in &wire {
+            let cap = RuntimeCapability::parse_str_strict(&raw.0).map_err(|e| {
+                TransportError::InvalidParams(format!(
+                    "approve_capabilities contains invalid capability `{}`: {e}",
+                    raw.0
+                ))
+            })?;
+            if !matches!(
+                cap,
+                RuntimeCapability::ProcSpawn | RuntimeCapability::Tool(_)
+            ) {
+                return Err(TransportError::InvalidParams(format!(
+                    "approve_capabilities (--approve) only supports `proc.spawn` and `tool:<name>`, got `{}`",
+                    raw.0
+                )));
+            }
+        }
+        self.approve_capabilities = Some(parsed);
         Ok(self)
     }
 
@@ -1239,6 +1274,9 @@ impl AppState {
             .set_policy(policy.environment_policy());
         self.runtime
             .set_max_grant_walk_objects(policy.max_grant_walk_objects);
+        if let Some(caps) = &policy.approve_capabilities {
+            self.runtime.set_approve_capabilities(caps.clone());
+        }
         axp_core::configure_windows_host(&policy.host_id, false);
         self.policy = policy;
         self

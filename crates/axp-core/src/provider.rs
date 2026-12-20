@@ -105,6 +105,7 @@ pub(crate) struct JobEmitterParts {
     pub(crate) sessions: SessionStore,
     pub(crate) approvals: SharedApprovals,
     pub(crate) cancel_token: CancellationToken,
+    pub(crate) next_approval_seq: Arc<AtomicU64>,
 }
 
 struct ApprovalWaitGuard<'a> {
@@ -146,7 +147,7 @@ impl JobEmitter {
             sessions: parts.sessions,
             approvals: parts.approvals,
             cancel_token: parts.cancel_token,
-            next_approval_seq: Arc::new(AtomicU64::new(1)),
+            next_approval_seq: parts.next_approval_seq,
         }
     }
 
@@ -277,7 +278,13 @@ impl JobEmitter {
             res = rx => {
                 guard.armed = false;
                 match res {
-                    Ok(response) => Ok(response),
+                    Ok(response) => {
+                        let mut job = self.job.write().unwrap_or_else(|p| p.into_inner());
+                        if matches!(job.status, JobStatus::AwaitingApproval { .. }) {
+                            job.status = JobStatus::Running;
+                        }
+                        Ok(response)
+                    }
                     Err(_) => Err(Error::JobCancelled),
                 }
             }
@@ -496,6 +503,8 @@ pub struct NativeProvider {
     id: String,
     /// Descriptors keyed by local name for O(1) lookup.
     descriptors: HashMap<String, CapabilityDescriptor>,
+    /// Optional wire annotations keyed by local name.
+    annotations: HashMap<String, axp_proto::CapabilityAnnotations>,
 }
 
 impl NativeProvider {
@@ -520,7 +529,20 @@ impl NativeProvider {
         Ok(Self {
             id,
             descriptors: map,
+            annotations: HashMap::new(),
         })
+    }
+
+    /// Attach [`CapabilityAnnotations`] (such as `requires_approval` or
+    /// `destructive`) to a capability in this provider.
+    #[must_use]
+    pub fn with_annotations(
+        mut self,
+        local_name: impl Into<String>,
+        annotations: axp_proto::CapabilityAnnotations,
+    ) -> Self {
+        self.annotations.insert(local_name.into(), annotations);
+        self
     }
 }
 
@@ -543,7 +565,14 @@ impl Provider for NativeProvider {
     fn describe(&self, local_name: &str) -> Result<axp_proto::CapabilityDetail> {
         self.descriptors
             .get(local_name)
-            .map(|d| axp_proto::CapabilityDetail::new(d.signature.clone(), d.schema.clone()))
+            .map(|d| {
+                let mut detail =
+                    axp_proto::CapabilityDetail::new(d.signature.clone(), d.schema.clone());
+                if let Some(ann) = self.annotations.get(local_name) {
+                    detail = detail.with_annotations(*ann);
+                }
+                detail
+            })
             .ok_or_else(|| Error::CapabilityNotFound {
                 name: local_name.to_owned(),
             })

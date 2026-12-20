@@ -47,8 +47,7 @@ use tokio::sync::oneshot;
 
 use axp_proto::{
     ArtifactRef, EnforcementTier, JobAttachRequest, JobCancelRequest, JobCancelResponse,
-    JobEventFrame, JobId, JobPayload, JobRespondRequest, JobRespondResponse, JobStartRequest,
-    JobStartResponse, JobStatusProto, SessionId,
+    JobEventFrame, JobId, JobPayload, JobStartRequest, JobStartResponse, JobStatusProto, SessionId,
 };
 #[cfg(not(target_os = "windows"))]
 use axp_sandbox::SandboxError;
@@ -68,8 +67,8 @@ use crate::{
     environment::{EnvironmentJobStopMode, EnvironmentRegistry, resolve_environment_cwd},
     job::{Job, JobStatus, JobStore, LogEvent, LogStream, Seq},
     provider::{
-        ApprovalResponse, CancellationToken, ExecutionTrust, InProcessOutput, InvocationContext,
-        JobEmitter, JobEmitterParts, Provider, ResolvedCommand, SharedApprovals,
+        CancellationToken, ExecutionTrust, InProcessOutput, InvocationContext, JobEmitter,
+        JobEmitterParts, Provider, ResolvedCommand, SharedApprovals,
     },
     registry::ProviderRegistry,
     schema::validate_schema,
@@ -208,6 +207,7 @@ struct InProcessJobParams {
     params: serde_json::Value,
     effective_caps: CapabilitySet,
     workspace: Option<Workspace>,
+    pre_spawn_approval: Option<super::approval::ApprovalRequirement>,
 }
 
 struct InProcessJobRun {
@@ -218,6 +218,7 @@ struct InProcessJobRun {
     ctx: InvocationContext,
     dry_run: bool,
     cancel_rx: oneshot::Receiver<()>,
+    pre_spawn_approval: Option<super::approval::PendingPreSpawnApproval>,
 }
 
 #[cfg(feature = "codemode")]
@@ -227,6 +228,7 @@ struct CodeCapabilityContext {
     #[cfg(not(target_os = "windows"))]
     sessions: SessionStore,
     registry: Arc<RwLock<ProviderRegistry>>,
+    approve_capabilities: Arc<RwLock<CapabilitySet>>,
     capabilities: CapabilitySet,
     workspace: Workspace,
     tier: EnforcementTier,
@@ -291,7 +293,13 @@ pub struct JobEngine {
     /// Shared content-addressed artifact store passed to in-process emitters.
     artifacts: ArtifactStore,
     /// Pending approval responders keyed by `(job_id, approval_id)`.
-    approvals: SharedApprovals,
+    pub(super) approvals: SharedApprovals,
+    /// Monotonic counter for pre-spawn approval ids (`apr_1`, `apr_2`, …).
+    pub(super) next_approval_seq: Arc<AtomicU64>,
+    /// Operator-configured capabilities whose required jobs pause for approval.
+    pub(super) approve_capabilities: Arc<RwLock<CapabilitySet>>,
+    /// Independent timeout for waiting on pre-spawn `job.respond` approval.
+    pub(super) approval_timeout: Option<Duration>,
     /// Active job completion notifiers for `cancel_for_session_and_wait`.
     pub(super) active_tasks: Arc<Mutex<HashMap<JobId, tokio::sync::watch::Sender<bool>>>>,
     /// Shared runtime egress policy.
@@ -345,6 +353,9 @@ impl JobEngine {
             )),
             artifacts: ArtifactStore::new(),
             approvals: Arc::new(Mutex::new(HashMap::new())),
+            next_approval_seq: Arc::new(AtomicU64::new(0)),
+            approve_capabilities: Arc::new(RwLock::new(CapabilitySet::default())),
+            approval_timeout: Some(super::approval::DEFAULT_APPROVAL_TIMEOUT),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             egress_state: Arc::new(EgressRuntimeState::new(&default_policy)),
             egress_policy: Arc::new(RwLock::new(default_policy)),
@@ -357,6 +368,21 @@ impl JobEngine {
             #[cfg(target_os = "windows")]
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Configure capabilities whose matching jobs require pre-spawn approval
+    /// (`axp serve --approve <CAP>`).
+    pub fn set_approve_capabilities(&self, caps: CapabilitySet) {
+        *self
+            .approve_capabilities
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = caps;
+    }
+
+    /// Override the pre-spawn approval wait timeout (`None` disables the timeout).
+    pub fn with_approval_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.approval_timeout = timeout;
+        self
     }
 
     /// Configure the maximum number of objects walked during a Windows ACL grant.
@@ -720,13 +746,18 @@ impl JobEngine {
         // 4. Enforce payload-level requirements against `effective_caps` and build
         //    the command + sandbox policy (or dispatch code/in-process jobs).
         #[cfg_attr(target_os = "windows", allow(unused_variables))]
-        let (cmd, policy): (tokio::process::Command, SandboxPolicy) = match &req.payload {
+        let (cmd, policy, approval): (
+            tokio::process::Command,
+            SandboxPolicy,
+            Option<super::approval::ApprovalRequirement>,
+        ) = match &req.payload {
             JobPayload::Command { command } => {
                 if !effective_caps.permits(&RuntimeCapability::ProcSpawn) {
                     return Err(Error::CapabilityDenied {
                         required: "proc.spawn".into(),
                     });
                 }
+                let approval = self.approval_requirement_for_command(command);
                 if let Some((env_reg, env)) = bound_env {
                     env_reg.check_binding_invariant(
                         &env.environment_id,
@@ -737,18 +768,18 @@ impl JobEngine {
                     let env_cwd =
                         resolve_environment_cwd(req.cwd.as_deref(), workspace.as_ref(), &env)?;
                     if req.dry_run {
-                        return self.finish_dry_run_job(
-                            req,
-                            env_cwd,
-                            serde_json::json!({
-                                "dry_run": true,
-                                "kind": "command",
-                                "command": command,
-                            }),
-                        );
+                        let mut preview = serde_json::json!({
+                            "dry_run": true,
+                            "kind": "command",
+                            "command": command,
+                        });
+                        if approval.is_some() {
+                            preview["requires_approval"] = serde_json::json!(true);
+                        }
+                        return self.finish_dry_run_job(req, env_cwd, preview);
                     }
                     return self
-                        .start_env_command_job(req, env_reg, env, env_cwd, command)
+                        .start_env_command_job(req, env_reg, env, env_cwd, command, approval)
                         .await;
                 }
                 if tier == EnforcementTier::Container {
@@ -760,15 +791,15 @@ impl JobEngine {
                 let ws = workspace.as_ref().ok_or(Error::WorkspaceRequired)?;
                 let cmd_cwd = cwd.as_deref().ok_or(Error::WorkspaceRequired)?;
                 if req.dry_run {
-                    return self.finish_dry_run_job(
-                        req,
-                        cmd_cwd.to_path_buf(),
-                        serde_json::json!({
-                            "dry_run": true,
-                            "kind": "command",
-                            "command": command,
-                        }),
-                    );
+                    let mut preview = serde_json::json!({
+                        "dry_run": true,
+                        "kind": "command",
+                        "command": command,
+                    });
+                    if approval.is_some() {
+                        preview["requires_approval"] = serde_json::json!(true);
+                    }
+                    return self.finish_dry_run_job(req, cmd_cwd.to_path_buf(), preview);
                 }
                 #[cfg(target_os = "windows")]
                 {
@@ -781,34 +812,36 @@ impl JobEngine {
                         axp_sandbox::windows::process::format_cmd_command_line(&cmd_exe, command)
                             .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
                     let policy = build_sandbox_policy(tier, Some(ws), &effective_caps);
-                    let reattach_cfg = self
-                        .reattach
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if !reattach_cfg.reattach_window.is_zero()
-                        && policy.tier != EnforcementTier::Container
-                        && let Some(keeper_exe) = reattach_cfg.keeper_exe
-                        && let Some(store) = self.sessions.durable_for(&req.session_id)
-                        && let Some(slot_guard) =
-                            self.try_acquire_keeper_slot(reattach_cfg.max_keepers)
-                    {
-                        let mut cmd = tokio::process::Command::new(&cmd_exe);
-                        cmd.args(["/d", "/s", "/c", command]);
-                        return self
-                            .spawn_host_job_via_keeper(
-                                req,
-                                cmd,
-                                policy,
-                                workspace,
-                                Some(cmd_cwd.to_path_buf()),
-                                effective_caps,
-                                store,
-                                keeper_exe,
-                                reattach_cfg.reattach_window,
-                                slot_guard,
-                            )
-                            .await;
+                    if approval.is_none() {
+                        let reattach_cfg = self
+                            .reattach
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        if !reattach_cfg.reattach_window.is_zero()
+                            && policy.tier != EnforcementTier::Container
+                            && let Some(keeper_exe) = reattach_cfg.keeper_exe
+                            && let Some(store) = self.sessions.durable_for(&req.session_id)
+                            && let Some(slot_guard) =
+                                self.try_acquire_keeper_slot(reattach_cfg.max_keepers)
+                        {
+                            let mut cmd = tokio::process::Command::new(&cmd_exe);
+                            cmd.args(["/d", "/s", "/c", command]);
+                            return self
+                                .spawn_host_job_via_keeper(
+                                    req,
+                                    cmd,
+                                    policy,
+                                    workspace,
+                                    Some(cmd_cwd.to_path_buf()),
+                                    effective_caps,
+                                    store,
+                                    keeper_exe,
+                                    reattach_cfg.reattach_window,
+                                    slot_guard,
+                                )
+                                .await;
+                        }
                     }
                     return self
                         .start_windows_process_job(
@@ -819,6 +852,7 @@ impl JobEngine {
                             policy,
                             tier,
                             Some(ws.root().to_path_buf()),
+                            approval,
                         )
                         .await;
                 }
@@ -827,7 +861,7 @@ impl JobEngine {
                     let mut cmd = tokio::process::Command::new("sh");
                     cmd.arg("-c").arg(command);
                     let policy = build_sandbox_policy(tier, Some(ws), &effective_caps);
-                    (cmd, policy)
+                    (cmd, policy, approval)
                 }
             }
             #[cfg(feature = "codemode")]
@@ -872,6 +906,8 @@ impl JobEngine {
             JobPayload::Capability { name, params } => {
                 let (provider, local_name) =
                     resolve_validated_capability(&self.registry, &effective_caps, name, params)?;
+                let approval =
+                    self.approval_requirement_for_capability(&*provider, &local_name, name);
 
                 match provider.trust() {
                     ExecutionTrust::SandboxedSubprocess => {
@@ -898,16 +934,16 @@ impl JobEngine {
                             params,
                         )?;
                         if req.dry_run {
-                            return self.finish_dry_run_job(
-                                req,
-                                cwd.unwrap_or_default(),
-                                serde_json::json!({
-                                    "dry_run": true,
-                                    "kind": "capability",
-                                    "name": name,
-                                    "params": params,
-                                }),
-                            );
+                            let mut preview = serde_json::json!({
+                                "dry_run": true,
+                                "kind": "capability",
+                                "name": name,
+                                "params": params,
+                            });
+                            if approval.is_some() {
+                                preview["requires_approval"] = serde_json::json!(true);
+                            }
+                            return self.finish_dry_run_job(req, cwd.unwrap_or_default(), preview);
                         }
                         #[cfg(target_os = "windows")]
                         {
@@ -927,34 +963,36 @@ impl JobEngine {
                                 &resolved_prog.to_string_lossy(),
                                 &resolved.args,
                             );
-                            let reattach_cfg = self
-                                .reattach
-                                .read()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone();
-                            if !reattach_cfg.reattach_window.is_zero()
-                                && policy.tier != EnforcementTier::Container
-                                && let Some(keeper_exe) = reattach_cfg.keeper_exe
-                                && let Some(store) = self.sessions.durable_for(&req.session_id)
-                                && let Some(slot_guard) =
-                                    self.try_acquire_keeper_slot(reattach_cfg.max_keepers)
-                            {
-                                let mut cmd = tokio::process::Command::new(&resolved_prog);
-                                cmd.args(&resolved.args);
-                                return self
-                                    .spawn_host_job_via_keeper(
-                                        req,
-                                        cmd,
-                                        policy,
-                                        workspace,
-                                        cwd,
-                                        effective_caps,
-                                        store,
-                                        keeper_exe,
-                                        reattach_cfg.reattach_window,
-                                        slot_guard,
-                                    )
-                                    .await;
+                            if approval.is_none() {
+                                let reattach_cfg = self
+                                    .reattach
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone();
+                                if !reattach_cfg.reattach_window.is_zero()
+                                    && policy.tier != EnforcementTier::Container
+                                    && let Some(keeper_exe) = reattach_cfg.keeper_exe
+                                    && let Some(store) = self.sessions.durable_for(&req.session_id)
+                                    && let Some(slot_guard) =
+                                        self.try_acquire_keeper_slot(reattach_cfg.max_keepers)
+                                {
+                                    let mut cmd = tokio::process::Command::new(&resolved_prog);
+                                    cmd.args(&resolved.args);
+                                    return self
+                                        .spawn_host_job_via_keeper(
+                                            req,
+                                            cmd,
+                                            policy,
+                                            workspace,
+                                            cwd,
+                                            effective_caps,
+                                            store,
+                                            keeper_exe,
+                                            reattach_cfg.reattach_window,
+                                            slot_guard,
+                                        )
+                                        .await;
+                                }
                             }
                             return self
                                 .start_windows_process_job(
@@ -965,6 +1003,7 @@ impl JobEngine {
                                     policy,
                                     tier,
                                     workspace.as_ref().map(|w| w.root().to_path_buf()),
+                                    approval,
                                 )
                                 .await;
                         }
@@ -972,7 +1011,7 @@ impl JobEngine {
                         {
                             let mut cmd = tokio::process::Command::new(&resolved.program);
                             cmd.args(&resolved.args);
-                            (cmd, policy)
+                            (cmd, policy, approval)
                         }
                     }
                     ExecutionTrust::TrustedInProcess => {
@@ -990,6 +1029,7 @@ impl JobEngine {
                                 params: params.clone(),
                                 effective_caps,
                                 workspace,
+                                pre_spawn_approval: if req.dry_run { None } else { approval },
                             },
                         );
                     }
@@ -1002,13 +1042,14 @@ impl JobEngine {
         // `start_windows_process_job`.
         #[cfg(not(target_os = "windows"))]
         {
-            self.spawn_host_job(req, cmd, policy, workspace, cwd, effective_caps)
+            self.spawn_host_job(req, cmd, policy, workspace, cwd, effective_caps, approval)
                 .await
         }
     }
 
     /// Steps 5 to 9 of [`Self::start`] for a host process job on Unix.
     #[cfg(not(target_os = "windows"))]
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_host_job(
         &self,
         req: &JobStartRequest,
@@ -1017,7 +1058,109 @@ impl JobEngine {
         workspace: Option<Workspace>,
         cwd: Option<PathBuf>,
         effective_caps: CapabilitySet,
+        pre_spawn_approval: Option<super::approval::ApprovalRequirement>,
     ) -> Result<JobId> {
+        if let Some(approval) = pre_spawn_approval {
+            let cancel_token = CancellationToken::new();
+            let cwd_buf = cwd.clone().unwrap_or_default();
+            let admission = self.admit(req, &cwd_buf, None)?;
+            let (task, cancel_rx, pending) = self.register_awaiting_approval_job(
+                &admission,
+                req,
+                cwd_buf,
+                Some(cancel_token.clone()),
+                &approval,
+            )?;
+            let id = task.job_id.clone();
+            let session_id = req.session_id.clone();
+            let engine = self.clone();
+            tokio::spawn(async move {
+                if !engine
+                    .wait_pre_spawn_approval(&task, &cancel_token, pending)
+                    .await
+                {
+                    admission.keep();
+                    return;
+                }
+                let spawn_log = match admission.spawn_log() {
+                    Ok(log) => log,
+                    Err(err) => {
+                        admission.keep();
+                        engine.finish_job(
+                            task.job_id,
+                            task.session_id,
+                            task.handle,
+                            JobStatus::Failed {
+                                reason: err.to_string(),
+                                detail: None,
+                            },
+                        );
+                        return;
+                    }
+                };
+                admission.keep();
+                let egress_policy = engine
+                    .egress_policy
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let (mut child, pg_guard, prepared_proxy) = match spawn_sandboxed_command(
+                    cmd,
+                    workspace.as_ref(),
+                    cwd.as_deref(),
+                    std::process::Stdio::piped(),
+                    &policy,
+                    &effective_caps,
+                    &egress_policy,
+                    &engine.egress_state,
+                    spawn_log.as_ref(),
+                ) {
+                    Ok(spawned) => spawned,
+                    Err(err) => {
+                        engine.finish_job(
+                            task.job_id,
+                            task.session_id,
+                            task.handle,
+                            JobStatus::Failed {
+                                reason: err.to_string(),
+                                detail: None,
+                            },
+                        );
+                        return;
+                    }
+                };
+                let egress_proxy = prepared_proxy.map(|prep| {
+                    let resolver = engine.egress_state.resolver();
+                    EgressProxyHandle::spawn(
+                        prep.listeners,
+                        EgressOwner::Job(task.job_id.clone()),
+                        session_id,
+                        engine.sessions.clone(),
+                        prep.grants,
+                        prep.password,
+                        prep.policy,
+                        (*engine.egress_state).clone(),
+                        resolver,
+                        Some(prep.fd_guard),
+                    )
+                });
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                engine
+                    .run_to_completion(
+                        task,
+                        child,
+                        pg_guard,
+                        stdout,
+                        stderr,
+                        cancel_rx,
+                        egress_proxy,
+                    )
+                    .await;
+            });
+            return Ok(id);
+        }
+
         #[cfg(unix)]
         {
             let reattach_cfg = self
@@ -1123,7 +1266,7 @@ impl JobEngine {
         Ok(id)
     }
 
-    fn register_running_job(
+    pub(super) fn register_running_job(
         &self,
         admission: &Admission,
         req: &JobStartRequest,
@@ -1140,6 +1283,91 @@ impl JobEngine {
             environment_binding: None,
             env_stop_mode: None,
         })
+    }
+
+    pub(super) fn register_awaiting_approval_job(
+        &self,
+        admission: &Admission,
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        cancel_token: Option<CancellationToken>,
+        approval: &super::approval::ApprovalRequirement,
+    ) -> Result<(
+        JobTask,
+        oneshot::Receiver<()>,
+        super::approval::PendingPreSpawnApproval,
+    )> {
+        self.register_awaiting_approval_entry(admission, req, cwd, None, approval, |signal| {
+            CancelEntry {
+                signal,
+                #[cfg(feature = "codemode")]
+                code_interrupt: None,
+                #[cfg(feature = "codemode")]
+                host_capability_cancel: None,
+                cancel_token,
+                environment_binding: None,
+                env_stop_mode: None,
+            }
+        })
+    }
+
+    pub(super) fn register_awaiting_approval_entry(
+        &self,
+        admission: &Admission,
+        req: &JobStartRequest,
+        cwd: std::path::PathBuf,
+        environment_binding: Option<(String, u64)>,
+        approval: &super::approval::ApprovalRequirement,
+        build_entry: impl FnOnce(oneshot::Sender<()>) -> CancelEntry,
+    ) -> Result<(
+        JobTask,
+        oneshot::Receiver<()>,
+        super::approval::PendingPreSpawnApproval,
+    )> {
+        let id = admission.id.clone();
+        let mut job = self.new_job(admission, req, cwd)?;
+        job.environment_binding = environment_binding;
+        let (approval_id, pending) = self.prepare_pre_spawn_approval(&mut job, approval);
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.cancels().insert(id.clone(), build_entry(cancel_tx));
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), done_tx);
+
+        let handle = self.jobs.insert(job);
+
+        if !self.is_session_open(&req.session_id) {
+            self.cancels().remove(&id);
+            self.active_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            self.jobs.remove(&id);
+            drop(pending);
+            return Err(Error::SessionNotFound(req.session_id.clone()));
+        }
+
+        self.record_session_audit(
+            &req.session_id,
+            AuditEventKind::ApprovalRequested {
+                job_id: id.clone(),
+                approval_id,
+                summary: approval.summary.clone(),
+            },
+        );
+
+        Ok((
+            JobTask {
+                job_id: id,
+                session_id: req.session_id.clone(),
+                handle,
+            },
+            cancel_rx,
+            pending,
+        ))
     }
 
     fn register_running_entry(
@@ -1249,6 +1477,7 @@ impl JobEngine {
             #[cfg(not(target_os = "windows"))]
             sessions: self.sessions.clone(),
             registry: self.registry.clone(),
+            approve_capabilities: Arc::clone(&self.approve_capabilities),
             capabilities: code_job.capabilities,
             workspace: code_job.workspace,
             tier: code_job.tier,
@@ -1361,12 +1590,24 @@ impl JobEngine {
     ) -> Result<JobId> {
         let cancel_token = CancellationToken::new();
         let admission = self.admit(req, &cwd.clone().unwrap_or_default(), None)?;
-        let (task, cancel_rx) = self.register_running_job(
-            &admission,
-            req,
-            cwd.clone().unwrap_or_default(),
-            Some(cancel_token.clone()),
-        )?;
+        let (task, cancel_rx, pending_approval) = if let Some(approval) = job.pre_spawn_approval {
+            let (task, cancel_rx, pending) = self.register_awaiting_approval_job(
+                &admission,
+                req,
+                cwd.clone().unwrap_or_default(),
+                Some(cancel_token.clone()),
+                &approval,
+            )?;
+            (task, cancel_rx, Some(pending))
+        } else {
+            let (task, cancel_rx) = self.register_running_job(
+                &admission,
+                req,
+                cwd.clone().unwrap_or_default(),
+                Some(cancel_token.clone()),
+            )?;
+            (task, cancel_rx, None)
+        };
         admission.keep();
         let id = task.job_id.clone();
         let deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
@@ -1378,6 +1619,7 @@ impl JobEngine {
             sessions: self.sessions.clone(),
             approvals: Arc::clone(&self.approvals),
             cancel_token: cancel_token.clone(),
+            next_approval_seq: Arc::clone(&self.next_approval_seq),
         });
         let ctx = InvocationContext {
             workspace: job.workspace,
@@ -1397,6 +1639,7 @@ impl JobEngine {
             ctx,
             dry_run: req.dry_run,
             cancel_rx,
+            pre_spawn_approval: pending_approval,
         };
         let engine = self.clone();
         tokio::spawn(async move {
@@ -1411,10 +1654,21 @@ impl JobEngine {
             provider,
             local_name,
             params,
-            ctx,
+            mut ctx,
             dry_run,
             cancel_rx,
+            pre_spawn_approval,
         } = run;
+        if let Some(pending) = pre_spawn_approval {
+            if !self
+                .wait_pre_spawn_approval(&task, &ctx.cancel_token, pending)
+                .await
+            {
+                return;
+            }
+            // Start execution deadline after human approval rather than counting review wait time.
+            ctx.deadline = self.job_timeout.map(|d| std::time::Instant::now() + d);
+        }
         let JobTask {
             job_id,
             session_id,
@@ -2066,7 +2320,11 @@ impl JobEngine {
     /// Returns [`Error::JobNotFound`] for both an unknown job AND a job owned by a
     /// different session — we deliberately do not reveal a job's existence to the
     /// wrong session.
-    fn lookup_owned(&self, session_id: &SessionId, job_id: &JobId) -> Result<Arc<RwLock<Job>>> {
+    pub(super) fn lookup_owned(
+        &self,
+        session_id: &SessionId,
+        job_id: &JobId,
+    ) -> Result<Arc<RwLock<Job>>> {
         let handle = self
             .jobs
             .get(job_id)
@@ -2274,68 +2532,6 @@ impl JobEngine {
             pending: VecDeque::new(),
             session_guard: Some((self.sessions.clone(), req.session_id.clone())),
         })
-    }
-
-    /// Resolve a pending approval prompt for a job owned by `req.session_id`.
-    ///
-    /// # Errors
-    ///
-    /// - [`Error::JobNotFound`] if the job is unknown or owned by another session.
-    /// - [`Error::ApprovalNotFound`] if no matching pending approval exists.
-    pub fn respond(&self, req: &JobRespondRequest) -> Result<JobRespondResponse> {
-        let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
-        let tx = {
-            let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
-            if job.status.is_terminal() {
-                return Err(Error::ApprovalNotFound {
-                    job_id: req.job_id.clone(),
-                    approval_id: req.approval_id.clone(),
-                });
-            }
-            let tx = {
-                let mut map = self.approvals.lock().unwrap_or_else(|p| p.into_inner());
-                map.remove(&(req.job_id.clone(), req.approval_id.clone()))
-            }
-            .ok_or_else(|| Error::ApprovalNotFound {
-                job_id: req.job_id.clone(),
-                approval_id: req.approval_id.clone(),
-            })?;
-            if tx.is_closed() {
-                return Err(Error::ApprovalNotFound {
-                    job_id: req.job_id.clone(),
-                    approval_id: req.approval_id.clone(),
-                });
-            }
-            if matches!(
-                job.status,
-                JobStatus::AwaitingApproval { ref approval_id, .. } if approval_id == &req.approval_id
-            ) {
-                job.status = JobStatus::Running;
-            }
-            tx
-        };
-
-        self.record_session_audit(
-            &req.session_id,
-            AuditEventKind::ApprovalResponded {
-                job_id: req.job_id.clone(),
-                approval_id: req.approval_id.clone(),
-                decision: req.decision,
-            },
-        );
-
-        let response = ApprovalResponse {
-            decision: req.decision,
-            input: req.input.clone(),
-        };
-        if tx.send(response).is_err() {
-            return Err(Error::ApprovalNotFound {
-                job_id: req.job_id.clone(),
-                approval_id: req.approval_id.clone(),
-            });
-        }
-
-        Ok(JobRespondResponse::new(true))
     }
 }
 
@@ -3141,6 +3337,16 @@ fn invoke_code_capability(
 
     let (provider, local_name) =
         resolve_validated_capability(&context.registry, &context.capabilities, name, &params)?;
+    if JobEngine::code_capability_requires_approval(
+        &context.approve_capabilities,
+        &*provider,
+        &local_name,
+        name,
+    ) {
+        return Err(Error::CapabilityDenied {
+            required: format!("approval:{name}"),
+        });
+    }
 
     match provider.trust() {
         ExecutionTrust::SandboxedSubprocess => {
@@ -4020,16 +4226,65 @@ impl JobEngine {
         policy: SandboxPolicy,
         tier: EnforcementTier,
         workspace_root: Option<PathBuf>,
+        pre_spawn_approval: Option<super::approval::ApprovalRequirement>,
     ) -> Result<JobId> {
         let session_id = req.session_id.clone();
+        if let Some(approval) = pre_spawn_approval {
+            let cancel_token = CancellationToken::new();
+            let admission = self.admit(req, &cwd, None)?;
+            let (task, cancel_rx, pending) = self.register_awaiting_approval_job(
+                &admission,
+                req,
+                cwd.clone(),
+                Some(cancel_token.clone()),
+                &approval,
+            )?;
+            admission.keep();
+            let id = task.job_id.clone();
+            let engine = self.clone();
+            tokio::spawn(async move {
+                if !engine
+                    .wait_pre_spawn_approval(&task, &cancel_token, pending)
+                    .await
+                {
+                    return;
+                }
+                let tree = match engine
+                    .spawn_windows_tree(
+                        &session_id,
+                        &task.job_id,
+                        &cwd,
+                        program,
+                        command_line,
+                        &policy,
+                        tier,
+                        workspace_root.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(tree) => tree,
+                    Err(err) => {
+                        engine.finish_job(
+                            task.job_id,
+                            task.session_id,
+                            task.handle,
+                            JobStatus::Failed {
+                                reason: err.to_string(),
+                                detail: None,
+                            },
+                        );
+                        return;
+                    }
+                };
+                engine
+                    .run_windows_tree_to_completion(task, tree, cancel_rx)
+                    .await;
+            });
+            return Ok(id);
+        }
         let admission = self.admit(req, &cwd, None)?;
         let job_id = admission.id.clone();
-        let WindowsTree {
-            child: mut spawned,
-            job: job_obj,
-            profile,
-            dev_none_tmp,
-        } = self
+        let tree = self
             .spawn_windows_tree(
                 &session_id,
                 &job_id,
@@ -4045,9 +4300,9 @@ impl JobEngine {
         let (task, cancel_rx) = match self.register_running_job(&admission, req, cwd, None) {
             Ok(registered) => registered,
             Err(err) => {
-                let _ = job_obj.terminate(1);
-                if let Some(p) = profile {
-                    let job = std::sync::Arc::clone(&job_obj);
+                let _ = tree.job.terminate(1);
+                if let Some(p) = tree.profile {
+                    let job = std::sync::Arc::clone(&tree.job);
                     tokio::spawn(async move {
                         drain_job_until_empty(&job, "job that failed to register").await;
                         p.release().await;
@@ -4058,7 +4313,30 @@ impl JobEngine {
         };
         admission.keep();
         let id = task.job_id.clone();
-        let job_id_for_finish = task.job_id.clone();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine
+                .run_windows_tree_to_completion(task, tree, cancel_rx)
+                .await;
+        });
+
+        Ok(id)
+    }
+
+    async fn run_windows_tree_to_completion(
+        &self,
+        task: JobTask,
+        tree: WindowsTree,
+        cancel_rx: oneshot::Receiver<()>,
+    ) {
+        let WindowsTree {
+            child: mut spawned,
+            job: job_obj,
+            profile,
+            dev_none_tmp,
+        } = tree;
+        let job_id_for_finish = task.job_id;
+        let session_id = task.session_id;
         let job_handle = task.handle;
         let engine = self.clone();
         let job_timeout = self.job_timeout;
@@ -4067,8 +4345,7 @@ impl JobEngine {
         let stderr = spawned.stderr.take();
         // The tree reads no input: closing stdin gives it end of file.
         drop(spawned.stdin.take());
-
-        tokio::spawn(async move {
+        {
             let mut out = stdout;
             let mut err = stderr;
             let mut out_done = out.is_none();
@@ -4250,9 +4527,7 @@ impl JobEngine {
                 p.release().await;
             }
             drop(dev_none_tmp);
-        });
-
-        Ok(id)
+        }
     }
 
     pub(super) fn windows_sandbox_of(
