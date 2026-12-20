@@ -143,6 +143,8 @@ impl<'a> Ctx<'a> {
     pub(crate) fn new(cfg: &'a ConformanceConfig) -> Result<Self, SuiteError> {
         let http = reqwest::Client::builder()
             .timeout(cfg.timeout)
+            // A followed redirect can send the tokens under test to another host.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| SuiteError::Config(format!("cannot build the HTTP client: {e}")))?;
         let schemas = Schemas::load().map_err(SuiteError::Config)?;

@@ -40,6 +40,19 @@ pub enum Error {
     /// The server returned a non-success HTTP status without a JSON-RPC body.
     #[error("http status {0}")]
     HttpStatus(u16),
+    /// The server answered with an HTTP redirect, which the client never follows.
+    ///
+    /// A followed redirect can send the session token to another host.
+    #[error(
+        "refused http redirect {status} to {}: set the client base URL to the final AXP endpoint",
+        location.as_deref().unwrap_or("an unnamed location")
+    )]
+    RedirectRefused {
+        /// HTTP redirect status code.
+        status: u16,
+        /// Redirect target without credentials, query or fragment, if the server named a valid one.
+        location: Option<String>,
+    },
     /// JSON encoding or decoding failed.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),

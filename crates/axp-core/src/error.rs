@@ -224,6 +224,19 @@ pub enum Error {
         message: String,
     },
 
+    /// A capability was registered with a parameter schema that AXP cannot enforce.
+    #[error("capability `{provider}:{name}` has an invalid schema at `{schema_path}`: {message}")]
+    InvalidCapabilitySchema {
+        /// Provider that owns the capability.
+        provider: String,
+        /// Local name of the capability.
+        name: String,
+        /// RFC 6901 JSON Pointer into the schema.
+        schema_path: String,
+        /// Human-readable reason for the rejection.
+        message: String,
+    },
+
     /// A pending approval prompt was not found for the given job.
     #[error("approval `{approval_id}` not found for job {job_id:?}")]
     ApprovalNotFound {

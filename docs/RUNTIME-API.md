@@ -218,6 +218,20 @@ A capability description must:
 
 Registration fails with a description-quality error when a description breaks a rule.
 
+### Input schemas
+
+`job.start` checks the `params` of a capability against its `schema` before the tool runs. The server enforces JSON Schema 2020-12. A provider with a keyword that the server cannot enforce fails to register, and the error names the tool and the place in the schema.
+
+| Keywords | Behavior |
+| -------- | -------- |
+| `type`, `enum`, `const`, `pattern`, and the number, string, array and object rules | Enforced |
+| `allOf`, `anyOf`, `oneOf`, `not`, `if`/`then`/`else`, `dependentSchemas` | Enforced |
+| `$ref` to a place in the same schema, such as `#/$defs/node` | Enforced |
+| `format`, `title`, `description`, `default`, `examples`, and names that start with `x-` | Accepted and not checked |
+| `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`, `$anchor`, a `$ref` to another document, and unknown keywords | Refused |
+
+`pattern` follows ECMA-262 without lookaround and backreferences. The server refuses a pattern that uses them.
+
 ## Streaming logs
 
 Non-browser clients stream via `POST <base>/job/attach` with `Authorization: Bearer <cap_token>` and a JSON body (`session_id`, `job_id`, optional `from_offset`, optional `format`).

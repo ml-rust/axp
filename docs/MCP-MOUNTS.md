@@ -63,7 +63,7 @@ axp serve --mcp-config mcp.json
 | `tools` | Yes | At least one entry. |
 | `tools[].name` | Yes | Non-empty and unique within the file. |
 | `tools[].desc` | Yes | Non-empty. |
-| `tools[].schema` | No | JSON Schema for the tool input. Defaults to `{"type": "object", "additionalProperties": true}`. |
+| `tools[].schema` | No | JSON Schema for the tool input. Defaults to `{"type": "object", "additionalProperties": true}`. A keyword that AXP cannot enforce stops `axp serve` with an error. See [Input schemas](RUNTIME-API.md#input-schemas). |
 
 A file that breaks a rule makes `axp serve` exit with an error that names the field.
 

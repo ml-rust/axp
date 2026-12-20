@@ -87,6 +87,8 @@ Send `1.0.0` first. An old server answers with `unsupported_protocol_version` an
 
 An application that gives its own functions to agents (`InProcessProvider`) keeps working. Grant each function as `tool:<name>`.
 
+Registration now refuses an input schema with a keyword that AXP cannot enforce, such as a misspelled `minLenght`. Rules that were skipped before, such as `pattern` and `oneOf`, now apply to every call. See [Input schemas](RUNTIME-API.md#input-schemas).
+
 ## Something does not work
 
 [Open a beta report](https://github.com/ml-rust/axp/issues/new?template=beta-report.yml) with the version you come from.

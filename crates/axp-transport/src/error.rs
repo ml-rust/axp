@@ -97,6 +97,8 @@ reasons! {
     COMMAND_TOO_LONG, "command_too_long", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
     PROGRAM_NOT_FOUND, "program_not_found", InvalidParams, Some(INVALID_PARAMS), false, Origin::Error, None;
     CPU_TIME_LIMIT, "cpu_time_limit", Timeout, None, false, Origin::JobDetail, Some("../../axp-core/src/job/engine.rs");
+    APPROVAL_REJECTED, "approval_rejected", Forbidden, None, false, Origin::JobDetail, Some("../../axp-core/src/job/approval.rs");
+    APPROVAL_TIMEOUT, "approval_timeout", Timeout, None, false, Origin::JobDetail, Some("../../axp-core/src/job/approval.rs");
     // Channel and lease previews.
     CHANNEL_KIND_UNSUPPORTED, "channel_kind_unsupported", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;
     BINDING_UNSUPPORTED, "binding_unsupported", InvalidParams, Some(INVALID_PARAMS), true, Origin::Error, None;

@@ -1445,7 +1445,7 @@ mod win {
         {
             apply_dacl_to_path(&dest, false)?;
             if let Some(keep_name) = dest.file_name().and_then(|n| n.to_str()) {
-                let _ = sweep_stale_helper_exes(&bin_dir, keep_name);
+                let _ = super::sweep_stale_helper_exes(&bin_dir, keep_name);
             }
             return Ok(dest);
         }
@@ -1531,7 +1531,7 @@ mod win {
         // Verify the final destination via an open handle.
         let _held = verify_private_helper_exe(&dest)?;
         if let Some(keep) = dest.file_name().and_then(|n| n.to_str()) {
-            let _ = sweep_stale_helper_exes(&bin_dir, keep);
+            let _ = super::sweep_stale_helper_exes(&bin_dir, keep);
         }
         Ok(dest)
     }

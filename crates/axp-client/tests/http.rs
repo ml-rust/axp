@@ -3266,3 +3266,112 @@ async fn client_drives_control_lease_lifecycle_over_unix_socket() {
         "socket file should be removed on shutdown"
     );
 }
+
+/// Answer every connection with `response` and report the raw requests.
+async fn spawn_canned_server(
+    response: String,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                    let length = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    body.len() >= length
+                });
+                if complete || n == 0 {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[tokio::test]
+async fn redirects_are_refused_and_never_forward_the_session_token() {
+    const TOKEN: &str = "ct_redirect_secret";
+    let sid = SessionId("s_redirect".to_owned());
+    let artifact_id = "a".repeat(64);
+
+    for status in [301_u16, 302, 303, 307, 308] {
+        let (target, mut target_requests) = spawn_canned_server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_owned(),
+        )
+        .await;
+        let (origin, mut origin_requests) = spawn_canned_server(format!(
+            "HTTP/1.1 {status} Redirect\r\nlocation: {}/moved?ticket=leak#part\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            target.replace("http://", "http://user:pass@")
+        ))
+        .await;
+        let client = Client::new(&origin).expect("client");
+        let mut sink = Vec::new();
+
+        let errors = [
+            client.discover().await.expect_err("discover"),
+            client
+                .index(&IndexRequest::new(sid.clone(), TOKEN))
+                .await
+                .expect_err("index"),
+            client
+                .attach_job_events_stream(&JobAttachRequest::new(
+                    sid.clone(),
+                    TOKEN,
+                    JobId("j_1".to_owned()),
+                ))
+                .await
+                .expect_err("attach"),
+            client
+                .put_artifact(&sid, TOKEN, "text/plain", b"data".to_vec())
+                .await
+                .expect_err("put"),
+            client
+                .get_artifact(&sid, TOKEN, &artifact_id)
+                .await
+                .expect_err("get"),
+            client
+                .download_artifact_to_writer(&sid, TOKEN, &artifact_id, &mut sink)
+                .await
+                .expect_err("download"),
+        ];
+        for err in &errors {
+            assert!(
+                matches!(err, Error::RedirectRefused { status: got, location: Some(location) }
+                    if *got == status && *location == format!("{target}/moved")),
+                "status {status}: unexpected error {err:?}"
+            );
+        }
+
+        let mut token_requests = 0;
+        for _ in 0..errors.len() {
+            let request = origin_requests.recv().await.expect("origin request");
+            token_requests += usize::from(request.contains(TOKEN));
+        }
+        assert_eq!(
+            token_requests,
+            errors.len() - 1,
+            "only discover has no token"
+        );
+        assert!(
+            target_requests.try_recv().is_err(),
+            "status {status}: the redirect target received a request"
+        );
+    }
+}

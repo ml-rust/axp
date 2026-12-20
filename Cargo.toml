@@ -41,6 +41,7 @@ vt100 = "0.15"
 sha2 = "0.10"
 hmac = "0.12"
 redb = "2.6"
+regex = "1"
 # Schema tests only. No default features: no HTTP or file reference resolver.
 jsonschema = { version = "0.66", default-features = false }
 

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::{
-    CapabilitySet, Error, Result, RuntimeCapability,
+    CapabilitySet, Error, Result, RuntimeCapability, check_schema,
     provider::{Provider, ResolvedCommand},
 };
 
@@ -73,7 +73,9 @@ impl ProviderRegistry {
     /// 4. Validates every capability local name (non-empty, no `:` or whitespace; [`Error::CapabilityParse`]).
     /// 5. Rejects within-provider duplicate capability names ([`Error::DuplicateCapability`]).
     /// 6. Validates every capability description ([`Error::DescriptionQuality`]).
-    /// 7. Updates the catalog with collision-correct namespacing.
+    /// 7. Calls [`Provider::describe`] for every capability and refuses a schema that AXP cannot
+    ///    enforce ([`Error::InvalidCapabilitySchema`], see [`check_schema`]).
+    /// 8. Updates the catalog with collision-correct namespacing.
     ///
     /// If any step fails the registry is left **unchanged**.
     pub fn register(&mut self, provider: Arc<dyn Provider>) -> Result<()> {
@@ -107,7 +109,18 @@ impl ProviderRegistry {
             check_description_quality(&id, &listing.name, &listing.desc)?;
         }
 
-        // Step 5: all validations passed — now mutate catalog and name_counts.
+        // Step 5: refuse a schema with a rule that job.start cannot enforce.
+        for listing in &listings {
+            let schema = provider.describe(&listing.name)?.schema;
+            check_schema(&schema).map_err(|err| Error::InvalidCapabilitySchema {
+                provider: id.clone(),
+                name: listing.name.clone(),
+                schema_path: err.field_path,
+                message: err.message,
+            })?;
+        }
+
+        // Step 6: all validations passed — now mutate catalog and name_counts.
         //
         // Build temporary maps so that we can commit atomically (any panic here would be a
         // logic error, not a user error, but defensive construction is still cleaner).
@@ -1236,5 +1249,38 @@ mod tests {
             punct_names,
             vec!["a_fea_only", "b_mesh_5000", "z_fea_5000_elem"]
         );
+    }
+
+    #[test]
+    fn register_refuses_an_unenforceable_schema_and_changes_nothing() {
+        let provider = |schema: serde_json::Value| {
+            crate::InProcessProvider::builder("app")
+                .capability(
+                    "save",
+                    "Store one record in the database",
+                    "save(input: object): object",
+                    schema,
+                    |_params, _ctx| Box::pin(async { Ok(crate::InProcessOutput::default()) }),
+                )
+                .build()
+                .expect("provider")
+        };
+        let mut reg = ProviderRegistry::new();
+        let err = reg
+            .register(Arc::new(provider(serde_json::json!({
+                "properties": {"id": {"minLenght": 1}}
+            }))))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidCapabilitySchema { ref provider, ref name, ref schema_path, .. }
+                if provider == "app" && name == "save" && schema_path == "/properties/id/minLenght"),
+            "{err:?}"
+        );
+        assert!(reg.index().unwrap().entries.is_empty());
+
+        reg.register(Arc::new(provider(serde_json::json!({
+            "properties": {"id": {"minLength": 1}}
+        }))))
+        .expect("the refused provider id stays free");
     }
 }

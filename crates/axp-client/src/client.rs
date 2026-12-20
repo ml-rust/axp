@@ -231,7 +231,11 @@ impl ClientBuilder {
 
     /// Build the configured [`Client`].
     pub fn build(self) -> Result<Client> {
-        let mut builder = reqwest::Client::builder().tcp_nodelay(self.tcp_nodelay);
+        let mut builder = reqwest::Client::builder()
+            .tcp_nodelay(self.tcp_nodelay)
+            // A 307 or 308 re-sends the request body, and RPC bodies carry the
+            // session token. `rpc::send` turns the redirect into an error.
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(connect_timeout) = self.connect_timeout {
             builder = builder.connect_timeout(connect_timeout);
         }
@@ -578,13 +582,11 @@ impl Client {
     /// Requests `Accept: application/json`, verifies `protocol == "axp"`, and returns
     /// the typed [`DiscoveryDocument`].
     pub async fn discover(&self) -> Result<DiscoveryDocument> {
-        let response = self
+        let request = self
             .http
             .get(self.base_url.clone())
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(Error::from_reqwest)?;
+            .header(reqwest::header::ACCEPT, "application/json");
+        let response = rpc::send(request).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(Error::HttpStatus(status.as_u16()));
@@ -821,7 +823,7 @@ impl Client {
             builder = builder.header("Last-Event-ID", last_event_id.to_string());
         }
 
-        let response = builder.send().await.map_err(Error::from_reqwest)?;
+        let response = rpc::send(builder).await?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.bytes().await.map_err(Error::from_reqwest)?;
@@ -1284,7 +1286,7 @@ impl Client {
         if let Some(name) = filename {
             req = req.header("x-axp-filename", name);
         }
-        let response = req.body(data).send().await.map_err(Error::from_reqwest)?;
+        let response = rpc::send(req.body(data)).await?;
         let status = response.status();
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
             return Err(Error::HttpStatus(status.as_u16()));
@@ -1342,14 +1344,12 @@ impl Client {
             .map_err(|()| Error::InvalidBaseUrl("base URL cannot be a base".to_owned()))?
             .push(artifact_id);
 
-        let mut response = self
+        let request = self
             .http
             .get(url)
             .bearer_auth(cap_token)
-            .header("x-axp-session-id", session_id.as_str())
-            .send()
-            .await
-            .map_err(Error::from_reqwest)?;
+            .header("x-axp-session-id", session_id.as_str());
+        let mut response = rpc::send(request).await?;
         let status = response.status();
         if status != reqwest::StatusCode::OK {
             return Err(Error::HttpStatus(status.as_u16()));
@@ -1411,7 +1411,7 @@ impl Client {
             request = request.header(reqwest::header::RANGE, range);
         }
 
-        let response = request.send().await.map_err(Error::from_reqwest)?;
+        let response = rpc::send(request).await?;
         let status = response.status();
         let accepted = match range {
             Some(_) => {
@@ -1479,7 +1479,7 @@ impl Client {
             builder = builder.header("Last-Event-ID", last_event_id.to_string());
         }
 
-        let response = builder.send().await.map_err(Error::from_reqwest)?;
+        let response = rpc::send(builder).await?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.bytes().await.map_err(Error::from_reqwest)?;

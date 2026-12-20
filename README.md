@@ -268,7 +268,7 @@ To mount several tools from one provider, pass a JSON file with `--mcp-config mc
 | Channels (feature `preview`) | `channel_open`, `channel_status`, `channel_list`, `channel_close`, `channel_attach_ticket`, `channel_attach` (`ChannelConnection` over TCP and Unix sockets), `lease_acquire`, `lease_renew`, `lease_release` |
 | Artifacts | `put_artifact`, `get_artifact`, `get_artifact_range`, `download_artifact_to_writer` (checks SHA-256 while streaming) |
 
-`axp-client` speaks plain HTTP by default. For `https://` URLs, enable the `tls` feature. `Client::builder` sets timeouts, `TCP_NODELAY` and the `User-Agent`.
+`axp-client` speaks plain HTTP by default. For `https://` URLs, enable the `tls` feature. The client follows no redirects, so give it the final address. `Client::builder` sets timeouts, `TCP_NODELAY` and the `User-Agent`.
 
 ## Not available yet
 

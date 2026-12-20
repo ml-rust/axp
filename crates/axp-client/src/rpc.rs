@@ -33,6 +33,33 @@ struct HttpErrorBody {
     error: RpcError,
 }
 
+/// Send `request` and refuse a redirect answer.
+///
+/// The HTTP client follows no redirects (see `ClientBuilder::build`), so a
+/// redirect arrives here as a plain response.
+pub(crate) async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    let response = request.send().await.map_err(Error::from_reqwest)?;
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(response);
+    }
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| response.url().join(value).ok())
+        .and_then(|mut url| {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.set_username("").ok()?;
+            url.set_password(None).ok()?;
+            Some(url.to_string())
+        });
+    Err(Error::RedirectRefused {
+        status: response.status().as_u16(),
+        location,
+    })
+}
+
 pub(crate) async fn call<T, R>(
     http: &reqwest::Client,
     base_url: &reqwest::Url,
@@ -72,7 +99,7 @@ where
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
     }
-    let response = request.send().await.map_err(Error::from_reqwest)?;
+    let response = send(request).await?;
     if !response.status().is_success() {
         return Err(Error::HttpStatus(response.status().as_u16()));
     }

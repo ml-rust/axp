@@ -29,6 +29,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Changed
 
+- AXP now refuses to load a tool when its input schema contains a rule that AXP cannot enforce, such as a misspelled one. The error names the tool and shows where the rule is. Before, the rule was ignored without notice.
 - WebAssembly `code` jobs are disabled by default because they run inside the server process. Pass `--allow-code-jobs` to enable them. Restored sessions stay active without code-job access.
 - Tool capabilities now require the `tool:<name>` prefix everywhere (CLI flags, config files, templates, and `1.x` requests). Bare tool names are rejected at startup and on `1.x` requests.
 - Requesting an unknown sandbox tier now returns an error listing the supported tiers.
@@ -47,6 +48,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Fixed
 
+- Tool inputs are now checked against all the common JSON Schema rules, including text patterns, alternatives and shared definitions. Some of these rules were ignored before, so invalid input could reach a tool. The error now names the field to correct.
 - Starting the server against a corrupt or truncated state database now fails cleanly instead of starting with empty state.
 - Output from jobs that finished while the server was offline is now preserved and replayed after restart.
 - Reading the audit log of a session restored after a server restart no longer fails with an internal error; it now returns normally and includes a `session_restored` event.
@@ -58,6 +60,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 
 ### Security
 
+- The Rust client and the command line no longer follow redirects. A redirect to another host could expose your session token. You now get an error that shows the new address. If your server redirects, connect to its final address instead.
 - Unauthenticated MCP mode now accepts only loopback connections from the same machine. Do not expose it behind a reverse proxy.
 - Updated `wasmtime` to `36.0.25` to fix two host-crash and heap-corruption vulnerabilities in WebAssembly `code` jobs (`RUSTSEC-2026-0691`, `RUSTSEC-2026-0693`).
 
