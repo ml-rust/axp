@@ -830,15 +830,65 @@ fn session_permits_artifact_read(
     })
 }
 
-fn decode_mcp_image_base64(b64: &str) -> Option<String> {
-    if b64.len() > MAX_MCP_IMAGE_BASE64_BYTES {
-        return None;
+fn b64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
     }
-    let decoded = STANDARD.decode(b64).ok()?;
-    if decoded.is_empty() || decoded.len() > MAX_MCP_IMAGE_BYTES {
-        return None;
+}
+
+fn validate_mcp_image_base64(b64: &str) -> bool {
+    let bytes = b64.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_MCP_IMAGE_BASE64_BYTES
+        || !bytes.len().is_multiple_of(4)
+    {
+        return false;
     }
-    Some(b64.to_owned())
+    let chunk_count = bytes.len() / 4;
+    let mut padding = 0usize;
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let Some(_v0) = b64_sextet(chunk[0]) else {
+            return false;
+        };
+        let Some(v1) = b64_sextet(chunk[1]) else {
+            return false;
+        };
+        if idx + 1 < chunk_count {
+            if b64_sextet(chunk[2]).is_none() || b64_sextet(chunk[3]).is_none() {
+                return false;
+            }
+            continue;
+        }
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') => {
+                if v1 & 0x0F != 0 {
+                    return false;
+                }
+                padding = 2;
+            }
+            (c2, b'=') => {
+                let Some(v2) = b64_sextet(c2) else {
+                    return false;
+                };
+                if v2 & 0x03 != 0 {
+                    return false;
+                }
+                padding = 1;
+            }
+            (c2, c3) => {
+                if b64_sextet(c2).is_none() || b64_sextet(c3).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    let decoded_len = chunk_count * 3 - padding;
+    (1..=MAX_MCP_IMAGE_BYTES).contains(&decoded_len)
 }
 
 fn artifact_frame_to_image(
@@ -861,8 +911,10 @@ fn artifact_frame_to_image(
     {
         return None;
     }
-    if let Some(b64) = inline_base64 {
-        let data = decode_mcp_image_base64(&b64)?;
+    if let Some(data) = inline_base64 {
+        if !validate_mcp_image_base64(&data) {
+            return None;
+        }
         return Some(CallToolContent::Image { data, mime_type });
     }
     let artifact = state.runtime.artifacts().get(artifact_id)?;
@@ -882,7 +934,11 @@ fn extract_inline_image(
         return None;
     };
     let mime_type = normalize_image_mime(map.get("mime_type")?.as_str()?)?;
-    let data = decode_mcp_image_base64(map.get("image_base64")?.as_str()?)?;
+    let b64 = map.get("image_base64")?.as_str()?;
+    if !validate_mcp_image_base64(b64) {
+        return None;
+    }
+    let data = b64.to_owned();
     map.remove("image_base64");
     Some(CallToolContent::Image { data, mime_type })
 }
@@ -2391,5 +2447,23 @@ mod tests {
             body["result"]["content"],
             json!([{ "type": "text", "text": "rendered" }])
         );
+    }
+
+    #[test]
+    fn validate_mcp_image_base64_checks_rfc4648_canonical_padding_without_alloc() {
+        assert!(validate_mcp_image_base64(&STANDARD.encode(b"a")));
+        assert!(validate_mcp_image_base64(&STANDARD.encode(b"ab")));
+        assert!(validate_mcp_image_base64(&STANDARD.encode(b"abc")));
+        assert!(validate_mcp_image_base64(&STANDARD.encode(b"abcdef")));
+
+        assert!(!validate_mcp_image_base64(""));
+        assert!(!validate_mcp_image_base64("abc")); // not multiple of 4
+        assert!(validate_mcp_image_base64("AQ==")); // valid 1 byte (0x01)
+        assert!(!validate_mcp_image_base64("AR==")); // non-canonical trailing bits for `==`
+        assert!(!validate_mcp_image_base64("AAB=")); // non-canonical trailing bits for `=`
+        assert!(!validate_mcp_image_base64("AA==AAAA")); // misplaced padding in non-final chunk
+        assert!(!validate_mcp_image_base64("AA=A")); // `=` at index 2 without index 3
+        assert!(!validate_mcp_image_base64("AA_A")); // invalid URL-safe char `_`
+        assert!(!validate_mcp_image_base64("AA\nA")); // whitespace
     }
 }
