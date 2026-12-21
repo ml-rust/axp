@@ -745,7 +745,7 @@ impl AxpRuntime {
                 }
                 if alive_owners.contains(record.id().as_str()) {
                     if let Some((key, fingerprint)) = record.idempotency.clone() {
-                        map.insert(
+                        map.insert_replace(
                             (record.owner_session_id.clone(), key),
                             ChannelIdempotencyEntry::Ready(
                                 Box::new(record.open.clone()),
@@ -762,7 +762,7 @@ impl AxpRuntime {
                 if let Some((key, fingerprint)) = record.idempotency.clone() {
                     let mut open = record.open.clone();
                     open.state = axp_proto::ChannelState::Closed;
-                    map.insert(
+                    map.insert_replace(
                         (record.owner_session_id.clone(), key),
                         ChannelIdempotencyEntry::Ready(Box::new(open), fingerprint),
                     );
@@ -796,7 +796,7 @@ impl AxpRuntime {
                     let mut open = record.open.clone();
                     open.state = axp_proto::ChannelState::Closed;
                     let mut map = lock_channel_idempotency(&self.channel_idempotency);
-                    map.insert(
+                    map.insert_replace(
                         (record.owner_session_id.clone(), key),
                         ChannelIdempotencyEntry::Ready(Box::new(open), fingerprint),
                     );
@@ -831,7 +831,7 @@ impl AxpRuntime {
             let mut map = lock_idempotency(&self.idempotency);
             for (sid, key, entry) in stored.idempotency {
                 if live.contains(&sid) {
-                    map.insert(
+                    map.insert_replace(
                         (sid, key),
                         IdempotencyEntry::Ready(entry.job_id, entry.fingerprint),
                     );

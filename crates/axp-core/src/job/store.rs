@@ -26,6 +26,9 @@ pub struct Job {
     /// The session this job belongs to.
     pub session_id: SessionId,
     /// The payload (command or code) this job executes.
+    ///
+    /// [`release_output`](Self::release_output) clears the payload contents in
+    /// place when a finished keyed job's output is released by retention.
     pub payload: JobPayload,
     /// The resolved working directory within the workspace.
     pub cwd: PathBuf,
@@ -66,6 +69,36 @@ pub struct Job {
     pub(crate) env_tree_id: Option<String>,
     /// The stored `net.connect` targets of a job restored with its keeper.
     pub(crate) net_grants: Option<Vec<String>>,
+}
+
+/// Maximum serialized byte size of a retained `JobEventFrame::Result` value
+/// kept by [`Job::release_output`]. Oversized result frames are dropped while
+/// `Artifact` and `Terminal` frames remain intact.
+const MAX_RELEASED_RESULT_BYTES: usize = 64 * 1024;
+
+struct LimitWriter {
+    limit: usize,
+    written: usize,
+}
+
+impl std::io::Write for LimitWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_value_exceeds_bytes(value: &serde_json::Value, limit: usize) -> bool {
+    let mut w = LimitWriter { limit, written: 0 };
+    serde_json::to_writer(&mut w, value).is_err()
 }
 
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
@@ -114,11 +147,29 @@ impl Job {
     }
 
     /// Drop the output of a finished job and keep its outcome: its status,
-    /// its last `result` frame, its `artifact` frames and its `terminal`
-    /// frame. Log and event stream reads fail with `replay_gap` from then on.
-    /// Returns the kept frames.
+    /// its last `result` frame (when within [`MAX_RELEASED_RESULT_BYTES`]), its
+    /// `artifact` frames and its `terminal` frame. Also replaces `payload` with
+    /// an empty placeholder and clears `net_grants`. Log and event stream reads
+    /// fail with `replay_gap` from then on. Returns the kept frames.
     pub(crate) fn release_output(&mut self) -> Vec<JobEventFrame> {
         self.replay_log = Box::new(super::log::ReleasedJobLog::new(self.replay_log.next_seq()));
+        self.payload = match &self.payload {
+            JobPayload::Command { .. } => JobPayload::Command {
+                command: String::new(),
+            },
+            JobPayload::Code { .. } => JobPayload::Code {
+                code: String::new(),
+                lang: None,
+            },
+            JobPayload::Capability { .. } => JobPayload::Capability {
+                name: String::new(),
+                params: serde_json::Value::Null,
+            },
+            _ => JobPayload::Command {
+                command: String::new(),
+            },
+        };
+        self.net_grants = None;
         let last_result = self
             .structured_events
             .iter()
@@ -128,7 +179,10 @@ impl Job {
             .into_iter()
             .enumerate()
             .filter(|(i, f)| match f {
-                JobEventFrame::Result { .. } => Some(*i) == last_result,
+                JobEventFrame::Result { value, .. } => {
+                    Some(*i) == last_result
+                        && !json_value_exceeds_bytes(value, MAX_RELEASED_RESULT_BYTES)
+                }
                 JobEventFrame::Artifact { .. } | JobEventFrame::Terminal { .. } => true,
                 _ => false,
             })
@@ -802,5 +856,91 @@ mod tests {
         assert!(store.get(&JobId("j_a1".into())).is_none());
         assert!(store.get(&JobId("j_a2".into())).is_none());
         assert!(store.get(&JobId("j_b1".into())).is_some());
+    }
+
+    #[test]
+    fn release_output_clears_payload_net_grants_and_caps_result_frame() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+
+        // Command job with oversized Result frame (> 64 KiB).
+        let mut job = make_job("j_rel_big", "s_rel", &ws);
+        job.payload = JobPayload::Command {
+            command: "x".repeat(128 * 1024),
+        };
+        job.net_grants = Some(vec!["example.com:443".into()]);
+        job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Result {
+            job_id: job_id.clone(),
+            seq,
+            ts_millis,
+            value: serde_json::json!({ "blob": "a".repeat(MAX_RELEASED_RESULT_BYTES + 1) }),
+            revision: None,
+            undo_token: None,
+        });
+        job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Artifact {
+            job_id: job_id.clone(),
+            seq,
+            ts_millis,
+            artifact_id: "a".repeat(64),
+            media_type: "text/plain".into(),
+            byte_len: 12,
+            inline_base64: None,
+        });
+        job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Terminal {
+            job_id: job_id.clone(),
+            seq,
+            ts_millis,
+            status: axp_proto::JobStatusProto::Exited { code: 0 },
+        });
+
+        let kept = job.release_output();
+        assert_eq!(
+            job.payload,
+            JobPayload::Command {
+                command: String::new()
+            }
+        );
+        assert!(job.net_grants.is_none());
+        assert!(job.released);
+        assert_eq!(kept.len(), 2);
+        assert!(matches!(kept[0], JobEventFrame::Artifact { .. }));
+        assert!(matches!(kept[1], JobEventFrame::Terminal { .. }));
+
+        // Capability job with small Result frame keeps the result while clearing payload.
+        let mut cap_job = make_job("j_rel_small", "s_rel", &ws);
+        cap_job.payload = JobPayload::Capability {
+            name: "read_file".into(),
+            params: serde_json::json!({ "data": "y".repeat(4096) }),
+        };
+        cap_job.net_grants = Some(vec!["api.example.com:443".into()]);
+        cap_job.push_structured_event(|job_id, seq, ts_millis| JobEventFrame::Result {
+            job_id: job_id.clone(),
+            seq,
+            ts_millis,
+            value: serde_json::json!({ "ok": true }),
+            revision: None,
+            undo_token: None,
+        });
+        let kept_small = cap_job.release_output();
+        assert_eq!(
+            cap_job.payload,
+            JobPayload::Capability {
+                name: String::new(),
+                params: serde_json::Value::Null,
+            }
+        );
+        assert!(cap_job.net_grants.is_none());
+        assert_eq!(kept_small.len(), 1);
+        assert!(matches!(kept_small[0], JobEventFrame::Result { .. }));
+    }
+
+    #[test]
+    fn json_value_exceeds_bytes_short_circuits_at_limit() {
+        let small = serde_json::json!({"a": 1});
+        assert!(!json_value_exceeds_bytes(&small, 64));
+        assert!(json_value_exceeds_bytes(&small, 4));
+        let exact = serde_json::to_vec(&small).expect("serialize");
+        assert!(!json_value_exceeds_bytes(&small, exact.len()));
+        assert!(json_value_exceeds_bytes(&small, exact.len() - 1));
     }
 }

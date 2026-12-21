@@ -26,7 +26,7 @@ pub(crate) use engine::map_windows_sandbox_error;
 pub(crate) use engine::sanitize_env;
 pub use engine::{
     DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT, DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
-    JobEngine, JobEventStream, JobLogStream,
+    JobEngine, JobEventStream, JobLogStream, MAX_CAPABILITY_NAME_BYTES, MAX_WIRE_CAPABILITY_BYTES,
 };
 pub(crate) use log::ReleasedJobLog;
 pub use log::{

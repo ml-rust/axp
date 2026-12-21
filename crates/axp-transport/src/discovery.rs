@@ -216,12 +216,27 @@ impl BasePath {
         mcp_enabled: bool,
         channel_enabled: bool,
     ) -> DiscoveryEndpoints {
-        let mut endpoints = DiscoveryEndpoints::new(
-            self.rpc_path(),
-            self.attach_path(),
-            self.artifacts_path(),
-            self.artifact_item_path(),
-        )
+        self.endpoints_for_policy(mcp_enabled, channel_enabled, true)
+    }
+
+    /// Build [`DiscoveryEndpoints`] from this base path and policy feature toggles.
+    #[must_use]
+    pub fn endpoints_for_policy(
+        &self,
+        mcp_enabled: bool,
+        channel_enabled: bool,
+        artifacts_enabled: bool,
+    ) -> DiscoveryEndpoints {
+        let mut endpoints = if artifacts_enabled {
+            DiscoveryEndpoints::new(
+                self.rpc_path(),
+                self.attach_path(),
+                self.artifacts_path(),
+                self.artifact_item_path(),
+            )
+        } else {
+            DiscoveryEndpoints::without_artifacts(self.rpc_path(), self.attach_path())
+        }
         .with_state_subscribe(self.state_subscribe_path());
         endpoints.channel_attach = channel_enabled.then(|| self.channel_attach_path());
         endpoints.mcp = mcp_enabled.then(|| self.mcp_path());
@@ -296,31 +311,43 @@ impl PreparedDiscovery {
             .enabled_profiles
             .iter()
             .any(|p| p == axp_proto::PROFILE_CHANNEL);
-        let endpoints = policy
-            .base_path
-            .endpoints_with_channel(policy.mcp_enabled, channel_enabled);
+        let artifacts_enabled = policy
+            .enabled_profiles
+            .iter()
+            .any(|p| p == axp_proto::PROFILE_ARTIFACT);
+        let endpoints = policy.base_path.endpoints_for_policy(
+            policy.mcp_enabled,
+            channel_enabled,
+            artifacts_enabled,
+        );
         let rpc = endpoints.rpc.clone();
         let attach = endpoints.attach.clone();
         let channel_attach = endpoints.channel_attach.clone();
-        let mut quickstart = vec![
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"1.0.0\",\"resources\":[{{\"kind\":\"workspace\",\"id\":\"<path>\"}}],\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
-            ),
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
-            ),
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{{\"name\":\"<capability>\"}}}}"
-            ),
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{{}},\"wait_ms\":10000}}}} (stream SSE via GET {attach})"
-            ),
-        ];
-        if let Some(ch) = channel_attach {
-            quickstart.push(format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
-            ));
-        }
+        let quickstart = if let Some(custom_steps) = &policy.quickstart {
+            custom_steps.clone()
+        } else {
+            let open_params = session_open_example_params(policy, "<path>", &["tool:<name>"]);
+            let mut steps = vec![
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{open_params}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{{\"name\":\"<capability>\"}}}}"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{{}},\"wait_ms\":10000}}}} (stream SSE via GET {attach})"
+                ),
+            ];
+            if let Some(ch) = channel_attach {
+                steps.push(format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
+                ));
+            }
+            steps
+        };
         let supported_versions = axp_proto::supported_versions_for_min(
             &policy.min_protocol_version,
             axp_proto::MAX_V1_MINOR,
@@ -342,7 +369,7 @@ impl PreparedDiscovery {
         );
         let md_string = render_markdown(&doc);
         let md_bytes = Bytes::from(md_string.into_bytes());
-        let html_bytes = Bytes::from(render_axp_html(&doc).into_bytes());
+        let html_bytes = Bytes::from(render_axp_html(&doc, policy).into_bytes());
 
         let json = RenderedPayload {
             content_type: "application/json; charset=utf-8",
@@ -769,11 +796,12 @@ fn render_markdown(doc: &DiscoveryDocument) -> String {
         "- `GET {}` — resumable SSE job stream",
         doc.endpoints.attach
     );
-    let _ = writeln!(
-        out,
-        "- `PUT {}` / `GET {}` — content-addressed artifacts",
-        doc.endpoints.artifacts, doc.endpoints.artifact
-    );
+    if let (Some(artifacts), Some(artifact)) = (&doc.endpoints.artifacts, &doc.endpoints.artifact) {
+        let _ = writeln!(
+            out,
+            "- `PUT {artifacts}` / `GET {artifact}` — content-addressed artifacts"
+        );
+    }
     if let Some(sub) = &doc.endpoints.state_subscribe {
         let _ = writeln!(
             out,
@@ -813,16 +841,56 @@ fn escape_html(input: &str) -> String {
     out
 }
 
-fn render_axp_html(doc: &DiscoveryDocument) -> String {
+fn session_open_example_params(
+    policy: &ServerPolicy,
+    workspace_id: &str,
+    capabilities: &[&str],
+) -> String {
+    // L0 discovery must not leak server defaults (default_sandbox_tier,
+    // allow_dev_none, default_workspace); only `allow_workspace_resources`
+    // (an explicit public surface toggle) affects the default example.
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "protocol_version".to_owned(),
+        serde_json::Value::String("1.0.0".to_owned()),
+    );
+    if policy.allow_workspace_resources {
+        params.insert(
+            "resources".to_owned(),
+            serde_json::json!([{"kind": "workspace", "id": workspace_id}]),
+        );
+    }
+    params.insert(
+        "sandbox_tier".to_owned(),
+        serde_json::Value::String("kernel-lsm".to_owned()),
+    );
+    params.insert("capabilities".to_owned(), serde_json::json!(capabilities));
+    serde_json::to_string(&serde_json::Value::Object(params))
+        .expect("session.open example JSON serialization is infallible")
+}
+
+fn render_axp_html(doc: &DiscoveryDocument, policy: &ServerPolicy) -> String {
     let title = escape_html(&doc.title);
+    let curl_params = session_open_example_params(policy, "/path", &[]);
     let summary = escape_html(&doc.summary);
     let version = escape_html(&doc.protocol_version);
     let spec_url = escape_html(&doc.spec_url);
     let docs_url = escape_html(&doc.docs_url);
     let rpc = escape_html(&doc.endpoints.rpc);
     let attach = escape_html(&doc.endpoints.attach);
-    let artifacts = escape_html(&doc.endpoints.artifacts);
-    let artifact = escape_html(&doc.endpoints.artifact);
+    let artifacts_row = match (
+        doc.endpoints.artifacts.as_deref(),
+        doc.endpoints.artifact.as_deref(),
+    ) {
+        (Some(artifacts), Some(artifact)) => {
+            let artifacts = escape_html(artifacts);
+            let artifact = escape_html(artifact);
+            format!(
+                "<tr><td><code>PUT / GET</code></td><td><code>{artifacts}</code> / <code>{artifact}</code></td><td>Content-addressed artifacts</td></tr>"
+            )
+        }
+        _ => String::new(),
+    };
     let state_sub_row = doc
         .endpoints
         .state_subscribe
@@ -885,7 +953,7 @@ a{{color:#1d4ed8}}\
 <tbody>\
 <tr><td><code>POST</code></td><td><code>{rpc}</code></td><td>AXP JSON-RPC 2.0 (<code>Content-Type: application/json</code>)</td></tr>\
 <tr><td><code>GET</code></td><td><code>{attach}</code></td><td>Resumable SSE job event stream</td></tr>\
-<tr><td><code>PUT / GET</code></td><td><code>{artifacts}</code> / <code>{artifact}</code></td><td>Content-addressed artifacts</td></tr>\
+{artifacts_row}\
 {state_sub_row}\
 {channel_attach_row}\
 {mcp_row}\
@@ -893,7 +961,7 @@ a{{color:#1d4ed8}}\
 </table>\
 <h2>Agent Quickstart</h2>\
 <ol>{steps}</ol>\
-<pre>curl -s -X POST '{rpc}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"workspace\":\"/path\",\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[]}}}}'</pre>\
+<pre>curl -s -X POST '{rpc}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{curl_params}}}'</pre>\
 </body>\
 </html>"
     )
@@ -1126,5 +1194,127 @@ mod tests {
         let no_channel_doc: DiscoveryDocument =
             serde_json::from_slice(&no_channel_prepared.json.body).expect("json discovery");
         assert_eq!(no_channel_doc.endpoints.channel_attach, None);
+    }
+
+    fn extract_html_curl_payload(html: &str) -> serde_json::Value {
+        let marker = "-d '";
+        let start = html.find(marker).expect("curl -d marker") + marker.len();
+        let rest = &html[start..];
+        let end = rest.find("'</pre>").expect("closing pre quote");
+        serde_json::from_str(&rest[..end]).expect("valid JSON curl payload")
+    }
+
+    #[test]
+    fn html_curl_payload_is_valid_v1_for_workspace_and_tool_only_hosts() {
+        let workspace_policy = ServerPolicy::default();
+        let workspace_prepared = PreparedDiscovery::from_policy(&workspace_policy);
+        let ws_html = std::str::from_utf8(&workspace_prepared.html.body).expect("utf8");
+        let ws_payload = extract_html_curl_payload(ws_html);
+        assert_eq!(ws_payload["jsonrpc"], "2.0");
+        assert_eq!(ws_payload["method"], "session.open");
+        assert_eq!(ws_payload["params"]["protocol_version"], "1.0.0");
+        assert_eq!(
+            ws_payload["params"]["resources"],
+            serde_json::json!([{"kind": "workspace", "id": "/path"}])
+        );
+        assert_eq!(ws_payload["params"]["sandbox_tier"], "kernel-lsm");
+        assert_eq!(ws_payload["params"]["capabilities"], serde_json::json!([]));
+        assert!(ws_payload["params"].get("workspace").is_none());
+
+        let tool_only_policy = ServerPolicy::default().with_allow_workspace_resources(false);
+        let tool_only_prepared = PreparedDiscovery::from_policy(&tool_only_policy);
+        let tool_html = std::str::from_utf8(&tool_only_prepared.html.body).expect("utf8");
+        let tool_payload = extract_html_curl_payload(tool_html);
+        assert_eq!(tool_payload["params"]["protocol_version"], "1.0.0");
+        assert!(tool_payload["params"].get("resources").is_none());
+        assert_eq!(tool_payload["params"]["sandbox_tier"], "kernel-lsm");
+        assert_eq!(
+            tool_payload["params"]["capabilities"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn prepared_discovery_adapts_default_quickstart_and_respects_override() {
+        // Server defaults (allow_dev_none, default_sandbox_tier, default_workspace)
+        // must not leak into L0 discovery output.
+        let defaults_policy = ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_default_workspace_empty()
+            .with_default_sandbox_tier(axp_proto::EnforcementTier::DevNone);
+        let default_doc: DiscoveryDocument = serde_json::from_slice(
+            &PreparedDiscovery::from_policy(&ServerPolicy::default())
+                .json
+                .body,
+        )
+        .expect("json");
+        let defaults_doc: DiscoveryDocument =
+            serde_json::from_slice(&PreparedDiscovery::from_policy(&defaults_policy).json.body)
+                .expect("json");
+        assert_eq!(default_doc.quickstart, defaults_doc.quickstart);
+        assert!(defaults_doc.quickstart[0].contains("\"protocol_version\":\"1.0.0\""));
+        assert!(defaults_doc.quickstart[0].contains("\"sandbox_tier\":\"kernel-lsm\""));
+        assert!(defaults_doc.quickstart[0].contains("\"resources\":["));
+
+        let no_ws_policy = ServerPolicy::default().with_allow_workspace_resources(false);
+        let no_ws_doc: DiscoveryDocument =
+            serde_json::from_slice(&PreparedDiscovery::from_policy(&no_ws_policy).json.body)
+                .expect("json");
+        assert!(!no_ws_doc.quickstart[0].contains("\"resources\""));
+        assert!(no_ws_doc.quickstart[0].contains("\"sandbox_tier\":\"kernel-lsm\""));
+
+        let custom_policy = ServerPolicy::default()
+            .with_quickstart(["POST / custom step 1", "POST / custom step 2"])
+            .expect("custom quickstart");
+        let custom_prepared = PreparedDiscovery::from_policy(&custom_policy);
+        let custom_doc: DiscoveryDocument =
+            serde_json::from_slice(&custom_prepared.json.body).expect("json");
+        assert_eq!(
+            custom_doc.quickstart,
+            vec!["POST / custom step 1", "POST / custom step 2"]
+        );
+        let custom_html = std::str::from_utf8(&custom_prepared.html.body).expect("utf8");
+        assert!(custom_html.contains("<li>POST / custom step 1</li>"));
+        assert!(custom_html.contains("<li>POST / custom step 2</li>"));
+    }
+
+    #[test]
+    fn prepared_discovery_omits_artifacts_when_profile_disabled() {
+        let enabled_policy = ServerPolicy::default()
+            .with_base_path("/axp")
+            .expect("base_path");
+        let enabled = PreparedDiscovery::from_policy(&enabled_policy);
+        let enabled_json: serde_json::Value =
+            serde_json::from_slice(&enabled.json.body).expect("json");
+        assert_eq!(enabled_json["endpoints"]["artifacts"], "/axp/artifacts");
+        assert_eq!(enabled_json["endpoints"]["artifact"], "/axp/artifacts/{id}");
+        let enabled_md = std::str::from_utf8(&enabled.markdown.body).expect("utf8");
+        assert!(enabled_md.contains("/axp/artifacts"));
+        assert!(enabled_md.contains("/axp/artifacts/{id}"));
+        let enabled_html = std::str::from_utf8(&enabled.html.body).expect("utf8");
+        assert!(enabled_html.contains("/axp/artifacts"));
+        assert!(enabled_html.contains("/axp/artifacts/{id}"));
+
+        let disabled_policy = ServerPolicy::default()
+            .with_base_path("/axp")
+            .expect("base_path")
+            .with_enabled_profiles(["axp.core", "axp.execution"]);
+        let disabled = PreparedDiscovery::from_policy(&disabled_policy);
+        let disabled_json: serde_json::Value =
+            serde_json::from_slice(&disabled.json.body).expect("json");
+        assert!(disabled_json["endpoints"].get("artifacts").is_none());
+        assert!(disabled_json["endpoints"].get("artifact").is_none());
+        let disabled_doc: DiscoveryDocument =
+            serde_json::from_slice(&disabled.json.body).expect("doc");
+        assert_eq!(disabled_doc.endpoints.artifacts, None);
+        assert_eq!(disabled_doc.endpoints.artifact, None);
+
+        let disabled_md = std::str::from_utf8(&disabled.markdown.body).expect("utf8");
+        assert!(!disabled_md.contains("/axp/artifacts"));
+        assert!(!disabled_md.contains("content-addressed artifacts"));
+
+        let disabled_html = std::str::from_utf8(&disabled.html.body).expect("utf8");
+        assert!(!disabled_html.contains("/axp/artifacts"));
+        assert!(!disabled_html.contains("Content-addressed artifacts"));
     }
 }

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{Error, Result, RpcError};
 
 const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const SSE_PUSH_SLICE_BYTES: usize = 64 * 1024;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
@@ -101,7 +102,7 @@ where
     }
     let response = send(request).await?;
     if !response.status().is_success() {
-        return Err(Error::HttpStatus(response.status().as_u16()));
+        return Err(decode_non_success(response).await);
     }
     let bytes = response.bytes().await.map_err(Error::from_reqwest)?;
     let rpc: RpcResponse<R> = serde_json::from_slice(&bytes)?;
@@ -133,6 +134,24 @@ fn decode_rpc_response<T>(response: RpcResponse<T>) -> Result<T> {
         (None, None) => Err(Error::InvalidRpcResponse(
             "response contained neither result nor error".to_owned(),
         )),
+    }
+}
+
+pub(crate) async fn decode_non_success(mut response: reqwest::Response) -> Error {
+    let status = response.status().as_u16();
+    let mut buf = Vec::new();
+    while let Some(chunk) = match response.chunk().await {
+        Ok(chunk) => chunk,
+        Err(err) => return Error::from_reqwest(err),
+    } {
+        if buf.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
+            return Error::HttpStatus(status);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    match decode_http_error(&buf) {
+        Some(error) => error.into(),
+        None => Error::HttpStatus(status),
     }
 }
 

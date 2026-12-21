@@ -20,7 +20,7 @@
 //! recovery cannot expose inconsistent state.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,12 +30,16 @@ use crate::session_audit::SessionAuditLog;
 pub use crate::session_audit::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
 };
+
 use crate::{
     Error, Result,
     auth::{CapToken, TokenDigest},
     capability::CapabilitySet,
     workspace::Workspace,
 };
+
+/// Default maximum number of sessions retained in a [`SessionStore`].
+pub const DEFAULT_MAX_SESSIONS: usize = 1_024;
 
 // ── Session ───────────────────────────────────────────────────────────────────
 
@@ -359,6 +363,12 @@ impl Session {
         self.audit.set_max_audit_events(max);
     }
 
+    /// Override the approximate maximum retained audit byte budget on this session,
+    /// trimming the oldest entries if the log already exceeds `max`.
+    pub fn set_max_audit_bytes(&self, max: usize) {
+        self.audit.set_max_audit_bytes(max);
+    }
+
     /// Override the maximum number of egress audit events recorded on this session.
     pub fn set_max_egress_audit_events(&self, max: usize) {
         self.audit.set_max_egress_audit_events(max);
@@ -514,9 +524,11 @@ struct SessionInit {
 /// Thread-safe, in-memory store of live [`Session`]s.
 ///
 /// Cheap to clone — all clones share the same underlying map via an [`Arc`].
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct SessionStore {
     inner: Arc<RwLock<HashMap<SessionId, Arc<RwLock<Session>>>>>,
+    /// Maximum number of entries allowed in `inner` (live + unreaped expired sessions).
+    max_sessions: Arc<AtomicUsize>,
     /// The durable store, once the runtime enables durability (RFC 0002 §5).
     durable: Arc<std::sync::OnceLock<Arc<crate::durable::DurableStore>>>,
     /// Serializes opens on a durable store, so the duplicate check, the
@@ -526,6 +538,18 @@ pub struct SessionStore {
     /// lands before one built earlier. No session lock is held while a
     /// write commits.
     record_lock: Arc<std::sync::Mutex<()>>,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(HashMap::new())),
+            max_sessions: Arc::new(AtomicUsize::new(DEFAULT_MAX_SESSIONS)),
+            durable: Arc::new(std::sync::OnceLock::new()),
+            open_lock: Arc::new(std::sync::Mutex::new(())),
+            record_lock: Arc::new(std::sync::Mutex::new(())),
+        }
+    }
 }
 
 /// The number in a runtime-minted id such as `s_12` or `j_3`, or `0`.
@@ -539,6 +563,35 @@ impl SessionStore {
     /// Create a new, empty `SessionStore`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return a snapshot of all session identifiers currently in this store.
+    pub fn ids(&self) -> Vec<SessionId> {
+        self.read_map().keys().cloned().collect()
+    }
+
+    /// Return the number of entries currently in this store (live + unreaped expired).
+    pub fn len(&self) -> usize {
+        self.read_map().len()
+    }
+
+    /// Return `true` if this store holds no sessions.
+    pub fn is_empty(&self) -> bool {
+        self.read_map().is_empty()
+    }
+
+    /// Override the maximum number of sessions allowed in this store (clamped to `>= 1`).
+    ///
+    /// Counts all entries currently in the store (live and unreaped expired
+    /// sessions); expired entries are not silently dropped because they may own
+    /// live jobs, channels, or durable records that require closing through the runtime.
+    pub fn set_max_sessions(&self, max: usize) {
+        self.max_sessions.store(max.max(1), Ordering::Relaxed);
+    }
+
+    /// Return the maximum number of sessions allowed in this store.
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions.load(Ordering::Relaxed)
     }
 
     // ── Poison-recovery helpers ───────────────────────────────────────────────
@@ -705,8 +758,18 @@ impl SessionStore {
         let _open_guard = durable
             .as_ref()
             .map(|_| self.open_lock.lock().unwrap_or_else(|p| p.into_inner()));
-        if durable.is_some() && self.read_map().contains_key(&init.id) {
-            return Err(Error::DuplicateSession(init.id));
+        let max_sessions = self.max_sessions();
+        if durable.is_some() {
+            let map = self.read_map();
+            if map.contains_key(&init.id) {
+                return Err(Error::DuplicateSession(init.id));
+            }
+            if map.len() >= max_sessions {
+                return Err(Error::resource_limit(
+                    "max_sessions",
+                    format!("maximum open sessions ({max_sessions}) reached"),
+                ));
+            }
         }
 
         let mut session = Session::new(
@@ -751,10 +814,24 @@ impl SessionStore {
 
         let mut map = self.write_map();
         if map.contains_key(&init.id) {
+            drop(map);
             if let Some(path) = created_audit_path {
                 let _ = std::fs::remove_file(path);
             }
             return Err(Error::DuplicateSession(init.id));
+        }
+        if map.len() >= max_sessions {
+            drop(map);
+            if let Some(path) = created_audit_path {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(store) = &durable {
+                let _ = store.remove_sessions(std::slice::from_ref(&init.id));
+            }
+            return Err(Error::resource_limit(
+                "max_sessions",
+                format!("maximum open sessions ({max_sessions}) reached"),
+            ));
         }
         let handle = Arc::new(RwLock::new(session));
         map.insert(init.id, Arc::clone(&handle));
@@ -1807,5 +1884,162 @@ mod tests {
             remaining <= Duration::from_secs(25),
             "remaining_lifetime ({remaining:?}) shifted into the future"
         );
+    }
+
+    #[test]
+    fn ids_len_is_empty_track_open_and_close() {
+        let store = SessionStore::new();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert!(store.ids().is_empty());
+
+        let s1 = SessionId("s1".into());
+        let s2 = SessionId("s2".into());
+        store
+            .open(
+                s1.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                CapToken::generate().expect("token"),
+            )
+            .expect("open s1");
+        store
+            .open(
+                s2.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                CapToken::generate().expect("token"),
+            )
+            .expect("open s2");
+
+        assert!(!store.is_empty());
+        assert_eq!(store.len(), 2);
+        let mut ids = store.ids();
+        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(ids, vec![s1.clone(), s2.clone()]);
+
+        store.close(&s1).expect("close s1");
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.ids(), vec![s2.clone()]);
+
+        store.close(&s2).expect("close s2");
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert!(store.ids().is_empty());
+    }
+
+    #[test]
+    fn max_sessions_enforced_and_insert_restored_bypasses_cap() {
+        let store = SessionStore::new();
+        assert_eq!(store.max_sessions(), DEFAULT_MAX_SESSIONS);
+        store.set_max_sessions(0);
+        assert_eq!(store.max_sessions(), 1, "max_sessions must clamp to >= 1");
+
+        store.set_max_sessions(2);
+        assert_eq!(store.max_sessions(), 2);
+
+        for name in ["s1", "s2"] {
+            store
+                .open(
+                    SessionId(name.into()),
+                    None,
+                    EnforcementTier::DevNone,
+                    CapabilitySet::default(),
+                    CapToken::generate().expect("token"),
+                )
+                .expect("open within cap");
+        }
+
+        let err = store
+            .open(
+                SessionId("s3".into()),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                CapToken::generate().expect("token"),
+            )
+            .expect_err("cap+1 must fail");
+        assert!(
+            matches!(err, Error::ResourceLimit { ref limit, .. } if limit == "max_sessions"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(store.len(), 2);
+
+        // Closing frees a slot.
+        store.close(&SessionId("s1".into())).expect("close s1");
+        store
+            .open(
+                SessionId("s3".into()),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                CapToken::generate().expect("token"),
+            )
+            .expect("open after close");
+        assert_eq!(store.len(), 2);
+
+        // `insert_restored` bypasses `max_sessions`.
+        let restored = Session::new(
+            SessionId("s_restored".into()),
+            None,
+            EnforcementTier::DevNone,
+            CapabilitySet::default(),
+            TokenDigest::of(&CapToken::generate().expect("token")),
+        );
+        store
+            .insert_restored(restored)
+            .expect("insert_restored bypasses cap");
+        assert_eq!(store.len(), 3);
+    }
+
+    #[test]
+    fn durable_max_sessions_rejection_leaves_no_audit_file_or_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let durable = Arc::new(
+            crate::durable::DurableStore::open(dir.path(), "test-host")
+                .expect("open durable store"),
+        );
+        let store = SessionStore::new();
+        assert!(store.set_durable(Arc::clone(&durable)));
+        store.set_max_sessions(1);
+
+        let s1 = SessionId("durable_1".into());
+        let s2 = SessionId("durable_2".into());
+        store
+            .open_with_options(
+                s1.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                CapToken::generate().expect("token"),
+                SessionOptions {
+                    durable: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open durable_1");
+
+        let err = store
+            .open_with_options(
+                s2.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                CapToken::generate().expect("token"),
+                SessionOptions {
+                    durable: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect_err("open durable_2 must fail");
+        assert!(matches!(err, Error::ResourceLimit { ref limit, .. } if limit == "max_sessions"));
+
+        let s2_audit = durable.session_audit_path(&s2).expect("audit path");
+        assert!(!s2_audit.exists(), "rejected durable open left audit file");
+        let state = durable.load().expect("load durable state");
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.sessions[0].id, s1);
     }
 }

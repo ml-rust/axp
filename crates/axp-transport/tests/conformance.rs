@@ -2946,8 +2946,11 @@ async fn l0_discovery_base_path_content_negotiation_and_zero_leak() {
         assert_eq!(doc.title, "Acme <Studio> Runtime");
         assert_eq!(doc.endpoints.rpc, "/axp");
         assert_eq!(doc.endpoints.attach, "/axp/job/attach");
-        assert_eq!(doc.endpoints.artifacts, "/axp/artifacts");
-        assert_eq!(doc.endpoints.artifact, "/axp/artifacts/{id}");
+        assert_eq!(doc.endpoints.artifacts.as_deref(), Some("/axp/artifacts"));
+        assert_eq!(
+            doc.endpoints.artifact.as_deref(),
+            Some("/axp/artifacts/{id}")
+        );
         assert_eq!(
             doc.endpoints.state_subscribe.as_deref(),
             Some("/axp/state/subscribe")

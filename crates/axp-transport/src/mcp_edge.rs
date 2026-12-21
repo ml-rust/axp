@@ -625,11 +625,20 @@ fn handle_initialize(state: &AppState, params: &serde_json::Value) -> serde_json
     } else {
         serde_json::json!({ "tools": {} })
     };
+    let server_name = state
+        .policy
+        .mcp_server_name
+        .as_deref()
+        .or_else(|| {
+            (state.policy.title != crate::discovery::DEFAULT_DISCOVERY_TITLE)
+                .then_some(state.policy.title.as_str())
+        })
+        .unwrap_or("axp");
     serde_json::json!({
         "protocolVersion": requested,
         "capabilities": capabilities,
         "serverInfo": {
-            "name": "axp",
+            "name": server_name,
             "version": PROTOCOL_VERSION
         }
     })
@@ -1954,5 +1963,34 @@ mod tests {
             .await
             .expect("server join")
             .expect("serve_unix_with_shutdown ok");
+    }
+
+    #[test]
+    fn handle_initialize_resolves_server_info_name() {
+        use crate::ServerPolicy;
+
+        let default_state = AppState::with_registry(builtin_registry());
+        let default_res = handle_initialize(&default_state, &json!({}));
+        assert_eq!(default_res["serverInfo"]["name"], "axp");
+
+        let titled_policy = ServerPolicy::default()
+            .with_title("My Custom Host")
+            .expect("title");
+        let titled_state = AppState::with_registry(builtin_registry())
+            .try_with_policy(titled_policy)
+            .expect("titled policy");
+        let titled_res = handle_initialize(&titled_state, &json!({}));
+        assert_eq!(titled_res["serverInfo"]["name"], "My Custom Host");
+
+        let named_policy = ServerPolicy::default()
+            .with_title("My Custom Host")
+            .expect("title")
+            .with_mcp_server_name("custom-mcp-edge")
+            .expect("mcp_server_name");
+        let named_state = AppState::with_registry(builtin_registry())
+            .try_with_policy(named_policy)
+            .expect("named policy");
+        let named_res = handle_initialize(&named_state, &json!({}));
+        assert_eq!(named_res["serverInfo"]["name"], "custom-mcp-edge");
     }
 }

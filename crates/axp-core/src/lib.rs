@@ -114,7 +114,7 @@ pub use job::{
     AppendLogEvent, DEFAULT_APPROVAL_TIMEOUT, DEFAULT_IN_PROCESS_CONCURRENCY, DEFAULT_JOB_TIMEOUT,
     DEFAULT_LOG_BYTE_CAP, DEFAULT_MAX_RETAINED_JOBS_PER_SESSION, FileJobReplayLog, Job, JobEngine,
     JobEventStream, JobLogStream, JobReplayLog, JobStatus, JobStore, LogBuffer, LogEvent,
-    LogStream, Seq, resolve_cwd,
+    LogStream, MAX_CAPABILITY_NAME_BYTES, MAX_WIRE_CAPABILITY_BYTES, Seq, resolve_cwd,
 };
 pub use keeper::run_helper_if_requested;
 pub use mcp::{McpBridgeCommand, McpToolDescriptor, McpToolProvider};
@@ -127,13 +127,15 @@ pub use provider::{
 };
 pub use registry::ProviderRegistry;
 pub use runtime::{
-    AxpRuntime, DelegatedSession, MAX_STATE_READ_BATCH_URIS, RestorePolicy, RestoredState,
+    AxpRuntime, DEFAULT_MAX_IDEMPOTENCY_KEYS_PER_SESSION, DelegatedSession,
+    MAX_IDEMPOTENCY_KEY_BYTES, MAX_STATE_READ_BATCH_URIS, RestorePolicy, RestoredState,
 };
 pub use schema::{SchemaValidationError, check_schema, validate_schema};
 pub use session::{
-    AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS, Session,
-    SessionOptions, SessionStore, stable_session_profiles,
+    AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
+    DEFAULT_MAX_SESSIONS, Session, SessionOptions, SessionStore, stable_session_profiles,
 };
+pub use session_audit::{DEFAULT_MAX_AUDIT_BYTES, MAX_AUDIT_FIELD_BYTES};
 pub use state_store::{
     DEFAULT_STATE_EVENT_CAPACITY, HostStateStore, StateEventStream, StateProvider, StateUriFilter,
 };

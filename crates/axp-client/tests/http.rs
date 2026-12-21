@@ -1608,14 +1608,14 @@ async fn client_put_get_and_range_artifact_over_http() {
     let unauth_err = client
         .put_artifact(&session.session_id, "ct_wrong", "text/plain", payload)
         .await
-        .expect_err("wrong bearer token must return 401");
-    assert!(matches!(unauth_err, Error::HttpStatus(401)));
+        .expect_err("wrong bearer token must return RPC unauthorized error");
+    assert!(matches!(unauth_err, Error::Rpc { code: -32004, .. }));
 
     let missing_err = client
         .get_artifact(&session.session_id, &session.cap_token, &"0".repeat(64))
         .await
-        .expect_err("missing artifact must return 404");
-    assert!(matches!(missing_err, Error::HttpStatus(404)));
+        .expect_err("missing artifact must return RPC not found error");
+    assert!(matches!(missing_err, Error::Rpc { code: -32001, .. }));
 
     let bad_range_err = client
         .get_artifact_range(
@@ -1654,7 +1654,7 @@ async fn client_discovers_and_round_trips_under_base_path() {
     assert_eq!(doc.title, "Pilot Studio");
     assert_eq!(doc.endpoints.rpc, "/axp");
     assert_eq!(doc.endpoints.attach, "/axp/job/attach");
-    assert_eq!(doc.endpoints.artifacts, "/axp/artifacts");
+    assert_eq!(doc.endpoints.artifacts.as_deref(), Some("/axp/artifacts"));
     assert_eq!(doc.endpoints.mcp.as_deref(), Some("/axp/mcp"));
 
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -3374,4 +3374,95 @@ async fn redirects_are_refused_and_never_forward_the_session_token() {
             "status {status}: the redirect target received a request"
         );
     }
+}
+
+#[tokio::test]
+async fn call_with_bearer_decodes_jsonrpc_error_on_non_2xx() {
+    for (status, code, message) in [
+        (401_u16, -32004_i64, "unauthorized"),
+        (403_u16, -32003_i64, "forbidden"),
+        (500_u16, -32603_i64, "internal error"),
+    ] {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 {status} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base, _requests) = spawn_canned_server(response).await;
+        let client = Client::new(&base).expect("client");
+        let err = client
+            .index(&IndexRequest::new(SessionId("s_err".to_owned()), "ct_err"))
+            .await
+            .expect_err("non-2xx jsonrpc error");
+        match err {
+            Error::Rpc {
+                code: got_code,
+                message: got_message,
+                ..
+            } => {
+                assert_eq!(got_code, code, "status {status}");
+                assert_eq!(got_message, message, "status {status}");
+            }
+            other => panic!("status {status}: expected Error::Rpc, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn call_with_bearer_falls_back_to_http_status_on_non_rpc_body() {
+    for (status, content_type, body) in [
+        (502_u16, "text/plain", "bad gateway"),
+        (403_u16, "text/html", "<html><body>Forbidden</body></html>"),
+    ] {
+        let response = format!(
+            "HTTP/1.1 {status} Error\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base, _requests) = spawn_canned_server(response).await;
+        let client = Client::new(&base).expect("client");
+        let err = client
+            .index(&IndexRequest::new(SessionId("s_err".to_owned()), "ct_err"))
+            .await
+            .expect_err("non-rpc non-2xx body");
+        assert!(
+            matches!(err, Error::HttpStatus(got) if got == status),
+            "expected HttpStatus({status}), got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn call_with_bearer_caps_oversized_non_2xx_error_body() {
+    let padding = "x".repeat(64 * 1024 + 1024);
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+            "code": -32603,
+            "message": padding,
+        }
+    })
+    .to_string();
+    let response = format!(
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (base, _requests) = spawn_canned_server(response).await;
+    let client = Client::new(&base).expect("client");
+    let err = client
+        .index(&IndexRequest::new(SessionId("s_err".to_owned()), "ct_err"))
+        .await
+        .expect_err("oversized non-2xx body");
+    assert!(
+        matches!(err, Error::HttpStatus(500)),
+        "expected HttpStatus(500), got {err:?}"
+    );
 }

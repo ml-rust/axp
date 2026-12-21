@@ -93,6 +93,14 @@ pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default maximum number of retained jobs per session in [`JobStore`].
 pub const DEFAULT_MAX_RETAINED_JOBS_PER_SESSION: usize = 128;
 
+/// Maximum length in bytes of a capability name accepted by the job engine.
+pub const MAX_CAPABILITY_NAME_BYTES: usize = 256;
+
+/// Maximum length in bytes of a wire capability grant string (`4096 + 64`).
+/// Preserves full Linux `PATH_MAX` for `fs.read(...)`/`fs.write(...)` grants
+/// while rejecting oversized inputs before grant checking and audit logging.
+pub const MAX_WIRE_CAPABILITY_BYTES: usize = 4_160;
+
 /// Default maximum concurrent `TrustedInProcess` capability invocations per engine.
 pub const DEFAULT_IN_PROCESS_CONCURRENCY: usize = 32;
 
@@ -208,6 +216,7 @@ struct InProcessJobParams {
     effective_caps: CapabilitySet,
     workspace: Option<Workspace>,
     pre_spawn_approval: Option<super::approval::ApprovalRequirement>,
+    timeout_retryable: bool,
 }
 
 struct InProcessJobRun {
@@ -219,6 +228,7 @@ struct InProcessJobRun {
     dry_run: bool,
     cancel_rx: oneshot::Receiver<()>,
     pre_spawn_approval: Option<super::approval::PendingPreSpawnApproval>,
+    timeout_retryable: bool,
 }
 
 #[cfg(feature = "codemode")]
@@ -280,7 +290,7 @@ pub struct JobEngine {
     /// Optional per-job execution timeout; `None` disables timeouts.
     pub(super) job_timeout: Option<Duration>,
     /// Maximum number of retained jobs per session before terminal jobs are evicted.
-    max_retained_jobs_per_session: usize,
+    max_retained_jobs_per_session: Arc<AtomicUsize>,
     /// Capability provider registry, shared (typically with `AppState.registry`).
     /// Read under a short-lived guard to resolve a [`JobPayload::Capability`] to an
     /// argv command; the guard is never held across an `.await`.
@@ -344,7 +354,9 @@ impl JobEngine {
             cancels: Arc::new(Mutex::new(HashMap::new())),
             log_byte_cap: DEFAULT_LOG_BYTE_CAP,
             job_timeout: Some(DEFAULT_JOB_TIMEOUT),
-            max_retained_jobs_per_session: DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
+            max_retained_jobs_per_session: Arc::new(AtomicUsize::new(
+                DEFAULT_MAX_RETAINED_JOBS_PER_SESSION,
+            )),
             registry,
             #[cfg(feature = "codemode")]
             code_engine: Arc::new(Mutex::new(None)),
@@ -463,9 +475,19 @@ impl JobEngine {
 
     /// Override the maximum retained jobs per session (default
     /// [`DEFAULT_MAX_RETAINED_JOBS_PER_SESSION`]).
-    pub fn with_max_retained_jobs_per_session(mut self, max: usize) -> Self {
-        self.max_retained_jobs_per_session = max;
+    ///
+    /// Stored in a shared atomic so all clones observe the updated limit.
+    /// `0` is allowed and retains zero terminal jobs.
+    pub fn with_max_retained_jobs_per_session(self, max: usize) -> Self {
+        self.set_max_retained_jobs_per_session(max);
         self
+    }
+
+    /// Update the maximum retained jobs per session across all engine clones.
+    /// `0` is allowed and retains zero terminal jobs.
+    pub fn set_max_retained_jobs_per_session(&self, max: usize) {
+        self.max_retained_jobs_per_session
+            .store(max, Ordering::Release);
     }
 
     /// Override the maximum concurrent `TrustedInProcess` capability invocations
@@ -517,6 +539,16 @@ impl JobEngine {
         cwd: &std::path::Path,
         environment_binding: Option<(String, u64)>,
     ) -> Result<Admission> {
+        if let Some(key) = req.idempotency_key.as_deref()
+            && key.len() > crate::MAX_IDEMPOTENCY_KEY_BYTES
+        {
+            return Err(Error::InvalidParams {
+                reason: format!(
+                    "idempotency_key exceeds maximum length of {} bytes",
+                    crate::MAX_IDEMPOTENCY_KEY_BYTES
+                ),
+            });
+        }
         let id = self.next_job_id()?;
         let Some(store) = self.sessions.durable_for(&req.session_id) else {
             return Ok(Admission { id, store: None });
@@ -746,10 +778,11 @@ impl JobEngine {
         // 4. Enforce payload-level requirements against `effective_caps` and build
         //    the command + sandbox policy (or dispatch code/in-process jobs).
         #[cfg_attr(target_os = "windows", allow(unused_variables))]
-        let (cmd, policy, approval): (
+        let (cmd, policy, approval, timeout_retryable): (
             tokio::process::Command,
             SandboxPolicy,
             Option<super::approval::ApprovalRequirement>,
+            bool,
         ) = match &req.payload {
             JobPayload::Command { command } => {
                 if !effective_caps.permits(&RuntimeCapability::ProcSpawn) {
@@ -839,6 +872,7 @@ impl JobEngine {
                                     keeper_exe,
                                     reattach_cfg.reattach_window,
                                     slot_guard,
+                                    false,
                                 )
                                 .await;
                         }
@@ -853,6 +887,7 @@ impl JobEngine {
                             tier,
                             Some(ws.root().to_path_buf()),
                             approval,
+                            false,
                         )
                         .await;
                 }
@@ -861,7 +896,7 @@ impl JobEngine {
                     let mut cmd = tokio::process::Command::new("sh");
                     cmd.arg("-c").arg(command);
                     let policy = build_sandbox_policy(tier, Some(ws), &effective_caps);
-                    (cmd, policy, approval)
+                    (cmd, policy, approval, false)
                 }
             }
             #[cfg(feature = "codemode")]
@@ -904,7 +939,7 @@ impl JobEngine {
                 ));
             }
             JobPayload::Capability { name, params } => {
-                let (provider, local_name) =
+                let (provider, local_name, timeout_retryable) =
                     resolve_validated_capability(&self.registry, &effective_caps, name, params)?;
                 let approval =
                     self.approval_requirement_for_capability(&*provider, &local_name, name);
@@ -990,6 +1025,7 @@ impl JobEngine {
                                             keeper_exe,
                                             reattach_cfg.reattach_window,
                                             slot_guard,
+                                            timeout_retryable,
                                         )
                                         .await;
                                 }
@@ -1004,6 +1040,7 @@ impl JobEngine {
                                     tier,
                                     workspace.as_ref().map(|w| w.root().to_path_buf()),
                                     approval,
+                                    timeout_retryable,
                                 )
                                 .await;
                         }
@@ -1011,7 +1048,7 @@ impl JobEngine {
                         {
                             let mut cmd = tokio::process::Command::new(&resolved.program);
                             cmd.args(&resolved.args);
-                            (cmd, policy, approval)
+                            (cmd, policy, approval, timeout_retryable)
                         }
                     }
                     ExecutionTrust::TrustedInProcess => {
@@ -1030,6 +1067,7 @@ impl JobEngine {
                                 effective_caps,
                                 workspace,
                                 pre_spawn_approval: if req.dry_run { None } else { approval },
+                                timeout_retryable,
                             },
                         );
                     }
@@ -1042,8 +1080,17 @@ impl JobEngine {
         // `start_windows_process_job`.
         #[cfg(not(target_os = "windows"))]
         {
-            self.spawn_host_job(req, cmd, policy, workspace, cwd, effective_caps, approval)
-                .await
+            self.spawn_host_job(
+                req,
+                cmd,
+                policy,
+                workspace,
+                cwd,
+                effective_caps,
+                approval,
+                timeout_retryable,
+            )
+            .await
         }
     }
 
@@ -1059,6 +1106,7 @@ impl JobEngine {
         cwd: Option<PathBuf>,
         effective_caps: CapabilitySet,
         pre_spawn_approval: Option<super::approval::ApprovalRequirement>,
+        timeout_retryable: bool,
     ) -> Result<JobId> {
         if let Some(approval) = pre_spawn_approval {
             let cancel_token = CancellationToken::new();
@@ -1155,6 +1203,7 @@ impl JobEngine {
                         stderr,
                         cancel_rx,
                         egress_proxy,
+                        timeout_retryable,
                     )
                     .await;
             });
@@ -1186,6 +1235,7 @@ impl JobEngine {
                         keeper_exe,
                         reattach_cfg.reattach_window,
                         slot_guard,
+                        timeout_retryable,
                     )
                     .await;
             }
@@ -1258,6 +1308,7 @@ impl JobEngine {
                     stderr,
                     cancel_rx,
                     egress_proxy,
+                    timeout_retryable,
                 )
                 .await;
         });
@@ -1433,7 +1484,23 @@ impl JobEngine {
         }
         let mut attenuated = Vec::with_capacity(requested.len());
         for wire_cap in requested {
+            if wire_cap.0.len() > MAX_WIRE_CAPABILITY_BYTES {
+                return Err(Error::InvalidParams {
+                    reason: format!(
+                        "capability grant exceeds maximum length of {MAX_WIRE_CAPABILITY_BYTES} bytes"
+                    ),
+                });
+            }
             let rc = RuntimeCapability::parse(wire_cap)?;
+            if let RuntimeCapability::Tool(name) = &rc
+                && name.len() > MAX_CAPABILITY_NAME_BYTES
+            {
+                return Err(Error::InvalidParams {
+                    reason: format!(
+                        "capability name exceeds maximum length of {MAX_CAPABILITY_NAME_BYTES} bytes"
+                    ),
+                });
+            }
             let resolved = CapabilitySet::new(vec![rc]).resolve_workspace(workspace)?;
             for cap in resolved.grants() {
                 if !session_caps.permits(cap) {
@@ -1640,6 +1707,7 @@ impl JobEngine {
             dry_run: req.dry_run,
             cancel_rx,
             pre_spawn_approval: pending_approval,
+            timeout_retryable: job.timeout_retryable,
         };
         let engine = self.clone();
         tokio::spawn(async move {
@@ -1658,6 +1726,7 @@ impl JobEngine {
             dry_run,
             cancel_rx,
             pre_spawn_approval,
+            timeout_retryable,
         } = run;
         if let Some(pending) = pre_spawn_approval {
             if !self
@@ -1685,8 +1754,13 @@ impl JobEngine {
         )
         .await;
 
-        let final_status =
-            self.in_process_outcome_to_status(&session_id, &handle, outcome, dry_run);
+        let final_status = self.in_process_outcome_to_status(
+            &session_id,
+            &handle,
+            outcome,
+            dry_run,
+            timeout_retryable,
+        );
         self.finish_job(job_id, session_id, handle, final_status);
     }
 
@@ -1696,6 +1770,7 @@ impl JobEngine {
         handle: &Arc<RwLock<Job>>,
         outcome: InProcessGuardOutcome,
         dry_run: bool,
+        timeout_retryable: bool,
     ) -> JobStatus {
         match outcome {
             InProcessGuardOutcome::Completed(Ok(output)) => {
@@ -1735,10 +1810,7 @@ impl JobEngine {
                 }
                 JobStatus::Failed {
                     reason: "job timed out".into(),
-                    detail: Some(
-                        axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
-                            .with_retryable(true),
-                    ),
+                    detail: Some(timeout_error_detail(timeout_retryable)),
                 }
             }
             InProcessGuardOutcome::SemaphoreClosed => JobStatus::Failed {
@@ -1827,7 +1899,7 @@ impl JobEngine {
                 let _ = run.await;
                 JobStatus::Failed {
                     reason: "job timed out".into(),
-                    detail: Some(axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)),
+                    detail: Some(timeout_error_detail(false)),
                 }
             }
 
@@ -1886,6 +1958,7 @@ impl JobEngine {
         stderr: Option<tokio::process::ChildStderr>,
         mut cancel_rx: oneshot::Receiver<()>,
         egress_proxy: Option<EgressProxyHandle>,
+        timeout_retryable: bool,
     ) {
         let JobTask {
             job_id,
@@ -2008,9 +2081,7 @@ impl JobEngine {
         } else if timed_out {
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(
-                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true),
-                ),
+                detail: Some(timeout_error_detail(timeout_retryable)),
             }
         } else if cancelled {
             JobStatus::Killed
@@ -2026,10 +2097,7 @@ impl JobEngine {
                 },
                 Err(_) => JobStatus::Failed {
                     reason: "timed out waiting for child exit".into(),
-                    detail: Some(
-                        axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
-                            .with_retryable(true),
-                    ),
+                    detail: Some(timeout_error_detail(timeout_retryable)),
                 },
             }
         };
@@ -2180,7 +2248,10 @@ impl JobEngine {
         // Enforce per-session terminal job retention cap (0 when session is already closed so
         // finishing cancelled jobs do not leak in JobStore).
         let (max_retained, keyed) = if self.sessions.get(&session_id).is_some() {
-            (self.max_retained_jobs_per_session, KeyedJobs::Release)
+            (
+                self.max_retained_jobs_per_session.load(Ordering::Acquire),
+                KeyedJobs::Release,
+            )
         } else {
             (0, KeyedJobs::Remove)
         };
@@ -3099,12 +3170,27 @@ struct SubprocessCapMeta<'a> {
     exposed_name: &'a str,
 }
 
+pub(crate) fn timeout_error_detail(retryable: bool) -> axp_proto::ErrorDetail {
+    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(retryable)
+}
+
+fn capability_timeout_retryable(annotations: Option<&axp_proto::CapabilityAnnotations>) -> bool {
+    annotations.is_some_and(|a| a.read_only || a.idempotent)
+}
+
 fn resolve_validated_capability(
     registry: &Arc<RwLock<ProviderRegistry>>,
     capabilities: &CapabilitySet,
     name: &str,
     params: &serde_json::Value,
-) -> Result<(Arc<dyn Provider>, String)> {
+) -> Result<(Arc<dyn Provider>, String, bool)> {
+    if name.len() > MAX_CAPABILITY_NAME_BYTES {
+        return Err(Error::InvalidParams {
+            reason: format!(
+                "capability name exceeds maximum length of {MAX_CAPABILITY_NAME_BYTES} bytes"
+            ),
+        });
+    }
     let tool_grant = RuntimeCapability::Tool(name.to_owned());
     if !capabilities.permits(&tool_grant) {
         return Err(Error::CapabilityDenied {
@@ -3117,7 +3203,8 @@ fn resolve_validated_capability(
     };
     let detail = provider.describe(&local_name)?;
     validate_schema(&detail.schema, params)?;
-    Ok((provider, local_name))
+    let timeout_retryable = capability_timeout_retryable(detail.annotations.as_ref());
+    Ok((provider, local_name, timeout_retryable))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3335,7 +3422,7 @@ fn invoke_code_capability(
             reason: format!("invalid params JSON: {e}"),
         })?;
 
-    let (provider, local_name) =
+    let (provider, local_name, _timeout_retryable) =
         resolve_validated_capability(&context.registry, &context.capabilities, name, &params)?;
     if JobEngine::code_capability_requires_approval(
         &context.approve_capabilities,
@@ -4227,6 +4314,7 @@ impl JobEngine {
         tier: EnforcementTier,
         workspace_root: Option<PathBuf>,
         pre_spawn_approval: Option<super::approval::ApprovalRequirement>,
+        timeout_retryable: bool,
     ) -> Result<JobId> {
         let session_id = req.session_id.clone();
         if let Some(approval) = pre_spawn_approval {
@@ -4277,7 +4365,7 @@ impl JobEngine {
                     }
                 };
                 engine
-                    .run_windows_tree_to_completion(task, tree, cancel_rx)
+                    .run_windows_tree_to_completion(task, tree, cancel_rx, timeout_retryable)
                     .await;
             });
             return Ok(id);
@@ -4316,7 +4404,7 @@ impl JobEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             engine
-                .run_windows_tree_to_completion(task, tree, cancel_rx)
+                .run_windows_tree_to_completion(task, tree, cancel_rx, timeout_retryable)
                 .await;
         });
 
@@ -4328,6 +4416,7 @@ impl JobEngine {
         task: JobTask,
         tree: WindowsTree,
         cancel_rx: oneshot::Receiver<()>,
+        timeout_retryable: bool,
     ) {
         let WindowsTree {
             child: mut spawned,
@@ -4484,10 +4573,7 @@ impl JobEngine {
             } else if timed_out {
                 JobStatus::Failed {
                     reason: "job timed out".to_owned(),
-                    detail: Some(
-                        axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout)
-                            .with_retryable(true),
-                    ),
+                    detail: Some(timeout_error_detail(timeout_retryable)),
                 }
             } else if cancelled {
                 JobStatus::Killed
@@ -5663,9 +5749,10 @@ mod tests {
             RuntimeCapability::FsRead(ws.root().to_path_buf()),
         ]);
         let params = serde_json::json!({ "path": "-n" });
-        let (provider, local_name) =
+        let (provider, local_name, timeout_retryable) =
             resolve_validated_capability(&h.engine.registry, &caps, "read_file", &params)
                 .expect("resolve read_file");
+        assert!(!timeout_retryable);
         let (resolved, policy) = prepare_subprocess_capability(
             &*provider,
             SubprocessCapMeta {
@@ -6343,9 +6430,7 @@ mod tests {
             status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(
-                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
-                ),
+                detail: Some(timeout_error_detail(false)),
             }
         );
     }
@@ -6366,9 +6451,7 @@ mod tests {
             status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(
-                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
-                ),
+                detail: Some(timeout_error_detail(false)),
             }
         );
     }
@@ -6388,9 +6471,7 @@ mod tests {
             status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(
-                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
-                ),
+                detail: Some(timeout_error_detail(false)),
             }
         );
     }
@@ -6968,10 +7049,165 @@ mod tests {
             timeout_status,
             JobStatus::Failed {
                 reason: "job timed out".into(),
-                detail: Some(
-                    axp_proto::ErrorDetail::new(axp_proto::ErrorKind::Timeout).with_retryable(true)
-                ),
+                detail: Some(timeout_error_detail(false)),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_timeout_retryable_follows_capability_annotations() {
+        use axp_proto::CapabilityAnnotations;
+
+        let cases = [
+            (
+                "ro",
+                CapabilityAnnotations::new().with_read_only(true),
+                true,
+            ),
+            (
+                "idem",
+                CapabilityAnnotations::new().with_idempotent(true),
+                true,
+            ),
+            (
+                "destr",
+                CapabilityAnnotations::new().with_destructive(true),
+                false,
+            ),
+        ];
+
+        for (cap_name, annotations, expected_retryable) in cases {
+            let provider = crate::InProcessProvider::builder("ann_sim")
+                .capability_with_meta(
+                    cap_name,
+                    "Wait until timeout",
+                    "wait(): string",
+                    serde_json::json!({"type": "object"}),
+                    None,
+                    Some(annotations),
+                    |_params, ctx| {
+                        Box::pin(async move {
+                            ctx.cancel_token.cancelled().await;
+                            Ok(InProcessOutput::default())
+                        })
+                    },
+                )
+                .build()
+                .expect("valid provider");
+
+            let mut h = in_process_harness(
+                CapabilitySet::new(vec![RuntimeCapability::Tool(cap_name.into())]),
+                true,
+                provider,
+            );
+            h.engine = h.engine.with_job_timeout(Some(Duration::from_millis(50)));
+            let id = h
+                .engine
+                .start(&capability_req(&h.session_id, cap_name))
+                .await
+                .expect("start");
+            let status = poll_terminal(&h.engine, &id).await;
+            assert_eq!(
+                status,
+                JobStatus::Failed {
+                    reason: "job timed out".into(),
+                    detail: Some(timeout_error_detail(expected_retryable)),
+                },
+                "unexpected timeout status for capability `{cap_name}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_capability_and_idempotency_key_rejected_without_job_denied_audit() {
+        let h = harness_with(CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]));
+        let huge_name = "x".repeat(MAX_CAPABILITY_NAME_BYTES + 1);
+
+        // Oversized capability in JobPayload::Capability -> InvalidParams, no JobDenied audit.
+        let mut cap_req = capability_req(&h.session_id, &huge_name);
+        cap_req.capabilities.clear();
+        let err = h
+            .engine
+            .start(&cap_req)
+            .await
+            .expect_err("oversized capability name must be rejected");
+        assert!(
+            matches!(err, Error::InvalidParams { .. }),
+            "expected InvalidParams, got {err:?}"
+        );
+
+        // Oversized tool capability in req.capabilities -> InvalidParams, no JobDenied audit.
+        let mut wire_req = command_req(&h.session_id, "echo hi");
+        wire_req.capabilities = vec![axp_proto::Capability(format!("tool:{huge_name}"))];
+        let err = h
+            .engine
+            .start(&wire_req)
+            .await
+            .expect_err("oversized tool grant must be rejected");
+        assert!(
+            matches!(err, Error::InvalidParams { .. }),
+            "expected InvalidParams, got {err:?}"
+        );
+
+        // Oversized wire capability grant (> MAX_WIRE_CAPABILITY_BYTES) -> InvalidParams.
+        let mut huge_wire_req = command_req(&h.session_id, "echo hi");
+        huge_wire_req.capabilities = vec![axp_proto::Capability(format!(
+            "fs.read(/{})",
+            "a".repeat(MAX_WIRE_CAPABILITY_BYTES)
+        ))];
+        let err = h
+            .engine
+            .start(&huge_wire_req)
+            .await
+            .expect_err("oversized wire grant must be rejected");
+        assert!(
+            matches!(err, Error::InvalidParams { .. }),
+            "expected InvalidParams, got {err:?}"
+        );
+
+        // Oversized idempotency key directly in JobEngine::admit -> InvalidParams.
+        let mut key_req = command_req(&h.session_id, "echo hi");
+        key_req.idempotency_key = Some("k".repeat(crate::MAX_IDEMPOTENCY_KEY_BYTES + 1));
+        let admit_res = h.engine.admit(&key_req, h._dir.path(), None);
+        assert!(
+            matches!(admit_res, Err(Error::InvalidParams { .. })),
+            "expected InvalidParams for oversized idempotency key"
+        );
+
+        let session = h.engine.sessions.get(&h.session_id).expect("session");
+        let guard = session.read().unwrap();
+        let events = guard.audit_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, AuditEventKind::JobDenied { .. })),
+            "oversized capability names must not emit JobDenied audit events, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn max_retained_jobs_per_session_is_shared_across_clones_and_allows_zero() {
+        let h = harness_with(CapabilitySet::default());
+        let cloned = h.engine.clone();
+        cloned.set_max_retained_jobs_per_session(3);
+        assert_eq!(
+            h.engine
+                .max_retained_jobs_per_session
+                .load(Ordering::Acquire),
+            3
+        );
+        let updated = cloned.with_max_retained_jobs_per_session(0);
+        assert_eq!(
+            h.engine
+                .max_retained_jobs_per_session
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            updated
+                .max_retained_jobs_per_session
+                .load(Ordering::Acquire),
+            0
         );
     }
 

@@ -546,7 +546,12 @@ pub(crate) async fn connect(
 
 fn map_ws_error(err: WsError) -> Error {
     if let WsError::Http(response) = err {
-        if let Some(rpc_err) = response.body().as_deref().and_then(rpc::decode_http_error) {
+        if let Some(rpc_err) = response
+            .body()
+            .as_deref()
+            .filter(|b| b.len() <= crate::rpc::MAX_ERROR_BODY_BYTES)
+            .and_then(rpc::decode_http_error)
+        {
             return rpc_err.into();
         }
         return Error::HttpStatus(response.status().as_u16());
@@ -723,6 +728,37 @@ mod tests {
         assert!(
             matches!(&err, Error::InvalidBaseUrl(msg) if msg.contains("tls")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn map_ws_error_caps_oversized_error_body() {
+        use tokio_tungstenite::tungstenite::http::{Response, StatusCode};
+
+        let small_body = br#"{"error":{"code":-32001,"message":"denied"}}"#.to_vec();
+        let small_resp = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Some(small_body))
+            .expect("http response");
+        let small_err = map_ws_error(WsError::Http(Box::new(small_resp)));
+        assert!(
+            matches!(&small_err, Error::Rpc { code: -32001, message, .. } if message == "denied"),
+            "expected decoded RPC error, got {small_err:?}"
+        );
+
+        let prefix = r#"{"error":{"code":-32001,"message":""#;
+        let suffix = r#""}}"#;
+        let pad_len = crate::rpc::MAX_ERROR_BODY_BYTES + 1 - prefix.len() - suffix.len();
+        let oversized_body = format!("{prefix}{}{suffix}", "x".repeat(pad_len)).into_bytes();
+        assert!(oversized_body.len() > crate::rpc::MAX_ERROR_BODY_BYTES);
+        let oversized_resp = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Some(oversized_body))
+            .expect("http response");
+        let oversized_err = map_ws_error(WsError::Http(Box::new(oversized_resp)));
+        assert!(
+            matches!(oversized_err, Error::HttpStatus(400)),
+            "expected HttpStatus(400) fallback for oversized body, got {oversized_err:?}"
         );
     }
 }
