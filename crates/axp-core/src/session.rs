@@ -814,15 +814,14 @@ impl SessionStore {
 
         let mut map = self.write_map();
         if map.contains_key(&init.id) {
+            drop(map);
             if let Some(path) = created_audit_path {
                 let _ = std::fs::remove_file(path);
-            }
-            if let Some(store) = &durable {
-                let _ = store.remove_sessions(std::slice::from_ref(&init.id));
             }
             return Err(Error::DuplicateSession(init.id));
         }
         if map.len() >= max_sessions {
+            drop(map);
             if let Some(path) = created_audit_path {
                 let _ = std::fs::remove_file(path);
             }
