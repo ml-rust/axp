@@ -26,12 +26,12 @@
     "docs_url": { "type": "string" },
     "endpoints": {
       "type": "object",
-      "required": ["rpc", "attach", "artifacts", "artifact"],
+      "required": ["rpc", "attach"],
       "properties": {
         "rpc": { "type": "string" },
         "attach": { "type": "string" },
-        "artifacts": { "type": "string" },
-        "artifact": { "type": "string" },
+        "artifacts": { "type": ["string", "null"] },
+        "artifact": { "type": ["string", "null"] },
         "state_subscribe": { "type": ["string", "null"] },
         "channel_attach": { "type": ["string", "null"] },
         "mcp": { "type": ["string", "null"] }

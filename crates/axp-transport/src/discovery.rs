@@ -216,12 +216,27 @@ impl BasePath {
         mcp_enabled: bool,
         channel_enabled: bool,
     ) -> DiscoveryEndpoints {
-        let mut endpoints = DiscoveryEndpoints::new(
-            self.rpc_path(),
-            self.attach_path(),
-            self.artifacts_path(),
-            self.artifact_item_path(),
-        )
+        self.endpoints_for_policy(mcp_enabled, channel_enabled, true)
+    }
+
+    /// Build [`DiscoveryEndpoints`] from this base path and policy feature toggles.
+    #[must_use]
+    pub fn endpoints_for_policy(
+        &self,
+        mcp_enabled: bool,
+        channel_enabled: bool,
+        artifacts_enabled: bool,
+    ) -> DiscoveryEndpoints {
+        let mut endpoints = if artifacts_enabled {
+            DiscoveryEndpoints::new(
+                self.rpc_path(),
+                self.attach_path(),
+                self.artifacts_path(),
+                self.artifact_item_path(),
+            )
+        } else {
+            DiscoveryEndpoints::without_artifacts(self.rpc_path(), self.attach_path())
+        }
         .with_state_subscribe(self.state_subscribe_path());
         endpoints.channel_attach = channel_enabled.then(|| self.channel_attach_path());
         endpoints.mcp = mcp_enabled.then(|| self.mcp_path());
@@ -296,9 +311,15 @@ impl PreparedDiscovery {
             .enabled_profiles
             .iter()
             .any(|p| p == axp_proto::PROFILE_CHANNEL);
-        let endpoints = policy
-            .base_path
-            .endpoints_with_channel(policy.mcp_enabled, channel_enabled);
+        let artifacts_enabled = policy
+            .enabled_profiles
+            .iter()
+            .any(|p| p == axp_proto::PROFILE_ARTIFACT);
+        let endpoints = policy.base_path.endpoints_for_policy(
+            policy.mcp_enabled,
+            channel_enabled,
+            artifacts_enabled,
+        );
         let rpc = endpoints.rpc.clone();
         let attach = endpoints.attach.clone();
         let channel_attach = endpoints.channel_attach.clone();
@@ -775,11 +796,12 @@ fn render_markdown(doc: &DiscoveryDocument) -> String {
         "- `GET {}` — resumable SSE job stream",
         doc.endpoints.attach
     );
-    let _ = writeln!(
-        out,
-        "- `PUT {}` / `GET {}` — content-addressed artifacts",
-        doc.endpoints.artifacts, doc.endpoints.artifact
-    );
+    if let (Some(artifacts), Some(artifact)) = (&doc.endpoints.artifacts, &doc.endpoints.artifact) {
+        let _ = writeln!(
+            out,
+            "- `PUT {artifacts}` / `GET {artifact}` — content-addressed artifacts"
+        );
+    }
     if let Some(sub) = &doc.endpoints.state_subscribe {
         let _ = writeln!(
             out,
@@ -860,8 +882,19 @@ fn render_axp_html(doc: &DiscoveryDocument, policy: &ServerPolicy) -> String {
     let docs_url = escape_html(&doc.docs_url);
     let rpc = escape_html(&doc.endpoints.rpc);
     let attach = escape_html(&doc.endpoints.attach);
-    let artifacts = escape_html(&doc.endpoints.artifacts);
-    let artifact = escape_html(&doc.endpoints.artifact);
+    let artifacts_row = match (
+        doc.endpoints.artifacts.as_deref(),
+        doc.endpoints.artifact.as_deref(),
+    ) {
+        (Some(artifacts), Some(artifact)) => {
+            let artifacts = escape_html(artifacts);
+            let artifact = escape_html(artifact);
+            format!(
+                "<tr><td><code>PUT / GET</code></td><td><code>{artifacts}</code> / <code>{artifact}</code></td><td>Content-addressed artifacts</td></tr>"
+            )
+        }
+        _ => String::new(),
+    };
     let state_sub_row = doc
         .endpoints
         .state_subscribe
@@ -924,7 +957,7 @@ a{{color:#1d4ed8}}\
 <tbody>\
 <tr><td><code>POST</code></td><td><code>{rpc}</code></td><td>AXP JSON-RPC 2.0 (<code>Content-Type: application/json</code>)</td></tr>\
 <tr><td><code>GET</code></td><td><code>{attach}</code></td><td>Resumable SSE job event stream</td></tr>\
-<tr><td><code>PUT / GET</code></td><td><code>{artifacts}</code> / <code>{artifact}</code></td><td>Content-addressed artifacts</td></tr>\
+{artifacts_row}\
 {state_sub_row}\
 {channel_attach_row}\
 {mcp_row}\
@@ -1247,5 +1280,45 @@ mod tests {
         let custom_html = std::str::from_utf8(&custom_prepared.html.body).expect("utf8");
         assert!(custom_html.contains("<li>POST / custom step 1</li>"));
         assert!(custom_html.contains("<li>POST / custom step 2</li>"));
+    }
+
+    #[test]
+    fn prepared_discovery_omits_artifacts_when_profile_disabled() {
+        let enabled_policy = ServerPolicy::default()
+            .with_base_path("/axp")
+            .expect("base_path");
+        let enabled = PreparedDiscovery::from_policy(&enabled_policy);
+        let enabled_json: serde_json::Value =
+            serde_json::from_slice(&enabled.json.body).expect("json");
+        assert_eq!(enabled_json["endpoints"]["artifacts"], "/axp/artifacts");
+        assert_eq!(enabled_json["endpoints"]["artifact"], "/axp/artifacts/{id}");
+        let enabled_md = std::str::from_utf8(&enabled.markdown.body).expect("utf8");
+        assert!(enabled_md.contains("/axp/artifacts"));
+        assert!(enabled_md.contains("/axp/artifacts/{id}"));
+        let enabled_html = std::str::from_utf8(&enabled.html.body).expect("utf8");
+        assert!(enabled_html.contains("/axp/artifacts"));
+        assert!(enabled_html.contains("/axp/artifacts/{id}"));
+
+        let disabled_policy = ServerPolicy::default()
+            .with_base_path("/axp")
+            .expect("base_path")
+            .with_enabled_profiles(["axp.core", "axp.execution"]);
+        let disabled = PreparedDiscovery::from_policy(&disabled_policy);
+        let disabled_json: serde_json::Value =
+            serde_json::from_slice(&disabled.json.body).expect("json");
+        assert!(disabled_json["endpoints"].get("artifacts").is_none());
+        assert!(disabled_json["endpoints"].get("artifact").is_none());
+        let disabled_doc: DiscoveryDocument =
+            serde_json::from_slice(&disabled.json.body).expect("doc");
+        assert_eq!(disabled_doc.endpoints.artifacts, None);
+        assert_eq!(disabled_doc.endpoints.artifact, None);
+
+        let disabled_md = std::str::from_utf8(&disabled.markdown.body).expect("utf8");
+        assert!(!disabled_md.contains("/axp/artifacts"));
+        assert!(!disabled_md.contains("content-addressed artifacts"));
+
+        let disabled_html = std::str::from_utf8(&disabled.html.body).expect("utf8");
+        assert!(!disabled_html.contains("/axp/artifacts"));
+        assert!(!disabled_html.contains("Content-addressed artifacts"));
     }
 }

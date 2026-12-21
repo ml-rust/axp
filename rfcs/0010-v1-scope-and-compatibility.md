@@ -317,7 +317,7 @@ Job `status` is closed because a client decides from it whether a job ended. `ex
 
 | Item | Promise in `1.x` |
 | --- | --- |
-| Routes | `<base>`, `job/attach`, `state/subscribe`, `artifacts` and `artifacts/{id}` keep their paths and HTTP methods |
+| Routes | `<base>`, `job/attach`, `state/subscribe`, `artifacts` and `artifacts/{id}` keep their paths and HTTP methods (`artifacts` and `artifacts/{id}` are omitted from discovery and not mounted when the host disables `axp.artifact`) |
 | Authentication | The bootstrap token as `Authorization: Bearer` on `session.open`. After that, the session token as `Authorization: Bearer`, `x-axp-session-id`, `session_id` and `cap_token` in `params`, and single-use tickets. A `cap_token` in a URL stays refused. |
 | HTTP status | `POST <base>` answers `200` with the error in the body. The other stable routes map the error code to a status and send the same error object: `-32602` is `400`, `-32004` is `401`, `-32002` is `403`, `-32001` is `404`, `-32005` is `409`, `-32003` is `501`, and any other code is `500`. For artifacts, an upload answers `201`, a range `206`, and a range outside the artifact `416` with no body. An artifact that does not fit in the store answers `413` with the error object. The checks before a route answer with a status only: `403` for `Host` and `Origin`, `415` for `Content-Type`, `413` for a body that is too large. |
 | Streams | The SSE `id` is the `seq`. `Last-Event-ID` wins over `from_offset` and `from_seq`. A lost range fails with `replay_gap`. |

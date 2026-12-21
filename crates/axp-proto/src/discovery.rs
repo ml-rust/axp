@@ -351,10 +351,12 @@ pub struct DiscoveryEndpoints {
     pub rpc: String,
     /// Resumable SSE job-attach endpoint path (e.g. `"/job/attach"` or `"/axp/job/attach"`).
     pub attach: String,
-    /// Content-addressed artifact upload `PUT` path (e.g. `"/artifacts"` or `"/axp/artifacts"`).
-    pub artifacts: String,
-    /// Content-addressed artifact download `GET` template (e.g. `"/artifacts/{id}"`).
-    pub artifact: String,
+    /// Content-addressed artifact upload `PUT` path (e.g. `"/artifacts"` or `"/axp/artifacts"`), omitted when `axp.artifact` is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<String>,
+    /// Content-addressed artifact download `GET` template (e.g. `"/artifacts/{id}"`), omitted when `axp.artifact` is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
     /// Resumable SSE host-state change stream path (e.g. `"/state/subscribe"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_subscribe: Option<String>,
@@ -377,12 +379,36 @@ impl DiscoveryEndpoints {
         Self {
             rpc: rpc.into(),
             attach: attach.into(),
-            artifacts: artifacts.into(),
-            artifact: artifact.into(),
+            artifacts: Some(artifacts.into()),
+            artifact: Some(artifact.into()),
             state_subscribe: None,
             channel_attach: None,
             mcp: None,
         }
+    }
+
+    #[must_use]
+    pub fn without_artifacts(rpc: impl Into<String>, attach: impl Into<String>) -> Self {
+        Self {
+            rpc: rpc.into(),
+            attach: attach.into(),
+            artifacts: None,
+            artifact: None,
+            state_subscribe: None,
+            channel_attach: None,
+            mcp: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_artifacts(
+        mut self,
+        artifacts: impl Into<String>,
+        artifact: impl Into<String>,
+    ) -> Self {
+        self.artifacts = Some(artifacts.into());
+        self.artifact = Some(artifact.into());
+        self
     }
 
     #[must_use]
@@ -692,8 +718,8 @@ mod tests {
             endpoints: DiscoveryEndpoints {
                 rpc: "/axp".into(),
                 attach: "/axp/job/attach".into(),
-                artifacts: "/axp/artifacts".into(),
-                artifact: "/axp/artifacts/{id}".into(),
+                artifacts: Some("/axp/artifacts".into()),
+                artifact: Some("/axp/artifacts/{id}".into()),
                 state_subscribe: Some("/axp/state/subscribe".into()),
                 channel_attach: Some("/axp/channel/attach".into()),
                 mcp: Some("/axp/mcp".into()),
@@ -701,6 +727,8 @@ mod tests {
             quickstart: vec!["POST /axp 'session.open'".into()],
         };
         let value = serde_json::to_value(&doc).unwrap();
+        assert_eq!(value["endpoints"]["artifacts"], "/axp/artifacts");
+        assert_eq!(value["endpoints"]["artifact"], "/axp/artifacts/{id}");
         assert_eq!(value["endpoints"]["channel_attach"], "/axp/channel/attach");
         assert_eq!(value["endpoints"]["mcp"], "/axp/mcp");
         let back: DiscoveryDocument = serde_json::from_value(value).unwrap();
@@ -709,11 +737,22 @@ mod tests {
         let mut no_mcp = doc;
         no_mcp.endpoints.mcp = None;
         no_mcp.endpoints.channel_attach = None;
+        no_mcp.endpoints.artifacts = None;
+        no_mcp.endpoints.artifact = None;
         let no_mcp_val = serde_json::to_value(&no_mcp).unwrap();
         assert!(no_mcp_val["endpoints"].get("mcp").is_none());
         assert!(no_mcp_val["endpoints"].get("channel_attach").is_none());
+        assert!(no_mcp_val["endpoints"].get("artifacts").is_none());
+        assert!(no_mcp_val["endpoints"].get("artifact").is_none());
         let no_mcp_back: DiscoveryDocument = serde_json::from_value(no_mcp_val).unwrap();
         assert_eq!(no_mcp, no_mcp_back);
+
+        let minimal = DiscoveryEndpoints::without_artifacts("/", "/job/attach");
+        assert_eq!(minimal.artifacts, None);
+        assert_eq!(minimal.artifact, None);
+        let with_art = minimal.with_artifacts("/artifacts", "/artifacts/{id}");
+        assert_eq!(with_art.artifacts.as_deref(), Some("/artifacts"));
+        assert_eq!(with_art.artifact.as_deref(), Some("/artifacts/{id}"));
     }
 
     #[test]

@@ -1654,7 +1654,7 @@ async fn client_discovers_and_round_trips_under_base_path() {
     assert_eq!(doc.title, "Pilot Studio");
     assert_eq!(doc.endpoints.rpc, "/axp");
     assert_eq!(doc.endpoints.attach, "/axp/job/attach");
-    assert_eq!(doc.endpoints.artifacts, "/axp/artifacts");
+    assert_eq!(doc.endpoints.artifacts.as_deref(), Some("/axp/artifacts"));
     assert_eq!(doc.endpoints.mcp.as_deref(), Some("/axp/mcp"));
 
     let workspace = tempfile::tempdir().expect("tempdir");
