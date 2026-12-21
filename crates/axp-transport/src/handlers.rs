@@ -842,55 +842,6 @@ pub(crate) async fn open_session_with_policy(
     open_session_with_durability(state, req, true).await
 }
 
-/// Purely lexical path normalization with zero filesystem syscalls.
-///
-/// Collapses `.` and redundant separators, resolves `..` without popping past
-/// root/prefix components, and on Windows strips verbatim `\\?\` / `\\?\UNC\`
-/// prefixes and folds ASCII case.
-fn lexical_normalize(path: &std::path::Path) -> PathBuf {
-    #[cfg(windows)]
-    let path_owned: PathBuf;
-    #[cfg(windows)]
-    let path = {
-        let raw = path.to_string_lossy();
-        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-            path_owned = PathBuf::from(format!(r"\\{}", rest.to_ascii_lowercase()));
-            path_owned.as_path()
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            path_owned = PathBuf::from(rest.to_ascii_lowercase());
-            path_owned.as_path()
-        } else {
-            path_owned = PathBuf::from(raw.to_ascii_lowercase());
-            path_owned.as_path()
-        }
-    };
-
-    let mut out = PathBuf::new();
-    let mut normal_depth: usize = 0;
-    for component in path.components() {
-        match component {
-            std::path::Component::Prefix(prefix) => {
-                out.push(prefix.as_os_str());
-            }
-            std::path::Component::RootDir => {
-                out.push(component.as_os_str());
-            }
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if normal_depth > 0 {
-                    out.pop();
-                    normal_depth -= 1;
-                }
-            }
-            std::path::Component::Normal(seg) => {
-                out.push(seg);
-                normal_depth += 1;
-            }
-        }
-    }
-    out
-}
-
 /// Open a session. `durable` is `false` for a session that the server cannot
 /// resume after a restart, such as one bound to an MCP connection: it then
 /// ends at restart even on a durable host.
@@ -1241,28 +1192,6 @@ pub(crate) async fn open_session_with_durability(
                         .into());
                     }
                     let has_roots = !state.policy.allowed_workspace_roots.is_empty();
-                    let lex_norm = lexical_normalize(std::path::Path::new(&r.id));
-                    if has_roots
-                        && !state
-                            .policy
-                            .allowed_workspace_roots
-                            .iter()
-                            .any(|root| lex_norm.starts_with(lexical_normalize(root)))
-                    {
-                        return Err(axp_core::Error::WorkspaceViolation {
-                            path: PathBuf::from(&r.id),
-                        }
-                        .into());
-                    }
-                    if let Some(state_dir) = effective_state_dir {
-                        let lex_state = lexical_normalize(state_dir);
-                        if lex_norm.starts_with(&lex_state) || lex_state.starts_with(&lex_norm) {
-                            return Err(axp_core::Error::WorkspaceViolation {
-                                path: PathBuf::from(&r.id),
-                            }
-                            .into());
-                        }
-                    }
                     let ws = match Workspace::new(&r.id) {
                         Ok(ws) => ws,
                         Err(_) if has_roots || effective_state_dir.is_some() => {
@@ -4994,20 +4923,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lexical_normalize_collapses_dots_and_clamps_root() {
-        assert_eq!(
-            super::lexical_normalize(std::path::Path::new("/a/./b/../c/")),
-            PathBuf::from("/a/c")
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_open_accepts_alias_symlink_pointing_into_allowed_root() {
+        let allowed = tempfile::tempdir().expect("allowed tempdir");
+        let alias_dir = tempfile::tempdir().expect("alias tempdir");
+        let alias_link = alias_dir.path().join("ws_alias");
+        std::os::unix::fs::symlink(allowed.path(), &alias_link).expect("symlink");
+
+        let state = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_workspace_roots([allowed.path()])
+                .expect("policy"),
         );
-        assert_eq!(
-            super::lexical_normalize(std::path::Path::new("/../../etc")),
-            PathBuf::from("/etc")
-        );
-        assert_eq!(
-            super::lexical_normalize(std::path::Path::new("/")),
-            PathBuf::from("/")
-        );
+
+        let req = SessionOpenRequest::v1_0()
+            .with_sandbox_tier(EnforcementTier::DevNone)
+            .with_resources(vec![ResourceRef::new(
+                "workspace",
+                alias_link.to_string_lossy().into_owned(),
+            )]);
+        let resp = super::open_session_with_durability(&state, &req, false)
+            .await
+            .expect("alias symlink resolving inside allowed root must succeed");
+        assert!(!resp.session_id.as_str().is_empty());
     }
 
     #[tokio::test]
