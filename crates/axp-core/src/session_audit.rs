@@ -365,7 +365,7 @@ fn json_value_bytes_bounded(value: &serde_json::Value, limit: usize) -> usize {
             serde_json::Value::Null => 4,
             serde_json::Value::Bool(true) => 4,
             serde_json::Value::Bool(false) => 5,
-            serde_json::Value::Number(n) => n.to_string().len(),
+            serde_json::Value::Number(_) => 24,
             serde_json::Value::String(s) => s.len().saturating_add(2),
             serde_json::Value::Array(items) => {
                 for item in items {
@@ -729,27 +729,24 @@ impl SessionAuditLog {
             if max_audit_events == 0 || max_audit_bytes == 0 {
                 return;
             }
-            let mut kind = match kind {
+            let (mut kind, inc_egress_count, mark_egress_truncated) = match kind {
                 AuditEventKind::EgressDenied { .. } | AuditEventKind::EgressSummary { .. } => {
                     if meta.egress_audit_truncated {
                         return;
                     }
                     if meta.egress_audit_count >= meta.max_egress_audit_events {
-                        meta.egress_audit_truncated = true;
-                        AuditEventKind::EgressAuditTruncated
+                        (AuditEventKind::EgressAuditTruncated, false, true)
                     } else {
-                        meta.egress_audit_count += 1;
-                        kind
+                        (kind, true, false)
                     }
                 }
                 AuditEventKind::EgressAuditTruncated => {
                     if meta.egress_audit_truncated {
                         return;
                     }
-                    meta.egress_audit_truncated = true;
-                    kind
+                    (kind, false, true)
                 }
-                other => other,
+                other => (other, false, false),
             };
 
             sanitize_audit_kind(&mut kind);
@@ -821,6 +818,13 @@ impl SessionAuditLog {
                     meta.approx_bytes = meta.approx_bytes.saturating_add(sentinel_bytes);
                     events.push_back(sentinel);
                 }
+            }
+
+            if mark_egress_truncated {
+                meta.egress_audit_truncated = true;
+            }
+            if inc_egress_count {
+                meta.egress_audit_count += 1;
             }
 
             let seq = meta.next_seq;
@@ -1169,5 +1173,29 @@ mod tests {
             "expected byte-triggered compaction, got {} lines",
             audit_file.line_count()
         );
+    }
+
+    #[test]
+    fn dropped_egress_event_does_not_increment_egress_audit_count() {
+        let log = SessionAuditLog::default();
+        log.set_max_audit_events(2);
+        log.set_max_egress_audit_events(2);
+
+        log.record(AuditEventKind::SessionOpened);
+        log.record(AuditEventKind::SessionOpened);
+
+        // Log is full of non-egress events; this egress event must be dropped
+        // without advancing egress_audit_count or setting egress_audit_truncated.
+        log.record(AuditEventKind::EgressDenied {
+            job_id: None,
+            channel_id: None,
+            host: "example.com".to_string(),
+            port: 443,
+            reason: "blocked".to_string(),
+        });
+
+        let meta = log.meta.lock().unwrap();
+        assert_eq!(meta.egress_audit_count, 0);
+        assert!(!meta.egress_audit_truncated);
     }
 }
