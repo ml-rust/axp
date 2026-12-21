@@ -595,7 +595,15 @@ fn normalize_host_header(raw: &str) -> Option<&str> {
         None => raw,
     };
 
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let host = match host.strip_suffix('.') {
+        Some(stripped) => {
+            if stripped.parse::<std::net::Ipv4Addr>().is_ok() {
+                return None;
+            }
+            stripped
+        }
+        None => host,
+    };
     if host.is_empty()
         || host.ends_with('.')
         || host.bytes().any(|b| {
@@ -3248,7 +3256,15 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "host={host}");
         }
 
-        for rejected in [".", "example.com..", ".:8080", "example.com..:8080"] {
+        for rejected in [
+            ".",
+            "example.com..",
+            ".:8080",
+            "example.com..:8080",
+            "127.0.0.1.",
+            "127.0.0.1.:8080",
+            "10.0.0.1.",
+        ] {
             let resp = router
                 .clone()
                 .oneshot(

@@ -1335,7 +1335,17 @@ pub fn validate_and_normalize_allowed_host(raw: &str) -> Result<String, Transpor
             "allowed host `{raw}` contains invalid characters"
         )));
     }
-    let host = raw.strip_suffix('.').unwrap_or(raw);
+    let host = match raw.strip_suffix('.') {
+        Some(stripped) => {
+            if stripped.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Err(TransportError::InvalidParams(format!(
+                    "allowed host `{raw}` must not have a trailing dot on an IPv4 literal"
+                )));
+            }
+            stripped
+        }
+        None => raw,
+    };
     if host.is_empty() || host.ends_with('.') {
         return Err(TransportError::InvalidParams(format!(
             "allowed host `{raw}` must not be empty or end with multiple dots"
@@ -2230,6 +2240,10 @@ mod tests {
             "example.com"
         );
         assert_eq!(
+            validate_and_normalize_allowed_host("localhost.").unwrap(),
+            "localhost"
+        );
+        assert_eq!(
             validate_and_normalize_allowed_host("192.0.2.1").unwrap(),
             "192.0.2.1"
         );
@@ -2255,6 +2269,8 @@ mod tests {
             "ex ample.com",
             ".",
             "example.com..",
+            "127.0.0.1.",
+            "10.0.0.1.",
             "[::1",
             "[not-ipv6]",
             "[::1]extra",
