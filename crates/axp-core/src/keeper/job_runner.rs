@@ -25,8 +25,21 @@ pub const KEEPER_LOG_MAX_BYTES: u64 = 64 * 1024;
 const WALL_CLOCK_POLL_CAP: Duration = Duration::from_secs(5);
 
 /// Map a verified [`KeeperExitRecord`] to [`JobStatus`] per RFC 0009 §7.
+///
+/// Defaults `TimedOut` to `retryable: false` (safe fail-closed default when
+/// the job's capability annotations are unavailable, e.g. restart recovery).
 #[must_use]
 pub fn exit_record_to_job_status(record: &KeeperExitRecord) -> JobStatus {
+    exit_record_to_job_status_with_retryable(record, false)
+}
+
+/// Map a verified [`KeeperExitRecord`] to [`JobStatus`] with an explicit
+/// `retryable` flag for [`KeeperExitReason::TimedOut`].
+#[must_use]
+pub(crate) fn exit_record_to_job_status_with_retryable(
+    record: &KeeperExitRecord,
+    timeout_retryable: bool,
+) -> JobStatus {
     match record.reason {
         KeeperExitReason::Exited => match record.exit_code {
             Some(code) => JobStatus::Exited { code },
@@ -35,7 +48,7 @@ pub fn exit_record_to_job_status(record: &KeeperExitRecord) -> JobStatus {
         KeeperExitReason::Killed | KeeperExitReason::SessionExpired => JobStatus::Killed,
         KeeperExitReason::TimedOut => JobStatus::Failed {
             reason: "job timed out".to_owned(),
-            detail: Some(ErrorDetail::new(ErrorKind::Timeout).with_retryable(true)),
+            detail: Some(ErrorDetail::new(ErrorKind::Timeout).with_retryable(timeout_retryable)),
         },
         KeeperExitReason::LogOverflow => JobStatus::Failed {
             reason: "log buffer overflow".to_owned(),
@@ -2769,7 +2782,23 @@ mod tests {
         match timeout {
             JobStatus::Failed { reason, detail } => {
                 assert_eq!(reason, "job timed out");
-                assert_eq!(detail.expect("timeout detail").kind, ErrorKind::Timeout);
+                let detail = detail.expect("timeout detail");
+                assert_eq!(detail.kind, axp_proto::ErrorKind::Timeout);
+                assert!(!detail.retryable);
+            }
+            other => panic!("expected Failed for TimedOut, got {other:?}"),
+        }
+
+        let timeout_retryable = exit_record_to_job_status_with_retryable(
+            &mk(KeeperExitReason::TimedOut, None, None),
+            true,
+        );
+        match timeout_retryable {
+            JobStatus::Failed { reason, detail } => {
+                assert_eq!(reason, "job timed out");
+                let detail = detail.expect("timeout detail");
+                assert_eq!(detail.kind, axp_proto::ErrorKind::Timeout);
+                assert!(detail.retryable);
             }
             other => panic!("expected Failed for TimedOut, got {other:?}"),
         }

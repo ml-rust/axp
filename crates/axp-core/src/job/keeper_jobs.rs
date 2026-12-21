@@ -95,6 +95,7 @@ pub(super) struct StartedKeeperJob<'a> {
     #[cfg(target_os = "windows")]
     pub(super) windows_profile: Option<Arc<windows_profile::SharedProfile>>,
     pub(super) slot_guard: KeeperSlotGuard,
+    pub(super) timeout_retryable: bool,
 }
 
 impl JobEngine {
@@ -171,6 +172,7 @@ impl JobEngine {
         keeper_exe: PathBuf,
         reattach_window: Duration,
         slot_guard: KeeperSlotGuard,
+        timeout_retryable: bool,
     ) -> Result<JobId> {
         use crate::keeper::job_runner::{
             KeeperJobConnection, KeeperSpawnRequest, spawn_keeper_job,
@@ -486,6 +488,7 @@ impl JobEngine {
             #[cfg(target_os = "windows")]
             windows_profile,
             slot_guard,
+            timeout_retryable,
         })
         .await
     }
@@ -515,6 +518,7 @@ impl JobEngine {
             #[cfg(target_os = "windows")]
             windows_profile,
             slot_guard,
+            timeout_retryable,
         } = started;
         use crate::keeper::protocol::KeeperControl;
         use crate::keeper::records::KeeperExitReason;
@@ -655,6 +659,7 @@ impl JobEngine {
                     #[cfg(target_os = "windows")]
                     windows_profile,
                     slot_guard,
+                    timeout_retryable,
                 )
                 .await;
         });
@@ -792,9 +797,10 @@ impl JobEngine {
         #[cfg(unix)] env: Option<EnvJobTree>,
         #[cfg(target_os = "windows")] windows_profile: Option<Arc<windows_profile::SharedProfile>>,
         slot_guard: KeeperSlotGuard,
+        timeout_retryable: bool,
     ) {
         #[cfg(windows)]
-        use crate::keeper::job_runner::exit_record_to_job_status;
+        use crate::keeper::job_runner::exit_record_to_job_status_with_retryable;
         #[cfg(windows)]
         use crate::keeper::protocol::KeeperControl;
         #[cfg(windows)]
@@ -849,6 +855,7 @@ impl JobEngine {
                 cancel_rx: &mut cancel_rx,
                 detach_rx: &mut detach_rx,
                 env: env.as_ref(),
+                timeout_retryable,
             })
             .await
         {
@@ -964,7 +971,10 @@ impl JobEngine {
                                 match Self::read_and_verify_exit_async(&keeper_dir, key, &owner)
                                     .await
                                 {
-                                    Ok(Some(rec)) => exit_record_to_job_status(&rec),
+                                    Ok(Some(rec)) => exit_record_to_job_status_with_retryable(
+                                        &rec,
+                                        timeout_retryable,
+                                    ),
                                     _ => match cancel_sent {
                                         Some(KeeperExitReason::Killed) => JobStatus::Killed,
                                         _ => JobStatus::Interrupted,
@@ -1195,6 +1205,7 @@ impl JobEngine {
                         cancel_rx,
                         detach_rx,
                         slot_guard,
+                        false,
                         #[cfg(unix)]
                         env.clone(),
                     )
@@ -1269,6 +1280,7 @@ impl JobEngine {
         fallback_status: JobStatus,
         prefer_exit_record: bool,
         slot_guard: KeeperSlotGuard,
+        timeout_retryable: bool,
     ) {
         self.detach_senders
             .lock()
@@ -1290,7 +1302,12 @@ impl JobEngine {
         let status = if prefer_exit_record {
             if let Some(k) = key {
                 match Self::read_and_verify_exit_async(&kref.dir, k, &kref.owner).await {
-                    Ok(Some(rec)) => crate::keeper::job_runner::exit_record_to_job_status(&rec),
+                    Ok(Some(rec)) => {
+                        crate::keeper::job_runner::exit_record_to_job_status_with_retryable(
+                            &rec,
+                            timeout_retryable,
+                        )
+                    }
                     _ => fallback_status,
                 }
             } else {
@@ -1321,10 +1338,11 @@ impl JobEngine {
         mut cancel_rx: oneshot::Receiver<()>,
         mut detach_rx: oneshot::Receiver<()>,
         slot_guard: KeeperSlotGuard,
+        timeout_retryable: bool,
         #[cfg(unix)] env: Option<EnvJobTree>,
     ) {
         #[cfg(windows)]
-        use crate::keeper::job_runner::exit_record_to_job_status;
+        use crate::keeper::job_runner::exit_record_to_job_status_with_retryable;
         use crate::keeper::link::{connect_and_authenticate_with_timeout, is_protocol_mismatch};
         use crate::keeper::protocol::KeeperControl;
         #[cfg(windows)]
@@ -1370,6 +1388,7 @@ impl JobEngine {
                 JobStatus::Interrupted,
                 true,
                 slot_guard,
+                timeout_retryable,
             )
             .await;
             return;
@@ -1447,6 +1466,7 @@ impl JobEngine {
                                 JobStatus::Killed,
                                 false,
                                 slot_guard,
+                                timeout_retryable,
                             )
                             .await;
                             return;
@@ -1574,6 +1594,7 @@ impl JobEngine {
                         JobStatus::Killed,
                         false,
                         slot_guard,
+                        timeout_retryable,
                     )
                     .await;
                     return;
@@ -1669,6 +1690,7 @@ impl JobEngine {
                             JobStatus::Killed,
                             false,
                             slot_guard,
+                            timeout_retryable,
                         )
                         .await;
                         return;
@@ -1698,6 +1720,7 @@ impl JobEngine {
                 JobStatus::Interrupted,
                 prefer_exit_record,
                 slot_guard,
+                timeout_retryable,
             )
             .await;
             return;
@@ -1800,6 +1823,7 @@ impl JobEngine {
                         cancel_rx: &mut cancel_rx,
                         detach_rx: &mut detach_rx,
                         env: env.as_ref(),
+                        timeout_retryable,
                     })
                     .await;
 
@@ -1945,7 +1969,10 @@ impl JobEngine {
                             if let Ok(Some(rec)) =
                                 Self::read_and_verify_exit_async(&kref.dir, key, &kref.owner).await
                             {
-                                final_status = Some(exit_record_to_job_status(&rec));
+                                final_status = Some(exit_record_to_job_status_with_retryable(
+                                    &rec,
+                                    timeout_retryable,
+                                ));
                                 break;
                             }
                             let id_dir = kref.dir.clone();
@@ -1966,7 +1993,10 @@ impl JobEngine {
                                     )
                                     .await
                                     {
-                                        Ok(Some(rec)) => exit_record_to_job_status(&rec),
+                                        Ok(Some(rec)) => exit_record_to_job_status_with_retryable(
+                                            &rec,
+                                            timeout_retryable,
+                                        ),
                                         _ => match cancel_sent {
                                             Some(KeeperExitReason::Killed) => JobStatus::Killed,
                                             _ => JobStatus::Interrupted,
@@ -2365,6 +2395,7 @@ mod tests {
                 JobStatus::Killed,
                 false,
                 slot1,
+                false,
             )
             .await;
         assert_eq!(
@@ -2391,6 +2422,7 @@ mod tests {
                 JobStatus::Killed,
                 true,
                 slot2,
+                false,
             )
             .await;
         assert_eq!(

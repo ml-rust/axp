@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, SystemTime};
 
@@ -42,13 +42,104 @@ pub use durable_restore::{RestorePolicy, RestoredState};
 const MAX_DESCRIBE_BATCH_NAMES: usize = 50;
 /// Maximum number of state URIs accepted by [`AxpRuntime::read_state_batch`].
 pub const MAX_STATE_READ_BATCH_URIS: usize = 50;
+/// Maximum byte length accepted for a job or channel `idempotency_key`.
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
+/// Default maximum number of idempotency keys retained per session (jobs and channels each).
+pub const DEFAULT_MAX_IDEMPOTENCY_KEYS_PER_SESSION: usize = 1_024;
+
+struct BoundedIdempotencyMap<V> {
+    entries: HashMap<(SessionId, String), V>,
+    counts_by_session: HashMap<SessionId, usize>,
+}
+
+impl<V> Default for BoundedIdempotencyMap<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            counts_by_session: HashMap::new(),
+        }
+    }
+}
+
+impl<V> BoundedIdempotencyMap<V> {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, key: &(SessionId, String)) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn get_mut(&mut self, key: &(SessionId, String)) -> Option<&mut V> {
+        self.entries.get_mut(key)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn session_count(&self, session_id: &SessionId) -> usize {
+        self.counts_by_session.get(session_id).copied().unwrap_or(0)
+    }
+
+    fn insert_if_absent(&mut self, key: (SessionId, String), value: V) -> bool {
+        use std::collections::hash_map::Entry;
+        let session_id = key.0.clone();
+        match self.entries.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(value);
+                *self.counts_by_session.entry(session_id).or_insert(0) += 1;
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    fn insert_replace(&mut self, key: (SessionId, String), value: V) {
+        use std::collections::hash_map::Entry;
+        let session_id = key.0.clone();
+        match self.entries.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(value);
+                *self.counts_by_session.entry(session_id).or_insert(0) += 1;
+            }
+            Entry::Occupied(mut slot) => {
+                slot.insert(value);
+            }
+        }
+    }
+
+    fn remove_entry(&mut self, key: &(SessionId, String)) -> Option<V> {
+        let removed = self.entries.remove(key)?;
+        if let Some(count) = self.counts_by_session.get_mut(&key.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.counts_by_session.remove(&key.0);
+            }
+        }
+        Some(removed)
+    }
+
+    fn purge_session(&mut self, session_id: &SessionId, mut on_remove: impl FnMut(&V)) {
+        self.entries.retain(|(sid, _), entry| {
+            if sid == session_id {
+                on_remove(entry);
+                false
+            } else {
+                true
+            }
+        });
+        self.counts_by_session.remove(session_id);
+    }
+}
 
 enum IdempotencyEntry {
     Pending(Arc<Notify>, String),
     Ready(JobId, String),
 }
 
-type IdempotencyMap = HashMap<(SessionId, String), IdempotencyEntry>;
+type IdempotencyMap = BoundedIdempotencyMap<IdempotencyEntry>;
 
 /// Refuses the catch-all tier that response types use for a newer server.
 ///
@@ -88,7 +179,7 @@ impl Drop for PendingGuard<'_> {
                     if Arc::ptr_eq(current, &self.notify)
             );
             if should_remove {
-                map.remove(&self.key);
+                map.remove_entry(&self.key);
             }
             should_remove
         };
@@ -103,7 +194,7 @@ enum ChannelIdempotencyEntry {
     Ready(Box<ChannelOpenResponse>, String),
 }
 
-type ChannelIdempotencyMap = HashMap<(SessionId, String), ChannelIdempotencyEntry>;
+type ChannelIdempotencyMap = BoundedIdempotencyMap<ChannelIdempotencyEntry>;
 
 fn lock_channel_idempotency(
     mutex: &Mutex<ChannelIdempotencyMap>,
@@ -131,7 +222,7 @@ impl Drop for ChannelPendingGuard<'_> {
                     if Arc::ptr_eq(current, &self.notify)
             );
             if should_remove {
-                map.remove(&self.key);
+                map.remove_entry(&self.key);
             }
             should_remove
         };
@@ -170,6 +261,7 @@ pub struct AxpRuntime {
     session_counter: Arc<AtomicU64>,
     idempotency: Arc<Mutex<IdempotencyMap>>,
     channel_idempotency: Arc<Mutex<ChannelIdempotencyMap>>,
+    max_idempotency_keys_per_session: Arc<AtomicUsize>,
     /// What the environment hooks act on. The hooks hold it weakly: the
     /// environment registry is reachable from the engine and the channel
     /// registry, so a strong reference would keep the runtime alive forever.
@@ -312,8 +404,11 @@ impl AxpRuntime {
             egress_policy,
             egress_state,
             session_counter: Arc::new(AtomicU64::new(1)),
-            idempotency: Arc::new(Mutex::new(HashMap::new())),
-            channel_idempotency: Arc::new(Mutex::new(HashMap::new())),
+            idempotency: Arc::new(Mutex::new(BoundedIdempotencyMap::new())),
+            channel_idempotency: Arc::new(Mutex::new(BoundedIdempotencyMap::new())),
+            max_idempotency_keys_per_session: Arc::new(AtomicUsize::new(
+                DEFAULT_MAX_IDEMPOTENCY_KEYS_PER_SESSION,
+            )),
             hook_targets,
             expiry_tasks: Arc::new(Mutex::new(Vec::new())),
         }
@@ -354,6 +449,50 @@ impl AxpRuntime {
     /// Replace the runtime's active [`ChannelLimitsPolicy`] for newly opened channels.
     pub fn set_channel_policy(&self, policy: ChannelLimitsPolicy) {
         self.channels.set_policy(policy);
+    }
+
+    /// Configure the maximum number of idempotency keys retained per session
+    /// for jobs and channels independently (builder form).
+    ///
+    /// Values less than `1` are clamped to `1`.
+    #[must_use]
+    pub fn with_max_idempotency_keys_per_session(self, max: usize) -> Self {
+        self.set_max_idempotency_keys_per_session(max);
+        self
+    }
+
+    /// Update the maximum number of idempotency keys retained per session
+    /// for jobs and channels independently.
+    ///
+    /// Values less than `1` are clamped to `1`.
+    pub fn set_max_idempotency_keys_per_session(&self, max: usize) {
+        self.max_idempotency_keys_per_session
+            .store(max.max(1), Ordering::Relaxed);
+    }
+
+    /// Configure the maximum number of finished jobs retained per session (builder form).
+    ///
+    /// A value of `0` disables finished-job retention.
+    #[must_use]
+    pub fn with_max_retained_jobs_per_session(self, max: usize) -> Self {
+        self.set_max_retained_jobs_per_session(max);
+        self
+    }
+
+    /// Update the maximum number of finished jobs retained per session.
+    ///
+    /// A value of `0` disables finished-job retention.
+    pub fn set_max_retained_jobs_per_session(&self, max: usize) {
+        self.engine.set_max_retained_jobs_per_session(max);
+    }
+
+    /// Configure the maximum number of open sessions tracked by this runtime (builder form).
+    ///
+    /// Values less than `1` are clamped to `1`.
+    #[must_use]
+    pub fn with_max_sessions(self, max: usize) -> Self {
+        self.sessions.set_max_sessions(max);
+        self
     }
 
     /// Validate and replace the runtime's active [`ChannelLimitsPolicy`] for newly opened channels.
@@ -684,6 +823,14 @@ impl AxpRuntime {
             options.bound_environment = Some((env_id.clone(), snap.generation));
         }
 
+        let max_sessions = self.sessions.max_sessions();
+        if self.sessions.len() >= max_sessions {
+            return Err(Error::resource_limit(
+                "max_sessions",
+                format!("maximum open sessions ({max_sessions}) reached"),
+            ));
+        }
+
         let cap_token = CapToken::generate()?;
         let id = self.next_session_id()?;
         self.sessions.open_with_options(
@@ -989,6 +1136,14 @@ impl AxpRuntime {
         )?;
         let child_expires_at = compute_child_expiry(ttl_secs, parent_expires_at);
 
+        let max_sessions = self.sessions.max_sessions();
+        if self.sessions.len() >= max_sessions {
+            return Err(Error::resource_limit(
+                "max_sessions",
+                format!("maximum open sessions ({max_sessions}) reached"),
+            ));
+        }
+
         let cap_token = CapToken::generate()?;
         let child_id = self.next_session_id()?;
         self.sessions.open_delegated(
@@ -1204,14 +1359,9 @@ impl AxpRuntime {
         let waiters = {
             let mut map = lock_idempotency(&self.idempotency);
             let mut waiters = Vec::new();
-            map.retain(|(sid, _), entry| {
-                if sid == session_id {
-                    if let IdempotencyEntry::Pending(notify, _) = entry {
-                        waiters.push(Arc::clone(notify));
-                    }
-                    false
-                } else {
-                    true
+            map.purge_session(session_id, |entry| {
+                if let IdempotencyEntry::Pending(notify, _) = entry {
+                    waiters.push(Arc::clone(notify));
                 }
             });
             waiters
@@ -1222,14 +1372,9 @@ impl AxpRuntime {
         let channel_waiters = {
             let mut map = lock_channel_idempotency(&self.channel_idempotency);
             let mut waiters = Vec::new();
-            map.retain(|(sid, _), entry| {
-                if sid == session_id {
-                    if let ChannelIdempotencyEntry::Pending(notify, _) = entry {
-                        waiters.push(Arc::clone(notify));
-                    }
-                    false
-                } else {
-                    true
+            map.purge_session(session_id, |entry| {
+                if let ChannelIdempotencyEntry::Pending(notify, _) = entry {
+                    waiters.push(Arc::clone(notify));
                 }
             });
             waiters
@@ -1579,6 +1724,13 @@ impl AxpRuntime {
         let Some(key) = idempotency_key else {
             return self.engine.start(req).await;
         };
+        if key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(Error::InvalidParams {
+                reason: format!(
+                    "idempotency_key exceeds maximum length of {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+                ),
+            });
+        }
 
         let fingerprint = request_fingerprint(req);
         let map_key = (req.session_id.clone(), key.to_owned());
@@ -1586,6 +1738,7 @@ impl AxpRuntime {
             enum Action {
                 Return(JobId),
                 Conflict,
+                LimitReached(usize),
                 Wait(Arc<Notify>),
                 Lead(Arc<Notify>),
             }
@@ -1608,12 +1761,19 @@ impl AxpRuntime {
                         }
                     }
                     None => {
-                        let notify = Arc::new(Notify::new());
-                        map.insert(
-                            map_key.clone(),
-                            IdempotencyEntry::Pending(Arc::clone(&notify), fingerprint.clone()),
-                        );
-                        Action::Lead(notify)
+                        let max = self
+                            .max_idempotency_keys_per_session
+                            .load(Ordering::Relaxed);
+                        if map.session_count(&req.session_id) >= max {
+                            Action::LimitReached(max)
+                        } else {
+                            let notify = Arc::new(Notify::new());
+                            map.insert_if_absent(
+                                map_key.clone(),
+                                IdempotencyEntry::Pending(Arc::clone(&notify), fingerprint.clone()),
+                            );
+                            Action::Lead(notify)
+                        }
                     }
                 }
             };
@@ -1621,6 +1781,12 @@ impl AxpRuntime {
             match action {
                 Action::Return(job_id) => return Ok(job_id),
                 Action::Conflict => return Err(Error::IdempotencyConflict),
+                Action::LimitReached(max) => {
+                    return Err(Error::resource_limit(
+                        "max_idempotency_keys_per_session",
+                        format!("maximum idempotency keys per session ({max}) reached"),
+                    ));
+                }
                 Action::Wait(notify) => {
                     // Register before re-checking map state so a concurrent wake
                     // after dropping the lock above is never missed.
@@ -1782,6 +1948,13 @@ impl AxpRuntime {
             self.persist_channel_open(session_id, &resp, None).await?;
             return Ok(resp);
         };
+        if key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(Error::InvalidParams {
+                reason: format!(
+                    "idempotency_key exceeds maximum length of {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+                ),
+            });
+        }
 
         let fingerprint =
             channel_open_fingerprint(kind, resource.as_ref(), params.as_ref(), &bindings);
@@ -1791,6 +1964,7 @@ impl AxpRuntime {
             enum Action {
                 Return(Box<ChannelOpenResponse>),
                 Conflict,
+                LimitReached(usize),
                 Wait(Arc<Notify>),
                 Lead(Arc<Notify>),
             }
@@ -1813,15 +1987,22 @@ impl AxpRuntime {
                         }
                     }
                     None => {
-                        let notify = Arc::new(Notify::new());
-                        map.insert(
-                            map_key.clone(),
-                            ChannelIdempotencyEntry::Pending(
-                                Arc::clone(&notify),
-                                fingerprint.clone(),
-                            ),
-                        );
-                        Action::Lead(notify)
+                        let max = self
+                            .max_idempotency_keys_per_session
+                            .load(Ordering::Relaxed);
+                        if map.session_count(session_id) >= max {
+                            Action::LimitReached(max)
+                        } else {
+                            let notify = Arc::new(Notify::new());
+                            map.insert_if_absent(
+                                map_key.clone(),
+                                ChannelIdempotencyEntry::Pending(
+                                    Arc::clone(&notify),
+                                    fingerprint.clone(),
+                                ),
+                            );
+                            Action::Lead(notify)
+                        }
                     }
                 }
             };
@@ -1835,6 +2016,12 @@ impl AxpRuntime {
                     return Ok(*recorded);
                 }
                 Action::Conflict => return Err(Error::IdempotencyConflict),
+                Action::LimitReached(max) => {
+                    return Err(Error::resource_limit(
+                        "max_idempotency_keys_per_session",
+                        format!("maximum idempotency keys per session ({max}) reached"),
+                    ));
+                }
                 Action::Wait(notify) => {
                     let notified = notify.notified();
                     tokio::pin!(notified);
@@ -2801,7 +2988,7 @@ mod tests {
                 .idempotency
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            map.insert(
+            map.insert_replace(
                 (sid.clone(), "pending-key".to_owned()),
                 IdempotencyEntry::Pending(Arc::clone(&pending_notify), request_fingerprint(&req)),
             );
@@ -2822,7 +3009,7 @@ mod tests {
                 .idempotency
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            map.insert(
+            map.insert_replace(
                 (sid.clone(), "pending-key".to_owned()),
                 IdempotencyEntry::Ready(expected_id.clone(), request_fingerprint(&req)),
             );
@@ -4719,5 +4906,351 @@ mod tests {
                 "{version}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn bounded_idempotency_map_maintains_exact_counts() {
+        let mut map: BoundedIdempotencyMap<u32> = BoundedIdempotencyMap::new();
+        let s1 = SessionId("s_1".to_owned());
+        let s2 = SessionId("s_2".to_owned());
+
+        assert!(map.insert_if_absent((s1.clone(), "k1".to_owned()), 1));
+        assert!(!map.insert_if_absent((s1.clone(), "k1".to_owned()), 99));
+        assert_eq!(map.session_count(&s1), 1);
+
+        // Replacing an existing entry must not drift counts.
+        map.insert_replace((s1.clone(), "k1".to_owned()), 2);
+        assert_eq!(map.get(&(s1.clone(), "k1".to_owned())), Some(&2));
+        assert_eq!(map.session_count(&s1), 1);
+
+        // Inserting a new entry via insert_replace increments count.
+        map.insert_replace((s1.clone(), "k2".to_owned()), 3);
+        map.insert_replace((s2.clone(), "k1".to_owned()), 4);
+        assert_eq!(map.session_count(&s1), 2);
+        assert_eq!(map.session_count(&s2), 1);
+
+        // Removing an absent key never underflows or drifts counts.
+        assert_eq!(map.remove_entry(&(s1.clone(), "missing".to_owned())), None);
+        assert_eq!(map.session_count(&s1), 2);
+
+        // Purging s1 drops only s1 entries and zeroes its count.
+        let mut seen = Vec::new();
+        map.purge_session(&s1, |v| seen.push(*v));
+        seen.sort_unstable();
+        assert_eq!(seen, vec![2, 3]);
+        assert_eq!(map.session_count(&s1), 0);
+        assert_eq!(map.session_count(&s2), 1);
+
+        // Racing PendingGuard::drop after purge_session must be a no-op.
+        assert_eq!(map.remove_entry(&(s1.clone(), "k1".to_owned())), None);
+        assert_eq!(map.session_count(&s1), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_idempotency_key_rejected_for_jobs_and_channels() {
+        let runtime = AxpRuntime::new();
+        runtime
+            .register_provider(make_greet_provider(None))
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]);
+        let mut negotiated_profiles = BTreeMap::new();
+        negotiated_profiles.insert(
+            axp_proto::PROFILE_CHANNEL.to_owned(),
+            axp_proto::NegotiatedProfile::new("0.1"),
+        );
+        let (sid, _token) = runtime
+            .open_session(
+                Some(Workspace::new(dir.path()).expect("workspace")),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions {
+                    allow_in_process_providers: true,
+                    negotiated_profiles,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open session");
+
+        let over_key = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1);
+        let req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
+                name: "greet".into(),
+                params: serde_json::json!({ "name": "bound" }),
+            },
+        );
+        let err = runtime
+            .start_job_idempotent(&req, Some(&over_key))
+            .await
+            .expect_err("oversized job key must be rejected");
+        assert!(matches!(err, Error::InvalidParams { .. }), "{err:?}");
+
+        let ch_err = runtime
+            .open_channel(&sid, "terminal", None, None, Vec::new(), Some(&over_key))
+            .await
+            .expect_err("oversized channel key must be rejected");
+        assert!(matches!(ch_err, Error::InvalidParams { .. }), "{ch_err:?}");
+
+        let exact_key = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES);
+        runtime
+            .start_job_idempotent(&req, Some(&exact_key))
+            .await
+            .expect("exact MAX_IDEMPOTENCY_KEY_BYTES key must succeed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_idempotency_cap_allows_retries_and_releases_failed_starts() {
+        let runtime = AxpRuntime::new().with_max_idempotency_keys_per_session(2);
+        runtime
+            .register_provider(make_greet_provider(None))
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]);
+        let (sid, _token) = runtime
+            .open_session(
+                Some(Workspace::new(dir.path()).expect("workspace")),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions {
+                    allow_in_process_providers: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open session");
+
+        let req_a = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
+                name: "greet".into(),
+                params: serde_json::json!({ "name": "a" }),
+            },
+        );
+        let req_b = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
+                name: "greet".into(),
+                params: serde_json::json!({ "name": "b" }),
+            },
+        );
+        let bad_req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
+                name: "missing_cap".into(),
+                params: serde_json::json!({}),
+            },
+        );
+
+        let j1 = runtime
+            .start_job_idempotent(&req_a, Some("k1"))
+            .await
+            .expect("first key");
+        // Failed start must release its slot so k2 can still proceed.
+        assert!(
+            runtime
+                .start_job_idempotent(&bad_req, Some("k-fail"))
+                .await
+                .is_err()
+        );
+        let _j2 = runtime
+            .start_job_idempotent(&req_b, Some("k2"))
+            .await
+            .expect("second key after failed start");
+
+        // Retry of existing key succeeds even at cap.
+        let j1_retry = runtime
+            .start_job_idempotent(&req_a, Some("k1"))
+            .await
+            .expect("retry at cap");
+        assert_eq!(j1_retry, j1);
+
+        // Conflicting retry of existing key still reports IdempotencyConflict at cap.
+        let conflict = runtime
+            .start_job_idempotent(&req_b, Some("k1"))
+            .await
+            .expect_err("conflict at cap");
+        assert!(
+            matches!(conflict, Error::IdempotencyConflict),
+            "{conflict:?}"
+        );
+
+        // New key at cap is rejected with ResourceLimit.
+        let err = runtime
+            .start_job_idempotent(&req_a, Some("k3"))
+            .await
+            .expect_err("third key must hit cap");
+        assert!(
+            matches!(err, Error::ResourceLimit { ref limit, .. } if limit == "max_idempotency_keys_per_session"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn channel_idempotency_cap_allows_retries_and_rejects_new_keys() {
+        let runtime = AxpRuntime::new().with_max_idempotency_keys_per_session(1);
+        let mut negotiated_profiles = BTreeMap::new();
+        negotiated_profiles.insert(
+            axp_proto::PROFILE_CHANNEL.to_owned(),
+            axp_proto::NegotiatedProfile::new("0.1"),
+        );
+        let (sid, _token) = runtime
+            .open_session(
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                SessionOptions {
+                    opaque_workspace: true,
+                    negotiated_profiles,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open session");
+
+        let fp = channel_open_fingerprint("terminal", None, None, &[]);
+        let recorded = ChannelOpenResponse {
+            channel_id: ChannelId("ch_existing".to_owned()),
+            kind: "terminal".to_owned(),
+            state: ChannelState::Open,
+            directions: axp_proto::ChannelDirections {
+                down: None,
+                up: None,
+            },
+            binding: ChannelBindingSpec::ws(),
+            limits: runtime.channels.policy().to_proto_limits(),
+        };
+        {
+            let mut map = lock_channel_idempotency(&runtime.channel_idempotency);
+            map.insert_if_absent(
+                (sid.clone(), "ck1".to_owned()),
+                ChannelIdempotencyEntry::Ready(Box::new(recorded), fp),
+            );
+        }
+
+        // Retry of existing channel key succeeds even at cap.
+        let retry = runtime
+            .open_channel(&sid, "terminal", None, None, Vec::new(), Some("ck1"))
+            .await
+            .expect("retry existing channel key at cap");
+        assert_eq!(retry.channel_id.as_str(), "ch_existing");
+        assert_eq!(retry.state, ChannelState::Closed);
+
+        // Conflicting retry still reports IdempotencyConflict at cap.
+        let conflict = runtime
+            .open_channel(&sid, "other", None, None, Vec::new(), Some("ck1"))
+            .await
+            .expect_err("conflict at cap");
+        assert!(
+            matches!(conflict, Error::IdempotencyConflict),
+            "{conflict:?}"
+        );
+
+        // New channel key at cap is rejected with ResourceLimit.
+        let err = runtime
+            .open_channel(&sid, "terminal", None, None, Vec::new(), Some("ck2"))
+            .await
+            .expect_err("new channel key must hit cap");
+        assert!(
+            matches!(err, Error::ResourceLimit { ref limit, .. } if limit == "max_idempotency_keys_per_session"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn with_max_sessions_enforces_limit_before_allocating_ids() {
+        let runtime = AxpRuntime::new().with_max_sessions(1);
+        let (sid, _token) = runtime
+            .open_session(
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                SessionOptions {
+                    opaque_workspace: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("first session opens");
+        let counter_after_first = runtime.session_counter.load(Ordering::SeqCst);
+
+        let err = runtime
+            .open_session(
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                SessionOptions {
+                    opaque_workspace: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect_err("second session hits max_sessions");
+        assert!(
+            matches!(err, Error::ResourceLimit { ref limit, .. } if limit == "max_sessions"),
+            "{err:?}"
+        );
+        assert_eq!(
+            runtime.session_counter.load(Ordering::SeqCst),
+            counter_after_first,
+            "fast-path check must reject before allocating a session id"
+        );
+
+        let delegate_err = runtime
+            .delegate_session(&sid, &[], None, None)
+            .expect_err("delegated session hits max_sessions");
+        assert!(
+            matches!(delegate_err, Error::ResourceLimit { ref limit, .. } if limit == "max_sessions"),
+            "{delegate_err:?}"
+        );
+        assert_eq!(
+            runtime.session_counter.load(Ordering::SeqCst),
+            counter_after_first,
+            "delegate fast-path check must reject before allocating a session id"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_max_retained_jobs_per_session_configures_engine() {
+        let runtime = AxpRuntime::new().with_max_retained_jobs_per_session(0);
+        runtime
+            .register_provider(make_greet_provider(None))
+            .expect("register provider");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("greet".into())]);
+        let (sid, _token) = runtime
+            .open_session(
+                Some(Workspace::new(dir.path()).expect("workspace")),
+                EnforcementTier::DevNone,
+                caps,
+                SessionOptions {
+                    allow_in_process_providers: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .expect("open session");
+
+        let req = JobStartRequest::new(
+            sid.clone(),
+            String::new(),
+            JobPayload::Capability {
+                name: "greet".into(),
+                params: serde_json::json!({ "name": "no-retain" }),
+            },
+        );
+        let job_id = runtime.start_job(&req).await.expect("start job");
+        for _ in 0..200 {
+            if runtime.jobs().get(&job_id).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            runtime.jobs().get(&job_id).is_none(),
+            "finished unkeyed job must not be retained when max_retained_jobs_per_session is 0"
+        );
     }
 }

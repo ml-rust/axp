@@ -15,7 +15,7 @@ use super::{Job, JobStatus};
 use crate::environment::EnvironmentJobStopMode;
 use crate::environment::kept_tree::KeptEnvTree;
 use crate::keeper::job_runner::{
-    exit_record_to_job_status, recv_control_buffered, send_control_async,
+    exit_record_to_job_status_with_retryable, recv_control_buffered, send_control_async,
 };
 use crate::keeper::protocol::KeeperControl;
 use crate::keeper::records::{KeeperExitReason, KeeperExitRecord};
@@ -53,6 +53,7 @@ pub(super) struct KeeperLink<'a> {
     pub(super) cancel_rx: &'a mut oneshot::Receiver<()>,
     pub(super) detach_rx: &'a mut oneshot::Receiver<()>,
     pub(super) env: Option<&'a EnvJobTree>,
+    pub(super) timeout_retryable: bool,
 }
 
 /// How a keeper link ended.
@@ -162,14 +163,19 @@ impl JobEngine {
                         retained_frames: Vec::new(),
                         hmac_hex: String::new(),
                     });
-                    break exit_record_to_job_status(&record);
+                    break exit_record_to_job_status_with_retryable(
+                        &record,
+                        link.timeout_retryable,
+                    );
                 }
                 Action::Msg(Ok(_)) => {}
                 Action::Msg(Err(_)) => {
                     link.wait_keeper_child().await;
                     link.sync_tail().await;
                     break match link.read_exit().await {
-                        Some(rec) => exit_record_to_job_status(&rec),
+                        Some(rec) => {
+                            exit_record_to_job_status_with_retryable(&rec, link.timeout_retryable)
+                        }
                         None => {
                             // The keeper ended before its tree did, so nothing
                             // else ends the tree.
