@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{DefaultWorkspace, ServerPolicy, TransportError, mcp_edge::MCP_PROTOCOL_VERSION};
+use crate::{ServerPolicy, TransportError, mcp_edge::MCP_PROTOCOL_VERSION};
 
 /// Default public display title for L0 discovery.
 pub const DEFAULT_DISCOVERY_TITLE: &str = "AXP Runtime";
@@ -846,19 +846,15 @@ fn session_open_example_params(
     workspace_id: &str,
     capabilities: &[&str],
 ) -> String {
-    let include_workspace = policy.allow_workspace_resources
-        && !matches!(policy.default_workspace, Some(DefaultWorkspace::Empty));
-    let sandbox_tier = match policy.default_sandbox_tier {
-        Some(tier) => tier.as_str(),
-        None if policy.allow_dev_none => "dev-none",
-        None => "kernel-lsm",
-    };
+    // L0 discovery must not leak server defaults (default_sandbox_tier,
+    // allow_dev_none, default_workspace); only `allow_workspace_resources`
+    // (an explicit public surface toggle) affects the default example.
     let mut params = serde_json::Map::new();
     params.insert(
         "protocol_version".to_owned(),
         serde_json::Value::String("1.0.0".to_owned()),
     );
-    if include_workspace {
+    if policy.allow_workspace_resources {
         params.insert(
             "resources".to_owned(),
             serde_json::json!([{"kind": "workspace", "id": workspace_id}]),
@@ -866,7 +862,7 @@ fn session_open_example_params(
     }
     params.insert(
         "sandbox_tier".to_owned(),
-        serde_json::Value::String(sandbox_tier.to_owned()),
+        serde_json::Value::String("kernel-lsm".to_owned()),
     );
     params.insert("capabilities".to_owned(), serde_json::json!(capabilities));
     serde_json::to_string(&serde_json::Value::Object(params))
@@ -1225,16 +1221,13 @@ mod tests {
         assert_eq!(ws_payload["params"]["capabilities"], serde_json::json!([]));
         assert!(ws_payload["params"].get("workspace").is_none());
 
-        let tool_only_policy = ServerPolicy::default()
-            .with_allow_workspace_resources(false)
-            .with_default_workspace_empty()
-            .with_default_sandbox_tier(axp_proto::EnforcementTier::ProcessToken);
+        let tool_only_policy = ServerPolicy::default().with_allow_workspace_resources(false);
         let tool_only_prepared = PreparedDiscovery::from_policy(&tool_only_policy);
         let tool_html = std::str::from_utf8(&tool_only_prepared.html.body).expect("utf8");
         let tool_payload = extract_html_curl_payload(tool_html);
         assert_eq!(tool_payload["params"]["protocol_version"], "1.0.0");
         assert!(tool_payload["params"].get("resources").is_none());
-        assert_eq!(tool_payload["params"]["sandbox_tier"], "process-token");
+        assert_eq!(tool_payload["params"]["sandbox_tier"], "kernel-lsm");
         assert_eq!(
             tool_payload["params"]["capabilities"],
             serde_json::json!([])
@@ -1243,22 +1236,25 @@ mod tests {
 
     #[test]
     fn prepared_discovery_adapts_default_quickstart_and_respects_override() {
-        let dev_none_policy = ServerPolicy::default().with_allow_dev_none(true);
-        let dev_none_doc: DiscoveryDocument =
-            serde_json::from_slice(&PreparedDiscovery::from_policy(&dev_none_policy).json.body)
-                .expect("json");
-        assert!(dev_none_doc.quickstart[0].contains("\"protocol_version\":\"1.0.0\""));
-        assert!(dev_none_doc.quickstart[0].contains("\"sandbox_tier\":\"dev-none\""));
-        assert!(dev_none_doc.quickstart[0].contains("\"resources\":["));
-
-        let empty_ws_policy = ServerPolicy::default()
+        // Server defaults (allow_dev_none, default_sandbox_tier, default_workspace)
+        // must not leak into L0 discovery output.
+        let defaults_policy = ServerPolicy::default()
+            .with_allow_dev_none(true)
             .with_default_workspace_empty()
-            .with_default_sandbox_tier(axp_proto::EnforcementTier::Container);
-        let empty_ws_doc: DiscoveryDocument =
-            serde_json::from_slice(&PreparedDiscovery::from_policy(&empty_ws_policy).json.body)
+            .with_default_sandbox_tier(axp_proto::EnforcementTier::DevNone);
+        let default_doc: DiscoveryDocument = serde_json::from_slice(
+            &PreparedDiscovery::from_policy(&ServerPolicy::default())
+                .json
+                .body,
+        )
+        .expect("json");
+        let defaults_doc: DiscoveryDocument =
+            serde_json::from_slice(&PreparedDiscovery::from_policy(&defaults_policy).json.body)
                 .expect("json");
-        assert!(!empty_ws_doc.quickstart[0].contains("\"resources\""));
-        assert!(empty_ws_doc.quickstart[0].contains("\"sandbox_tier\":\"container\""));
+        assert_eq!(default_doc.quickstart, defaults_doc.quickstart);
+        assert!(defaults_doc.quickstart[0].contains("\"protocol_version\":\"1.0.0\""));
+        assert!(defaults_doc.quickstart[0].contains("\"sandbox_tier\":\"kernel-lsm\""));
+        assert!(defaults_doc.quickstart[0].contains("\"resources\":["));
 
         let no_ws_policy = ServerPolicy::default().with_allow_workspace_resources(false);
         let no_ws_doc: DiscoveryDocument =

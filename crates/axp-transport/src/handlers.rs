@@ -4975,6 +4975,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path().join("missing-target"), &dangling_link)
             .expect("dangling symlink");
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut probes: Vec<String> = vec![
             "/etc".to_owned(),
             "/etc/shadow".to_owned(),
