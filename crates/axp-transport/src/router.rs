@@ -437,21 +437,12 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             &base.channel_attach_path(),
             routing::get(crate::channel_attach::channel_attach_ws),
+        )
+        .route(&base.artifacts_path(), routing::put(handlers::put_artifact))
+        .route(
+            &base.artifact_item_path(),
+            routing::get(handlers::get_artifact),
         );
-
-    let artifacts_enabled = state
-        .policy
-        .enabled_profiles
-        .iter()
-        .any(|p| p == axp_proto::PROFILE_ARTIFACT);
-    if artifacts_enabled {
-        router = router
-            .route(&base.artifacts_path(), routing::put(handlers::put_artifact))
-            .route(
-                &base.artifact_item_path(),
-                routing::get(handlers::get_artifact),
-            );
-    }
 
     if let Some(slash_path) = base.rpc_slash_path() {
         router = router.route(&slash_path, routing::post(rpc_handler).get(axp_get));
@@ -3280,58 +3271,5 @@ mod tests {
                 .expect("response");
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "rejected={rejected}");
         }
-    }
-
-    #[tokio::test]
-    async fn artifact_routes_return_404_when_profile_disabled() {
-        use tower::ServiceExt;
-
-        let enabled_router = build_router(AppState::new());
-        let put_enabled = enabled_router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/artifacts")
-                    .header(header::HOST, "localhost")
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(Body::from("hello"))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_ne!(put_enabled.status(), StatusCode::NOT_FOUND);
-
-        let disabled_policy =
-            crate::ServerPolicy::default().with_enabled_profiles(["axp.core", "axp.execution"]);
-        let disabled_router = build_router(AppState::new().with_policy(disabled_policy));
-
-        let put_disabled = disabled_router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/artifacts")
-                    .header(header::HOST, "localhost")
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(Body::from("hello"))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(put_disabled.status(), StatusCode::NOT_FOUND);
-
-        let get_disabled = disabled_router
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/artifacts/0123456789abcdef")
-                    .header(header::HOST, "localhost")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(get_disabled.status(), StatusCode::NOT_FOUND);
     }
 }
