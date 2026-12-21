@@ -26,6 +26,9 @@ pub struct Job {
     /// The session this job belongs to.
     pub session_id: SessionId,
     /// The payload (command or code) this job executes.
+    ///
+    /// [`release_output`](Self::release_output) clears the payload contents in
+    /// place when a finished keyed job's output is released by retention.
     pub payload: JobPayload,
     /// The resolved working directory within the workspace.
     pub cwd: PathBuf,
