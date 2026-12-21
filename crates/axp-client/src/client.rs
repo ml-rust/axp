@@ -589,7 +589,7 @@ impl Client {
         let response = rpc::send(request).await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(Error::HttpStatus(status.as_u16()));
+            return Err(rpc::decode_non_success(response).await);
         }
         let bytes = response.bytes().await.map_err(Error::from_reqwest)?;
         let doc: DiscoveryDocument = serde_json::from_slice(&bytes)?;
@@ -2752,5 +2752,59 @@ mod tests {
                 "unexpected error for {bad}: {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn discover_decodes_json_rpc_error_and_caps_oversized_body() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _ = read_one_http_request(&mut stream).await;
+            let body = r#"{"error":{"code":-32001,"message":"not ready"}}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write");
+            stream.flush().await.expect("flush");
+
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _ = read_one_http_request(&mut stream).await;
+            let prefix = r#"{"error":{"code":-32001,"message":""#;
+            let suffix = r#""}}"#;
+            let pad_len = crate::rpc::MAX_ERROR_BODY_BYTES + 1 - prefix.len() - suffix.len();
+            let big_body = format!("{prefix}{}{suffix}", "x".repeat(pad_len));
+            assert!(big_body.len() > crate::rpc::MAX_ERROR_BODY_BYTES);
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
+                big_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write");
+            stream.flush().await.expect("flush");
+        });
+
+        let client = Client::new(format!("http://{addr}")).expect("client");
+
+        let err = client.discover().await.expect_err("503 should fail");
+        assert!(
+            matches!(&err, Error::Rpc { code: -32001, message, .. } if message == "not ready"),
+            "expected decoded RPC error, got {err:?}"
+        );
+
+        let err = client
+            .discover()
+            .await
+            .expect_err("oversized 503 should fail");
+        assert!(
+            matches!(err, Error::HttpStatus(503)),
+            "expected HttpStatus(503) fallback for oversized body, got {err:?}"
+        );
+
+        server.await.expect("server");
     }
 }

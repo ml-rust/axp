@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{Error, Result, RpcError};
 
 const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const SSE_PUSH_SLICE_BYTES: usize = 64 * 1024;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
