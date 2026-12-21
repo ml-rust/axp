@@ -841,54 +841,64 @@ fn b64_sextet(byte: u8) -> Option<u8> {
     }
 }
 
-fn validate_mcp_image_base64(b64: &str) -> bool {
+fn check_mcp_image_base64(b64: &str) -> Result<(), &'static str> {
     let bytes = b64.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > MAX_MCP_IMAGE_BASE64_BYTES
-        || !bytes.len().is_multiple_of(4)
-    {
-        return false;
+    if bytes.is_empty() {
+        return Err("empty_image");
+    }
+    if bytes.len() > MAX_MCP_IMAGE_BASE64_BYTES {
+        return Err("exceeds_max_size");
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid_base64");
     }
     let chunk_count = bytes.len() / 4;
     let mut padding = 0usize;
     for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let Some(_v0) = b64_sextet(chunk[0]) else {
-            return false;
+            return Err("invalid_base64");
         };
         let Some(v1) = b64_sextet(chunk[1]) else {
-            return false;
+            return Err("invalid_base64");
         };
         if idx + 1 < chunk_count {
             if b64_sextet(chunk[2]).is_none() || b64_sextet(chunk[3]).is_none() {
-                return false;
+                return Err("invalid_base64");
             }
             continue;
         }
         match (chunk[2], chunk[3]) {
             (b'=', b'=') => {
                 if v1 & 0x0F != 0 {
-                    return false;
+                    return Err("invalid_base64");
                 }
                 padding = 2;
             }
             (c2, b'=') => {
                 let Some(v2) = b64_sextet(c2) else {
-                    return false;
+                    return Err("invalid_base64");
                 };
                 if v2 & 0x03 != 0 {
-                    return false;
+                    return Err("invalid_base64");
                 }
                 padding = 1;
             }
             (c2, c3) => {
                 if b64_sextet(c2).is_none() || b64_sextet(c3).is_none() {
-                    return false;
+                    return Err("invalid_base64");
                 }
             }
         }
     }
     let decoded_len = chunk_count * 3 - padding;
-    (1..=MAX_MCP_IMAGE_BYTES).contains(&decoded_len)
+    if decoded_len > MAX_MCP_IMAGE_BYTES {
+        return Err("exceeds_max_size");
+    }
+    Ok(())
+}
+
+fn validate_mcp_image_base64(b64: &str) -> bool {
+    check_mcp_image_base64(b64).is_ok()
 }
 
 fn artifact_frame_to_image(
@@ -927,19 +937,40 @@ fn artifact_frame_to_image(
     })
 }
 
+fn mark_inline_image_omitted(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    reason: &'static str,
+) {
+    map.insert("image_omitted".to_owned(), serde_json::Value::Bool(true));
+    map.insert(
+        "image_omitted_reason".to_owned(),
+        serde_json::Value::String(reason.to_owned()),
+    );
+}
+
 fn extract_inline_image(
     structured_content: &mut Option<serde_json::Value>,
 ) -> Option<CallToolContent> {
     let serde_json::Value::Object(map) = structured_content.as_mut()? else {
         return None;
     };
-    let mime_type = normalize_image_mime(map.get("mime_type")?.as_str()?)?;
-    let b64 = map.get("image_base64")?.as_str()?;
-    if !validate_mcp_image_base64(b64) {
+    let raw_b64 = map.remove("image_base64")?;
+    let Some(mime_type) = map
+        .get("mime_type")
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_image_mime)
+    else {
+        mark_inline_image_omitted(map, "invalid_mime_type");
+        return None;
+    };
+    let serde_json::Value::String(data) = raw_b64 else {
+        mark_inline_image_omitted(map, "invalid_base64");
+        return None;
+    };
+    if let Err(reason) = check_mcp_image_base64(&data) {
+        mark_inline_image_omitted(map, reason);
         return None;
     }
-    let data = b64.to_owned();
-    map.remove("image_base64");
     Some(CallToolContent::Image { data, mime_type })
 }
 
@@ -2465,5 +2496,96 @@ mod tests {
         assert!(!validate_mcp_image_base64("AA=A")); // `=` at index 2 without index 3
         assert!(!validate_mcp_image_base64("AA_A")); // invalid URL-safe char `_`
         assert!(!validate_mcp_image_base64("AA\nA")); // whitespace
+    }
+
+    #[test]
+    fn extract_inline_image_strips_oversized_and_invalid_payloads_from_structured_content() {
+        let oversized_b64 = STANDARD.encode(vec![0u8; MAX_MCP_IMAGE_BYTES + 1]);
+        let mut oversized = Some(json!({
+            "image_base64": oversized_b64,
+            "mime_type": "image/png",
+            "width": 1920
+        }));
+        assert!(extract_inline_image(&mut oversized).is_none());
+        let oversized_obj = oversized.expect("structured content remains");
+        assert!(oversized_obj.get("image_base64").is_none());
+        assert_eq!(oversized_obj["image_omitted"], true);
+        assert_eq!(oversized_obj["image_omitted_reason"], "exceeds_max_size");
+        assert_eq!(oversized_obj["width"], 1920);
+
+        let mut bad_mime = Some(json!({
+            "image_base64": STANDARD.encode(b"plain-text"),
+            "mime_type": "text/plain"
+        }));
+        assert!(extract_inline_image(&mut bad_mime).is_none());
+        let bad_mime_obj = bad_mime.expect("structured content remains");
+        assert!(bad_mime_obj.get("image_base64").is_none());
+        assert_eq!(bad_mime_obj["image_omitted"], true);
+        assert_eq!(bad_mime_obj["image_omitted_reason"], "invalid_mime_type");
+
+        let mut bad_b64 = Some(json!({
+            "image_base64": "AR==",
+            "mime_type": "image/png"
+        }));
+        assert!(extract_inline_image(&mut bad_b64).is_none());
+        let bad_b64_obj = bad_b64.expect("structured content remains");
+        assert!(bad_b64_obj.get("image_base64").is_none());
+        assert_eq!(bad_b64_obj["image_omitted"], true);
+        assert_eq!(bad_b64_obj["image_omitted_reason"], "invalid_base64");
+
+        let mut empty = Some(json!({
+            "image_base64": "",
+            "mime_type": "image/png"
+        }));
+        assert!(extract_inline_image(&mut empty).is_none());
+        let empty_obj = empty.expect("structured content remains");
+        assert!(empty_obj.get("image_base64").is_none());
+        assert_eq!(empty_obj["image_omitted"], true);
+        assert_eq!(empty_obj["image_omitted_reason"], "empty_image");
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_strips_rejected_inline_image_from_structured_and_text() {
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::Tool("inline_image_tool".into())]);
+        let router = build_router(state);
+        let b64 = STANDARD.encode(b"secret-non-image-payload");
+
+        let (status, body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 57,
+                "method": "tools/call",
+                "params": {
+                    "name": "inline_image_tool",
+                    "arguments": {
+                        "image_base64": b64,
+                        "mime_type": "text/plain",
+                        "label": "kept"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let content = body["result"]["content"].as_array().expect("content array");
+        assert!(content.iter().all(|item| item["type"] != "image"));
+        for item in content {
+            if item["type"] == "text" {
+                let text = item["text"].as_str().expect("text string");
+                assert!(
+                    !text.contains(&b64),
+                    "rejected base64 must not leak into text block: {text}"
+                );
+            }
+        }
+        let structured = &body["result"]["structuredContent"];
+        assert!(structured.get("image_base64").is_none());
+        assert_eq!(structured["image_omitted"], true);
+        assert_eq!(structured["image_omitted_reason"], "invalid_mime_type");
+        assert_eq!(structured["label"], "kept");
     }
 }
