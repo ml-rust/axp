@@ -196,6 +196,10 @@ pub struct ServeArgs {
         default_value_t = axp_core::keeper::DEFAULT_MAX_KEEPERS
     )]
     pub max_keepers: usize,
+
+    /// Maximum number of open sessions permitted by the runtime.
+    #[arg(long = "max-sessions", value_name = "N")]
+    pub max_sessions: Option<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -630,15 +634,6 @@ fn build_server_policy_with_env(
     args: &ServeArgs,
     env_token: std::result::Result<String, std::env::VarError>,
 ) -> std::io::Result<axp_transport::ServerPolicy> {
-    for host in &args.allow_hosts {
-        let trimmed = host.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-            return Err(invalid_input(
-                "--allow-host must be a non-empty host without whitespace",
-            ));
-        }
-    }
-
     let bootstrap_token = resolve_bootstrap_token(args.bootstrap_token_file.as_deref(), env_token)?;
 
     if !axp_proto::validate_min_protocol_version(
@@ -657,7 +652,8 @@ fn build_server_policy_with_env(
         .with_min_protocol_version(args.min_protocol_version.clone())
         .with_workspace_roots(&args.workspace_roots)
         .map_err(invalid_input)?
-        .with_allowed_hosts(&args.allow_hosts)
+        .try_with_allowed_hosts(&args.allow_hosts)
+        .map_err(invalid_input)?
         .with_base_path(&args.base_path)
         .map_err(invalid_input)?;
 
@@ -746,6 +742,9 @@ fn build_server_policy_with_env(
     policy = policy
         .with_reattach_window(std::time::Duration::from_secs(args.reattach_window_secs))
         .with_max_keepers(args.max_keepers);
+    if let Some(max_sessions) = args.max_sessions {
+        policy = policy.with_max_sessions(max_sessions);
+    }
 
     Ok(policy)
 }
@@ -1540,5 +1539,59 @@ mod tests {
         assert!(help.contains("--allow-code-jobs"));
         assert!(help.contains("--env-config"));
         assert!(help.contains("[preview]"));
+    }
+
+    #[test]
+    fn allow_host_rejects_ports_and_empty_and_normalizes_valid() {
+        for bad in ["example.com:8080", "[::1]:8080", ""] {
+            let cli =
+                Cli::try_parse_from(["axp", "serve", "--allow-host", bad]).expect("parse serve");
+            let Some(Command::Serve(args)) = cli.command else {
+                panic!("expected serve");
+            };
+            assert!(
+                build_server_policy(&args).is_err(),
+                "expected --allow-host {bad:?} to fail"
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--allow-host",
+            "example.com",
+            "--allow-host",
+            "2001:0db8::1",
+        ])
+        .expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let policy = build_server_policy(&args).expect("valid allow-host entries");
+        assert_eq!(policy.allowed_hosts, vec!["example.com", "[2001:db8::1]"]);
+    }
+
+    #[test]
+    fn max_sessions_flag_defaults_none_and_wires_to_policy() {
+        let cli = Cli::try_parse_from(["axp", "serve"]).expect("parse default serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(args.max_sessions, None);
+        assert_eq!(
+            build_server_policy(&args).expect("policy").max_sessions,
+            None
+        );
+
+        let cli = Cli::try_parse_from(["axp", "serve", "--max-sessions", "16"])
+            .expect("parse serve with --max-sessions");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(args.max_sessions, Some(16));
+        assert_eq!(
+            build_server_policy(&args).expect("policy").max_sessions,
+            Some(16)
+        );
     }
 }

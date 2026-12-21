@@ -231,6 +231,26 @@ pub struct ServerPolicy {
     pub reattach_window: Duration,
     /// Maximum number of concurrent keeper processes (default `256`).
     pub max_keepers: usize,
+
+    /// Optional override for the maximum number of open sessions in the runtime.
+    ///
+    /// When `None`, the runtime's configured cap (default [`axp_core::DEFAULT_MAX_SESSIONS`])
+    /// is left untouched.
+    pub max_sessions: Option<usize>,
+
+    /// Whether `session.open` allows workspace resources (defaults to `true`).
+    ///
+    /// Tool-only servers that set this to `false` should pair it with
+    /// [`DefaultWorkspace::Empty`] if MCP auto-sessions are enabled.
+    pub allow_workspace_resources: bool,
+
+    /// Optional operator-supplied quickstart steps emitted by L0 discovery.
+    ///
+    /// When `None`, discovery generates policy-adaptive default steps.
+    pub quickstart: Option<Vec<String>>,
+
+    /// Optional `serverInfo.name` reported by the MCP `initialize` handler.
+    pub mcp_server_name: Option<String>,
 }
 
 impl Default for ServerPolicy {
@@ -303,6 +323,10 @@ impl Default for ServerPolicy {
             state_dir: None,
             reattach_window: Duration::ZERO,
             max_keepers: axp_core::keeper::DEFAULT_MAX_KEEPERS,
+            max_sessions: None,
+            allow_workspace_resources: true,
+            quickstart: None,
+            mcp_server_name: None,
         }
     }
 }
@@ -353,6 +377,72 @@ impl ServerPolicy {
         self
     }
 
+    /// Override the maximum number of open sessions enforced by the runtime.
+    pub fn with_max_sessions(mut self, max: usize) -> Self {
+        self.max_sessions = Some(max);
+        self
+    }
+
+    /// Set whether `session.open` accepts workspace resources.
+    pub fn with_allow_workspace_resources(mut self, allow: bool) -> Self {
+        self.allow_workspace_resources = allow;
+        self
+    }
+
+    /// Validate and configure custom quickstart steps emitted by L0 discovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InvalidParams`] if `steps` is empty, contains
+    /// more than 16 entries, or any entry is empty, exceeds 512 bytes, or
+    /// contains ASCII control characters.
+    pub fn with_quickstart<I, S>(mut self, steps: I) -> Result<Self, TransportError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        const MAX_QUICKSTART_STEPS: usize = 16;
+        const MAX_QUICKSTART_STEP_BYTES: usize = 512;
+
+        let mut validated = Vec::new();
+        for step in steps {
+            if validated.len() >= MAX_QUICKSTART_STEPS {
+                return Err(TransportError::InvalidParams(format!(
+                    "quickstart must contain at most {MAX_QUICKSTART_STEPS} steps"
+                )));
+            }
+            let raw = step.into();
+            validated.push(validate_discovery_text(
+                "quickstart step",
+                &raw,
+                MAX_QUICKSTART_STEP_BYTES,
+            )?);
+        }
+        if validated.is_empty() {
+            return Err(TransportError::InvalidParams(
+                "quickstart must contain at least one step".to_owned(),
+            ));
+        }
+        self.quickstart = Some(validated);
+        Ok(self)
+    }
+
+    /// Validate and configure `serverInfo.name` reported by MCP `initialize`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InvalidParams`] if `name` is empty, exceeds
+    /// [`MAX_DISCOVERY_TITLE_BYTES`], or contains ASCII control characters.
+    pub fn with_mcp_server_name(mut self, name: impl Into<String>) -> Result<Self, TransportError> {
+        let raw = name.into();
+        self.mcp_server_name = Some(validate_discovery_text(
+            "mcp_server_name",
+            &raw,
+            MAX_DISCOVERY_TITLE_BYTES,
+        )?);
+        Ok(self)
+    }
+
     /// Canonicalize and restrict session workspaces to `roots`.
     ///
     /// # Errors
@@ -399,7 +489,7 @@ impl ServerPolicy {
                     .to_owned(),
             ));
         }
-        if self.allowed_workspace_roots.is_empty() {
+        if self.allow_workspace_resources && self.allowed_workspace_roots.is_empty() {
             return Err(TransportError::InvalidParams(
                 "TCP listener requires at least one allowed workspace root (--workspace-root)"
                     .to_owned(),
@@ -408,7 +498,29 @@ impl ServerPolicy {
         Ok(())
     }
 
+    /// Validate, normalize, and configure additional allowed HTTP `Host` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InvalidParams`] if any entry is empty, contains
+    /// whitespace, specifies a port, or is otherwise malformed.
+    pub fn try_with_allowed_hosts<I, S>(mut self, hosts: I) -> Result<Self, TransportError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized = Vec::new();
+        for host in hosts {
+            normalized.push(validate_and_normalize_allowed_host(host.as_ref())?);
+        }
+        self.allowed_hosts = normalized;
+        Ok(self)
+    }
+
     /// Normalize and configure additional allowed HTTP `Host` values.
+    ///
+    /// Valid entries are normalized; invalid entries are preserved verbatim so
+    /// [`ServerPolicy::validate_startup`] catches and rejects them.
     pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -416,7 +528,10 @@ impl ServerPolicy {
     {
         self.allowed_hosts = hosts
             .into_iter()
-            .filter_map(|host| normalize_allowed_host(host.as_ref()))
+            .map(|host| {
+                let raw = host.as_ref();
+                validate_and_normalize_allowed_host(raw).unwrap_or_else(|_| raw.to_owned())
+            })
             .collect();
         self
     }
@@ -1029,6 +1144,23 @@ impl ServerPolicy {
         if self.max_environments_creating == 0 {
             return Err("max_environments_creating must be greater than 0".to_owned());
         }
+        if self.max_sessions == Some(0) {
+            return Err("max_sessions must be greater than 0".to_owned());
+        }
+        if !self.allow_workspace_resources
+            && matches!(
+                self.default_workspace,
+                Some(DefaultWorkspace::Shared(_) | DefaultWorkspace::PerSessionSubdir(_))
+            )
+        {
+            return Err(
+                "allow_workspace_resources cannot be false when default_workspace is Shared or PerSessionSubdir"
+                    .to_owned(),
+            );
+        }
+        for host in &self.allowed_hosts {
+            validate_and_normalize_allowed_host(host).map_err(|e| e.to_string())?;
+        }
         if !self.reattach_window.is_zero() {
             if self.state_dir.is_none() {
                 return Err(
@@ -1147,16 +1279,69 @@ pub(crate) fn normalize_path_for_containment(path: &std::path::Path) -> PathBuf 
     }
 }
 
-fn normalize_allowed_host(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Validate and canonically normalize an allowed HTTP `Host` entry (without port).
+///
+/// # Errors
+///
+/// Returns [`TransportError::InvalidParams`] if `raw` is empty, contains
+/// whitespace, specifies a port, includes forbidden URI/header characters, or
+/// is not a valid hostname, IPv4 literal, or IPv6 literal.
+pub fn validate_and_normalize_allowed_host(raw: &str) -> Result<String, TransportError> {
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return Err(TransportError::InvalidParams(
+            "allowed host must be non-empty without whitespace".to_owned(),
+        ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some(format!("[{lower}]"));
+
+    if let Ok(addr) = raw.parse::<std::net::Ipv6Addr>() {
+        return Ok(format!("[{addr}]"));
     }
-    Some(lower)
+
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return Err(TransportError::InvalidParams(format!(
+                "allowed host `{raw}` is missing closing `]` for IPv6 literal"
+            )));
+        };
+        if !after.is_empty() {
+            if after.starts_with(':') {
+                return Err(TransportError::InvalidParams(format!(
+                    "allowed host `{raw}` must not include a port; Host matching ignores ports"
+                )));
+            }
+            return Err(TransportError::InvalidParams(format!(
+                "allowed host `{raw}` has unexpected trailing characters after `]`"
+            )));
+        }
+        let addr = inner.parse::<std::net::Ipv6Addr>().map_err(|_| {
+            TransportError::InvalidParams(format!(
+                "allowed host `{raw}` is not a valid IPv6 literal"
+            ))
+        })?;
+        return Ok(format!("[{addr}]"));
+    }
+
+    if raw.contains(':') {
+        return Err(TransportError::InvalidParams(format!(
+            "allowed host `{raw}` must not include a port; Host matching ignores ports"
+        )));
+    }
+    if !raw.is_ascii()
+        || raw.bytes().any(|b| {
+            b.is_ascii_control() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'[' | b']')
+        })
+    {
+        return Err(TransportError::InvalidParams(format!(
+            "allowed host `{raw}` contains invalid characters"
+        )));
+    }
+    let host = raw.strip_suffix('.').unwrap_or(raw);
+    if host.is_empty() || host.ends_with('.') {
+        return Err(TransportError::InvalidParams(format!(
+            "allowed host `{raw}` must not be empty or end with multiple dots"
+        )));
+    }
+    Ok(host.to_ascii_lowercase())
 }
 
 /// Binding between a 256-bit CSPRNG `Mcp-Session-Id` and its scoped AXP session.
@@ -1274,6 +1459,9 @@ impl AppState {
             .set_policy(policy.environment_policy());
         self.runtime
             .set_max_grant_walk_objects(policy.max_grant_walk_objects);
+        if let Some(max_sessions) = policy.max_sessions {
+            self.runtime.sessions().set_max_sessions(max_sessions);
+        }
         if let Some(caps) = &policy.approve_capabilities {
             self.runtime.set_approve_capabilities(caps.clone());
         }
@@ -1999,7 +2187,8 @@ mod tests {
             .expect("valid workspace root")
             .with_bootstrap_token("boot-secret")
             .expect("valid bootstrap token")
-            .with_allowed_hosts(["Example.COM", "2001:DB8::1", "[::1]", ""]);
+            .try_with_allowed_hosts(["Example.COM", "2001:0DB8::1", "[::1]", "api.example.com."])
+            .expect("valid allowed hosts");
 
         assert!(!policy.allow_dev_none);
         assert_eq!(policy.allowed_workspace_roots, vec![expected_root]);
@@ -2011,7 +2200,196 @@ mod tests {
         );
         assert_eq!(
             policy.allowed_hosts,
-            vec!["example.com", "[2001:db8::1]", "[::1]"]
+            vec!["example.com", "[2001:db8::1]", "[::1]", "api.example.com"]
+        );
+
+        let err = ServerPolicy::default()
+            .try_with_allowed_hosts([""])
+            .expect_err("empty host must fail");
+        assert!(err.to_string().contains("non-empty"), "{err}");
+
+        let err = ServerPolicy::default()
+            .try_with_allowed_hosts(["example.com:8080"])
+            .expect_err("port-qualified host must fail");
+        assert!(err.to_string().contains("port"), "{err}");
+
+        // Infallible builder preserves invalid entries for validate_startup().
+        let invalid = ServerPolicy::default().with_allowed_hosts(["Example.COM", "bad:8080"]);
+        assert_eq!(invalid.allowed_hosts, vec!["example.com", "bad:8080"]);
+        assert!(invalid.validate_startup().is_err());
+    }
+
+    #[test]
+    fn validate_and_normalize_allowed_host_cases() {
+        assert_eq!(
+            validate_and_normalize_allowed_host("Example.COM").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            validate_and_normalize_allowed_host("Example.COM.").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            validate_and_normalize_allowed_host("192.0.2.1").unwrap(),
+            "192.0.2.1"
+        );
+        assert_eq!(
+            validate_and_normalize_allowed_host("2001:0DB8::0001").unwrap(),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            validate_and_normalize_allowed_host("[2001:0DB8::0001]").unwrap(),
+            "[2001:db8::1]"
+        );
+
+        for port_bad in ["example.com:8080", "127.0.0.1:443", "[::1]:8080"] {
+            let err = validate_and_normalize_allowed_host(port_bad)
+                .expect_err("port-qualified host must fail");
+            assert!(err.to_string().contains("port"), "{port_bad}: {err}");
+        }
+        for bad in [
+            "",
+            " ",
+            "example.com ",
+            " example.com",
+            "ex ample.com",
+            ".",
+            "example.com..",
+            "[::1",
+            "[not-ipv6]",
+            "[::1]extra",
+            "example.com/path",
+            "example.com\\path",
+            "user@example.com",
+            "example.com?q=1",
+            "example.com#frag",
+            "example.com\n",
+            "exämple.com",
+        ] {
+            assert!(
+                validate_and_normalize_allowed_host(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_sessions_policy_validation_and_non_clobber() {
+        assert_eq!(ServerPolicy::default().max_sessions, None);
+
+        let zero_err = ServerPolicy::default()
+            .with_max_sessions(0)
+            .validate_startup()
+            .expect_err("max_sessions = 0 must fail");
+        assert!(zero_err.contains("max_sessions"), "{zero_err}");
+
+        // None policy must NOT clobber embedder's AxpRuntime::with_max_sessions.
+        let runtime = AxpRuntime::new().with_max_sessions(7);
+        let state = AppState::with_runtime(runtime).apply_policy_unchecked(ServerPolicy::default());
+        assert_eq!(state.runtime.sessions().max_sessions(), 7);
+
+        // Some(n) policy overrides the runtime cap.
+        let state = AppState::with_runtime(AxpRuntime::new().with_max_sessions(7))
+            .apply_policy_unchecked(ServerPolicy::default().with_max_sessions(12));
+        assert_eq!(state.runtime.sessions().max_sessions(), 12);
+    }
+
+    #[test]
+    fn allow_workspace_resources_policy_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(ServerPolicy::default().allow_workspace_resources);
+
+        // TCP listener requires workspace roots when allow_workspace_resources is true.
+        let tcp_err = ServerPolicy::default()
+            .with_bootstrap_token("secret")
+            .unwrap()
+            .validate_tcp_listener()
+            .expect_err("missing workspace root must fail when workspace resources allowed");
+        assert!(tcp_err.to_string().contains("workspace root"), "{tcp_err}");
+
+        // Tool-only TCP listener without workspace roots succeeds when false.
+        ServerPolicy::default()
+            .with_bootstrap_token("secret")
+            .unwrap()
+            .with_allow_workspace_resources(false)
+            .validate_tcp_listener()
+            .expect("tool-only TCP listener should not require workspace root");
+
+        // validate_startup rejects false combined with Shared or PerSessionSubdir.
+        assert!(
+            ServerPolicy::default()
+                .with_allow_workspace_resources(false)
+                .with_default_workspace_shared(dir.path())
+                .unwrap()
+                .validate_startup()
+                .is_err()
+        );
+        assert!(
+            ServerPolicy::default()
+                .with_allow_workspace_resources(false)
+                .with_default_workspace_per_session(dir.path())
+                .unwrap()
+                .validate_startup()
+                .is_err()
+        );
+        // None and Empty are valid.
+        ServerPolicy::default()
+            .with_allow_workspace_resources(false)
+            .validate_startup()
+            .expect("None default_workspace should be valid");
+        ServerPolicy::default()
+            .with_allow_workspace_resources(false)
+            .with_default_workspace_empty()
+            .validate_startup()
+            .expect("Empty default_workspace should be valid");
+    }
+
+    #[test]
+    fn quickstart_and_mcp_server_name_builders_validate() {
+        let policy = ServerPolicy::default()
+            .with_quickstart(["  step 1  ", "step 2"])
+            .expect("valid quickstart")
+            .with_mcp_server_name("  My Tool Host  ")
+            .expect("valid mcp_server_name");
+        assert_eq!(
+            policy.quickstart,
+            Some(vec!["step 1".to_owned(), "step 2".to_owned()])
+        );
+        assert_eq!(policy.mcp_server_name.as_deref(), Some("My Tool Host"));
+
+        assert!(
+            ServerPolicy::default()
+                .with_quickstart(Vec::<String>::new())
+                .is_err()
+        );
+        assert!(ServerPolicy::default().with_quickstart(["   "]).is_err());
+        assert!(
+            ServerPolicy::default()
+                .with_quickstart(["line1\nline2"])
+                .is_err()
+        );
+        assert!(
+            ServerPolicy::default()
+                .with_quickstart([vec!['a'; 513].into_iter().collect::<String>()])
+                .is_err()
+        );
+        assert!(
+            ServerPolicy::default()
+                .with_quickstart((0..17).map(|i| format!("step {i}")))
+                .is_err()
+        );
+
+        assert!(ServerPolicy::default().with_mcp_server_name("").is_err());
+        assert!(ServerPolicy::default().with_mcp_server_name("   ").is_err());
+        assert!(
+            ServerPolicy::default()
+                .with_mcp_server_name("bad\nname")
+                .is_err()
+        );
+        assert!(
+            ServerPolicy::default()
+                .with_mcp_server_name("x".repeat(MAX_DISCOVERY_TITLE_BYTES + 1))
+                .is_err()
         );
     }
 

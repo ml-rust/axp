@@ -842,6 +842,55 @@ pub(crate) async fn open_session_with_policy(
     open_session_with_durability(state, req, true).await
 }
 
+/// Purely lexical path normalization with zero filesystem syscalls.
+///
+/// Collapses `.` and redundant separators, resolves `..` without popping past
+/// root/prefix components, and on Windows strips verbatim `\\?\` / `\\?\UNC\`
+/// prefixes and folds ASCII case.
+fn lexical_normalize(path: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    let path_owned: PathBuf;
+    #[cfg(windows)]
+    let path = {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            path_owned = PathBuf::from(format!(r"\\{}", rest.to_ascii_lowercase()));
+            path_owned.as_path()
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            path_owned = PathBuf::from(rest.to_ascii_lowercase());
+            path_owned.as_path()
+        } else {
+            path_owned = PathBuf::from(raw.to_ascii_lowercase());
+            path_owned.as_path()
+        }
+    };
+
+    let mut out = PathBuf::new();
+    let mut normal_depth: usize = 0;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                out.push(prefix.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                out.push(component.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Open a session. `durable` is `false` for a session that the server cannot
 /// resume after a restart, such as one bound to an MCP connection: it then
 /// ends at restart even on a durable host.
@@ -920,29 +969,30 @@ pub(crate) async fn open_session_with_durability(
         .as_deref()
         .or_else(|| state.runtime.durable_dir());
 
-    let check_workspace_roots = |ws: &Workspace| -> Result<(), TransportError> {
-        if !state.policy.allowed_workspace_roots.is_empty()
-            && !state
-                .policy
-                .allowed_workspace_roots
-                .iter()
-                .any(|root| ws.root().starts_with(root))
-        {
-            return Err(axp_core::Error::WorkspaceViolation {
-                path: ws.root().to_path_buf(),
+    let check_workspace_roots =
+        |ws: &Workspace, reported_path: &std::path::Path| -> Result<(), TransportError> {
+            if !state.policy.allowed_workspace_roots.is_empty()
+                && !state
+                    .policy
+                    .allowed_workspace_roots
+                    .iter()
+                    .any(|root| ws.root().starts_with(root))
+            {
+                return Err(axp_core::Error::WorkspaceViolation {
+                    path: reported_path.to_path_buf(),
+                }
+                .into());
             }
-            .into());
-        }
-        if let Some(state_dir) = effective_state_dir
-            && axp_core::path_overlaps_reserved(ws.root(), state_dir)
-        {
-            return Err(axp_core::Error::WorkspaceViolation {
-                path: ws.root().to_path_buf(),
+            if let Some(state_dir) = effective_state_dir
+                && axp_core::path_overlaps_reserved(ws.root(), state_dir)
+            {
+                return Err(axp_core::Error::WorkspaceViolation {
+                    path: reported_path.to_path_buf(),
+                }
+                .into());
             }
-            .into());
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     {
         let negotiated_profiles = negotiate_profiles(
@@ -1039,16 +1089,18 @@ pub(crate) async fn open_session_with_durability(
         {
             None => match &state.policy.default_workspace {
                 Some(crate::DefaultWorkspace::Shared(root)) => {
+                    if !state.policy.allow_workspace_resources {
+                        return Err(axp_core::Error::ResourceKindUnsupported {
+                            kind: "workspace".to_owned(),
+                        }
+                        .into());
+                    }
                     let ws =
                         Workspace::new(root).map_err(|_| axp_core::Error::InvalidWorkspace {
                             path: PathBuf::from("$workspace"),
                             reason: "default workspace unavailable".into(),
                         })?;
-                    check_workspace_roots(&ws).map_err(|_| {
-                        axp_core::Error::WorkspaceViolation {
-                            path: PathBuf::from("$workspace"),
-                        }
-                    })?;
+                    check_workspace_roots(&ws, std::path::Path::new("$workspace"))?;
                     let res = vec![
                         ResourceRef::new("workspace", "ws_default")
                             .with_host(state.policy.host_id.clone()),
@@ -1056,6 +1108,12 @@ pub(crate) async fn open_session_with_durability(
                     (Some(ws), res, true, EphemeralDirGuard(None), None)
                 }
                 Some(crate::DefaultWorkspace::PerSessionSubdir(root)) => {
+                    if !state.policy.allow_workspace_resources {
+                        return Err(axp_core::Error::ResourceKindUnsupported {
+                            kind: "workspace".to_owned(),
+                        }
+                        .into());
+                    }
                     let dir_path = create_ephemeral_session_dir(root).map_err(|_| {
                         axp_core::Error::InvalidWorkspace {
                             path: PathBuf::from("$workspace"),
@@ -1069,11 +1127,7 @@ pub(crate) async fn open_session_with_durability(
                             reason: "default workspace unavailable".into(),
                         }
                     })?;
-                    check_workspace_roots(&ws).map_err(|_| {
-                        axp_core::Error::WorkspaceViolation {
-                            path: PathBuf::from("$workspace"),
-                        }
-                    })?;
+                    check_workspace_roots(&ws, std::path::Path::new("$workspace"))?;
                     let res = vec![
                         ResourceRef::new("workspace", "ws_default")
                             .with_host(state.policy.host_id.clone()),
@@ -1166,6 +1220,12 @@ pub(crate) async fn open_session_with_durability(
                         }
                         .into());
                     }
+                    if !state.policy.allow_workspace_resources {
+                        return Err(axp_core::Error::ResourceKindUnsupported {
+                            kind: "workspace".to_owned(),
+                        }
+                        .into());
+                    }
                     if bound_ws.is_some() {
                         return Err(axp_core::Error::resource_limit(
                             "max_workspaces_per_session",
@@ -1180,8 +1240,40 @@ pub(crate) async fn open_session_with_durability(
                         }
                         .into());
                     }
-                    let ws = Workspace::new(&r.id)?;
-                    check_workspace_roots(&ws)?;
+                    let has_roots = !state.policy.allowed_workspace_roots.is_empty();
+                    let lex_norm = lexical_normalize(std::path::Path::new(&r.id));
+                    if has_roots
+                        && !state
+                            .policy
+                            .allowed_workspace_roots
+                            .iter()
+                            .any(|root| lex_norm.starts_with(lexical_normalize(root)))
+                    {
+                        return Err(axp_core::Error::WorkspaceViolation {
+                            path: PathBuf::from(&r.id),
+                        }
+                        .into());
+                    }
+                    if let Some(state_dir) = effective_state_dir {
+                        let lex_state = lexical_normalize(state_dir);
+                        if lex_norm.starts_with(&lex_state) || lex_state.starts_with(&lex_norm) {
+                            return Err(axp_core::Error::WorkspaceViolation {
+                                path: PathBuf::from(&r.id),
+                            }
+                            .into());
+                        }
+                    }
+                    let ws = match Workspace::new(&r.id) {
+                        Ok(ws) => ws,
+                        Err(_) if has_roots || effective_state_dir.is_some() => {
+                            return Err(axp_core::Error::WorkspaceViolation {
+                                path: PathBuf::from(&r.id),
+                            }
+                            .into());
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    check_workspace_roots(&ws, std::path::Path::new(&r.id))?;
                     resolved_refs.push(
                         ResourceRef::new("workspace", ws.root().to_string_lossy().into_owned())
                             .with_host(state.policy.host_id.clone()),
@@ -1306,6 +1398,14 @@ pub(crate) async fn open_session_with_durability(
             bound_ctx,
         )?;
 
+        let max_sessions = state.sessions.max_sessions();
+        if state.sessions.len() >= max_sessions {
+            return Err(axp_core::Error::resource_limit(
+                "max_sessions",
+                format!("maximum open sessions ({max_sessions}) reached"),
+            )
+            .into());
+        }
         let id = state.next_session_id()?;
         let cap_token = axp_core::CapToken::generate()?;
         let bound_env_never_adopts = env_snap.as_ref().is_some_and(|s| !s.survives_restart);
@@ -2588,9 +2688,11 @@ pub(crate) async fn get_artifact(
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
+    use std::path::PathBuf;
+
     use axp_proto::{
-        PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION, PROFILE_LEASE,
-        PROFILE_STATE, PROFILE_TERMINAL, SessionId,
+        EnforcementTier, PROFILE_ARTIFACT, PROFILE_CHANNEL, PROFILE_CORE, PROFILE_EXECUTION,
+        PROFILE_LEASE, PROFILE_STATE, PROFILE_TERMINAL, ResourceRef, SessionId, SessionOpenRequest,
     };
     use serde_json::{Value, json};
 
@@ -4890,5 +4992,159 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lexical_normalize_collapses_dots_and_clamps_root() {
+        assert_eq!(
+            super::lexical_normalize(std::path::Path::new("/a/./b/../c/")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            super::lexical_normalize(std::path::Path::new("/../../etc")),
+            PathBuf::from("/etc")
+        );
+        assert_eq!(
+            super::lexical_normalize(std::path::Path::new("/")),
+            PathBuf::from("/")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_open_uniform_workspace_violation_closes_path_oracle() {
+        let allowed = tempfile::tempdir().expect("allowed tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let state = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_workspace_roots([allowed.path()])
+                .expect("policy"),
+        );
+
+        let nonexistent = allowed.path().join("does-not-exist");
+        let traversal = allowed.path().join("..").join("etc");
+
+        #[cfg(unix)]
+        let symlink_path = allowed.path().join("escape_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &symlink_path).expect("symlink");
+
+        #[cfg(unix)]
+        let dangling_link = allowed.path().join("dangling_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path().join("missing-target"), &dangling_link)
+            .expect("dangling symlink");
+
+        let mut probes: Vec<String> = vec![
+            "/etc".to_owned(),
+            "/etc/shadow".to_owned(),
+            nonexistent.to_string_lossy().into_owned(),
+            traversal.to_string_lossy().into_owned(),
+            outside.path().to_string_lossy().into_owned(),
+        ];
+        #[cfg(unix)]
+        {
+            probes.push(symlink_path.to_string_lossy().into_owned());
+            probes.push(dangling_link.to_string_lossy().into_owned());
+        }
+
+        let outside_str = outside.path().to_string_lossy().into_owned();
+        for probe in probes {
+            let req = SessionOpenRequest::v1_0()
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_resources(vec![ResourceRef::new("workspace", probe.clone())]);
+            let err = super::open_session_with_durability(&state, &req, false)
+                .await
+                .expect_err("probe must be rejected");
+            match err {
+                TransportError::Runtime(axp_core::Error::WorkspaceViolation { path }) => {
+                    assert_eq!(path, PathBuf::from(&probe), "must report requested path");
+                    let msg = path.to_string_lossy();
+                    if probe != outside_str {
+                        assert!(
+                            !msg.contains(&outside_str),
+                            "must not leak canonical symlink target: {msg}"
+                        );
+                    }
+                }
+                other => panic!("probe `{probe}` returned non-uniform error: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_open_state_dir_oracle_closed_with_empty_roots() {
+        let state_dir = tempfile::tempdir().expect("state tempdir");
+        let missing_inside = state_dir.path().join("nonexistent");
+        let outside_missing = tempfile::tempdir()
+            .expect("outside tempdir")
+            .path()
+            .join("nonexistent");
+        let state = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_state_dir(Some(state_dir.path().to_path_buf())),
+        );
+
+        for probe in [
+            state_dir.path().to_path_buf(),
+            missing_inside,
+            outside_missing,
+        ] {
+            let req = SessionOpenRequest::v1_0()
+                .with_sandbox_tier(EnforcementTier::DevNone)
+                .with_resources(vec![ResourceRef::new(
+                    "workspace",
+                    probe.to_string_lossy().into_owned(),
+                )]);
+            let err = super::open_session_with_durability(&state, &req, false)
+                .await
+                .expect_err("probe must be rejected");
+            match err {
+                TransportError::Runtime(axp_core::Error::WorkspaceViolation { path }) => {
+                    assert_eq!(path, probe);
+                }
+                other => panic!("probe `{probe:?}` returned non-uniform error: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_open_rejects_workspace_resources_when_policy_disallows_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_explicit = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_allow_workspace_resources(false),
+        );
+        let req_explicit = SessionOpenRequest::v1_0()
+            .with_sandbox_tier(EnforcementTier::DevNone)
+            .with_resources(vec![ResourceRef::new(
+                "workspace",
+                dir.path().to_string_lossy().into_owned(),
+            )]);
+        let err = super::open_session_with_durability(&state_explicit, &req_explicit, false)
+            .await
+            .expect_err("explicit workspace must be rejected");
+        assert!(matches!(
+            err,
+            TransportError::Runtime(axp_core::Error::ResourceKindUnsupported { ref kind }) if kind == "workspace"
+        ));
+
+        let state_default = AppState::new().with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_allow_workspace_resources(false)
+                .with_default_workspace_shared(dir.path())
+                .expect("default workspace"),
+        );
+        let req_default = SessionOpenRequest::v1_0().with_sandbox_tier(EnforcementTier::DevNone);
+        let err = super::open_session_with_durability(&state_default, &req_default, false)
+            .await
+            .expect_err("default shared workspace must be rejected");
+        assert!(matches!(
+            err,
+            TransportError::Runtime(axp_core::Error::ResourceKindUnsupported { ref kind }) if kind == "workspace"
+        ));
     }
 }

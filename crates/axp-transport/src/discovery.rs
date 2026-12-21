@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{ServerPolicy, TransportError, mcp_edge::MCP_PROTOCOL_VERSION};
+use crate::{DefaultWorkspace, ServerPolicy, TransportError, mcp_edge::MCP_PROTOCOL_VERSION};
 
 /// Default public display title for L0 discovery.
 pub const DEFAULT_DISCOVERY_TITLE: &str = "AXP Runtime";
@@ -302,25 +302,31 @@ impl PreparedDiscovery {
         let rpc = endpoints.rpc.clone();
         let attach = endpoints.attach.clone();
         let channel_attach = endpoints.channel_attach.clone();
-        let mut quickstart = vec![
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"1.0.0\",\"resources\":[{{\"kind\":\"workspace\",\"id\":\"<path>\"}}],\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[\"tool:<name>\"]}}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
-            ),
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
-            ),
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{{\"name\":\"<capability>\"}}}}"
-            ),
-            format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{{}},\"wait_ms\":10000}}}} (stream SSE via GET {attach})"
-            ),
-        ];
-        if let Some(ch) = channel_attach {
-            quickstart.push(format!(
-                "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
-            ));
-        }
+        let quickstart = if let Some(custom_steps) = &policy.quickstart {
+            custom_steps.clone()
+        } else {
+            let open_params = session_open_example_params(policy, "<path>", &["tool:<name>"]);
+            let mut steps = vec![
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{open_params}}} (omit resources/sandbox_tier/capabilities if server defaults apply)"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{{}}}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{{\"name\":\"<capability>\"}}}}"
+                ),
+                format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{{}},\"wait_ms\":10000}}}} (stream SSE via GET {attach})"
+                ),
+            ];
+            if let Some(ch) = channel_attach {
+                steps.push(format!(
+                    "POST {rpc} {{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"channel.open\",\"params\":{{\"kind\":\"terminal\"}}}} (attach WebSocket via GET {ch}; profiles: axp.channel, axp.terminal)"
+                ));
+            }
+            steps
+        };
         let supported_versions = axp_proto::supported_versions_for_min(
             &policy.min_protocol_version,
             axp_proto::MAX_V1_MINOR,
@@ -342,7 +348,7 @@ impl PreparedDiscovery {
         );
         let md_string = render_markdown(&doc);
         let md_bytes = Bytes::from(md_string.into_bytes());
-        let html_bytes = Bytes::from(render_axp_html(&doc).into_bytes());
+        let html_bytes = Bytes::from(render_axp_html(&doc, policy).into_bytes());
 
         let json = RenderedPayload {
             content_type: "application/json; charset=utf-8",
@@ -813,8 +819,41 @@ fn escape_html(input: &str) -> String {
     out
 }
 
-fn render_axp_html(doc: &DiscoveryDocument) -> String {
+fn session_open_example_params(
+    policy: &ServerPolicy,
+    workspace_id: &str,
+    capabilities: &[&str],
+) -> String {
+    let include_workspace = policy.allow_workspace_resources
+        && !matches!(policy.default_workspace, Some(DefaultWorkspace::Empty));
+    let sandbox_tier = match policy.default_sandbox_tier {
+        Some(tier) => tier.as_str(),
+        None if policy.allow_dev_none => "dev-none",
+        None => "kernel-lsm",
+    };
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "protocol_version".to_owned(),
+        serde_json::Value::String("1.0.0".to_owned()),
+    );
+    if include_workspace {
+        params.insert(
+            "resources".to_owned(),
+            serde_json::json!([{"kind": "workspace", "id": workspace_id}]),
+        );
+    }
+    params.insert(
+        "sandbox_tier".to_owned(),
+        serde_json::Value::String(sandbox_tier.to_owned()),
+    );
+    params.insert("capabilities".to_owned(), serde_json::json!(capabilities));
+    serde_json::to_string(&serde_json::Value::Object(params))
+        .expect("session.open example JSON serialization is infallible")
+}
+
+fn render_axp_html(doc: &DiscoveryDocument, policy: &ServerPolicy) -> String {
     let title = escape_html(&doc.title);
+    let curl_params = session_open_example_params(policy, "/path", &[]);
     let summary = escape_html(&doc.summary);
     let version = escape_html(&doc.protocol_version);
     let spec_url = escape_html(&doc.spec_url);
@@ -893,7 +932,7 @@ a{{color:#1d4ed8}}\
 </table>\
 <h2>Agent Quickstart</h2>\
 <ol>{steps}</ol>\
-<pre>curl -s -X POST '{rpc}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"workspace\":\"/path\",\"sandbox_tier\":\"kernel-lsm\",\"capabilities\":[]}}}}'</pre>\
+<pre>curl -s -X POST '{rpc}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{curl_params}}}'</pre>\
 </body>\
 </html>"
     )
@@ -1126,5 +1165,87 @@ mod tests {
         let no_channel_doc: DiscoveryDocument =
             serde_json::from_slice(&no_channel_prepared.json.body).expect("json discovery");
         assert_eq!(no_channel_doc.endpoints.channel_attach, None);
+    }
+
+    fn extract_html_curl_payload(html: &str) -> serde_json::Value {
+        let marker = "-d '";
+        let start = html.find(marker).expect("curl -d marker") + marker.len();
+        let rest = &html[start..];
+        let end = rest.find("'</pre>").expect("closing pre quote");
+        serde_json::from_str(&rest[..end]).expect("valid JSON curl payload")
+    }
+
+    #[test]
+    fn html_curl_payload_is_valid_v1_for_workspace_and_tool_only_hosts() {
+        let workspace_policy = ServerPolicy::default();
+        let workspace_prepared = PreparedDiscovery::from_policy(&workspace_policy);
+        let ws_html = std::str::from_utf8(&workspace_prepared.html.body).expect("utf8");
+        let ws_payload = extract_html_curl_payload(ws_html);
+        assert_eq!(ws_payload["jsonrpc"], "2.0");
+        assert_eq!(ws_payload["method"], "session.open");
+        assert_eq!(ws_payload["params"]["protocol_version"], "1.0.0");
+        assert_eq!(
+            ws_payload["params"]["resources"],
+            serde_json::json!([{"kind": "workspace", "id": "/path"}])
+        );
+        assert_eq!(ws_payload["params"]["sandbox_tier"], "kernel-lsm");
+        assert_eq!(ws_payload["params"]["capabilities"], serde_json::json!([]));
+        assert!(ws_payload["params"].get("workspace").is_none());
+
+        let tool_only_policy = ServerPolicy::default()
+            .with_allow_workspace_resources(false)
+            .with_default_workspace_empty()
+            .with_default_sandbox_tier(axp_proto::EnforcementTier::ProcessToken);
+        let tool_only_prepared = PreparedDiscovery::from_policy(&tool_only_policy);
+        let tool_html = std::str::from_utf8(&tool_only_prepared.html.body).expect("utf8");
+        let tool_payload = extract_html_curl_payload(tool_html);
+        assert_eq!(tool_payload["params"]["protocol_version"], "1.0.0");
+        assert!(tool_payload["params"].get("resources").is_none());
+        assert_eq!(tool_payload["params"]["sandbox_tier"], "process-token");
+        assert_eq!(
+            tool_payload["params"]["capabilities"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn prepared_discovery_adapts_default_quickstart_and_respects_override() {
+        let dev_none_policy = ServerPolicy::default().with_allow_dev_none(true);
+        let dev_none_doc: DiscoveryDocument =
+            serde_json::from_slice(&PreparedDiscovery::from_policy(&dev_none_policy).json.body)
+                .expect("json");
+        assert!(dev_none_doc.quickstart[0].contains("\"protocol_version\":\"1.0.0\""));
+        assert!(dev_none_doc.quickstart[0].contains("\"sandbox_tier\":\"dev-none\""));
+        assert!(dev_none_doc.quickstart[0].contains("\"resources\":["));
+
+        let empty_ws_policy = ServerPolicy::default()
+            .with_default_workspace_empty()
+            .with_default_sandbox_tier(axp_proto::EnforcementTier::Container);
+        let empty_ws_doc: DiscoveryDocument =
+            serde_json::from_slice(&PreparedDiscovery::from_policy(&empty_ws_policy).json.body)
+                .expect("json");
+        assert!(!empty_ws_doc.quickstart[0].contains("\"resources\""));
+        assert!(empty_ws_doc.quickstart[0].contains("\"sandbox_tier\":\"container\""));
+
+        let no_ws_policy = ServerPolicy::default().with_allow_workspace_resources(false);
+        let no_ws_doc: DiscoveryDocument =
+            serde_json::from_slice(&PreparedDiscovery::from_policy(&no_ws_policy).json.body)
+                .expect("json");
+        assert!(!no_ws_doc.quickstart[0].contains("\"resources\""));
+        assert!(no_ws_doc.quickstart[0].contains("\"sandbox_tier\":\"kernel-lsm\""));
+
+        let custom_policy = ServerPolicy::default()
+            .with_quickstart(["POST / custom step 1", "POST / custom step 2"])
+            .expect("custom quickstart");
+        let custom_prepared = PreparedDiscovery::from_policy(&custom_policy);
+        let custom_doc: DiscoveryDocument =
+            serde_json::from_slice(&custom_prepared.json.body).expect("json");
+        assert_eq!(
+            custom_doc.quickstart,
+            vec!["POST / custom step 1", "POST / custom step 2"]
+        );
+        let custom_html = std::str::from_utf8(&custom_prepared.html.body).expect("utf8");
+        assert!(custom_html.contains("<li>POST / custom step 1</li>"));
+        assert!(custom_html.contains("<li>POST / custom step 2</li>"));
     }
 }
