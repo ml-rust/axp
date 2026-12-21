@@ -825,12 +825,7 @@ impl Client {
 
         let response = rpc::send(builder).await?;
         if !response.status().is_success() {
-            let status = response.status();
-            let body = response.bytes().await.map_err(Error::from_reqwest)?;
-            if let Some(error) = rpc::decode_http_error(&body) {
-                return Err(error.into());
-            }
-            return Err(Error::HttpStatus(status.as_u16()));
+            return Err(rpc::decode_non_success(response).await);
         }
 
         let content_type = response
@@ -1289,7 +1284,7 @@ impl Client {
         let response = rpc::send(req.body(data)).await?;
         let status = response.status();
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
-            return Err(Error::HttpStatus(status.as_u16()));
+            return Err(rpc::decode_non_success(response).await);
         }
         response
             .json::<ArtifactMeta>()
@@ -1352,7 +1347,7 @@ impl Client {
         let mut response = rpc::send(request).await?;
         let status = response.status();
         if status != reqwest::StatusCode::OK {
-            return Err(Error::HttpStatus(status.as_u16()));
+            return Err(rpc::decode_non_success(response).await);
         }
         let content_type = response
             .headers()
@@ -1420,7 +1415,7 @@ impl Client {
             None => status == reqwest::StatusCode::OK,
         };
         if !accepted {
-            return Err(Error::HttpStatus(status.as_u16()));
+            return Err(rpc::decode_non_success(response).await);
         }
 
         let content_type = response
@@ -1481,12 +1476,7 @@ impl Client {
 
         let response = rpc::send(builder).await?;
         if !response.status().is_success() {
-            let status = response.status();
-            let body = response.bytes().await.map_err(Error::from_reqwest)?;
-            if let Some(error) = rpc::decode_http_error(&body) {
-                return Err(error.into());
-            }
-            return Err(Error::HttpStatus(status.as_u16()));
+            return Err(rpc::decode_non_success(response).await);
         }
 
         let content_type = response
