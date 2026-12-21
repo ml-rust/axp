@@ -26,6 +26,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - The discovery document now advertises all supported protocol versions.
 - Strict request validation on `1.x` sessions: unknown fields, duplicate fields, unknown enum values, and integers above `2^53 - 1` are rejected with the offending field named.
 - A client builder API, per-session open options, and an opt-in `preview` feature in `axp-client` for `0.x` preview profiles.
+- `axp-transport` embedders can now configure `ServerPolicy` with `allowed_hosts`, `max_sessions`, `default_workspace_empty`, `default_sandbox_tier`, `server_name`, `discovery_doc_policy`, and `discovery_profile` (omitting `artifacts`/`artifact` from discovery when `axp.artifact` is disabled), plus `axp serve --max-sessions <N>`.
 
 ### Changed
 
@@ -57,6 +58,9 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Terminal channels now close cleanly and release their control lease if reconnecting to a keeper fails.
 - Prebuilt Linux release binaries now run on Ubuntu 22.04 and Debian 12 (up to `1.0.0-beta.1` they required glibc 2.38).
 - macOS: jobs under `process-token` now start reliably instead of failing with `Invalid argument` (macOS does not enforce per-job memory limits), and sandbox startup errors now report the failing step and OS error.
+- HTTP `403 Forbidden` responses now include a structured error reason (`host_not_allowed`, `origin_not_allowed`, or `content_type_not_allowed`), and `Host` matching handles IPv6 addresses, default ports, and trailing dots.
+- `axp-client` now decodes structured JSON-RPC errors returned with non-2xx HTTP status codes instead of hiding them behind a generic `HttpStatus` error.
+- Session audit logs now enforce per-field, in-memory, and durable storage bounds with automatic compaction on startup, and completed job output payloads are released once read so long-lived sessions stay bounded in memory.
 
 ### Security
 
@@ -313,8 +317,8 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Bearer and session header authentication, bootstrap tokens, and workspace-root containment flags.
 - `Host`, `Origin`, and `Content-Type` request checks, process-group cleanup, and constant-time session authentication.
 
-[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.4...HEAD
-[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.4
+[Unreleased]: https://github.com/ml-rust/axp/compare/v1.0.0-beta.5...HEAD
+[1.0.0]: https://github.com/ml-rust/axp/compare/v0.10.2...v1.0.0-beta.5
 [0.10.2]: https://github.com/ml-rust/axp/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ml-rust/axp/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/axp/compare/v0.9.0...v0.10.0
