@@ -63,17 +63,26 @@ struct CallToolParams {
     arguments: Option<serde_json::Value>,
 }
 
+const MAX_MCP_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MCP_IMAGE_BASE64_BYTES: usize = MAX_MCP_IMAGE_BYTES.div_ceil(3) * 4;
+
 #[derive(Serialize)]
-struct CallToolTextContent {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: String,
+#[serde(tag = "type", rename_all = "lowercase")]
+enum CallToolContent {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CallToolResult {
-    content: Vec<CallToolTextContent>,
+    content: Vec<CallToolContent>,
     is_error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     structured_content: Option<serde_json::Value>,
@@ -696,6 +705,7 @@ async fn handle_tools_call(
     let mut stream = state.runtime.attach_job_events(session_id, &job_id, 0)?;
 
     let mut log_bytes = Vec::new();
+    let mut image_contents = Vec::new();
     let mut structured_content = None;
     let mut terminal_status = None;
 
@@ -708,6 +718,24 @@ async fn handle_tools_call(
             JobEventFrame::Result { value, .. } => {
                 structured_content = Some(value);
             }
+            JobEventFrame::Artifact {
+                artifact_id,
+                media_type,
+                byte_len,
+                inline_base64,
+                ..
+            } => {
+                if let Some(image) = artifact_frame_to_image(
+                    state,
+                    session_id,
+                    &artifact_id,
+                    &media_type,
+                    byte_len,
+                    inline_base64,
+                ) {
+                    image_contents.push(image);
+                }
+            }
             JobEventFrame::Terminal { status, .. } => {
                 terminal_status = Some(status);
                 break;
@@ -719,8 +747,7 @@ async fn handle_tools_call(
             } => {
                 let _ = state.runtime.cancel_job(session_id, &job_id);
                 return to_json_value(CallToolResult {
-                    content: vec![CallToolTextContent {
-                        kind: "text",
+                    content: vec![CallToolContent::Text {
                         text: format!(
                             "tool requires interactive approval (approval_id={approval_id}): {summary}"
                         ),
@@ -729,8 +756,12 @@ async fn handle_tools_call(
                     structured_content: None,
                 });
             }
-            JobEventFrame::Progress { .. } | JobEventFrame::Artifact { .. } | _ => {}
+            JobEventFrame::Progress { .. } | _ => {}
         }
+    }
+
+    if let Some(image) = extract_inline_image(&mut structured_content) {
+        image_contents.push(image);
     }
 
     let is_error = !matches!(terminal_status, Some(JobStatusProto::Exited { code: 0 }));
@@ -753,11 +784,107 @@ async fn handle_tools_call(
         }
     }
 
+    let mut content = Vec::with_capacity(1 + image_contents.len());
+    if !text.is_empty() || image_contents.is_empty() {
+        content.push(CallToolContent::Text { text });
+    }
+    content.extend(image_contents);
+
     to_json_value(CallToolResult {
-        content: vec![CallToolTextContent { kind: "text", text }],
+        content,
         is_error,
         structured_content,
     })
+}
+
+fn normalize_image_mime(raw: &str) -> Option<String> {
+    let base = raw.split(';').next()?.trim();
+    let (kind, subtype) = base.split_once('/')?;
+    let subtype = subtype.trim();
+    let valid_subtype = !subtype.is_empty()
+        && subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.' | b'_'));
+    if !kind.eq_ignore_ascii_case("image") || !valid_subtype {
+        return None;
+    }
+    Some(format!("image/{}", subtype.to_ascii_lowercase()))
+}
+
+fn session_permits_artifact_read(
+    state: &AppState,
+    session_id: &SessionId,
+    artifact_id: &str,
+) -> bool {
+    state.sessions.get(session_id).is_some_and(|handle| {
+        let session = handle.read().unwrap_or_else(|p| p.into_inner());
+        session
+            .capabilities
+            .permits(&axp_core::RuntimeCapability::ArtifactRead(None))
+            || (axp_core::is_valid_artifact_id(artifact_id)
+                && session
+                    .capabilities
+                    .permits(&axp_core::RuntimeCapability::ArtifactRead(Some(
+                        artifact_id.to_owned(),
+                    ))))
+    })
+}
+
+fn decode_mcp_image_base64(b64: &str) -> Option<String> {
+    if b64.len() > MAX_MCP_IMAGE_BASE64_BYTES {
+        return None;
+    }
+    let decoded = STANDARD.decode(b64).ok()?;
+    if decoded.is_empty() || decoded.len() > MAX_MCP_IMAGE_BYTES {
+        return None;
+    }
+    Some(b64.to_owned())
+}
+
+fn artifact_frame_to_image(
+    state: &AppState,
+    session_id: &SessionId,
+    artifact_id: &str,
+    media_type: &str,
+    byte_len: u64,
+    inline_base64: Option<String>,
+) -> Option<CallToolContent> {
+    let mime_type = normalize_image_mime(media_type)?;
+    if byte_len == 0 || byte_len > MAX_MCP_IMAGE_BYTES as u64 {
+        return None;
+    }
+    if !axp_core::is_valid_artifact_id(artifact_id) {
+        return None;
+    }
+    if state.policy.enforce_artifact_read_grant
+        && !session_permits_artifact_read(state, session_id, artifact_id)
+    {
+        return None;
+    }
+    if let Some(b64) = inline_base64 {
+        let data = decode_mcp_image_base64(&b64)?;
+        return Some(CallToolContent::Image { data, mime_type });
+    }
+    let artifact = state.runtime.artifacts().get(artifact_id)?;
+    if artifact.data.is_empty() || artifact.data.len() > MAX_MCP_IMAGE_BYTES {
+        return None;
+    }
+    Some(CallToolContent::Image {
+        data: STANDARD.encode(&artifact.data),
+        mime_type,
+    })
+}
+
+fn extract_inline_image(
+    structured_content: &mut Option<serde_json::Value>,
+) -> Option<CallToolContent> {
+    let serde_json::Value::Object(map) = structured_content.as_mut()? else {
+        return None;
+    };
+    let mime_type = normalize_image_mime(map.get("mime_type")?.as_str()?)?;
+    let data = decode_mcp_image_base64(map.get("image_base64")?.as_str()?)?;
+    map.remove("image_base64");
+    Some(CallToolContent::Image { data, mime_type })
 }
 
 fn handle_resources_list(
@@ -795,24 +922,12 @@ async fn handle_resources_read(
     let read_params: ReadResourceParams =
         serde_json::from_value(params).map_err(|e| TransportError::InvalidParams(e.to_string()))?;
     if let Some(artifact_id) = read_params.uri.strip_prefix("artifact://") {
-        if state.policy.enforce_artifact_read_grant {
-            let permitted = state.sessions.get(session_id).is_some_and(|handle| {
-                let session = handle.read().unwrap_or_else(|p| p.into_inner());
-                session
-                    .capabilities
-                    .permits(&axp_core::RuntimeCapability::ArtifactRead(None))
-                    || (axp_core::is_valid_artifact_id(artifact_id)
-                        && session.capabilities.permits(
-                            &axp_core::RuntimeCapability::ArtifactRead(Some(
-                                artifact_id.to_owned(),
-                            )),
-                        ))
-            });
-            if !permitted {
-                return Err(TransportError::PolicyDenied(format!(
-                    "capability denied: requires `artifact.read({artifact_id})`"
-                )));
-            }
+        if state.policy.enforce_artifact_read_grant
+            && !session_permits_artifact_read(state, session_id, artifact_id)
+        {
+            return Err(TransportError::PolicyDenied(format!(
+                "capability denied: requires `artifact.read({artifact_id})`"
+            )));
         }
         if !axp_core::is_valid_artifact_id(artifact_id) {
             return Err(TransportError::Runtime(axp_core::Error::StateNotFound {
@@ -917,6 +1032,18 @@ mod tests {
                     name: "hidden_tool".to_owned(),
                     desc: "Hidden capability not granted to test session".to_owned(),
                 },
+                CapabilityListing {
+                    name: "emit_png_tool".to_owned(),
+                    desc: "Emit a small PNG image artifact".to_owned(),
+                },
+                CapabilityListing {
+                    name: "emit_skipped_artifacts_tool".to_owned(),
+                    desc: "Emit a non-image artifact and an oversized image artifact".to_owned(),
+                },
+                CapabilityListing {
+                    name: "inline_image_tool".to_owned(),
+                    desc: "Return structured JSON parameters as the tool result".to_owned(),
+                },
             ])
         }
 
@@ -949,6 +1076,18 @@ mod tests {
                     "hidden_tool(input: object): string",
                     schema,
                 )),
+                "emit_png_tool" => Ok(CapabilityDetail::new(
+                    "emit_png_tool(input: object): string",
+                    schema,
+                )),
+                "emit_skipped_artifacts_tool" => Ok(CapabilityDetail::new(
+                    "emit_skipped_artifacts_tool(input: object): string",
+                    schema,
+                )),
+                "inline_image_tool" => Ok(CapabilityDetail::new(
+                    "inline_image_tool(input: object): object",
+                    schema,
+                )),
                 _ => Err(Error::CapabilityNotFound {
                     name: local_name.to_owned(),
                 }),
@@ -962,8 +1101,8 @@ mod tests {
         fn invoke_in_process<'a>(
             &'a self,
             local_name: &'a str,
-            _params: &'a Value,
-            _ctx: InvocationContext,
+            params: &'a Value,
+            ctx: InvocationContext,
         ) -> InProcessFuture<'a> {
             match local_name {
                 "succeed_tool" => Box::pin(async move {
@@ -978,6 +1117,26 @@ mod tests {
                     })
                 }),
                 "hidden_tool" => Box::pin(async move { Ok(InProcessOutput::text("hidden")) }),
+                "emit_png_tool" => Box::pin(async move {
+                    let emitter = ctx.emitter.expect("job emitter");
+                    let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+                    emitter.emit_artifact("image/png", axum::body::Bytes::from_static(png))?;
+                    Ok(InProcessOutput::text("rendered"))
+                }),
+                "emit_skipped_artifacts_tool" => Box::pin(async move {
+                    let emitter = ctx.emitter.expect("job emitter");
+                    emitter
+                        .emit_artifact("text/csv", axum::body::Bytes::from_static(b"a,b\n1,2\n"))?;
+                    emitter.emit_artifact(
+                        "image/png",
+                        axum::body::Bytes::from(vec![0u8; MAX_MCP_IMAGE_BYTES + 1]),
+                    )?;
+                    Ok(InProcessOutput::text("skipped"))
+                }),
+                "inline_image_tool" => {
+                    let payload = params.clone();
+                    Box::pin(async move { InProcessOutput::json(&payload) })
+                }
                 _ => {
                     let name = local_name.to_owned();
                     Box::pin(async move { Err(Error::CapabilityNotFound { name }) })
@@ -1992,5 +2151,245 @@ mod tests {
             .expect("named policy");
         let named_res = handle_initialize(&named_state, &json!({}));
         assert_eq!(named_res["serverInfo"]["name"], "custom-mcp-edge");
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_emits_image_block_for_image_artifact() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![
+            RuntimeCapability::Tool("emit_png_tool".into()),
+            RuntimeCapability::ArtifactRead(None),
+        ]);
+        let router = build_router(state);
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+        let (status, body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": { "name": "emit_png_tool" }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(
+            body["result"]["content"],
+            json!([
+                { "type": "text", "text": "rendered" },
+                { "type": "image", "data": STANDARD.encode(png), "mimeType": "image/png" }
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_skips_non_image_and_oversized_artifacts() {
+        let (state, sid, token, _dir) = test_state_and_session(vec![
+            RuntimeCapability::Tool("emit_skipped_artifacts_tool".into()),
+            RuntimeCapability::ArtifactRead(None),
+        ]);
+        let router = build_router(state);
+
+        let (status, body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": { "name": "emit_skipped_artifacts_tool" }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(
+            body["result"]["content"],
+            json!([{ "type": "text", "text": "skipped" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_extracts_inline_image_base64_and_strips_from_text_and_structured() {
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::Tool("inline_image_tool".into())]);
+        let router = build_router(state);
+        let b64 = STANDARD.encode(b"\xff\xd8\xff\xe0jpeg");
+
+        let (status, body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": {
+                    "name": "inline_image_tool",
+                    "arguments": {
+                        "image_base64": b64,
+                        "mime_type": " Image/JPEG; charset=utf-8 ",
+                        "width": 800,
+                        "height": 600
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], false);
+        let content = body["result"]["content"].as_array().expect("content array");
+        assert!(content.iter().any(|item| {
+            item["type"] == "image" && item["data"] == b64 && item["mimeType"] == "image/jpeg"
+        }));
+        for item in content {
+            if item["type"] == "text" {
+                let text = item["text"].as_str().expect("text string");
+                assert!(
+                    !text.contains(&b64),
+                    "base64 must not appear in text block: {text}"
+                );
+            }
+        }
+        let structured = &body["result"]["structuredContent"];
+        assert!(structured.get("image_base64").is_none());
+        assert_eq!(structured["width"], 800);
+        assert_eq!(structured["height"], 600);
+        assert_eq!(structured["mime_type"], " Image/JPEG; charset=utf-8 ");
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_ignores_inline_image_with_non_image_mime_or_invalid_base64() {
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::Tool("inline_image_tool".into())]);
+        let router = build_router(state);
+        let b64 = STANDARD.encode(b"plain-text");
+
+        let (mime_status, mime_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 53,
+                "method": "tools/call",
+                "params": {
+                    "name": "inline_image_tool",
+                    "arguments": {
+                        "image_base64": b64,
+                        "mime_type": "text/plain"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(mime_status, StatusCode::OK);
+        let mime_content = mime_body["result"]["content"]
+            .as_array()
+            .expect("content array");
+        assert!(mime_content.iter().all(|item| item["type"] != "image"));
+
+        let (b64_status, b64_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 54,
+                "method": "tools/call",
+                "params": {
+                    "name": "inline_image_tool",
+                    "arguments": {
+                        "image_base64": "not!valid!base64",
+                        "mime_type": "image/png"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(b64_status, StatusCode::OK);
+        let b64_content = b64_body["result"]["content"]
+            .as_array()
+            .expect("content array");
+        assert!(b64_content.iter().all(|item| item["type"] != "image"));
+
+        let (empty_status, empty_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "tools/call",
+                "params": {
+                    "name": "inline_image_tool",
+                    "arguments": {
+                        "image_base64": "",
+                        "mime_type": "image/png"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(empty_status, StatusCode::OK);
+        let empty_content = empty_body["result"]["content"]
+            .as_array()
+            .expect("content array");
+        assert!(empty_content.iter().all(|item| item["type"] != "image"));
+
+        let (bad_sub_status, bad_sub_body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 56,
+                "method": "tools/call",
+                "params": {
+                    "name": "inline_image_tool",
+                    "arguments": {
+                        "image_base64": b64,
+                        "mime_type": "image/png foo"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_sub_status, StatusCode::OK);
+        let bad_sub_content = bad_sub_body["result"]["content"]
+            .as_array()
+            .expect("content array");
+        assert!(bad_sub_content.iter().all(|item| item["type"] != "image"));
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_respects_artifact_read_grant_for_image_artifacts() {
+        let (state, sid, token, _dir) =
+            test_state_and_session(vec![RuntimeCapability::Tool("emit_png_tool".into())]);
+        assert!(state.policy.enforce_artifact_read_grant);
+        let router = build_router(state);
+
+        let (status, body) = post_mcp(
+            &router,
+            &sid,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "tools/call",
+                "params": { "name": "emit_png_tool" }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(
+            body["result"]["content"],
+            json!([{ "type": "text", "text": "rendered" }])
+        );
     }
 }
