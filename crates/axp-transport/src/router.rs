@@ -502,25 +502,25 @@ async fn security_middleware(
         if !is_channel_attach
             || !is_allowed_channel_origin(req.headers(), &state.policy.channel_allowed_origins)
         {
-            return StatusCode::FORBIDDEN.into_response();
+            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
         }
     }
 
     let mut hosts = req.headers().get_all(header::HOST).iter();
     let Some(first_host) = hosts.next() else {
-        return StatusCode::FORBIDDEN.into_response();
+        return (StatusCode::FORBIDDEN, "missing Host header").into_response();
     };
     if hosts.next().is_some() {
-        return StatusCode::FORBIDDEN.into_response();
+        return (StatusCode::FORBIDDEN, "multiple Host headers").into_response();
     }
     let Ok(raw_host) = first_host.to_str() else {
-        return StatusCode::FORBIDDEN.into_response();
+        return (StatusCode::FORBIDDEN, "invalid Host header").into_response();
     };
     let Some(host) = normalize_host_header(raw_host) else {
-        return StatusCode::FORBIDDEN.into_response();
+        return (StatusCode::FORBIDDEN, "invalid Host header").into_response();
     };
     if !is_allowed_host(host, &state.policy.allowed_hosts) {
-        return StatusCode::FORBIDDEN.into_response();
+        return (StatusCode::FORBIDDEN, "host not allowed").into_response();
     }
 
     if req.method() == Method::POST
@@ -586,7 +586,9 @@ fn normalize_host_header(raw: &str) -> Option<&str> {
         None => raw,
     };
 
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host.is_empty()
+        || host.ends_with('.')
         || host.bytes().any(|b| {
             b.is_ascii_whitespace()
                 || b.is_ascii_control()
@@ -599,10 +601,24 @@ fn normalize_host_header(raw: &str) -> Option<&str> {
     Some(host)
 }
 
+fn parse_bracketed_ipv6(s: &str) -> Option<std::net::Ipv6Addr> {
+    s.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|inner| inner.parse().ok())
+}
+
 fn is_allowed_host(host: &str, allowed_hosts: &[String]) -> bool {
+    if let Some(ip) = parse_bracketed_ipv6(host) {
+        if ip == std::net::Ipv6Addr::LOCALHOST {
+            return true;
+        }
+        return allowed_hosts
+            .iter()
+            .any(|allowed| parse_bracketed_ipv6(allowed) == Some(ip));
+    }
+
     host.eq_ignore_ascii_case("localhost")
         || host == "127.0.0.1"
-        || host == "[::1]"
         || allowed_hosts
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(host))
@@ -3083,6 +3099,161 @@ mod tests {
                 resp["error"]["data"]["field_path"], path,
                 "{method}: {resp}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn middleware_returns_informative_403_reasons() {
+        use axum::http::HeaderValue;
+        use tower::ServiceExt;
+
+        let router = build_router(AppState::new());
+        let body_str = r#"{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{}}"#;
+
+        async fn body_text(resp: Response) -> String {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024)
+                .await
+                .expect("body bytes");
+            String::from_utf8(bytes.to_vec()).expect("utf8 body")
+        }
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "https://evil.test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, "origin not allowed");
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, "missing Host header");
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "localhost")
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, "multiple Host headers");
+
+        for bad in [
+            HeaderValue::from_bytes(b"local\x80host").expect("bytes"),
+            HeaderValue::from_static("."),
+            HeaderValue::from_static("example.com.."),
+            HeaderValue::from_static("localhost:abc"),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/")
+                        .header(header::HOST, bad)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(body_text(resp).await, "invalid Host header");
+        }
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "evil.test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, "host not allowed");
+    }
+
+    #[tokio::test]
+    async fn middleware_normalizes_trailing_dot_and_canonical_ipv6_hosts() {
+        use tower::ServiceExt;
+
+        let policy =
+            crate::ServerPolicy::default().with_allowed_hosts(["example.com.", "2001:0db8::1"]);
+        let router = build_router(AppState::new().with_policy(policy));
+        let body_str = r#"{"jsonrpc":"2.0","id":1,"method":"axp.index","params":{"session_id":"s_1","cap_token":"ct_x"}}"#;
+
+        for host in [
+            "localhost.",
+            "localhost.:7300",
+            "example.com",
+            "example.com.:8080",
+            "[2001:db8::1]",
+            "[2001:0db8:0000:0000::1]:9000",
+            "[0:0:0:0:0:0:0:1]:7300",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/")
+                        .header(header::HOST, host)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::OK, "host={host}");
+        }
+
+        for rejected in [".", "example.com..", ".:8080", "example.com..:8080"] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/")
+                        .header(header::HOST, rejected)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "rejected={rejected}");
         }
     }
 }
