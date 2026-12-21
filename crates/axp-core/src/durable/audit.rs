@@ -52,6 +52,7 @@ pub struct SessionAuditFile {
     path: PathBuf,
     file: File,
     line_count: usize,
+    byte_len: u64,
     poisoned: bool,
     poison_logged: bool,
 }
@@ -68,6 +69,7 @@ impl SessionAuditFile {
             path: path.to_path_buf(),
             file,
             line_count: 0,
+            byte_len: FILE_HEADER.len() as u64,
             poisoned: false,
             poison_logged: false,
         })
@@ -110,6 +112,7 @@ impl SessionAuditFile {
                     path: path.to_path_buf(),
                     file,
                     line_count: 0,
+                    byte_len: FILE_HEADER.len() as u64,
                     poisoned: false,
                     poison_logged: false,
                 },
@@ -193,6 +196,7 @@ impl SessionAuditFile {
                 path: path.to_path_buf(),
                 file,
                 line_count,
+                byte_len: valid_end,
                 poisoned: false,
                 poison_logged: false,
             },
@@ -214,17 +218,26 @@ impl SessionAuditFile {
                 "audit file is poisoned after a prior write error",
             ));
         }
-        if let Err(err) = write_event_line(&mut self.file, event) {
-            self.poisoned = true;
-            return Err(file_err(&self.path, format!("append audit event: {err}")));
-        }
+        let written = match write_event_line(&mut self.file, event) {
+            Ok(n) => n,
+            Err(err) => {
+                self.poisoned = true;
+                return Err(file_err(&self.path, format!("append audit event: {err}")));
+            }
+        };
         self.line_count = self.line_count.saturating_add(1);
+        self.byte_len = self.byte_len.saturating_add(written);
         Ok(())
     }
 
     /// Number of lines currently stored on disk since open/create/compaction.
     pub fn line_count(&self) -> usize {
         self.line_count
+    }
+
+    /// Approximate total byte length currently stored on disk since open/create/compaction.
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
     }
 
     /// Mark whether the poison warning has already been logged; returns `true`
@@ -246,17 +259,21 @@ impl SessionAuditFile {
         }
         let tmp_path = self.path.with_extension("audit.tmp");
         let mut tmp = open_private_rw_create(&tmp_path, true)?;
+        let mut byte_len = FILE_HEADER.len() as u64;
         tmp.write_all(FILE_HEADER).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             file_err(&tmp_path, format!("write compacted audit header: {e}"))
         })?;
         for ev in tail {
-            if let Err(e) = write_event_line(&mut tmp, ev) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(file_err(
-                    &tmp_path,
-                    format!("write compacted audit event: {e}"),
-                ));
+            match write_event_line(&mut tmp, ev) {
+                Ok(n) => byte_len = byte_len.saturating_add(n),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(file_err(
+                        &tmp_path,
+                        format!("write compacted audit event: {e}"),
+                    ));
+                }
             }
         }
         tmp.sync_all().map_err(|e| {
@@ -275,11 +292,12 @@ impl SessionAuditFile {
             .map_err(|e| file_err(&self.path, format!("seek compacted audit EOF: {e}")))?;
         self.file = reopened;
         self.line_count = tail.len();
+        self.byte_len = byte_len;
         Ok(())
     }
 }
 
-fn write_event_line(file: &mut File, event: &AuditEvent) -> std::io::Result<()> {
+fn write_event_line(file: &mut File, event: &AuditEvent) -> std::io::Result<u64> {
     let payload = serde_json::to_vec(event)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let crc = crate::job::log::crc32c(&payload);
@@ -287,7 +305,7 @@ fn write_event_line(file: &mut File, event: &AuditEvent) -> std::io::Result<()> 
     file.write_all(&prefix)?;
     file.write_all(&payload)?;
     file.write_all(b"\n")?;
-    Ok(())
+    Ok((prefix.len() + payload.len() + 1) as u64)
 }
 
 /// Format an 8-digit lowercase hex CRC-32C + trailing space on the stack.
@@ -484,6 +502,8 @@ mod tests {
         let tail: Vec<AuditEvent> = recovered.events.into_iter().collect();
         reopened.compact(&tail).expect("compact");
         assert_eq!(reopened.line_count(), 5);
+        let disk_len = std::fs::metadata(&path).expect("metadata").len();
+        assert_eq!(reopened.byte_len(), disk_len);
         let (_, after) = SessionAuditFile::open_recovering(&path, 16).expect("reopen compacted");
         assert_eq!(after.events.len(), 5);
         assert_eq!(after.events[0].seq, 16);
