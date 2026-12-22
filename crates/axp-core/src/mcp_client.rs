@@ -762,6 +762,9 @@ done
         fn make_ctx(ws_path: &Path, cancel_token: CancellationToken) -> InvocationContext {
             let workspace = Workspace::new(ws_path).expect("workspace");
             InvocationContext {
+                session_id: axp_proto::SessionId("s_test".to_owned()),
+                job_id: axp_proto::JobId("j_test".to_owned()),
+                session_extensions: crate::session::empty_session_extensions(),
                 cwd: Some(workspace.root().to_path_buf()),
                 workspace: Some(workspace),
                 effective_capabilities: CapabilitySet::default(),

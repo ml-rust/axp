@@ -12,7 +12,7 @@
 //!   interpolated — so invocation is free of shell injection.
 //! - No method may panic; all return [`crate::Result`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -149,6 +149,16 @@ impl JobEmitter {
             cancel_token: parts.cancel_token,
             next_approval_seq: parts.next_approval_seq,
         }
+    }
+
+    /// The session owning this job.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// The identifier of this job.
+    pub fn job_id(&self) -> &JobId {
+        &self.job_id
     }
 
     /// Emit a progress update frame bounded to `0.0..=100.0`.
@@ -295,6 +305,12 @@ impl JobEmitter {
 /// Runtime context supplied to [`Provider::invoke_in_process`].
 #[derive(Debug, Clone)]
 pub struct InvocationContext {
+    /// Session that owns the invoking job.
+    pub session_id: SessionId,
+    /// Identifier of the invoking job.
+    pub job_id: JobId,
+    /// Bounded top-level `x-*` extension fields carried from `session.open`.
+    pub session_extensions: Arc<BTreeMap<String, serde_json::Value>>,
     /// Canonical session workspace root, if the session binds a workspace.
     pub workspace: Option<Workspace>,
     /// Resolved working directory within `workspace`, if applicable.
@@ -1072,6 +1088,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::new(dir.path()).expect("workspace");
         let ctx = InvocationContext {
+            session_id: SessionId("s_test".to_owned()),
+            job_id: JobId("j_test".to_owned()),
+            session_extensions: crate::session::empty_session_extensions(),
             cwd: Some(ws.root().to_path_buf()),
             workspace: Some(ws),
             effective_capabilities: CapabilitySet::default(),

@@ -133,7 +133,8 @@ pub use runtime::{
 pub use schema::{SchemaValidationError, check_schema, validate_schema};
 pub use session::{
     AuditEvent, AuditEventKind, DEFAULT_MAX_AUDIT_EVENTS, DEFAULT_MAX_EGRESS_AUDIT_EVENTS,
-    DEFAULT_MAX_SESSIONS, Session, SessionOptions, SessionStore, stable_session_profiles,
+    DEFAULT_MAX_SESSIONS, Session, SessionOptions, SessionStore, empty_session_extensions,
+    stable_session_profiles,
 };
 pub use session_audit::{DEFAULT_MAX_AUDIT_BYTES, MAX_AUDIT_FIELD_BYTES};
 pub use state_store::{

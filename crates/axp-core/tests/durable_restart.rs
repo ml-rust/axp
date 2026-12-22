@@ -596,6 +596,7 @@ fn enable_durable_ends_restored_session_with_grant_overlapping_state_dir() {
             ended: false,
             audit_truncated: false,
             next_audit_seq: 0,
+            extensions: Default::default(),
         };
         store
             .insert_session_for_test(&record)
@@ -647,6 +648,7 @@ fn seeded_session(
         ended: false,
         audit_truncated: false,
         next_audit_seq: 0,
+        extensions: Default::default(),
     };
     (record, token)
 }
@@ -1148,6 +1150,73 @@ fn rebuild_parts_enforces_strict_grants_on_v1_and_permissive_on_v02() {
             !runtime
                 .sessions()
                 .authorize(&v1_bare.id, v1_bare_tok.expose())
+        );
+    });
+}
+
+#[test]
+fn session_extensions_inherit_on_delegate_and_survive_durable_restore() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+
+    let mut exts = std::collections::BTreeMap::new();
+    exts.insert("x-client-name".to_owned(), serde_json::json!("alpha"));
+    exts.insert("x-trace-id".to_owned(), serde_json::json!("t_123"));
+    let exts = std::sync::Arc::new(exts);
+
+    let (parent_id, child_id) = boot(dir.path(), |runtime, _restored| {
+        let ws_path = ws_path.clone();
+        let exts = std::sync::Arc::clone(&exts);
+        async move {
+            let parent_id = SessionId("s_ext_parent".to_owned());
+            let token = CapToken::generate().expect("token");
+            let workspace = Workspace::new(&ws_path).expect("workspace");
+            let caps = CapabilitySet::new(vec![RuntimeCapability::Tool("whoami".to_owned())]);
+            runtime
+                .sessions()
+                .open_with_options_and_extensions(
+                    parent_id.clone(),
+                    Some(workspace),
+                    EnforcementTier::DevNone,
+                    caps,
+                    token,
+                    v02_options(),
+                    exts,
+                )
+                .expect("open parent");
+            let (child_id, _, _) = runtime
+                .delegate_session(&parent_id, &[], None, None)
+                .expect("delegate child");
+            let child_exts = runtime.sessions().session_extensions(&child_id);
+            assert_eq!(
+                child_exts.get("x-client-name"),
+                Some(&serde_json::json!("alpha"))
+            );
+            assert_eq!(
+                child_exts.get("x-trace-id"),
+                Some(&serde_json::json!("t_123"))
+            );
+            (parent_id, child_id)
+        }
+    });
+
+    boot(dir.path(), |runtime, restored| async move {
+        assert!(restored.session_ids.contains(&parent_id));
+        assert!(restored.session_ids.contains(&child_id));
+        let parent_exts = runtime.sessions().session_extensions(&parent_id);
+        let child_exts = runtime.sessions().session_extensions(&child_id);
+        assert_eq!(
+            parent_exts.get("x-client-name"),
+            Some(&serde_json::json!("alpha"))
+        );
+        assert_eq!(
+            child_exts.get("x-client-name"),
+            Some(&serde_json::json!("alpha"))
+        );
+        assert_eq!(
+            child_exts.get("x-trace-id"),
+            Some(&serde_json::json!("t_123"))
         );
     });
 }

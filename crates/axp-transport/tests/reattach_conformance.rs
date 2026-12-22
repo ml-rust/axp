@@ -336,6 +336,7 @@ async fn rfc0009_02_reserved_state_dir_rejected_on_open_and_job_start() {
             ended: false,
             audit_truncated: false,
             next_audit_seq: 0,
+            extensions: Default::default(),
         };
         store
             .insert_session_for_test(&record)

@@ -81,6 +81,9 @@ pub struct SessionRecord {
     /// Next monotonic audit sequence number to assign for this session.
     #[serde(default)]
     pub next_audit_seq: u64,
+    /// Bounded top-level `x-*` extension fields retained from `session.open`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 /// Keeper metadata stored on a reattachable job or channel record (RFC 0009 §5).

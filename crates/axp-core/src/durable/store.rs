@@ -11,9 +11,9 @@ use redb::{Database, Durability, MultimapTableDefinition, ReadableTable, TableDe
 use super::records::{ChannelRecord, IdempotencyRecord, JobRecord, SessionRecord};
 use crate::{Error, Result};
 
-/// Version of the stored layout. Stores at version 1 migrate atomically to 2;
-/// stores with any other version are refused without modifying the database.
-const SCHEMA_VERSION: u64 = 2;
+/// Version of the stored layout. Stores at versions 1 and 2 migrate atomically
+/// to 3; stores with any other version are refused without modifying the database.
+const SCHEMA_VERSION: u64 = 3;
 
 const DB_FILE: &str = "axp-state.redb";
 const JOBS_DIR: &str = "jobs";
@@ -249,7 +249,7 @@ fn migrate_schema_if_needed(
             Ok(())
         }
         Some(SCHEMA_VERSION) => Ok(()),
-        Some(1) => {
+        Some(1 | 2) => {
             {
                 let sessions = txn.open_table(SESSIONS).map_err(|e| db_err(db_path, e))?;
                 for entry in sessions.iter().map_err(|e| db_err(db_path, e))? {
@@ -1280,6 +1280,7 @@ mod tests {
             ended: false,
             audit_truncated: false,
             next_audit_seq: 0,
+            extensions: BTreeMap::new(),
         }
     }
 
@@ -1514,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn open_for_maintenance_migrates_v1_and_refuses_v0_or_v3_without_modifying_bytes() {
+    fn open_for_maintenance_migrates_v1_and_v2_and_refuses_v0_or_v4_without_modifying_bytes() {
         let dir = tempfile::tempdir().expect("dir");
         {
             let store = DurableStore::open(dir.path(), "h").expect("open");
@@ -1555,10 +1556,43 @@ mod tests {
                     .value(),
             )
             .expect("read u64");
-            assert_eq!(schema, 2);
+            assert_eq!(schema, 3);
         }
 
-        for unsupported in [0u64, 3u64] {
+        // Also verify v2 -> v3 migration.
+        {
+            let db = Database::open(&db_path).expect("open redb");
+            let txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = txn.open_table(META).expect("meta");
+                meta.insert(META_SCHEMA, 2u64.to_le_bytes().as_slice())
+                    .expect("set schema 2");
+            }
+            txn.commit().expect("commit");
+        }
+        {
+            let store =
+                DurableStore::open_for_maintenance(dir.path()).expect("maintenance open v2");
+            let state = store.load().expect("load migrated v2");
+            assert_eq!(state.sessions.len(), 1);
+            assert!(state.sessions[0].extensions.is_empty());
+        }
+        {
+            let db = Database::open(&db_path).expect("open redb");
+            let txn = db.begin_read().expect("read");
+            let meta = txn.open_table(META).expect("meta");
+            let schema = read_u64(
+                &db_path,
+                meta.get(META_SCHEMA)
+                    .expect("get schema")
+                    .expect("schema present")
+                    .value(),
+            )
+            .expect("read u64");
+            assert_eq!(schema, 3);
+        }
+
+        for unsupported in [0u64, 4u64] {
             {
                 let db = Database::open(&db_path).expect("open redb");
                 let txn = db.begin_write().expect("write");

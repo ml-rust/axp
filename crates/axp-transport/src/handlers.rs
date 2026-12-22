@@ -827,19 +827,77 @@ pub(crate) async fn session_open(
     } else {
         check_mixed_version_fields_raw(&negotiated_version, &normalized_params)?;
     }
+    let extensions = extract_session_extensions(&normalized_params);
     let mut req = parse_params::<SessionOpenRequest>(normalized_params)?;
     req.protocol_version = Some(negotiated_version);
-    let resp = open_session_with_policy(state, &req).await?;
+    let resp = open_session_with_durability_and_extensions(state, &req, true, extensions).await?;
     to_value(&resp)
 }
 
-/// Shared fail-closed session opener enforcing `ServerPolicy` defaults, workspace root
-/// containment, sandbox tier policy, capability ceilings, and per-session scratch dirs.
-pub(crate) async fn open_session_with_policy(
-    state: &AppState,
-    req: &SessionOpenRequest,
-) -> Result<SessionOpenResponse, TransportError> {
-    open_session_with_durability(state, req, true).await
+const MAX_SESSION_EXTENSIONS: usize = 32;
+const MAX_SESSION_EXTENSIONS_BYTES: usize = 16 * 1024;
+
+struct LimitWriter {
+    used: usize,
+    limit: usize,
+}
+
+impl std::io::Write for LimitWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.used.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "extension byte cap exceeded",
+            ));
+        }
+        self.used = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn extract_session_extensions(
+    params: &serde_json::Value,
+) -> std::sync::Arc<BTreeMap<String, serde_json::Value>> {
+    let Some(obj) = params.as_object() else {
+        return axp_core::empty_session_extensions();
+    };
+    let mut out = BTreeMap::new();
+    let mut used_bytes: usize = 0;
+    for (key, value) in obj {
+        if !key.starts_with("x-") {
+            continue;
+        }
+        if out.len() >= MAX_SESSION_EXTENSIONS {
+            break;
+        }
+        let Some(remaining) = MAX_SESSION_EXTENSIONS_BYTES
+            .checked_sub(used_bytes)
+            .and_then(|r| r.checked_sub(key.len()))
+        else {
+            continue;
+        };
+        let mut writer = LimitWriter {
+            used: 0,
+            limit: remaining,
+        };
+        if serde_json::to_writer(&mut writer, value).is_err() {
+            continue;
+        }
+        used_bytes = used_bytes
+            .saturating_add(key.len())
+            .saturating_add(writer.used);
+        out.insert(key.clone(), value.clone());
+    }
+    if out.is_empty() {
+        axp_core::empty_session_extensions()
+    } else {
+        std::sync::Arc::new(out)
+    }
 }
 
 /// Open a session. `durable` is `false` for a session that the server cannot
@@ -849,6 +907,21 @@ pub(crate) async fn open_session_with_durability(
     state: &AppState,
     req: &SessionOpenRequest,
     durable: bool,
+) -> Result<SessionOpenResponse, TransportError> {
+    open_session_with_durability_and_extensions(
+        state,
+        req,
+        durable,
+        axp_core::empty_session_extensions(),
+    )
+    .await
+}
+
+pub(crate) async fn open_session_with_durability_and_extensions(
+    state: &AppState,
+    req: &SessionOpenRequest,
+    durable: bool,
+    extensions: std::sync::Arc<BTreeMap<String, serde_json::Value>>,
 ) -> Result<SessionOpenResponse, TransportError> {
     let effective_version = req
         .protocol_version
@@ -1356,7 +1429,7 @@ pub(crate) async fn open_session_with_durability(
             .with_profiles(negotiated_profiles.clone())
             .with_grants(grants)
             .with_lifecycle(lifecycle);
-        state.sessions.open_with_options(
+        state.sessions.open_with_options_and_extensions(
             id.clone(),
             workspace,
             sandbox_tier,
@@ -1376,6 +1449,7 @@ pub(crate) async fn open_session_with_durability(
                 ephemeral_workspace: stored_ephemeral_dir(&ephemeral_guard),
                 durable,
             },
+            extensions,
         )?;
         finish_session_sandbox(state, &id, &mut ephemeral_guard).await?;
         Ok(resp)
@@ -5109,5 +5183,130 @@ mod tests {
         assert_eq!(resp["error"]["code"], crate::jsonrpc::INVALID_PARAMS);
         assert_eq!(resp["error"]["data"]["details"]["reason"], "invalid_grant");
         assert_eq!(state.sessions.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn session_open_threads_bounded_x_extensions_to_in_process_tools() {
+        let provider = axp_core::InProcessProvider::builder("ident")
+            .capability(
+                "whoami",
+                "return caller session/job/extension identity",
+                "() -> object",
+                json!({ "type": "object" }),
+                |_params, ctx| {
+                    Box::pin(async move {
+                        let emitter = ctx.emitter.as_ref().expect("emitter present");
+                        assert_eq!(emitter.session_id(), &ctx.session_id);
+                        assert_eq!(emitter.job_id(), &ctx.job_id);
+                        axp_core::InProcessOutput::json(&json!({
+                            "session_id": ctx.session_id.as_str(),
+                            "job_id": ctx.job_id.as_str(),
+                            "emitter_session_id": emitter.session_id().as_str(),
+                            "emitter_job_id": emitter.job_id().as_str(),
+                            "extensions": *ctx.session_extensions,
+                        }))
+                    })
+                },
+            )
+            .build()
+            .expect("build provider");
+        let runtime = axp_core::AxpRuntime::new();
+        runtime
+            .register_provider(std::sync::Arc::new(provider))
+            .expect("register provider");
+        let state = AppState::with_runtime(runtime).with_policy(
+            crate::ServerPolicy::default()
+                .with_allow_dev_none(true)
+                .with_allow_in_process_providers(true),
+        );
+
+        let open_a = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "resources": [],
+                "capabilities": ["tool:whoami"],
+                "x-client-name": "alpha",
+                "x-blob": "a".repeat(20 * 1024),
+            }),
+        )
+        .await;
+        let sid_a = open_a["result"]["session_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session A open failed: {open_a}"))
+            .to_owned();
+        let tok_a = open_a["result"]["cap_token"]
+            .as_str()
+            .expect("cap token A")
+            .to_owned();
+
+        let open_b = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "resources": [],
+                "capabilities": ["tool:whoami"],
+                "x-client-name": "beta",
+            }),
+        )
+        .await;
+        let sid_b = open_b["result"]["session_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session B open failed: {open_b}"))
+            .to_owned();
+        let tok_b = open_b["result"]["cap_token"]
+            .as_str()
+            .expect("cap token B")
+            .to_owned();
+
+        // Oversized x-blob (>16 KiB) must be silently dropped without rejecting open.
+        let ext_a = state.sessions.session_extensions(&SessionId(sid_a.clone()));
+        assert_eq!(ext_a.get("x-client-name"), Some(&json!("alpha")));
+        assert!(!ext_a.contains_key("x-blob"));
+
+        let run_a = call(
+            &state,
+            "job.start",
+            json!({
+                "session_id": sid_a,
+                "cap_token": tok_a,
+                "kind": "capability",
+                "name": "whoami",
+                "params": {},
+                "wait_ms": 5000,
+            }),
+        )
+        .await;
+        let run_b = call(
+            &state,
+            "job.start",
+            json!({
+                "session_id": sid_b,
+                "cap_token": tok_b,
+                "kind": "capability",
+                "name": "whoami",
+                "params": {},
+                "wait_ms": 5000,
+            }),
+        )
+        .await;
+
+        assert!(run_a.get("error").is_none(), "run_a error: {run_a}");
+        assert!(run_b.get("error").is_none(), "run_b error: {run_b}");
+        let res_a = &run_a["result"]["result"];
+        let res_b = &run_b["result"]["result"];
+        assert_eq!(res_a["session_id"], json!(sid_a));
+        assert_eq!(res_b["session_id"], json!(sid_b));
+        assert_ne!(res_a["session_id"], res_b["session_id"]);
+        assert_ne!(res_a["job_id"], res_b["job_id"]);
+        assert_eq!(res_a["emitter_session_id"], res_a["session_id"]);
+        assert_eq!(res_b["emitter_job_id"], res_b["job_id"]);
+        assert_eq!(res_a["extensions"]["x-client-name"], json!("alpha"));
+        assert!(res_a["extensions"].get("x-blob").is_none());
+        assert_eq!(res_b["extensions"]["x-client-name"], json!("beta"));
     }
 }
