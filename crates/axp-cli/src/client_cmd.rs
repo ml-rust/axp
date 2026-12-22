@@ -19,8 +19,119 @@ use serde::{Deserialize, Serialize};
 
 static PROFILE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// CLI usage or argument validation error mapped to process exit code `2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliUsageError(pub String);
+
+impl std::fmt::Display for CliUsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CliUsageError {}
+
+/// Returns `true` when `err` is a [`CliUsageError`].
+pub fn is_cli_usage_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<CliUsageError>().is_some()
+}
+
+/// Validates a named CLI profile (`--profile` / `AXP_PROFILE`).
+pub fn validate_profile_name(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("profile name must not be empty".to_owned());
+    }
+    if raw.len() > 64 {
+        return Err("profile name must be at most 64 characters".to_owned());
+    }
+    if raw.starts_with('.') || raw.starts_with('-') {
+        return Err("profile name must not start with '.' or '-'".to_owned());
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return Err("profile name must not contain path separators".to_owned());
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "profile name may only contain ASCII letters, digits, '.', '_', and '-'".to_owned(),
+        );
+    }
+    let stem = raw.split('.').next().unwrap_or(raw).to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        return Err(format!(
+            "profile name '{raw}' is a reserved Windows device name"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn resolve_profile_name_with_env(
+    arg: Option<&str>,
+    env_val: Result<String, std::env::VarError>,
+) -> Result<Option<String>, CliUsageError> {
+    if let Some(name) = arg {
+        return Ok(Some(name.to_owned()));
+    }
+    match env_val {
+        Ok(val) if val.is_empty() => Ok(None),
+        Ok(val) => validate_profile_name(&val)
+            .map(Some)
+            .map_err(|msg| CliUsageError(format!("invalid AXP_PROFILE: {msg}"))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CliUsageError(
+            "invalid AXP_PROFILE: value must be valid UTF-8".to_owned(),
+        )),
+    }
+}
+
+fn resolve_profile_name(arg: Option<&str>) -> Result<Option<String>, CliUsageError> {
+    resolve_profile_name_with_env(arg, std::env::var("AXP_PROFILE"))
+}
+
+/// Shared `--profile` argument flattened into client subcommands.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ProfileArg {
+    /// Named CLI session profile (also read from AXP_PROFILE; isolates saved session state).
+    #[arg(long = "profile", value_name = "NAME", value_parser = validate_profile_name)]
+    pub profile: Option<String>,
+}
+
 /// Arguments for `axp connect`.
 #[derive(Debug, clap::Args)]
+#[command(after_help = "\
+Environment:
+  AXP_CLI_STATE_DIR  Override the directory storing saved CLI session profiles.
+  AXP_PROFILE        Default named profile when --profile is omitted.
+                     Default profile path: <state-dir>/profile.json
+                     Named profile path:   <state-dir>/profiles/<name>.json
+")]
 pub struct ConnectArgs {
     /// Remote or loopback AXP endpoint URL (e.g. `https://example.com/axp` or `unix:///path/to/axp.sock`).
     #[arg(value_name = "URL", conflicts_with = "local")]
@@ -72,6 +183,9 @@ pub struct ConnectArgs {
     /// Emit JSON output.
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 /// Arguments for `axp index`.
@@ -96,6 +210,9 @@ pub struct IndexArgs {
     /// Emit raw JSON.
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 /// Arguments for `axp describe`.
@@ -107,6 +224,9 @@ pub struct DescribeArgs {
     /// Emit raw JSON output.
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 /// Arguments for `axp run`.
@@ -126,6 +246,9 @@ pub struct RunArgs {
     /// Emit raw JSON output.
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 /// Subcommands under `axp artifact`.
@@ -152,6 +275,9 @@ pub struct ArtifactGetArgs {
     /// Emit machine-readable JSON (when `-o` is used).
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 /// Arguments for `axp disconnect`.
@@ -164,6 +290,9 @@ pub struct DisconnectArgs {
     /// Emit machine-readable JSON.
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -209,11 +338,11 @@ pub(crate) fn parse_enforcement_tier(raw: &str) -> Result<EnforcementTier, Strin
     }
 }
 
-pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
+fn state_base_dir() -> io::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("AXP_CLI_STATE_DIR")
         && !dir.is_empty()
     {
-        return Ok(PathBuf::from(dir).join("profile.json"));
+        return Ok(PathBuf::from(dir));
     }
 
     #[cfg(unix)]
@@ -221,7 +350,7 @@ pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
             && !xdg.is_empty()
         {
-            return Ok(PathBuf::from(xdg).join("axp").join("profile.json"));
+            return Ok(PathBuf::from(xdg).join("axp"));
         }
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
@@ -236,16 +365,11 @@ pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
             Ok(PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
-                .join("axp")
-                .join("profile.json"))
+                .join("axp"))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Ok(PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("axp")
-                .join("profile.json"))
+            Ok(PathBuf::from(home).join(".local").join("state").join("axp"))
         }
     }
 
@@ -259,10 +383,20 @@ pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
                     "neither AXP_CLI_STATE_DIR nor LOCALAPPDATA is set",
                 )
             })?;
-        Ok(PathBuf::from(local_app_data)
-            .join("axp")
-            .join("profile.json"))
+        Ok(PathBuf::from(local_app_data).join("axp"))
     }
+}
+
+fn profile_path_in_base(base: &Path, profile: Option<&str>) -> PathBuf {
+    match profile {
+        None => base.join("profile.json"),
+        Some(name) => base.join("profiles").join(format!("{name}.json")),
+    }
+}
+
+pub(crate) fn profile_path(profile: Option<&str>) -> io::Result<PathBuf> {
+    let base = state_base_dir()?;
+    Ok(profile_path_in_base(&base, profile))
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
@@ -349,22 +483,34 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn save_profile(profile: &SavedProfile) -> io::Result<PathBuf> {
-    let path = default_profile_path()?;
+fn save_profile(profile: &SavedProfile, profile_name: Option<&str>) -> io::Result<PathBuf> {
+    let base = state_base_dir()?;
+    ensure_private_dir(&base)?;
+    let path = match profile_name {
+        None => base.join("profile.json"),
+        Some(name) => {
+            let profiles_dir = base.join("profiles");
+            ensure_private_dir(&profiles_dir)?;
+            profiles_dir.join(format!("{name}.json"))
+        }
+    };
     let bytes = serde_json::to_vec_pretty(profile)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     atomic_write_private(&path, &bytes)?;
     Ok(path)
 }
 
-fn load_profile() -> Result<SavedProfile, Box<dyn std::error::Error>> {
-    let path = default_profile_path()?;
+fn load_profile(profile_name: Option<&str>) -> Result<SavedProfile, Box<dyn std::error::Error>> {
+    let path = profile_path(profile_name)?;
     let raw = fs::read(&path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "no active AXP connection; run `axp connect`, `axp connect --socket <path>`, `axp connect <url>`, or `axp connect --local <app>` first",
-            )
+            let msg = match profile_name {
+                Some(name) => format!(
+                    "no active AXP connection for profile '{name}'; run `axp connect --profile {name}` first"
+                ),
+                None => "no active AXP connection; run `axp connect`, `axp connect --socket <path>`, `axp connect <url>`, or `axp connect --local <app>` first".to_owned(),
+            };
+            io::Error::new(io::ErrorKind::NotFound, msg)
         } else {
             e
         }
@@ -444,6 +590,7 @@ fn resolve_connect_token(args: &ConnectArgs) -> Result<Option<String>, Box<dyn s
 
 /// Execute `axp connect`.
 pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
     let tier = args
         .sandbox_tier
         .as_deref()
@@ -520,6 +667,30 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         None => client.open_session(&open_req).await?,
     };
 
+    let target_path = profile_path(profile_name.as_deref())?;
+    let replaced_session_id = if let Ok(raw) = fs::read(&target_path)
+        && let Ok(old) = serde_json::from_slice::<SavedProfile>(&raw)
+    {
+        let old_id = old.session_id.clone();
+        if old_id != session.session_id.0
+            && let Ok(builder) = Client::builder(&old.url)
+            && let Ok(old_client) = builder.timeout(std::time::Duration::from_secs(2)).build()
+        {
+            if let Some(ver) = &old.protocol_version {
+                old_client.register_session_version(&SessionId(old.session_id.clone()), ver);
+            }
+            let _ = old_client
+                .close_session(&SessionCloseRequest::new(
+                    SessionId(old.session_id),
+                    old.cap_token,
+                ))
+                .await;
+        }
+        Some(old_id)
+    } else {
+        None
+    };
+
     let profile = SavedProfile {
         url: url.clone(),
         session_id: session.session_id.0.clone(),
@@ -530,20 +701,25 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
         sandbox_tier: tier,
         capabilities: caps,
     };
-    save_profile(&profile)?;
+    save_profile(&profile, profile_name.as_deref())?;
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "url": url,
-                "title": discovery.title,
-                "protocol_version": discovery.protocol_version,
-                "session_id": session.session_id,
-                "granted_tier": session.granted_tier,
-            }))?
-        );
+        let mut payload = serde_json::json!({
+            "url": url,
+            "title": discovery.title,
+            "protocol_version": discovery.protocol_version,
+            "session_id": session.session_id,
+            "granted_tier": session.granted_tier,
+        });
+        if let Some(old_id) = &replaced_session_id {
+            payload["replaced_session_id"] = serde_json::Value::String(old_id.clone());
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
+        if let Some(old_id) = &replaced_session_id {
+            let label = profile_name.as_deref().unwrap_or("default");
+            eprintln!("Replaced previous session {old_id} in profile {label}.");
+        }
         println!(
             "Connected to {} (AXP {}) at {} — session {} ({})",
             discovery.title,
@@ -558,6 +734,7 @@ pub async fn connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>
 
 async fn try_reopen_local_profile(
     profile: &SavedProfile,
+    profile_name: Option<&str>,
 ) -> Result<Option<(Client, SavedProfile)>, Box<dyn std::error::Error>> {
     let Some(app) = &profile.local_app else {
         return Ok(None);
@@ -589,7 +766,7 @@ async fn try_reopen_local_profile(
         sandbox_tier: profile.sandbox_tier,
         capabilities: profile.capabilities.clone(),
     };
-    save_profile(&updated)?;
+    save_profile(&updated, profile_name)?;
     Ok(Some((conn.client, updated)))
 }
 
@@ -614,7 +791,8 @@ fn client_from_profile(profile: &SavedProfile) -> Result<Client, Box<dyn std::er
 
 /// Execute `axp index`.
 pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut profile = load_profile()?;
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
+    let mut profile = load_profile(profile_name.as_deref())?;
     let mut client = client_from_profile(&profile)?;
 
     let make_req = |p: &SavedProfile| {
@@ -629,7 +807,9 @@ pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
     let resp = match client.index(&make_req(&profile)).await {
         Ok(r) => r,
         Err(err) if is_unauthorized(&err) => {
-            if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+            if let Some((new_client, new_profile)) =
+                try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+            {
                 client = new_client;
                 profile = new_profile;
                 client.index(&make_req(&profile)).await?
@@ -660,7 +840,8 @@ pub async fn index(args: IndexArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Execute `axp describe`.
 pub async fn describe(args: DescribeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut profile = load_profile()?;
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
+    let mut profile = load_profile(profile_name.as_deref())?;
     let mut client = client_from_profile(&profile)?;
 
     let make_req = |p: &SavedProfile| {
@@ -674,7 +855,9 @@ pub async fn describe(args: DescribeArgs) -> Result<(), Box<dyn std::error::Erro
     let detail = match client.describe(&make_req(&profile)).await {
         Ok(d) => d,
         Err(err) if is_unauthorized(&err) => {
-            if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+            if let Some((new_client, new_profile)) =
+                try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+            {
                 client = new_client;
                 profile = new_profile;
                 client.describe(&make_req(&profile)).await?
@@ -719,8 +902,12 @@ impl JobExited {
     }
 }
 
-/// Process exit code for an `axp run` error: the job's own code when it exited, else `1`.
+/// Process exit code for an `axp run` error: `2` for usage errors, the job's own code when it
+/// exited, else `1`.
 pub fn run_exit_code(err: &(dyn std::error::Error + 'static)) -> std::process::ExitCode {
+    if is_cli_usage_error(err) {
+        return std::process::ExitCode::from(2);
+    }
     err.downcast_ref::<JobExited>().map_or(
         std::process::ExitCode::FAILURE,
         JobExited::process_exit_code,
@@ -729,12 +916,13 @@ pub fn run_exit_code(err: &(dyn std::error::Error + 'static)) -> std::process::E
 
 /// Execute `axp run`.
 pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
     let params_val: serde_json::Value = serde_json::from_str(&args.params)?;
     if !params_val.is_object() {
         return Err("--params must be a JSON object".into());
     }
 
-    let mut profile = load_profile()?;
+    let mut profile = load_profile(profile_name.as_deref())?;
     let mut client = client_from_profile(&profile)?;
 
     let make_req = |p: &SavedProfile| {
@@ -752,7 +940,9 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     let started = match client.start_job(&make_req(&profile)).await {
         Ok(r) => r,
         Err(err) if is_unauthorized(&err) => {
-            if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+            if let Some((new_client, new_profile)) =
+                try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+            {
                 client = new_client;
                 profile = new_profile;
                 client.start_job(&make_req(&profile)).await?
@@ -890,6 +1080,7 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
 
 /// Execute `axp artifact get`.
 pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
     if args.id.len() != 64
         || !args
             .id
@@ -899,7 +1090,7 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
         return Err("artifact ID must be a 64-character lowercase SHA-256 hex digest".into());
     }
 
-    let mut profile = load_profile()?;
+    let mut profile = load_profile(profile_name.as_deref())?;
     let mut client = client_from_profile(&profile)?;
 
     if let Some(out_path) = &args.output {
@@ -956,7 +1147,9 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
             Err(err) if is_unauthorized(&err) => {
                 drop(tmp_file);
                 let _ = fs::remove_file(&tmp_path);
-                if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+                if let Some((new_client, new_profile)) =
+                    try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                {
                     client = new_client;
                     profile = new_profile;
                     tmp_file = open_tmp()?;
@@ -1030,7 +1223,9 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
         {
             Ok(_) => Ok(()),
             Err(err) if is_unauthorized(&err) => {
-                if let Some((new_client, new_profile)) = try_reopen_local_profile(&profile).await? {
+                if let Some((new_client, new_profile)) =
+                    try_reopen_local_profile(&profile, profile_name.as_deref()).await?
+                {
                     client = new_client;
                     profile = new_profile;
                     client
@@ -1056,7 +1251,8 @@ pub async fn artifact_get(args: ArtifactGetArgs) -> Result<(), Box<dyn std::erro
 
 /// Execute `axp disconnect`.
 pub async fn disconnect(args: DisconnectArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let path = default_profile_path()?;
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
+    let path = profile_path(profile_name.as_deref())?;
     if let Ok(raw) = fs::read(&path)
         && let Ok(profile) = serde_json::from_slice::<SavedProfile>(&raw)
         && let Ok(client) = client_from_profile(&profile)
@@ -1178,5 +1374,104 @@ mod tests {
     fn run_exits_with_1_for_errors_that_are_not_a_job_exit() {
         let err: Box<dyn std::error::Error> = "connection refused".into();
         assert!(same_exit(run_exit_code(err.as_ref()), 1));
+    }
+
+    #[test]
+    fn cli_usage_error_returns_exit_code_2_from_run_exit_code() {
+        let err: Box<dyn std::error::Error> = Box::new(CliUsageError("bad profile".to_owned()));
+        assert!(is_cli_usage_error(err.as_ref()));
+        assert!(same_exit(run_exit_code(err.as_ref()), 2));
+    }
+
+    #[test]
+    fn validate_profile_name_accepts_valid_and_rejects_invalid() {
+        for valid in ["alpha", "work-1", "dev.local", "A_B-9.0"] {
+            assert_eq!(
+                validate_profile_name(valid).as_deref(),
+                Ok(valid),
+                "expected '{valid}' to be valid"
+            );
+        }
+
+        let max_len = "a".repeat(64);
+        assert_eq!(
+            validate_profile_name(&max_len).as_deref(),
+            Ok(max_len.as_str())
+        );
+
+        let too_long = "a".repeat(65);
+        for invalid in [
+            "",
+            "..",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "-flag",
+            "CON",
+            "con",
+            "nul.txt",
+            "PRN.json",
+            "AUX",
+            "COM1",
+            "COM9.log",
+            "LPT1",
+            "LPT9.err",
+            "has space",
+            "bad@name",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_profile_name(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_rejects_empty_profile_flag() {
+        assert!(TestConnectCli::try_parse_from(["connect", "--profile", ""]).is_err());
+        assert!(TestConnectCli::try_parse_from(["connect", "--profile", "../escape"]).is_err());
+        let parsed = TestConnectCli::try_parse_from(["connect", "--profile", "alpha"])
+            .expect("valid --profile parses");
+        assert_eq!(parsed.args.profile.profile.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn profile_path_and_resolve_respect_default_named_and_env() {
+        let base = Path::new("/tmp/axp-state-test");
+        assert_eq!(profile_path_in_base(base, None), base.join("profile.json"));
+        assert_eq!(
+            profile_path_in_base(base, Some("alpha")),
+            base.join("profiles").join("alpha.json")
+        );
+
+        assert_eq!(
+            resolve_profile_name_with_env(None, Err(std::env::VarError::NotPresent))
+                .expect("unset AXP_PROFILE"),
+            None
+        );
+        assert_eq!(
+            resolve_profile_name_with_env(None, Ok(String::new())).expect("empty AXP_PROFILE"),
+            None
+        );
+        assert_eq!(
+            resolve_profile_name_with_env(None, Ok("beta".to_owned())).expect("valid AXP_PROFILE"),
+            Some("beta".to_owned())
+        );
+        assert_eq!(
+            resolve_profile_name_with_env(Some("alpha"), Ok("beta".to_owned()))
+                .expect("--profile overrides env"),
+            Some("alpha".to_owned())
+        );
+        assert!(resolve_profile_name_with_env(None, Ok("../bad".to_owned())).is_err());
+        assert!(
+            resolve_profile_name_with_env(
+                None,
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "invalid"
+                )))
+            )
+            .is_err()
+        );
     }
 }

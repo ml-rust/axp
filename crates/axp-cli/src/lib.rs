@@ -236,11 +236,11 @@ pub fn run() -> std::process::ExitCode {
         Some(Command::Describe(args)) => {
             run_current_thread("describe error", client_cmd::describe(args))
         }
-        Some(Command::Run(args)) => {
-            run_current_thread_with("run error", client_cmd::run_capability(args), |e| {
-                client_cmd::run_exit_code(e.as_ref())
-            })
-        }
+        Some(Command::Run(args)) => run_current_thread_with(
+            "run error",
+            client_cmd::run_capability(args),
+            client_cmd::run_exit_code,
+        ),
         Some(Command::Artifact { command }) => match command {
             client_cmd::ArtifactCommand::Get(args) => {
                 run_current_thread("artifact error", client_cmd::artifact_get(args))
@@ -259,9 +259,7 @@ pub fn run() -> std::process::ExitCode {
         Some(Command::State { command }) => match command {
             StateCommand::Stop { state_dir, json } => {
                 run_current_thread("state error", async move {
-                    let report = axp_core::keeper::restart::stop_state_dir(&state_dir)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let report = axp_core::keeper::restart::stop_state_dir(&state_dir).await?;
                     if json {
                         let payload = serde_json::json!({
                             "state_dir": state_dir.display().to_string(),
@@ -270,10 +268,7 @@ pub fn run() -> std::process::ExitCode {
                             "finalized_jobs": report.finalized_jobs,
                             "finalized_channels": report.finalized_channels,
                         });
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-                        );
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
                     } else {
                         println!(
                             "stopped {} keeper(s), killed {} process group(s), finalized {} job(s) and {} channel(s) in {}",
@@ -284,7 +279,7 @@ pub fn run() -> std::process::ExitCode {
                             state_dir.display()
                         );
                     }
-                    Ok::<(), String>(())
+                    Ok(())
                 })
             }
         },
@@ -313,23 +308,21 @@ where
     }
 }
 
-fn run_current_thread<F, E>(err_prefix: &str, fut: F) -> std::process::ExitCode
+fn run_current_thread<F>(err_prefix: &str, fut: F) -> std::process::ExitCode
 where
-    F: Future<Output = Result<(), E>>,
-    E: std::fmt::Display,
+    F: Future<Output = Result<(), Box<dyn std::error::Error>>>,
 {
     run_current_thread_with(err_prefix, fut, |_| std::process::ExitCode::FAILURE)
 }
 
 /// Like [`run_current_thread`], with `exit_code` choosing the process exit code of an error.
-fn run_current_thread_with<F, E>(
+fn run_current_thread_with<F>(
     err_prefix: &str,
     fut: F,
-    exit_code: impl FnOnce(&E) -> std::process::ExitCode,
+    exit_code: impl FnOnce(&(dyn std::error::Error + 'static)) -> std::process::ExitCode,
 ) -> std::process::ExitCode
 where
-    F: Future<Output = Result<(), E>>,
-    E: std::fmt::Display,
+    F: Future<Output = Result<(), Box<dyn std::error::Error>>>,
 {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -345,7 +338,11 @@ where
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{err_prefix}: {e}");
-            exit_code(&e)
+            if client_cmd::is_cli_usage_error(e.as_ref()) {
+                std::process::ExitCode::from(2)
+            } else {
+                exit_code(e.as_ref())
+            }
         }
     }
 }

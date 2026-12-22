@@ -347,10 +347,25 @@ For `axp serve`, `connect`, `index`, `describe`, `run`, `artifact`, `disconnect`
 | Command | `--json` output shape |
 | ------- | --------------------- |
 | `axp serve` | Not supported; prints startup line (`AXP runtime listening on ...`) |
-| `axp connect` | `{"url", "title", "protocol_version", "session_id", "granted_tier"}` |
+| `axp connect` | `{"url", "title", "protocol_version", "session_id", "granted_tier", "replaced_session_id"?}` |
 | `axp index` | `{"entries": [{"name", "desc"}], "next_cursor"?}` |
 | `axp describe <name>` | `{"signature", "schema", "output_schema"?, "annotations"?}` |
 | `axp run <cap>` | `{"job_id", "status", "result", "artifacts", "logs"}` |
 | `axp artifact get <id> -o <path>` | `{"id", "path", "content_type", "bytes", "sha256_verified"}` |
 | `axp disconnect` | `{"disconnected": true}` |
 | `axp state stop --state-dir <path>` | `{"state_dir", "stopped_keepers", "killed_groups", "finalized_jobs", "finalized_channels"}` |
+
+### CLI profiles and state directory
+
+Client subcommands (`connect`, `index`, `describe`, `run`, `artifact get`, and `disconnect`) persist the active session under the CLI state directory:
+
+- `AXP_CLI_STATE_DIR`: overrides the base state directory.
+- Default base state directory when `AXP_CLI_STATE_DIR` is unset:
+  - Linux: `$XDG_STATE_HOME/axp` or `~/.local/state/axp`
+  - macOS: `$XDG_STATE_HOME/axp` or `~/Library/Application Support/axp`
+  - Windows: `%LOCALAPPDATA%\axp`
+- Default profile path (no `--profile` and `AXP_PROFILE` unset or empty): `<state-dir>/profile.json`.
+- Named profile path (`--profile <name>` or `AXP_PROFILE=<name>`): `<state-dir>/profiles/<name>.json`.
+- `--profile` takes precedence over `AXP_PROFILE`. Profile names must be 1–64 ASCII characters in `[A-Za-z0-9._-]`, must not start with `.` or `-`, must not contain path separators, and must not match reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Invalid names fail with exit code `2`.
+
+When `axp connect` targets a profile that already contains a saved session, it opens the new session first (so a failed connect leaves the existing profile intact), makes a best-effort `session.close` request to the old session with a 2-second timeout, atomically saves the new profile, and reports the replacement (`Replaced previous session <old_id> in profile <name|default>.` on stderr, or `"replaced_session_id"` in `--json` output).
