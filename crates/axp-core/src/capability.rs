@@ -367,6 +367,11 @@ impl RuntimeCapability {
             if name.chars().any(char::is_whitespace) {
                 return Err(err("tool name must not contain whitespace"));
             }
+            if name.contains('*') {
+                return Err(err(
+                    "tool grant does not support `*` wildcards; name one exact capability",
+                ));
+            }
             return Ok(RuntimeCapability::Tool(name.to_owned()));
         }
 
@@ -409,6 +414,11 @@ impl RuntimeCapability {
         }
         if s.chars().any(char::is_whitespace) {
             return Err(err("bare tool name must not contain whitespace"));
+        }
+        if s.contains('*') {
+            return Err(err(
+                "tool grant does not support `*` wildcards; name one exact capability",
+            ));
         }
         Ok(RuntimeCapability::Tool(s.to_owned()))
     }
@@ -2014,6 +2024,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_err_tool_wildcard() {
+        for raw in ["tool:*", "tool:read_*", "*", "read_*"] {
+            assert!(
+                matches!(
+                    &RuntimeCapability::parse_str(raw),
+                    Err(Error::CapabilityParse { reason, .. })
+                        if reason.contains("does not support `*` wildcards")
+                ),
+                "expected wildcard CapabilityParse for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_tool_allows_qualified_colon_and_rejects_whitespace() {
         let cap = RuntimeCapability::parse_str("tool:docs:search").unwrap();
         assert_eq!(cap, RuntimeCapability::Tool("docs:search".to_owned()));
@@ -3514,6 +3538,8 @@ mod tests {
             "proc.spawn(x)",
             "pty.open(x)",
             "tool:",
+            "tool:*",
+            "tool:read_*",
             "artifact.read(UPPER)",
             "artifact.read(0123abcdef)",
             "fs.read($workspace/../etc)",

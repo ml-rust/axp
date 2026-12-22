@@ -5088,4 +5088,26 @@ mod tests {
             TransportError::Runtime(axp_core::Error::ResourceKindUnsupported { ref kind }) if kind == "workspace"
         ));
     }
+
+    #[tokio::test]
+    async fn session_open_rejects_tool_wildcard_with_invalid_grant() {
+        let state =
+            AppState::new().with_policy(crate::ServerPolicy::default().with_allow_dev_none(true));
+        let resp = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["tool:*"],
+                "profiles": {
+                    "axp.core": ["1.0"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], crate::jsonrpc::INVALID_PARAMS);
+        assert_eq!(resp["error"]["data"]["details"]["reason"], "invalid_grant");
+        assert_eq!(state.sessions.len(), 0);
+    }
 }

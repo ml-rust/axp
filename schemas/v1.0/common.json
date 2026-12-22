@@ -30,7 +30,7 @@
     "grant": {
       "description": "Capability grant string. The pattern checks the verb and the shape. The server also checks the argument (RFC 0010 section 7): fs.read and fs.write take an absolute path, $workspace or $workspace/<path>. net.connect takes <host>[:<port>]. artifact.read takes * or a SHA-256. Channel and environment verbs belong to previews.",
       "type": "string",
-      "pattern": "^(tool:[^\\s]+|proc\\.spawn|pty\\.open|(fs\\.read|fs\\.write|net\\.connect|artifact\\.read|channel\\.open|channel\\.control|channel\\.observe|channel\\.takeover|environment\\.create|environment\\.observe|environment\\.bind|environment\\.remove)\\([^\\s]*\\))$"
+      "pattern": "^(tool:[^\\s*]+|proc\\.spawn|pty\\.open|(fs\\.read|fs\\.write|net\\.connect|artifact\\.read|channel\\.open|channel\\.control|channel\\.observe|channel\\.takeover|environment\\.create|environment\\.observe|environment\\.bind|environment\\.remove)\\([^\\s]*\\))$"
     },
     "grant_list": {
       "type": ["array", "null"],

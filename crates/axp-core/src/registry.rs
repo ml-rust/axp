@@ -379,6 +379,12 @@ fn validate_identifier(kind: &str, raw: &str) -> Result<()> {
             reason: format!("{kind} must not contain whitespace"),
         });
     }
+    if raw.contains('*') {
+        return Err(Error::CapabilityParse {
+            raw: raw.to_owned(),
+            reason: format!("{kind} must not contain `*`"),
+        });
+    }
     Ok(())
 }
 
@@ -1282,5 +1288,43 @@ mod tests {
             "properties": {"id": {"minLength": 1}}
         }))))
         .expect("the refused provider id stays free");
+    }
+
+    #[test]
+    fn register_refuses_wildcard_in_provider_or_capability_name() {
+        let mut reg = ProviderRegistry::new();
+        let bad_provider = crate::InProcessProvider::builder("app*")
+            .capability(
+                "save",
+                "Store one record",
+                "save(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| Box::pin(async { Ok(crate::InProcessOutput::default()) }),
+            )
+            .build()
+            .expect("provider");
+        let err = reg.register(Arc::new(bad_provider)).unwrap_err();
+        assert!(
+            matches!(&err, Error::CapabilityParse { raw, reason }
+                if raw == "app*" && reason.contains("must not contain `*`")),
+            "{err:?}"
+        );
+
+        let bad_cap = crate::InProcessProvider::builder("app")
+            .capability(
+                "read_*",
+                "Read records",
+                "read_*(): object",
+                serde_json::json!({"type": "object"}),
+                |_params, _ctx| Box::pin(async { Ok(crate::InProcessOutput::default()) }),
+            )
+            .build()
+            .expect("provider");
+        let err = reg.register(Arc::new(bad_cap)).unwrap_err();
+        assert!(
+            matches!(&err, Error::CapabilityParse { raw, reason }
+                if raw == "read_*" && reason.contains("must not contain `*`")),
+            "{err:?}"
+        );
     }
 }
