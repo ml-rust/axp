@@ -235,6 +235,7 @@ struct InProcessJobRun {
 struct CodeCapabilityContext {
     session_id: SessionId,
     job_id: Arc<std::sync::OnceLock<JobId>>,
+    session_extensions: Arc<std::collections::BTreeMap<String, serde_json::Value>>,
     #[cfg(not(target_os = "windows"))]
     sessions: SessionStore,
     registry: Arc<RwLock<ProviderRegistry>>,
@@ -1541,6 +1542,7 @@ impl JobEngine {
         let capability_context = CodeCapabilityContext {
             session_id: req.session_id.clone(),
             job_id: Arc::clone(&job_id_slot),
+            session_extensions: self.sessions.session_extensions(&req.session_id),
             #[cfg(not(target_os = "windows"))]
             sessions: self.sessions.clone(),
             registry: self.registry.clone(),
@@ -1688,7 +1690,11 @@ impl JobEngine {
             cancel_token: cancel_token.clone(),
             next_approval_seq: Arc::clone(&self.next_approval_seq),
         });
+        let session_extensions = self.sessions.session_extensions(&req.session_id);
         let ctx = InvocationContext {
+            session_id: req.session_id.clone(),
+            job_id: id.clone(),
+            session_extensions,
             workspace: job.workspace,
             cwd,
             effective_capabilities: job.effective_caps,
@@ -3435,6 +3441,12 @@ fn invoke_code_capability(
         });
     }
 
+    let job_id = context
+        .job_id
+        .get()
+        .cloned()
+        .unwrap_or_else(|| JobId("j_unknown".to_owned()));
+
     match provider.trust() {
         ExecutionTrust::SandboxedSubprocess => {
             let (resolved, policy) = prepare_subprocess_capability(
@@ -3451,11 +3463,6 @@ fn invoke_code_capability(
                 &params,
             )?;
 
-            let job_id = context
-                .job_id
-                .get()
-                .cloned()
-                .unwrap_or_else(|| JobId("j_unknown".to_owned()));
             #[cfg(target_os = "windows")]
             {
                 context.runtime_handle.block_on(run_windows_capability_tree(
@@ -3494,6 +3501,9 @@ fn invoke_code_capability(
             }
 
             let ctx = InvocationContext {
+                session_id: context.session_id.clone(),
+                job_id,
+                session_extensions: Arc::clone(&context.session_extensions),
                 workspace: Some(context.workspace.clone()),
                 cwd: Some(context.cwd.clone()),
                 effective_capabilities: context.capabilities.clone(),

@@ -896,6 +896,7 @@ impl AxpRuntime {
             parent_resources,
             parent_opaque_workspace,
             parent_durable,
+            parent_extensions,
         ) = {
             let parent = self
                 .sessions
@@ -918,6 +919,7 @@ impl AxpRuntime {
                 guard.resources.clone(),
                 guard.opaque_workspace,
                 guard.durable,
+                Arc::clone(&guard.extensions),
             )
         };
 
@@ -1146,7 +1148,7 @@ impl AxpRuntime {
 
         let cap_token = CapToken::generate()?;
         let child_id = self.next_session_id()?;
-        self.sessions.open_delegated(
+        self.sessions.open_delegated_with_extensions(
             child_id.clone(),
             parent_session_id.clone(),
             child_workspace,
@@ -1167,6 +1169,7 @@ impl AxpRuntime {
                 durable: parent_durable,
             },
             child_expires_at,
+            parent_extensions,
         )?;
 
         if let Err(err) = self.active_session(parent_session_id) {

@@ -450,6 +450,7 @@ mod tests {
             ended: false,
             audit_truncated: false,
             next_audit_seq: 0,
+            extensions: BTreeMap::new(),
         }
     }
 

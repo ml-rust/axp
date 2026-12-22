@@ -1342,6 +1342,7 @@ mod tests {
                 ended: false,
                 audit_truncated: false,
                 next_audit_seq: 0,
+                extensions: Default::default(),
             };
             store.insert_session_for_test(&record).expect("seed");
         }

@@ -41,6 +41,13 @@ use crate::{
 /// Default maximum number of sessions retained in a [`SessionStore`].
 pub const DEFAULT_MAX_SESSIONS: usize = 1_024;
 
+/// Shared empty `x-*` extension map to avoid allocating on the common path.
+pub fn empty_session_extensions() -> Arc<BTreeMap<String, serde_json::Value>> {
+    static EMPTY: std::sync::LazyLock<Arc<BTreeMap<String, serde_json::Value>>> =
+        std::sync::LazyLock::new(|| Arc::new(BTreeMap::new()));
+    Arc::clone(&EMPTY)
+}
+
 // ── Session ───────────────────────────────────────────────────────────────────
 
 /// A live agent session binding an identity, workspace, enforcement tier, and
@@ -95,6 +102,8 @@ pub struct Session {
     pub ephemeral_workspace: Option<std::path::PathBuf>,
     /// Whether a durable host keeps this session across a restart.
     pub durable: bool,
+    /// Bounded top-level `x-*` extension fields retained from `session.open`.
+    pub extensions: Arc<BTreeMap<String, serde_json::Value>>,
 }
 
 impl Session {
@@ -131,6 +140,7 @@ impl Session {
             bound_environment: None,
             ephemeral_workspace: None,
             durable: true,
+            extensions: empty_session_extensions(),
         }
     }
 
@@ -175,6 +185,7 @@ impl Session {
             ended: false,
             audit_truncated: self.audit.is_truncated(),
             next_audit_seq: self.audit.next_seq(),
+            extensions: (*self.extensions).clone(),
         }
     }
 
@@ -231,6 +242,11 @@ impl Session {
         session.bound_environment = record.bound_environment;
         session.ephemeral_workspace = record.ephemeral_workspace;
         session.durable = true;
+        session.extensions = if record.extensions.is_empty() {
+            empty_session_extensions()
+        } else {
+            Arc::new(record.extensions)
+        };
         session
     }
 
@@ -517,6 +533,7 @@ struct SessionInit {
     cap_token: CapToken,
     options: SessionOptions,
     expires_at: Option<SystemTime>,
+    extensions: Arc<BTreeMap<String, serde_json::Value>>,
 }
 
 // ── SessionStore ──────────────────────────────────────────────────────────────
@@ -793,6 +810,7 @@ impl SessionStore {
         session.bound_environment = init.options.bound_environment;
         session.ephemeral_workspace = init.options.ephemeral_workspace;
         session.durable = init.options.durable && durable.is_some();
+        session.extensions = init.extensions;
         session.record_audit(AuditEventKind::SessionOpened);
 
         // A durable session is stored before it becomes usable.
@@ -853,6 +871,29 @@ impl SessionStore {
         cap_token: CapToken,
         options: SessionOptions,
     ) -> Result<Arc<RwLock<Session>>> {
+        self.open_with_options_and_extensions(
+            id,
+            workspace,
+            tier,
+            capabilities,
+            cap_token,
+            options,
+            empty_session_extensions(),
+        )
+    }
+
+    /// Open a new session with explicit [`SessionOptions`] and bounded `x-*` extensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_options_and_extensions(
+        &self,
+        id: SessionId,
+        workspace: Option<Workspace>,
+        tier: EnforcementTier,
+        capabilities: CapabilitySet,
+        cap_token: CapToken,
+        options: SessionOptions,
+        extensions: Arc<BTreeMap<String, serde_json::Value>>,
+    ) -> Result<Arc<RwLock<Session>>> {
         self.open_internal(SessionInit {
             id,
             parent_session_id: None,
@@ -862,6 +903,7 @@ impl SessionStore {
             cap_token,
             options,
             expires_at: None,
+            extensions,
         })
     }
 
@@ -881,6 +923,33 @@ impl SessionStore {
         options: SessionOptions,
         expires_at: Option<SystemTime>,
     ) -> Result<Arc<RwLock<Session>>> {
+        self.open_delegated_with_extensions(
+            id,
+            parent_session_id,
+            workspace,
+            tier,
+            capabilities,
+            cap_token,
+            options,
+            expires_at,
+            empty_session_extensions(),
+        )
+    }
+
+    /// Open a delegated child session with inherited `x-*` extensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_delegated_with_extensions(
+        &self,
+        id: SessionId,
+        parent_session_id: SessionId,
+        workspace: Option<Workspace>,
+        tier: EnforcementTier,
+        capabilities: CapabilitySet,
+        cap_token: CapToken,
+        options: SessionOptions,
+        expires_at: Option<SystemTime>,
+        extensions: Arc<BTreeMap<String, serde_json::Value>>,
+    ) -> Result<Arc<RwLock<Session>>> {
         self.open_internal(SessionInit {
             id,
             parent_session_id: Some(parent_session_id),
@@ -890,7 +959,21 @@ impl SessionStore {
             cap_token,
             options,
             expires_at,
+            extensions,
         })
+    }
+
+    /// Return the bounded `x-*` extensions for `session_id`, or the shared empty map.
+    pub fn session_extensions(
+        &self,
+        session_id: &SessionId,
+    ) -> Arc<BTreeMap<String, serde_json::Value>> {
+        self.get(session_id)
+            .map(|handle| {
+                let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+                Arc::clone(&guard.extensions)
+            })
+            .unwrap_or_else(empty_session_extensions)
     }
 
     /// Validate a `presented` capability token against the session identified by
@@ -1875,6 +1958,7 @@ mod tests {
             ended: false,
             audit_truncated: false,
             next_audit_seq: 0,
+            extensions: BTreeMap::new(),
         };
         let session = Session::from_record(record, None, CapabilitySet::default(), digest);
         // `last_activity` must not be in the future, so `remaining_lifetime`
