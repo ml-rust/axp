@@ -224,7 +224,7 @@ Each session declares a sandbox tier. A job stops with an error when the host ca
 | `fs.read(<path>)` | Landlock (`kernel-lsm`), Seatbelt (macOS `process-token`), or LPAC AppContainer ACLs (Windows `process-token`) | A session reads its workspace only with an explicit `fs.read($workspace)`. No version grants it implicitly. |
 | `fs.write(<path>)` | Landlock (`kernel-lsm`), Seatbelt (macOS `process-token`), or LPAC AppContainer ACLs (Windows `process-token`) | The workspace is read-only unless a write grant covers it. |
 | `proc.spawn` | AXP runtime (+ Win32 Job Object on Windows) | Required for `command` jobs. The seccomp filter does not block `execve`. |
-| `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. A bare name such as `read_file` fails with `unknown_grant` on a `1.x` session. |
+| `tool:<name>` | AXP runtime | Required for `capability` jobs. Authorizes one named capability. A bare name such as `read_file` fails with `unknown_grant` on a `1.x` session. Takes one exact capability name; `*` wildcards are not supported. |
 | `artifact.read(<sha256>\|*)` | Transport check | Checked on `GET <base>/artifacts/{id}` and MCP `artifact://` reads. |
 | `net.connect(<host>[:<port>])` | Egress proxy + OS sandbox (Linux `kernel-lsm`, macOS `process-token`, `container`) | Enforces `net.egress_scope` via a per-tree HTTP/SOCKS5 proxy and OS/container network confinement; fails closed (`grant_unenforced`) when unavailable, and always on Windows `process-token`. |
 | `pty.open` | AXP runtime + OS sandbox (Linux/macOS/Windows) | Expands to terminal channel grants when `axp.terminal` `0.1` is negotiated on Linux, macOS, or Windows; stops `session.open` with `grant_unimplemented` without `axp.terminal`. |

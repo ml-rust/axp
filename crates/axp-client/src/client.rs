@@ -1778,6 +1778,11 @@ fn validate_strict_grant(s: &str, field_path: &str) -> Result<()> {
         if name.is_empty() {
             return Err(invalid("tool name must not be empty after `tool:`"));
         }
+        if name.contains('*') {
+            return Err(invalid(
+                "tool grant does not support `*` wildcards; name one exact capability",
+            ));
+        }
         return Ok(());
     }
 
@@ -2806,5 +2811,20 @@ mod tests {
         );
 
         server.await.expect("server");
+    }
+
+    #[test]
+    fn strict_grant_rejects_tool_wildcards() {
+        for grant in ["tool:*", "tool:foo*"] {
+            let err = validate_strict_grant(grant, "/capabilities/0")
+                .expect_err("wildcard tool grant must fail");
+            assert!(
+                matches!(&err, Error::UnsupportedByServer(msg)
+                    if msg.contains("does not support `*` wildcards")),
+                "unexpected error for {grant}: {err:?}"
+            );
+        }
+        validate_strict_grant("tool:read_file", "/capabilities/0")
+            .expect("exact tool grant must pass");
     }
 }

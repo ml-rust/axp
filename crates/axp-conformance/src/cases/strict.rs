@@ -439,6 +439,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                 "fs.read($workspace/../x)",
                 "proc.spawn(x)",
                 "tool:",
+                "tool:*",
                 "artifact.read(UPPER)",
                 "fs.read",
             ];
