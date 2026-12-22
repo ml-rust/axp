@@ -27,6 +27,10 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Strict request validation on `1.x` sessions: unknown fields, duplicate fields, unknown enum values, and integers above `2^53 - 1` are rejected with the offending field named.
 - A client builder API, per-session open options, and an opt-in `preview` feature in `axp-client` for `0.x` preview profiles.
 - `axp-transport` embedders can now configure `ServerPolicy` with `allowed_hosts`, `max_sessions`, `default_workspace_empty`, `default_sandbox_tier`, `server_name`, `discovery_doc_policy`, and `discovery_profile` (omitting `artifacts`/`artifact` from discovery when `axp.artifact` is disabled), plus `axp serve --max-sessions <N>`.
+- Named CLI profiles (`--profile <NAME>` or `AXP_PROFILE`) so multiple CLI clients on the same machine stay isolated without overwriting each other's saved session, alongside documented `AXP_CLI_STATE_DIR` support.
+- Interactive approval controls in the CLI: `axp run` exits with code `75` and structured JSON details when a job pauses for approval, `axp run --wait-approval` waits for an external decision, and `axp respond` approves or rejects a paused job and streams it to completion.
+- In-process tools can now read the calling session ID, job ID, and custom `x-*` session metadata passed when the session was opened.
+- Tools that return inline images now appear as native image content blocks over MCP, with malformed or oversized images stripped safely.
 
 ### Changed
 
@@ -35,7 +39,9 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Tool capabilities now require the `tool:<name>` prefix everywhere (CLI flags, config files, templates, and `1.x` requests). Bare tool names are rejected at startup and on `1.x` requests.
 - Requesting an unknown sandbox tier now returns an error listing the supported tiers.
 - The durable state directory uses a new format and is upgraded automatically on first start with `1.x`. Because conversion is one-way, stop the server and back up the state directory before upgrading if you may need to downgrade.
-- `axp run` now forwards the job's exit code (`1`–`255`) and exits with `1` on other errors.
+- `axp run` now forwards the job's exit code (`1`–`255`), uses exit code `75` when a job pauses for approval, and exits with `1` on other errors.
+- Wildcards (`*`) in tool permissions (such as `tool:*`) are now rejected with a clear error instead of silently granting no tools; list each permitted tool explicitly.
+- Re-running `axp connect` on an existing saved profile now closes the previous session cleanly and notes that it was replaced.
 - Rust library APIs were tightened for `1.0` stability (non-exhaustive wire types, strict operator capability parsing, client builder, and configurable restore policies). See [docs/UPGRADING.md](https://github.com/ml-rust/axp/blob/main/docs/UPGRADING.md) for the exact code changes.
 
 ### Deprecated
