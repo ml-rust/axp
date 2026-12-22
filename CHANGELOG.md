@@ -58,6 +58,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - Tool inputs are now checked against all the common JSON Schema rules, including text patterns, alternatives and shared definitions. Some of these rules were ignored before, so invalid input could reach a tool. The error now names the field to correct.
 - Starting the server against a corrupt or truncated state database now fails cleanly instead of starting with empty state.
 - A `capability` job whose `name` has the `tool:` prefix (for example `tool:read_file`) now fails with `invalid_params` naming the bare tool name, instead of a forbidden error asking for the grant `tool:tool:read_file`. The provider id `tool` is now reserved, so no exposed capability name can start with `tool:`.
+- `session.open` without `protocol_version` now says the field is missing and lists the supported versions in the message. The error reason (`unsupported_protocol_version`) and `supported_versions` are unchanged.
 - Output from jobs that finished while the server was offline is now preserved and replayed after restart.
 - Reading the audit log of a session restored after a server restart no longer fails with an internal error; it now returns normally and includes a `session_restored` event.
 - Windows: startup now cleans up old cached helper binaries in `%LOCALAPPDATA%\axp\state\bin` so upgrades do not leave stale copies behind.
