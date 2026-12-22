@@ -3200,6 +3200,16 @@ fn resolve_validated_capability(
             ),
         });
     }
+    // `name` is the bare tool name; `tool:<name>` is the grant form. The registry
+    // reserves the provider id `tool`, so no exposed name starts with `tool:`.
+    // Without this check the grant check below asks for `tool:tool:<name>`.
+    if let Some(bare) = name.strip_prefix("tool:") {
+        return Err(Error::InvalidParams {
+            reason: format!(
+                "capability name `{name}` uses the grant form; pass the bare tool name `{bare}`"
+            ),
+        });
+    }
     let tool_grant = RuntimeCapability::Tool(name.to_owned());
     if !capabilities.permits(&tool_grant) {
         return Err(Error::CapabilityDenied {
@@ -7195,6 +7205,43 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.kind, AuditEventKind::JobDenied { .. })),
             "oversized capability names must not emit JobDenied audit events, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_name_with_tool_prefix_is_invalid_params_not_denied() {
+        let h = builtin_harness_with(|ws| {
+            CapabilitySet::new(vec![
+                RuntimeCapability::Tool("read_file".into()),
+                RuntimeCapability::FsRead(ws.root().to_path_buf()),
+            ])
+        });
+
+        let mut req = capability_req(&h.session_id, "tool:read_file");
+        req.capabilities.clear();
+        let err = h
+            .engine
+            .start(&req)
+            .await
+            .expect_err("a `tool:`-prefixed capability name must be rejected");
+        match &err {
+            Error::InvalidParams { reason } => {
+                assert!(
+                    reason.contains("bare tool name `read_file`"),
+                    "reason should name the bare tool name, got {reason:?}"
+                );
+            }
+            other => panic!("expected InvalidParams, got {other:?}"),
+        }
+
+        let session = h.engine.sessions.get(&h.session_id).expect("session");
+        let guard = session.read().unwrap();
+        let events = guard.audit_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, AuditEventKind::JobDenied { .. })),
+            "a malformed capability name must not emit JobDenied, got {events:?}"
         );
     }
 

@@ -24,6 +24,9 @@ use crate::{
 const DESC_MIN_LEN: usize = axp_proto::MIN_CAPABILITY_DESC_LEN;
 /// Maximum allowed length (in bytes) for a capability description.
 const DESC_MAX_LEN: usize = axp_proto::MAX_CAPABILITY_DESC_LEN;
+/// Provider id that [`ProviderRegistry::register`] refuses, because the qualified name
+/// `tool:<local_name>` of a colliding capability would read as a `tool:` grant.
+const RESERVED_PROVIDER_ID: &str = "tool";
 
 /// Internal catalog entry mapping an exposed name back to its owning provider and local name.
 struct CatalogEntry {
@@ -67,7 +70,8 @@ impl ProviderRegistry {
     /// Registers a provider with the registry.
     ///
     /// This method:
-    /// 1. Validates the provider id (non-empty, no `:` or whitespace; [`Error::CapabilityParse`]).
+    /// 1. Validates the provider id (non-empty, no `:` or whitespace, not the reserved `tool`;
+    ///    [`Error::CapabilityParse`]).
     /// 2. Rejects duplicate provider ids ([`Error::DuplicateProvider`]).
     /// 3. Calls [`Provider::index`] once to snapshot the catalog.
     /// 4. Validates every capability local name (non-empty, no `:` or whitespace; [`Error::CapabilityParse`]).
@@ -81,6 +85,16 @@ impl ProviderRegistry {
     pub fn register(&mut self, provider: Arc<dyn Provider>) -> Result<()> {
         let id = provider.id().to_owned();
         validate_identifier("provider id", &id)?;
+        // A colliding capability is exposed as `<provider_id>:<local_name>`, so a
+        // provider named `tool` would expose names that read as `tool:` grants.
+        if id == RESERVED_PROVIDER_ID {
+            return Err(Error::CapabilityParse {
+                raw: id,
+                reason: format!(
+                    "provider id `{RESERVED_PROVIDER_ID}` is reserved: it would clash with the `tool:` grant prefix"
+                ),
+            });
+        }
 
         // Step 1: reject duplicate provider id.
         if self.providers.contains_key(&id) {
@@ -1027,6 +1041,27 @@ mod tests {
                 "expected CapabilityParse for provider id {invalid:?}, got: {err}"
             );
         }
+        assert!(sorted_names(&reg).is_empty());
+    }
+
+    #[test]
+    fn register_rejects_reserved_tool_provider_id() {
+        let mut reg = ProviderRegistry::new();
+        let err = reg
+            .register(native(
+                "tool",
+                &[(
+                    "git_diff",
+                    "Show uncommitted changes as a patch diff",
+                    "git_diff(): string",
+                )],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::CapabilityParse { raw, reason }
+                if raw == "tool" && reason.contains("reserved")),
+            "expected CapabilityParse for the reserved provider id, got: {err}"
+        );
         assert!(sorted_names(&reg).is_empty());
     }
 
