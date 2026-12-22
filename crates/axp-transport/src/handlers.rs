@@ -255,10 +255,14 @@ fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// `requested` is `None` when the client left `protocol_version` out; that case
+/// is negotiated as `0.1.0`, but the refusal says the field is missing.
 fn negotiate_or_refuse_protocol_version(
-    requested: &str,
+    requested: Option<&str>,
     min_version: &str,
 ) -> Result<String, TransportError> {
+    let omitted = requested.is_none();
+    let requested = requested.unwrap_or(PROTOCOL_VERSION_0_1);
     if !axp_proto::validate_min_protocol_version(min_version, axp_proto::MAX_V1_MINOR) {
         return Err(TransportError::Internal(
             "invalid server min_protocol_version configuration".into(),
@@ -274,7 +278,14 @@ fn negotiate_or_refuse_protocol_version(
     Err(TransportError::StrictValidation {
         field_path: "/protocol_version".to_owned(),
         reason: crate::error::reason::UNSUPPORTED_PROTOCOL_VERSION,
-        message: format!("unsupported protocol_version `{requested}`"),
+        message: if omitted {
+            format!(
+                "protocol_version is missing (an omitted version means `{requested}`, which this server does not support); send one of: {}",
+                supported_versions.join(", ")
+            )
+        } else {
+            format!("unsupported protocol_version `{requested}`")
+        },
         supported_versions: Some(supported_versions),
     })
 }
@@ -811,8 +822,7 @@ pub(crate) async fn session_open(
     };
     let requested_version = normalized_params
         .get("protocol_version")
-        .and_then(|v| v.as_str())
-        .unwrap_or(PROTOCOL_VERSION_0_1);
+        .and_then(|v| v.as_str());
     let negotiated_version = negotiate_or_refuse_protocol_version(
         requested_version,
         &state.policy.min_protocol_version,
@@ -927,12 +937,8 @@ pub(crate) async fn open_session_with_durability_and_extensions(
     durable: bool,
     extensions: std::sync::Arc<BTreeMap<String, serde_json::Value>>,
 ) -> Result<SessionOpenResponse, TransportError> {
-    let effective_version = req
-        .protocol_version
-        .as_deref()
-        .unwrap_or(PROTOCOL_VERSION_0_1);
     let negotiated_version = negotiate_or_refuse_protocol_version(
-        effective_version,
+        req.protocol_version.as_deref(),
         &state.policy.min_protocol_version,
     )?;
     let is_v1 = axp_proto::is_v1_version(&negotiated_version);
@@ -4163,6 +4169,17 @@ mod tests {
             resources_in_v0_1["error"]["data"]["details"]["reason"],
             "unsupported_protocol_version"
         );
+        assert!(
+            resources_in_v0_1["error"]["data"]["details"]["supported_versions"].is_array(),
+            "{resources_in_v0_1}"
+        );
+        let omitted_message = resources_in_v0_1["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            omitted_message.contains("protocol_version is missing"),
+            "an omitted version must say the field is missing: {resources_in_v0_1}"
+        );
 
         // Explicit 0.1.0 fails with unsupported_protocol_version.
         let empty_in_v0_1 = call(
@@ -4178,6 +4195,13 @@ mod tests {
         assert_eq!(
             empty_in_v0_1["error"]["data"]["details"]["reason"],
             "unsupported_protocol_version"
+        );
+        let explicit_message = empty_in_v0_1["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            explicit_message.contains("`0.1.0`") && !explicit_message.contains("missing"),
+            "an explicit 0.1.0 keeps the unsupported-version message: {empty_in_v0_1}"
         );
 
         // DefaultWorkspace::Empty on 0.2.0 succeeds with empty resources.
@@ -5001,7 +5025,7 @@ mod tests {
 
     #[test]
     fn negotiate_or_refuse_protocol_version_refuses_0_1_0_with_supported_versions() {
-        let err = super::negotiate_or_refuse_protocol_version("0.1.0", "0.2.0")
+        let err = super::negotiate_or_refuse_protocol_version(Some("0.1.0"), "0.2.0")
             .expect_err("0.1.0 must be refused");
         match err {
             TransportError::StrictValidation {
