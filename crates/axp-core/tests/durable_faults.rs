@@ -551,7 +551,7 @@ fn full_disk_write_failure_on_dev_full_does_not_corrupt_or_panic() {
 }
 
 #[test]
-fn v1_to_v2_atomic_migration_preserves_records_and_bumps_schema() {
+fn v1_to_v3_atomic_migration_preserves_records_and_bumps_schema() {
     let dir = tempfile::tempdir().expect("state dir");
     let ws = tempfile::tempdir().expect("workspace");
     let ws_path = ws.path();
@@ -620,7 +620,7 @@ fn v1_to_v2_atomic_migration_preserves_records_and_bumps_schema() {
         .expect("read schema")
         .expect("schema present");
     let version = u64::from_le_bytes(raw.value().try_into().expect("8-byte u64"));
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -666,7 +666,7 @@ fn corrupt_v1_record_aborts_migration_without_bumping_schema() {
 }
 
 #[test]
-fn v3_downgrade_refusal_leaves_database_bytes_and_schema_untouched() {
+fn v4_downgrade_refusal_leaves_database_bytes_and_schema_untouched() {
     let dir = tempfile::tempdir().expect("state dir");
     let ws = tempfile::tempdir().expect("workspace");
 
@@ -680,18 +680,18 @@ fn v3_downgrade_refusal_leaves_database_bytes_and_schema_untouched() {
         let txn = db.begin_write().expect("begin write");
         {
             let mut meta = txn.open_table(META).expect("open meta");
-            meta.insert(META_SCHEMA, 3u64.to_le_bytes().as_slice())
-                .expect("write schema 3");
+            meta.insert(META_SCHEMA, 4u64.to_le_bytes().as_slice())
+                .expect("write schema 4");
         }
         txn.commit().expect("commit");
     }
-    let bytes_before = std::fs::read(&path).expect("read v3 db bytes");
+    let bytes_before = std::fs::read(&path).expect("read v4 db bytes");
 
     let err = DurableStore::open(dir.path().join("state"), HOST_ID)
-        .expect_err("v3 database must be refused");
+        .expect_err("v4 database must be refused");
     assert!(
-        matches!(&err, Error::DurableState { reason, .. } if reason.contains("schema version 3")),
-        "expected schema version 3 refusal, got {err:?}"
+        matches!(&err, Error::DurableState { reason, .. } if reason.contains("schema version 4")),
+        "expected schema version 4 refusal, got {err:?}"
     );
     let bytes_after = std::fs::read(&path).expect("read db bytes after refusal");
     assert_eq!(
@@ -707,7 +707,7 @@ fn v3_downgrade_refusal_leaves_database_bytes_and_schema_untouched() {
         .expect("read schema")
         .expect("schema present");
     let version = u64::from_le_bytes(raw.value().try_into().expect("8-byte u64"));
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[cfg(unix)]
