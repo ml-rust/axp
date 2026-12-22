@@ -29,6 +29,8 @@ pub enum Command {
     Describe(client_cmd::DescribeArgs),
     /// Run a capability on the active AXP session (waits inline or streams SSE).
     Run(client_cmd::RunArgs),
+    /// Respond to a pending approval prompt for a paused job.
+    Respond(client_cmd::RespondArgs),
     /// Download artifacts from the active AXP session.
     Artifact {
         #[command(subcommand)]
@@ -241,6 +243,11 @@ pub fn run() -> std::process::ExitCode {
             client_cmd::run_capability(args),
             client_cmd::run_exit_code,
         ),
+        Some(Command::Respond(args)) => run_current_thread_with(
+            "respond error",
+            client_cmd::respond_job(args),
+            client_cmd::run_exit_code,
+        ),
         Some(Command::Artifact { command }) => match command {
             client_cmd::ArtifactCommand::Get(args) => {
                 run_current_thread("artifact error", client_cmd::artifact_get(args))
@@ -337,7 +344,9 @@ where
     match rt.block_on(fut) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{err_prefix}: {e}");
+            if !client_cmd::is_silent_exit_error(e.as_ref()) {
+                eprintln!("{err_prefix}: {e}");
+            }
             if client_cmd::is_cli_usage_error(e.as_ref()) {
                 std::process::ExitCode::from(2)
             } else {

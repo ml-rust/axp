@@ -38,7 +38,7 @@ This page documents the AXP HTTP/JSON-RPC/SSE surface and the `axp` CLI. For the
 For local ephemeral-port desktop hosts, `axp_transport::LocalEndpointGuard` writes `0600` manifests to `<run_dir>/<app>/<pid>.json` and `latest.json` (`$AXP_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/axp`), and `axp_client::Client::connect_local("<app>")` discovers and connects to live loopback instances automatically.
 On Unix, `axp serve` defaults to a `0600` Unix domain socket (`--socket <PATH>`, default `<runtime_dir>/axp.sock`) at base path `/`. Pass `--addr <socket-addr>` to opt into TCP (requires `--bootstrap-token-file` / `AXP_BOOTSTRAP_TOKEN` and `--workspace-root`).
 
-For terminal agents and interactive use, `axp` ships first-party CLI client commands: `axp connect [<url> | --socket <path> | --local <app>] [--token-file <path> | --token-stdin]` (defaults to the local Unix socket on Unix when bare), `axp index`, `axp describe <name>`, `axp run <capability> [--params <json>]`, `axp artifact get <id> [-o <path>]`, and `axp disconnect`.
+For terminal agents and interactive use, `axp` ships first-party CLI client commands: `axp connect [<url> | --socket <path> | --local <app>] [--token-file <path> | --token-stdin]` (defaults to the local Unix socket on Unix when bare), `axp index`, `axp describe <name>`, `axp run <capability> [--params <json>] [--wait-approval]`, `axp respond <job_id> <approval_id> --approve|--reject [--input <json>] [--wait-approval]`, `axp artifact get <id> [-o <path>]`, and `axp disconnect`.
 
 Optional Cargo features: `axp-proto` provides `rkyv` for zero-copy derives, `axp-transport` provides `sonic` for `sonic-rs` JSON handling, and `axp-client` provides `tls` (`reqwest/rustls`, enabled in `axp-cli`).
 
@@ -331,7 +331,7 @@ JSON-RPC errors include structured `error.data` (`ErrorDetail`: `kind`, `retryab
 
 ## CLI exit codes and `--json` output
 
-For `axp serve`, `connect`, `index`, `describe`, `run`, `artifact`, `disconnect`, and `state` (RFC 0010 §10):
+For `axp serve`, `connect`, `index`, `describe`, `run`, `respond`, `artifact`, `disconnect`, and `state` (RFC 0010 §10):
 
 ### Exit codes
 
@@ -340,7 +340,8 @@ For `axp serve`, `connect`, `index`, `describe`, `run`, `artifact`, `disconnect`
 | `0` | Success |
 | `1` | Runtime or remote error |
 | `2` | CLI usage or argument validation error |
-| Job exit code | Returned by `axp run` when the remote job exits non-zero (non-exit failures return `1`) |
+| `75` | Job paused awaiting approval (returned by `axp run` / `axp respond` without `--wait-approval`) |
+| Job exit code | Returned by `axp run` / `axp respond` when the remote job exits non-zero (non-exit failures return `1`) |
 
 ### `--json` output
 
@@ -350,14 +351,24 @@ For `axp serve`, `connect`, `index`, `describe`, `run`, `artifact`, `disconnect`
 | `axp connect` | `{"url", "title", "protocol_version", "session_id", "granted_tier", "replaced_session_id"?}` |
 | `axp index` | `{"entries": [{"name", "desc"}], "next_cursor"?}` |
 | `axp describe <name>` | `{"signature", "schema", "output_schema"?, "annotations"?}` |
-| `axp run <cap>` | `{"job_id", "status", "result", "artifacts", "logs"}` |
+| `axp run <cap>` | `{"job_id", "status", "result", "artifacts", "logs"}` (adds top-level `"approval_id"` and `"summary"` when `status.status == "awaiting_approval"`) |
+| `axp respond <job_id> <approval_id>` | Same as `axp run <cap>` |
 | `axp artifact get <id> -o <path>` | `{"id", "path", "content_type", "bytes", "sha256_verified"}` |
 | `axp disconnect` | `{"disconnected": true}` |
 | `axp state stop --state-dir <path>` | `{"state_dir", "stopped_keepers", "killed_groups", "finalized_jobs", "finalized_channels"}` |
 
+### Approvals (`--wait-approval` and `axp respond`)
+
+When a job pauses in `awaiting_approval` without `--wait-approval`, `axp run` (and `axp respond` if a follow-up prompt fires) exits with code `75`:
+
+- With `--json`, stdout receives the JSON object above (including `status.status == "awaiting_approval"`, `approval_id`, and `summary`) and stderr stays empty.
+- Without `--json`, stderr names `job_id`, `approval_id`, `summary`, and the exact `axp respond` command (including `--profile <name>` when a named profile is active).
+
+Use `axp respond <job_id> <approval_id> --approve|--reject [--input <json>] [--wait-approval] [--json]` to resolve a pending prompt and stream the job to completion. Pass `--wait-approval` to `axp run` or `axp respond` to stay attached while an operator or host resolves the approval externally.
+
 ### CLI profiles and state directory
 
-Client subcommands (`connect`, `index`, `describe`, `run`, `artifact get`, and `disconnect`) persist the active session under the CLI state directory:
+Client subcommands (`connect`, `index`, `describe`, `run`, `respond`, `artifact get`, and `disconnect`) persist the active session under the CLI state directory:
 
 - `AXP_CLI_STATE_DIR`: overrides the base state directory.
 - Default base state directory when `AXP_CLI_STATE_DIR` is unset:

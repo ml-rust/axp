@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_client::Client;
 use axp_proto::{
-    Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest, JobEventFrame,
-    JobPayload, JobStartRequest, JobStatusProto, ResourceRef, SessionCloseRequest, SessionId,
-    SessionOpenRequest,
+    ApprovalDecision, Capability, DescribeRequest, EnforcementTier, IndexRequest, JobAttachRequest,
+    JobEventFrame, JobId, JobPayload, JobRespondRequest, JobStartRequest, JobStatusProto,
+    JobStatusRequest, ResourceRef, SessionCloseRequest, SessionId, SessionOpenRequest,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -242,6 +242,51 @@ pub struct RunArgs {
     /// Initial inline wait window in milliseconds (default 10000; streams SSE if still running).
     #[arg(long = "wait-ms", default_value_t = 10_000)]
     pub wait_ms: u64,
+
+    /// Stay attached while awaiting approval until the job finishes.
+    #[arg(long = "wait-approval")]
+    pub wait_approval: bool,
+
+    /// Emit raw JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+
+    #[command(flatten)]
+    pub profile: ProfileArg,
+}
+
+/// Arguments for `axp respond`.
+#[derive(Debug, clap::Args)]
+pub struct RespondArgs {
+    /// Job identifier currently awaiting approval.
+    pub job_id: String,
+
+    /// Approval prompt identifier to resolve.
+    pub approval_id: String,
+
+    /// Approve the pending action.
+    #[arg(
+        long = "approve",
+        conflicts_with = "reject",
+        required_unless_present = "reject"
+    )]
+    pub approve: bool,
+
+    /// Reject the pending action.
+    #[arg(
+        long = "reject",
+        conflicts_with = "approve",
+        required_unless_present = "approve"
+    )]
+    pub reject: bool,
+
+    /// Optional JSON value matching the prompt's `input_schema`.
+    #[arg(long = "input", value_name = "JSON")]
+    pub input: Option<String>,
+
+    /// Stay attached if the job triggers a subsequent approval prompt.
+    #[arg(long = "wait-approval")]
+    pub wait_approval: bool,
 
     /// Emit raw JSON output.
     #[arg(long = "json")]
@@ -902,11 +947,66 @@ impl JobExited {
     }
 }
 
-/// Process exit code for an `axp run` error: `2` for usage errors, the job's own code when it
-/// exited, else `1`.
+/// Process exit code returned when a job pauses awaiting approval without `--wait-approval`.
+pub const EXIT_CODE_AWAITING_APPROVAL: u8 = 75;
+
+fn format_awaiting_approval_notice(
+    job_id: &str,
+    approval_id: &str,
+    summary: &str,
+    profile_name: Option<&str>,
+) -> String {
+    let profile_flag = match profile_name {
+        Some(name) => format!(" --profile {name}"),
+        None => String::new(),
+    };
+    format!(
+        "job {job_id} paused awaiting approval (approval_id={approval_id}): {summary}; respond with `axp respond {job_id} {approval_id}{profile_flag} --approve` or `--reject`"
+    )
+}
+
+/// A job paused in `awaiting_approval`. Maps to [`EXIT_CODE_AWAITING_APPROVAL`] (`75`).
+#[derive(Debug, Clone)]
+pub struct JobAwaitingApproval {
+    /// Job identifier.
+    pub job_id: String,
+    /// Pending approval prompt identifier.
+    pub approval_id: String,
+    /// Human-readable summary of the pending action.
+    pub summary: String,
+    /// Active named CLI profile, if any.
+    pub profile_name: Option<String>,
+    /// When `true` (`--json` mode), the CLI suppresses the duplicate stderr error line.
+    pub silent: bool,
+}
+
+impl std::fmt::Display for JobAwaitingApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&format_awaiting_approval_notice(
+            &self.job_id,
+            &self.approval_id,
+            &self.summary,
+            self.profile_name.as_deref(),
+        ))
+    }
+}
+
+impl std::error::Error for JobAwaitingApproval {}
+
+/// Returns `true` when `err` should exit without printing a duplicate stderr error prefix.
+pub fn is_silent_exit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<JobAwaitingApproval>()
+        .is_some_and(|e| e.silent)
+}
+
+/// Process exit code for an `axp run` / `axp respond` error: `2` for usage errors, `75` when
+/// paused awaiting approval, the job's own code when it exited, else `1`.
 pub fn run_exit_code(err: &(dyn std::error::Error + 'static)) -> std::process::ExitCode {
     if is_cli_usage_error(err) {
         return std::process::ExitCode::from(2);
+    }
+    if err.downcast_ref::<JobAwaitingApproval>().is_some() {
+        return std::process::ExitCode::from(EXIT_CODE_AWAITING_APPROVAL);
     }
     err.downcast_ref::<JobExited>().map_or(
         std::process::ExitCode::FAILURE,
@@ -956,20 +1056,116 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         Err(err) => return Err(err.into()),
     };
 
-    let mut final_status = started.status.clone();
-    let mut result_value = started.result.clone();
-    let mut artifacts = started.artifacts.clone();
+    stream_and_render_job(
+        &client,
+        &profile,
+        started.job_id,
+        started.status,
+        started.result,
+        started.artifacts,
+        args.wait_approval,
+        None,
+        args.json,
+        profile_name.as_deref(),
+    )
+    .await
+}
+
+/// Execute `axp respond`.
+pub async fn respond_job(args: RespondArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let profile_name = resolve_profile_name(args.profile.profile.as_deref())?;
+    let input_val: Option<serde_json::Value> = match args.input.as_deref() {
+        Some(raw) => Some(
+            serde_json::from_str(raw)
+                .map_err(|e| CliUsageError(format!("invalid --input JSON: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let profile = load_profile(profile_name.as_deref())?;
+    let client = client_from_profile(&profile)?;
+    let decision = if args.approve {
+        ApprovalDecision::Approve
+    } else {
+        ApprovalDecision::Reject
+    };
+    let job_id = JobId(args.job_id);
+    let mut req = JobRespondRequest::new(
+        SessionId(profile.session_id.clone()),
+        profile.cap_token.clone(),
+        job_id.clone(),
+        args.approval_id.clone(),
+        decision,
+    );
+    req.input = input_val;
+
+    // Never reopen a local profile on Unauthorized: a new session cannot own the existing job_id.
+    if let Err(err) = client.respond_job(&req).await {
+        if is_unauthorized(&err) {
+            return Err(format!(
+                "session expired or unauthorized ({err}); run `axp connect` to re-authenticate"
+            )
+            .into());
+        }
+        return Err(err.into());
+    }
+
+    stream_and_render_job(
+        &client,
+        &profile,
+        job_id,
+        None,
+        None,
+        Vec::new(),
+        args.wait_approval,
+        Some(args.approval_id.as_str()),
+        args.json,
+        profile_name.as_deref(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_and_render_job(
+    client: &Client,
+    profile: &SavedProfile,
+    job_id: JobId,
+    mut final_status: Option<JobStatusProto>,
+    mut result_value: Option<serde_json::Value>,
+    mut artifacts: Vec<axp_proto::ArtifactRef>,
+    wait_approval: bool,
+    skip_approval_id: Option<&str>,
+    json: bool,
+    profile_name: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut logs = Vec::new();
+    let mut last_notified_approval_id: Option<String> = None;
 
     let needs_stream = final_status.is_none()
         || (result_value.is_none()
-            && !matches!(final_status, Some(JobStatusProto::AwaitingApproval { .. })));
+            && !matches!(final_status, Some(JobStatusProto::AwaitingApproval { .. })))
+        || (wait_approval && matches!(final_status, Some(JobStatusProto::AwaitingApproval { .. })));
+
+    if wait_approval
+        && !json
+        && let Some(JobStatusProto::AwaitingApproval {
+            approval_id,
+            summary,
+        }) = &final_status
+    {
+        eprintln!(
+            "{}",
+            format_awaiting_approval_notice(&job_id.0, approval_id, summary, profile_name)
+        );
+        last_notified_approval_id = Some(approval_id.clone());
+    }
+
     if needs_stream {
         let mut stream = client
             .attach_job_events_stream(&JobAttachRequest::new(
                 SessionId(profile.session_id.clone()),
                 profile.cap_token.clone(),
-                started.job_id.clone(),
+                job_id.clone(),
             ))
             .await?;
         while let Some(frame) = stream.next_event().await? {
@@ -1001,6 +1197,45 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
                     summary,
                     ..
                 } => {
+                    if skip_approval_id == Some(approval_id.as_str()) {
+                        continue;
+                    }
+                    if skip_approval_id.is_some() && !wait_approval {
+                        let status_resp = client
+                            .job_status(&JobStatusRequest::new(
+                                SessionId(profile.session_id.clone()),
+                                profile.cap_token.clone(),
+                                job_id.clone(),
+                            ))
+                            .await?;
+                        let still_awaiting = matches!(
+                            &status_resp.status,
+                            JobStatusProto::AwaitingApproval {
+                                approval_id: cur,
+                                ..
+                            } if cur == &approval_id
+                        );
+                        if !still_awaiting {
+                            continue;
+                        }
+                    }
+                    if wait_approval {
+                        if !json
+                            && last_notified_approval_id.as_deref() != Some(approval_id.as_str())
+                        {
+                            eprintln!(
+                                "{}",
+                                format_awaiting_approval_notice(
+                                    &job_id.0,
+                                    &approval_id,
+                                    &summary,
+                                    profile_name
+                                )
+                            );
+                            last_notified_approval_id = Some(approval_id);
+                        }
+                        continue;
+                    }
                     final_status = Some(JobStatusProto::AwaitingApproval {
                         approval_id,
                         summary,
@@ -1021,18 +1256,52 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         summary,
     }) = &final_status
     {
-        return Err(format!(
-            "job {} paused awaiting approval (approval_id={approval_id}): {summary}",
-            started.job_id.0
-        )
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "job_id": job_id,
+                    "status": final_status,
+                    "approval_id": approval_id,
+                    "summary": summary,
+                    "result": result_value,
+                    "artifacts": artifacts,
+                    "logs": String::from_utf8_lossy(&logs),
+                }))?
+            );
+            return Err(JobAwaitingApproval {
+                job_id: job_id.0,
+                approval_id: approval_id.clone(),
+                summary: summary.clone(),
+                profile_name: profile_name.map(str::to_owned),
+                silent: true,
+            }
+            .into());
+        }
+        if !logs.is_empty() {
+            print!("{}", String::from_utf8_lossy(&logs));
+        }
+        for art in &artifacts {
+            println!(
+                "artifact: {} ({}, {} bytes)",
+                art.artifact_id, art.media_type, art.byte_len
+            );
+        }
+        return Err(JobAwaitingApproval {
+            job_id: job_id.0,
+            approval_id: approval_id.clone(),
+            summary: summary.clone(),
+            profile_name: profile_name.map(str::to_owned),
+            silent: false,
+        }
         .into());
     }
 
-    if args.json {
+    if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "job_id": started.job_id,
+                "job_id": job_id,
                 "status": final_status,
                 "result": result_value,
                 "artifacts": artifacts,
@@ -1057,24 +1326,18 @@ pub async fn run_capability(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     match final_status {
         Some(JobStatusProto::Exited { code: 0 }) => Ok(()),
         Some(JobStatusProto::Exited { code }) => Err(JobExited {
-            job_id: started.job_id.0.clone(),
+            job_id: job_id.0,
             code,
         }
         .into()),
         Some(JobStatusProto::Failed { reason, .. }) => {
-            Err(format!("job {} failed: {reason}", started.job_id.0).into())
+            Err(format!("job {} failed: {reason}", job_id.0).into())
         }
-        Some(JobStatusProto::Killed) => Err(format!("job {} was killed", started.job_id.0).into()),
-        Some(JobStatusProto::Interrupted) => Err(format!(
-            "job {} was interrupted with unknown outcome",
-            started.job_id.0
-        )
-        .into()),
-        other => Err(format!(
-            "job {} ended in unexpected state: {other:?}",
-            started.job_id.0
-        )
-        .into()),
+        Some(JobStatusProto::Killed) => Err(format!("job {} was killed", job_id.0).into()),
+        Some(JobStatusProto::Interrupted) => {
+            Err(format!("job {} was interrupted with unknown outcome", job_id.0).into())
+        }
+        other => Err(format!("job {} ended in unexpected state: {other:?}", job_id.0).into()),
     }
 }
 
