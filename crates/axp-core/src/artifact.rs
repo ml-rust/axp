@@ -389,6 +389,12 @@ impl DiskArtifactBackend {
                 if meta.id != stem {
                     continue;
                 }
+                let Ok(bin_meta) = fs::metadata(&bin_path) else {
+                    continue;
+                };
+                if bin_meta.len() != meta.byte_len {
+                    continue;
+                }
                 let modified = entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -537,6 +543,9 @@ impl ArtifactBackend for DiskArtifactBackend {
         let idx = self.read_idx();
         let meta = idx.entries.get(id)?.clone();
         let data = fs::read(self.bin_path(id)).ok()?;
+        if data.len() as u64 != meta.byte_len || sha256_hex(&data) != meta.id {
+            return None;
+        }
         Some(Artifact {
             meta,
             data: Bytes::from(data),

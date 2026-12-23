@@ -1426,10 +1426,13 @@ fn grant_matches_guarantee(grant: &RuntimeCapability, guarantee: &str) -> bool {
         "artifact.read_gate" => matches!(grant, RuntimeCapability::ArtifactRead(_)),
         "net.egress_scope" => matches!(grant, RuntimeCapability::NetConnect(_)),
         "channel.open_gate" => matches!(grant, RuntimeCapability::ChannelOpen { .. }),
-        "terminal.group_teardown" => matches!(
-            grant,
-            RuntimeCapability::ChannelOpen { kind } if kind == "terminal"
-        ),
+        "terminal.group_teardown" => {
+            matches!(grant, RuntimeCapability::PtyOpen)
+                || matches!(
+                    grant,
+                    RuntimeCapability::ChannelOpen { kind } if kind == "terminal"
+                )
+        }
         "proc.tree_teardown" => {
             matches!(
                 grant,

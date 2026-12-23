@@ -2196,6 +2196,9 @@ impl JobEngine {
         }
         let (log_notify, structured_notify) = {
             let mut job = handle.write().unwrap_or_else(|p| p.into_inner());
+            if job.status.is_terminal() {
+                return;
+            }
             job.status = final_status;
             job.finished_at = Some(SystemTime::now());
             let terminal_status = proto_status.clone();

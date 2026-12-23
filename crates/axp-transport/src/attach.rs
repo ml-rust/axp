@@ -250,28 +250,41 @@ pub(crate) async fn attach_sse(
         };
 
         let sid = axp_proto::SessionId(session_id);
-        if !state.sessions.authorize(&sid, &cap_token) {
-            return Err(AttachError::from(TransportError::Unauthorized));
-        }
         (sid, cap_token)
     };
 
-    let (has_execution_profile, is_v1) = state
-        .sessions
-        .get(&session_id)
-        .map(|handle| {
-            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
-            (
-                guard.has_profile(axp_proto::PROFILE_EXECUTION),
-                guard.is_v1(),
-            )
-        })
-        .unwrap_or((false, false));
-    if !has_execution_profile {
-        return Err(AttachError::from(axp_core::Error::NotImplemented(
-            "profile not negotiated",
-        )));
-    }
+    let is_v1 = if pending_ticket.is_some() {
+        let Some((active, has_execution_profile, is_v1)) =
+            state.sessions.get(&session_id).map(|handle| {
+                let guard = handle.read().unwrap_or_else(|p| p.into_inner());
+                (
+                    !guard.is_closing() && !guard.is_expired(),
+                    guard.has_profile(axp_proto::PROFILE_EXECUTION),
+                    guard.is_v1(),
+                )
+            })
+        else {
+            return Err(AttachError::from(TransportError::Unauthorized));
+        };
+        if !active {
+            return Err(AttachError::from(TransportError::Unauthorized));
+        }
+        if !has_execution_profile {
+            return Err(AttachError::from(axp_core::Error::NotImplemented(
+                "profile not negotiated",
+            )));
+        }
+        is_v1
+    } else {
+        let (is_v1, ()) = crate::handlers::authorize_session_with(
+            &state,
+            &session_id,
+            &cap_token,
+            Some(axp_proto::PROFILE_EXECUTION),
+            |_| (),
+        )?;
+        is_v1
+    };
 
     if is_v1 {
         crate::strict_validate::validate_job_attach_query_v1(&pairs)?;
@@ -290,12 +303,10 @@ pub(crate) async fn attach_sse(
     check_attach_format(format.as_deref(), is_v1)?;
 
     // `Last-Event-ID` identifies the last received frame, so resume from id + 1.
-    let from_offset = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|id| id.saturating_add(1))
-        .unwrap_or(query_from_offset);
+    let from_offset = match parse_last_event_id(&headers, is_v1)? {
+        Some(next) => next,
+        None => query_from_offset,
+    };
 
     let session_id = match pending_ticket {
         Some((ticket, expected_session, target)) => state
@@ -358,26 +369,13 @@ pub(crate) async fn attach_sse_post(
         }
     };
 
-    if !state.sessions.authorize(&session_id, &cap_token) {
-        return Err(AttachError::from(TransportError::Unauthorized));
-    }
-
-    let (has_execution_profile, is_v1) = state
-        .sessions
-        .get(&session_id)
-        .map(|handle| {
-            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
-            (
-                guard.has_profile(axp_proto::PROFILE_EXECUTION),
-                guard.is_v1(),
-            )
-        })
-        .unwrap_or((false, false));
-    if !has_execution_profile {
-        return Err(AttachError::from(axp_core::Error::NotImplemented(
-            "profile not negotiated",
-        )));
-    }
+    let (is_v1, ()) = crate::handlers::authorize_session_with(
+        &state,
+        &session_id,
+        &cap_token,
+        Some(axp_proto::PROFILE_EXECUTION),
+        |_| (),
+    )?;
 
     if is_v1 {
         crate::strict_validate::validate_job_attach_body_v1(&val, Some(&body[..]))?;
@@ -386,17 +384,28 @@ pub(crate) async fn attach_sse_post(
     let body: AttachPostBody = serde_json::from_value(val)
         .map_err(|e| AttachError::from(TransportError::InvalidParams(e.to_string())))?;
 
-    let from_offset = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|id| id.saturating_add(1))
-        .unwrap_or(body.from_offset);
+    let from_offset = match parse_last_event_id(&headers, is_v1)? {
+        Some(next) => next,
+        None => body.from_offset,
+    };
 
     let req = axp_proto::JobAttachRequest::new(session_id, cap_token, body.job_id)
         .with_from_offset(from_offset);
 
     stream_attach(&state, &req, body.format.as_deref(), is_v1)
+}
+
+pub(crate) fn parse_last_event_id(
+    headers: &HeaderMap,
+    _is_v1: bool,
+) -> Result<Option<u64>, TransportError> {
+    // RFC 0010 §4: HTTP headers are not strictly rejected; a malformed `Last-Event-ID`
+    // falls back to `from_offset` / `from_seq`, while a valid integer resumes at `id + 1`.
+    Ok(headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|id| id.saturating_add(1)))
 }
 
 fn stream_attach(

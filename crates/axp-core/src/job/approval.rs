@@ -295,6 +295,12 @@ impl JobEngine {
     /// different session, and [`Error::ApprovalNotFound`] if no pending approval
     /// matches `approval_id`.
     pub fn respond(&self, req: &JobRespondRequest) -> Result<JobRespondResponse> {
+        if let Some(session) = self.sessions.get(&req.session_id) {
+            let guard = session.read().unwrap_or_else(|p| p.into_inner());
+            if guard.is_closing() || guard.is_expired() {
+                return Err(Error::SessionNotFound(req.session_id.clone()));
+            }
+        }
         let handle = self.lookup_owned(&req.session_id, &req.job_id)?;
         let tx = {
             let job = handle.read().unwrap_or_else(|p| p.into_inner());

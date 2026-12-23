@@ -96,7 +96,7 @@ pub(crate) async fn state_subscribe_sse(
     // A matching ticket is consumed only after every other check passes, so a refused
     // request leaves it usable. A mismatched ticket is consumed at once.
     let mut pending_ticket = None;
-    let sid = if let Some(ticket) = ticket {
+    let (sid, cap_token) = if let Some(ticket) = ticket {
         if headers.contains_key(header::AUTHORIZATION) {
             return Err(SubscribeError::from(TransportError::Unauthorized));
         }
@@ -118,7 +118,7 @@ pub(crate) async fn state_subscribe_sse(
             .check_attach_ticket_consuming_mismatch(&ticket, expected_session.as_ref(), &target)
             .ok_or_else(|| SubscribeError::from(TransportError::Unauthorized))?;
         pending_ticket = Some((ticket, expected_session, target));
-        sid
+        (sid, String::new())
     } else {
         let cap_token = match crate::router::extract_bearer_token(&headers) {
             Some(bearer) => bearer.to_owned(),
@@ -149,25 +149,39 @@ pub(crate) async fn state_subscribe_sse(
         };
 
         let sid = axp_proto::SessionId(session_id);
-        if !state.sessions.authorize(&sid, &cap_token) {
-            return Err(SubscribeError::from(TransportError::Unauthorized));
-        }
-        sid
+        (sid, cap_token)
     };
 
-    let (has_state_profile, is_v1) = state
-        .sessions
-        .get(&sid)
-        .map(|handle| {
+    let is_v1 = if pending_ticket.is_some() {
+        let Some((active, has_state_profile, is_v1)) = state.sessions.get(&sid).map(|handle| {
             let guard = handle.read().unwrap_or_else(|p| p.into_inner());
-            (guard.has_profile(axp_proto::PROFILE_STATE), guard.is_v1())
-        })
-        .unwrap_or((false, false));
-    if !has_state_profile {
-        return Err(SubscribeError::from(axp_core::Error::NotImplemented(
-            "profile not negotiated",
-        )));
-    }
+            (
+                !guard.is_closing() && !guard.is_expired(),
+                guard.has_profile(axp_proto::PROFILE_STATE),
+                guard.is_v1(),
+            )
+        }) else {
+            return Err(SubscribeError::from(TransportError::Unauthorized));
+        };
+        if !active {
+            return Err(SubscribeError::from(TransportError::Unauthorized));
+        }
+        if !has_state_profile {
+            return Err(SubscribeError::from(axp_core::Error::NotImplemented(
+                "profile not negotiated",
+            )));
+        }
+        is_v1
+    } else {
+        let (is_v1, ()) = crate::handlers::authorize_session_with(
+            &state,
+            &sid,
+            &cap_token,
+            Some(axp_proto::PROFILE_STATE),
+            |_| (),
+        )?;
+        is_v1
+    };
 
     if is_v1 {
         crate::strict_validate::validate_state_subscribe_query_v1(&pairs)?;
@@ -180,12 +194,10 @@ pub(crate) async fn state_subscribe_sse(
         None => 0,
     };
 
-    let from_seq = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|id| id.saturating_add(1))
-        .unwrap_or(query_from_seq);
+    let from_seq = match crate::attach::parse_last_event_id(&headers, is_v1)? {
+        Some(next) => next,
+        None => query_from_seq,
+    };
 
     let sid = match pending_ticket {
         Some((ticket, expected_session, target)) => state
@@ -246,23 +258,13 @@ pub(crate) async fn state_subscribe_sse_post(
         }
     };
 
-    if !state.sessions.authorize(&sid, &cap_token) {
-        return Err(SubscribeError::from(TransportError::Unauthorized));
-    }
-
-    let (has_state_profile, is_v1) = state
-        .sessions
-        .get(&sid)
-        .map(|handle| {
-            let guard = handle.read().unwrap_or_else(|p| p.into_inner());
-            (guard.has_profile(axp_proto::PROFILE_STATE), guard.is_v1())
-        })
-        .unwrap_or((false, false));
-    if !has_state_profile {
-        return Err(SubscribeError::from(axp_core::Error::NotImplemented(
-            "profile not negotiated",
-        )));
-    }
+    let (is_v1, ()) = crate::handlers::authorize_session_with(
+        &state,
+        &sid,
+        &cap_token,
+        Some(axp_proto::PROFILE_STATE),
+        |_| (),
+    )?;
 
     if is_v1 {
         crate::strict_validate::validate_state_subscribe_body_v1(&val, Some(&body[..]))?;
@@ -271,12 +273,10 @@ pub(crate) async fn state_subscribe_sse_post(
     let body: StateSubscribePostBody = serde_json::from_value(val)
         .map_err(|e| SubscribeError::from(TransportError::InvalidParams(e.to_string())))?;
 
-    let from_seq = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|id| id.saturating_add(1))
-        .unwrap_or(body.from_seq);
+    let from_seq = match crate::attach::parse_last_event_id(&headers, is_v1)? {
+        Some(next) => next,
+        None => body.from_seq,
+    };
 
     stream_state_subscribe(&state, sid, body.prefix, from_seq)
 }

@@ -103,7 +103,7 @@ fn native_provider() -> NativeProvider {
             name: "read_file".to_string(),
             desc: "Read and output the contents of a file by path".to_string(),
             signature: "read_file(path: string): string".to_string(),
-            schema: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}),
+            schema: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
             exec: ExecutionSpec {
                 program: "cat".into(),
                 args_template: vec![

@@ -2482,10 +2482,16 @@ fn artifact_headers(meta: &ArtifactMeta) -> HeaderMap {
     if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{}\"", meta.id)) {
         headers.insert(header::ETAG, etag_val);
     }
-    if let Some(filename) = &meta.filename
-        && let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-    {
-        headers.insert(header::CONTENT_DISPOSITION, disp);
+    if let Some(filename) = &meta.filename {
+        let safe: String = filename
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\\' | ';' | '/' | '\r' | '\n') && !c.is_control())
+            .collect();
+        if !safe.is_empty()
+            && let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{safe}\""))
+        {
+            headers.insert(header::CONTENT_DISPOSITION, disp);
+        }
     }
     headers
 }
@@ -2617,7 +2623,14 @@ pub(crate) async fn get_artifact(
         );
     }
     if state.policy.enforce_artifact_read_grant {
-        let permitted = state.sessions.get(&session_id).is_some_and(|handle| {
+        let Some(handle) = state.sessions.get(&session_id) else {
+            return artifact_error_response(
+                StatusCode::UNAUTHORIZED,
+                crate::jsonrpc::UNAUTHORIZED,
+                "unauthorized",
+            );
+        };
+        let permitted = {
             let session = handle.read().unwrap_or_else(|p| p.into_inner());
             session
                 .capabilities
@@ -2626,7 +2639,7 @@ pub(crate) async fn get_artifact(
                     && session
                         .capabilities
                         .permits(&axp_core::RuntimeCapability::ArtifactRead(Some(id.clone()))))
-        });
+        };
         if !permitted {
             return artifact_error_response(
                 StatusCode::FORBIDDEN,
@@ -2672,6 +2685,13 @@ pub(crate) async fn get_artifact(
             return range_not_satisfiable_response(total_len);
         };
 
+        if slice.len() as u64 != end_exclusive - start {
+            return artifact_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::jsonrpc::INTERNAL_ERROR,
+                "artifact byte range truncated",
+            );
+        }
         let mut out_headers = artifact_headers(&meta);
         if let Ok(range_val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
             out_headers.insert(header::CONTENT_RANGE, range_val);

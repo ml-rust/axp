@@ -43,6 +43,8 @@ pub(crate) type SeqReserveHook = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 struct StateStoreInner {
     entries: BTreeMap<String, StateEntry>,
+    /// High-water revision for removed URIs so re-inserting never regresses revisions.
+    removed_revisions: BTreeMap<String, u64>,
     providers: Vec<(String, Arc<dyn StateProvider>)>,
     events: VecDeque<StateChangeEvent>,
     event_capacity: usize,
@@ -58,6 +60,7 @@ impl StateStoreInner {
     fn new(event_capacity: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
+            removed_revisions: BTreeMap::new(),
             providers: Vec::new(),
             events: VecDeque::new(),
             event_capacity: event_capacity.max(1),
@@ -229,6 +232,7 @@ impl HostStateStore {
         let content_type = content_type.into();
         let rev = {
             let mut inner = self.write_inner();
+            let prev_removed = inner.removed_revisions.remove(&uri);
             let rev = match inner.entries.entry(uri.clone()) {
                 Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
@@ -239,8 +243,9 @@ impl HostStateStore {
                 }
                 Entry::Vacant(vacant) => {
                     let key = vacant.key().clone();
-                    vacant.insert(StateEntry::new(key, content_type.clone(), 1, value));
-                    1
+                    let next_rev = prev_removed.map_or(1, |prev| prev.saturating_add(1));
+                    vacant.insert(StateEntry::new(key, content_type.clone(), next_rev, value));
+                    next_rev
                 }
             };
             inner.push_event(uri, Some(content_type), rev, StateChangeKind::Updated);
@@ -275,17 +280,22 @@ impl HostStateStore {
                     value: inner.next_seq,
                 });
             }
-            let next_rev = match inner.entries.get(&uri) {
-                Some(existing) => existing
-                    .revision
+            let prev_rev = inner
+                .entries
+                .get(&uri)
+                .map(|existing| existing.revision)
+                .or_else(|| inner.removed_revisions.get(&uri).copied());
+            let next_rev = match prev_rev {
+                Some(prev) => prev
                     .checked_add(1)
                     .filter(|&r| r <= axp_proto::MAX_SAFE_INTEGER)
                     .ok_or(crate::Error::IntegerOutOfRange {
                         field_path: "revision".to_owned(),
-                        value: existing.revision.saturating_add(1),
+                        value: prev.saturating_add(1),
                     })?,
                 None => 1,
             };
+            inner.removed_revisions.remove(&uri);
             match inner.entries.entry(uri.clone()) {
                 Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
@@ -478,12 +488,9 @@ impl HostStateStore {
         let removed = {
             let mut inner = self.write_inner();
             if let Some(old) = inner.entries.remove(uri) {
-                inner.push_event(
-                    old.uri,
-                    None,
-                    old.revision.saturating_add(1),
-                    StateChangeKind::Removed,
-                );
+                let removed_rev = old.revision.saturating_add(1);
+                inner.removed_revisions.insert(old.uri.clone(), removed_rev);
+                inner.push_event(old.uri, None, removed_rev, StateChangeKind::Removed);
                 true
             } else {
                 false
