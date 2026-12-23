@@ -1019,7 +1019,7 @@ pub(crate) async fn open_session_with_durability_and_extensions(
         };
 
     {
-        let negotiated_profiles = negotiate_profiles(
+        let mut negotiated_profiles = negotiate_profiles(
             &state.policy,
             &negotiated_version,
             req.profiles.as_ref(),
@@ -1291,6 +1291,13 @@ pub(crate) async fn open_session_with_durability_and_extensions(
                 )
             }
         };
+
+        if workspace.is_none()
+            && env_snap.is_none()
+            && let Some(exec_prof) = negotiated_profiles.get_mut(axp_proto::PROFILE_EXECUTION)
+        {
+            exec_prof.optional.retain(|m| m != "command");
+        }
 
         let has_terminal_profile = negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL);
         let resolved_caps = axp_core::expand_channel_capabilities(
