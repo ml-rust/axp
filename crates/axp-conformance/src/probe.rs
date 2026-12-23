@@ -27,6 +27,10 @@ impl Ctx<'_> {
             )));
         }
         let doc = reply.json().map_err(SuiteError::Preflight)?;
+        self.discovery_protocol_version = doc
+            .get("protocol_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         self.supported_versions = strings_of(doc.get("supported_versions"));
 
         let tiers: Vec<String> = match &self.cfg.sandbox_tier {
@@ -53,6 +57,16 @@ impl Ctx<'_> {
             )));
         };
 
+        self.negotiated_protocol_version = session
+            .open
+            .get("protocol_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.host_id = session
+            .open
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let profiles = session.open.get("profiles").and_then(Value::as_object);
         self.offered = STABLE_PROFILES
             .iter()

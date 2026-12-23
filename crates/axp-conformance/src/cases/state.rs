@@ -4,7 +4,7 @@ use axp_proto::MAX_SAFE_INTEGER;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::check::Want;
+use crate::check::{UNAUTHORIZED, Want};
 use crate::ctx::{Ctx, Session, WAIT_LIMIT, case, spec, with_session};
 use crate::http::{SseEvent, read_sse};
 use crate::report::Stop;
@@ -90,7 +90,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                     ctx.err(&rpc, &Want::reason("not_found"))?;
                 }
                 let Some(uri) = first else {
-                    return Err(Stop::skip_optional(
+                    return Err(Stop::not_applicable(
                         "the server publishes no state, so no existing URI can be read",
                     ));
                 };
@@ -117,7 +117,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                 .call_ok(&s, "state.list", json!({}), "state.list.response.json")
                 .await?;
             let Some(uri) = first_uri(&list) else {
-                return Err(Stop::skip_optional(
+                return Err(Stop::not_applicable(
                     "the server publishes no state, so a batch has no real URI",
                 ));
             };
@@ -268,6 +268,116 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                 }
                 Ok(())
             })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec("state", "revision_monotonicity", "axp.state", "0010 s8"),
+        {
+            with_session!(ctx, s, ctx.open(&[]), {
+                let list = ctx
+                    .call_ok(&s, "state.list", json!({}), "state.list.response.json")
+                    .await?;
+                let Some(uri) = first_uri(&list) else {
+                    return Err(Stop::not_applicable(
+                        "the server publishes no state, so revision monotonicity cannot be checked",
+                    ));
+                };
+                let first = ctx
+                    .call_ok(
+                        &s,
+                        "state.read",
+                        json!({ "uri": uri }),
+                        "state.read.response.json",
+                    )
+                    .await?;
+                let rev1 = first
+                    .get("revision")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| format!("state.read missing numeric revision: {first}"))?;
+                let second = ctx
+                    .call_ok(
+                        &s,
+                        "state.read",
+                        json!({ "uri": uri }),
+                        "state.read.response.json",
+                    )
+                    .await?;
+                let rev2 = second
+                    .get("revision")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| format!("state.read missing numeric revision: {second}"))?;
+                if rev2 < rev1 {
+                    return Err(
+                        format!("state revision regressed for `{uri}`: {rev2} < {rev1}").into(),
+                    );
+                }
+                if rev2 == rev1 && second.get("value") != first.get("value") {
+                    return Err(format!(
+                        "state value changed for `{uri}` without advancing revision {rev1}"
+                    )
+                    .into());
+                }
+                let filtered = ctx
+                    .call_ok(
+                        &s,
+                        "state.list",
+                        json!({ "prefix": uri }),
+                        "state.list.response.json",
+                    )
+                    .await?;
+                if let Some(entries) = filtered.get("entries").and_then(Value::as_array) {
+                    for entry in entries {
+                        let entry_uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
+                        if !entry_uri.starts_with(&uri) {
+                            return Err(format!(
+                                "state.list(prefix={uri}) returned non-matching entry `{entry_uri}`"
+                            )
+                            .into());
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "state",
+            "closed_session_cannot_access_state",
+            "axp.state",
+            "0010 s5 s8"
+        ),
+        {
+            let s = ctx.open(&[]).await?;
+            ctx.call_ok(
+                &s,
+                "session.close",
+                json!({}),
+                "session.close.response.json",
+            )
+            .await?;
+            ctx.call_err(&s, "state.list", json!({}), &Want::code(UNAUTHORIZED))
+                .await?;
+            ctx.call_err(
+                &s,
+                "state.read",
+                json!({ "uri": PRESENCE }),
+                &Want::code(UNAUTHORIZED),
+            )
+            .await?;
+            let sub = ctx
+                .send(
+                    s.authed(ctx.req(Method::POST, &ctx.url("/state/subscribe")))
+                        .json(&json!({})),
+                )
+                .await?;
+            ctx.http_err(&sub, &Want::code(UNAUTHORIZED))?;
             Ok(())
         }
     );

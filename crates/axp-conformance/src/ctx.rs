@@ -1,5 +1,7 @@
 //! State shared by every case, and the request helpers.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axp_proto::PROTOCOL_VERSION_1_0;
@@ -132,6 +134,14 @@ pub(crate) struct Ctx<'a> {
     pub members: Vec<String>,
     /// Versions that the discovery document lists.
     pub supported_versions: Vec<String>,
+    /// `protocol_version` advertised in discovery.
+    pub discovery_protocol_version: Option<String>,
+    /// `protocol_version` negotiated by the baseline session.
+    pub negotiated_protocol_version: Option<String>,
+    /// `host_id` reported by the baseline session.
+    pub host_id: Option<String>,
+    /// Operations exercised during this run.
+    exercised_ops: RefCell<BTreeSet<String>>,
     /// File that the suite wrote into the workspace, relative to its root.
     pub probe_file: Option<String>,
     /// Why the probe file is missing.
@@ -174,10 +184,22 @@ impl<'a> Ctx<'a> {
             offered: Vec::new(),
             members: Vec::new(),
             supported_versions: Vec::new(),
+            discovery_protocol_version: None,
+            negotiated_protocol_version: None,
+            host_id: None,
+            exercised_ops: RefCell::new(BTreeSet::new()),
             probe_file: None,
             probe_note: String::new(),
             cases: Vec::new(),
         })
+    }
+
+    pub(crate) fn record_op(&self, op: impl Into<String>) {
+        self.exercised_ops.borrow_mut().insert(op.into());
+    }
+
+    pub(crate) fn exercised_operations(&self) -> Vec<String> {
+        self.exercised_ops.borrow().iter().cloned().collect()
     }
 
     pub(crate) fn runs(&self, profile: &str) -> bool {
@@ -192,7 +214,9 @@ impl<'a> Ctx<'a> {
         let (status, blocking, detail) = match res {
             Ok(()) => (Status::Passed, false, None),
             Err(Stop::Fail(text)) => (Status::Failed, false, Some(text)),
+            Err(Stop::NotApplicable(reason)) => (Status::NotApplicable, false, Some(reason)),
             Err(Stop::Skip { reason, blocking }) => (Status::NotExercised, blocking, Some(reason)),
+            Err(Stop::Inconclusive(reason)) => (Status::Inconclusive, true, Some(reason)),
         };
         self.cases.push(CaseResult {
             name: spec.name.to_owned(),
@@ -215,6 +239,17 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn req(&self, method: Method, url: &str) -> RequestBuilder {
+        if let Some(rest) = url.strip_prefix(&self.base) {
+            let route = rest.split('?').next().unwrap_or("");
+            let normalized = if route.starts_with("/artifacts/") {
+                "/artifacts/{id}"
+            } else if route.is_empty() || route == "/" {
+                "/"
+            } else {
+                route
+            };
+            self.record_op(format!("http:{} {normalized}", method.as_str()));
+        }
         self.http.request(method, url).timeout(self.cfg.timeout)
     }
 
@@ -275,6 +310,7 @@ impl<'a> Ctx<'a> {
         params: &str,
         headers: &[(&str, &str)],
     ) -> Result<Rpc, String> {
+        self.record_op(format!("rpc:{method}"));
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":{},"params":{params}}}"#,
             json!(method)

@@ -174,4 +174,69 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
             Ok(())
         }
     );
+
+    case!(
+        ctx,
+        spec(
+            "artifact",
+            "content_integrity_and_dedup",
+            "axp.artifact",
+            "0010 s8"
+        ),
+        {
+            let s = ctx.open(&["artifact.read(*)"]).await?;
+            let outcome: Result<(), String> = async {
+                let id1 = upload(ctx, &s).await?;
+                let id2 = upload(ctx, &s).await?;
+                if id1 != id2 {
+                    return Err(format!(
+                        "identical artifact uploads must produce the same digest id: {id1} vs {id2}"
+                    ));
+                }
+                let reply = fetch(ctx, &s, &id1, None).await?;
+                if reply.status != 200 {
+                    return Err(format!(
+                        "GET /artifacts/{id1} expected 200, got HTTP {}",
+                        reply.status
+                    ));
+                }
+                if let Some(cl) = reply.header("content-length")
+                    && cl.parse::<usize>().ok() != Some(reply.body.len())
+                {
+                    return Err(format!(
+                        "Content-Length `{cl}` does not match body length {}",
+                        reply.body.len()
+                    ));
+                }
+                if reply.body.len() != BODY.len() {
+                    return Err(format!(
+                        "artifact length mismatch: got {} bytes, expected {}",
+                        reply.body.len(),
+                        BODY.len()
+                    ));
+                }
+                let digest = hex(&Sha256::digest(&reply.body));
+                if digest != id1 {
+                    return Err(format!(
+                        "artifact digest mismatch: body SHA-256 `{digest}` != id `{id1}`"
+                    ));
+                }
+                for invalid_range in ["bytes=10-5", "bytes=abc-def"] {
+                    let r = fetch(ctx, &s, &id1, Some(invalid_range)).await?;
+                    if r.status != 416 || !r.body.is_empty() {
+                        return Err(format!(
+                            "invalid Range `{invalid_range}` must answer 416 with empty body, got HTTP {} ({} bytes)",
+                            r.status,
+                            r.body.len()
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            ctx.close(&s).await;
+            outcome?;
+            Ok(())
+        }
+    );
 }

@@ -131,25 +131,60 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                     }
                     None => {
                         let Some(first) = listed.first() else {
-                            return Err(Stop::skip_optional(
+                            return Err(Stop::not_applicable(
                                 "no tool is configured and the index is empty, so there is nothing to describe",
                             ));
                         };
                         first.clone()
                     }
                 };
-                ctx.call_ok(
-                    &s,
-                    "axp.describe",
-                    json!({ "name": name }),
-                    "axp.describe.response.json",
-                )
-                .await?;
-                ctx.call_ok(
+                let desc = ctx
+                    .call_ok(
+                        &s,
+                        "axp.describe",
+                        json!({ "name": name }),
+                        "axp.describe.response.json",
+                    )
+                    .await?;
+                if desc
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_none_or(|sig| sig.trim().is_empty())
+                {
+                    return Err(
+                        format!("axp.describe({name}) returned empty signature: {desc}").into(),
+                    );
+                }
+                let batch = ctx
+                    .call_ok(
+                        &s,
+                        "axp.describe_batch",
+                        json!({ "names": [name] }),
+                        "axp.describe_batch.response.json",
+                    )
+                    .await?;
+                let batch_entry = batch
+                    .get("capabilities")
+                    .and_then(Value::as_object)
+                    .and_then(|caps| caps.get(&name))
+                    .ok_or_else(|| {
+                        format!(
+                            "axp.describe_batch must include listed capability `{name}`: {batch}"
+                        )
+                    })?;
+                if batch_entry.get("signature") != desc.get("signature")
+                    || batch_entry.get("schema") != desc.get("schema")
+                {
+                    return Err(format!(
+                        "axp.describe_batch({name}) disagrees with axp.describe({name}): {batch_entry} vs {desc}"
+                    )
+                    .into());
+                }
+                ctx.call_err(
                     &s,
                     "axp.describe_batch",
-                    json!({ "names": [name] }),
-                    "axp.describe_batch.response.json",
+                    json!({ "names": ["conformance.no-such-name"] }),
+                    &Want::reason("not_found"),
                 )
                 .await?;
                 Ok(())

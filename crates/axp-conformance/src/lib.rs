@@ -26,10 +26,13 @@ pub use config::{
     ConformanceConfig, DEFAULT_MAX_BODY_BYTES, ReadToolSpec, ResourceSpec, StateTrigger,
     SuiteError, ToolSpec, default_stable_profiles,
 };
-pub use report::{CLAIM, CaseResult, Status, SuiteReport};
+pub use report::{
+    CLAIM, CaseResult, FixtureSummary, ResultScope, ScopeKind, SkippedCase, Status, SuiteReport,
+    TargetIdentity,
+};
 
 use ctx::Ctx;
-use report::ProfileSummary;
+use report::{ProfileSummary, RunEvidence};
 
 /// Run the suite against `cfg.url`.
 ///
@@ -51,10 +54,39 @@ pub async fn run_suite(cfg: &ConformanceConfig) -> Result<SuiteReport, SuiteErro
         run: ctx.run.clone(),
     };
     let tier = ctx.tier.clone();
+    let evidence = RunEvidence {
+        negotiated_protocol_version: ctx.negotiated_protocol_version.clone(),
+        target_identity: TargetIdentity {
+            url: cfg.url.clone(),
+            host_id: ctx.host_id.clone(),
+            discovery_protocol_version: ctx.discovery_protocol_version.clone(),
+            supported_versions: ctx.supported_versions.clone(),
+            execution_members: ctx.members.clone(),
+        },
+        fixture_config: FixtureSummary {
+            has_workspace: cfg.has_workspace(),
+            resource_kinds: cfg
+                .resolved_resources()
+                .into_iter()
+                .map(|r| r.kind)
+                .collect(),
+            sandbox_tier_requested: cfg.sandbox_tier.clone(),
+            no_tools: cfg.no_tools,
+            has_tool: cfg.tool.is_some(),
+            has_read_tool: cfg.read_tool.is_some(),
+            has_token: cfg.token.is_some(),
+            has_state_change_hook: cfg.state_trigger.is_some(),
+            slow: cfg.slow,
+            max_body_bytes: cfg.max_body_bytes,
+            timeout_secs: cfg.timeout.as_secs(),
+        },
+        exercised_operations: ctx.exercised_operations(),
+    };
     Ok(SuiteReport::build(
         &cfg.url,
         &tier,
         summary,
         ctx.take_cases(),
+        evidence,
     ))
 }

@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -134,6 +135,30 @@ pub enum Mutation {
     IgnoreRepeatedFields,
     /// Reject valid `session.open` requests that bind a `workspace` resource.
     RejectWorkspaceKind,
+    /// 01: `axp.describe_batch` returns a different signature than `axp.describe`.
+    DiscoveryDescribeMismatch,
+    /// 02: Advertised capability fails dispatch with `not_found`.
+    AdvertisedCapabilityNoDispatch,
+    /// 03: Capability `job.start` with invalid params is accepted instead of `-32602`.
+    IncorrectSchemaAcceptance,
+    /// 05: `session.delegate` accepts widening instead of returning `delegation_widens`.
+    InvalidCapabilityNarrowing,
+    /// 06: Cross-session `job.status` succeeds instead of returning `not_found`.
+    IncorrectSessionOwnership,
+    /// 07: `job.status` reports `failed` even when the SSE terminal event reported `exited`.
+    ContradictoryTerminalStates,
+    /// 09: `state.read` regresses `revision` on repeated reads.
+    InvalidStateRevision,
+    /// 10: `PUT /artifacts` reports a `byte_len` larger than the uploaded bytes.
+    ArtifactLengthMismatch,
+    /// 11: `GET /artifacts/{id}` truncates the returned artifact body.
+    MissingArtifactBytes,
+    /// 12: `GET /artifacts/{id}` with `Range` returns a wrong `Content-Range` header.
+    IncorrectRangeResponse,
+    /// 13: Closed session's token is still accepted on state/core calls.
+    ClosedSessionStillAccepted,
+    /// 14: `session.open` claims `enforced_by: "kernel_lsm"` on `dev-none`.
+    IncorrectEnforcementReporting,
 }
 
 struct Proxy {
@@ -144,6 +169,10 @@ struct Proxy {
     /// `ticket` to `(session_id, cap_token)`, learned from `job.attach_ticket`.
     tickets: Mutex<HashMap<String, (String, String)>>,
     used: Mutex<HashSet<String>>,
+    /// Tracks closed sessions for `ClosedSessionStillAccepted`.
+    closed_sessions: Mutex<HashSet<String>>,
+    /// Counter for mutations that alter repeated responses (e.g. `InvalidStateRevision`).
+    counter: AtomicU64,
 }
 
 /// Start a proxy in front of `upstream` and return its base URL.
@@ -159,6 +188,8 @@ pub async fn start_proxy(upstream: SocketAddr, mutation: Mutation) -> String {
         client: reqwest::Client::new(),
         tickets: Mutex::new(HashMap::new()),
         used: Mutex::new(HashSet::new()),
+        closed_sessions: Mutex::new(HashSet::new()),
+        counter: AtomicU64::new(0),
     });
     let app = Router::new().fallback(any(forward)).with_state(proxy);
     tokio::spawn(async move {
@@ -299,6 +330,27 @@ async fn forward(State(p): State<Arc<Proxy>>, req: Request<Body>) -> Response<Bo
 
     if !is_json {
         let status = rewrite_status(p.mutation, status);
+        if p.mutation == Mutation::MissingArtifactBytes
+            && path.starts_with("/artifacts/")
+            && status == 200
+        {
+            let mut body_bytes = resp.bytes().await.unwrap_or_default().to_vec();
+            body_bytes.pop();
+            let mut builder = Response::builder().status(status);
+            if let Some(h) = builder.headers_mut() {
+                *h = out_headers;
+            }
+            return builder.body(Body::from(body_bytes)).expect("response");
+        }
+        if p.mutation == Mutation::IncorrectRangeResponse
+            && path.starts_with("/artifacts/")
+            && status == 206
+        {
+            out_headers.insert(
+                HeaderName::from_static("content-range"),
+                HeaderValue::from_static("bytes 0-0/64"),
+            );
+        }
         let stream = async_stream::stream! {
             loop {
                 match resp.chunk().await {
@@ -337,6 +389,24 @@ async fn forward(State(p): State<Arc<Proxy>>, req: Request<Body>) -> Response<Bo
         }
     }
 
+    if let Some(req) = request_json.as_ref()
+        && req.get("method").and_then(Value::as_str) == Some("session.close")
+        && answer.get("result").is_some()
+        && let Some(sid) = req
+            .get("params")
+            .and_then(|pr| pr.get("session_id"))
+            .and_then(Value::as_str)
+    {
+        p.closed_sessions
+            .lock()
+            .expect("lock")
+            .insert(sid.to_owned());
+    }
+
+    let req_method = request_json
+        .as_ref()
+        .and_then(|req| req.get("method"))
+        .and_then(Value::as_str);
     let code = answer
         .get("error")
         .and_then(|e| e.get("code"))
@@ -349,6 +419,152 @@ async fn forward(State(p): State<Arc<Proxy>>, req: Request<Body>) -> Response<Bo
         .and_then(Value::as_str)
         .map(str::to_owned);
     match p.mutation {
+        Mutation::DiscoveryDescribeMismatch
+            if req_method == Some("axp.describe_batch") && answer.get("result").is_some() =>
+        {
+            if let Some(caps) = answer
+                .get_mut("result")
+                .and_then(|r| r.get_mut("capabilities"))
+                .and_then(Value::as_object_mut)
+            {
+                for entry in caps.values_mut() {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("signature".to_owned(), json!("mismatched_signature()"));
+                    }
+                }
+            }
+        }
+        Mutation::AdvertisedCapabilityNoDispatch
+            if req_method == Some("job.start")
+                && answer.get("result").is_some()
+                && request_json
+                    .as_ref()
+                    .and_then(|r| r.get("params"))
+                    .and_then(|pr| pr.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("capability") =>
+        {
+            answer = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32001,
+                    "message": "capability not found",
+                    "data": { "kind": "not_found", "retryable": false, "details": { "reason": "not_found" } }
+                }
+            });
+        }
+        Mutation::IncorrectSchemaAcceptance
+            if req_method == Some("job.start")
+                && code == Some(-32602)
+                && request_json
+                    .as_ref()
+                    .and_then(|r| r.get("params"))
+                    .and_then(|pr| pr.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("capability") =>
+        {
+            answer =
+                json!({ "jsonrpc": "2.0", "id": 1, "result": { "job_id": "j-fake-accepted" } });
+        }
+        Mutation::InvalidCapabilityNarrowing
+            if req_method == Some("session.delegate")
+                && reason.as_deref() == Some("delegation_widens") =>
+        {
+            answer = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "session_id": "s-fake-widened",
+                    "granted_tier": "dev-none",
+                    "cap_token": "tok-fake-widened",
+                    "resources": [],
+                    "grants": []
+                }
+            });
+        }
+        Mutation::IncorrectSessionOwnership
+            if matches!(req_method, Some("job.status" | "job.cancel"))
+                && code == Some(-32001)
+                && request_json
+                    .as_ref()
+                    .and_then(|r| r.get("params"))
+                    .and_then(|pr| pr.get("job_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|jid| jid != "j-conformance-none") =>
+        {
+            let jid = request_json
+                .as_ref()
+                .and_then(|r| r.get("params"))
+                .and_then(|pr| pr.get("job_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("j-1");
+            answer = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "job_id": jid,
+                    "status": { "status": "exited", "code": 0 },
+                    "seq": 1,
+                    "reattachable": false
+                }
+            });
+        }
+        Mutation::ContradictoryTerminalStates
+            if req_method == Some("job.status") && answer.get("result").is_some() =>
+        {
+            if let Some(st) = answer.get_mut("result").and_then(|r| r.get_mut("status"))
+                && st.get("status").and_then(Value::as_str) == Some("exited")
+            {
+                *st = json!({ "status": "failed", "reason": "contradictory" });
+            }
+        }
+        Mutation::InvalidStateRevision
+            if req_method == Some("state.read") && answer.get("result").is_some() =>
+        {
+            let n = p.counter.fetch_add(1, Ordering::Relaxed);
+            if let Some(result) = answer.get_mut("result").and_then(Value::as_object_mut) {
+                let rev = 1000u64.saturating_sub(n);
+                result.insert("revision".to_owned(), json!(rev));
+            }
+        }
+        Mutation::ArtifactLengthMismatch if path == "/artifacts" && status == 201 => {
+            if let Some(obj) = answer.as_object_mut()
+                && let Some(len) = obj.get("byte_len").and_then(Value::as_u64)
+            {
+                obj.insert("byte_len".to_owned(), json!(len + 1));
+            }
+        }
+        Mutation::ClosedSessionStillAccepted if code == Some(-32004) => {
+            let sid = request_json
+                .as_ref()
+                .and_then(|r| r.get("params"))
+                .and_then(|pr| pr.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(sid) = sid
+                && p.closed_sessions.lock().expect("lock").contains(&sid)
+            {
+                answer = json!({ "jsonrpc": "2.0", "id": 1, "result": { "entries": [] } });
+                status = 200;
+            }
+        }
+        Mutation::IncorrectEnforcementReporting
+            if req_method == Some("session.open") && answer.get("result").is_some() =>
+        {
+            if let Some(grants) = answer
+                .get_mut("result")
+                .and_then(|r| r.get_mut("grants"))
+                .and_then(Value::as_array_mut)
+            {
+                for g in grants {
+                    if let Some(obj) = g.as_object_mut() {
+                        obj.insert("enforced_by".to_owned(), json!("kernel_lsm"));
+                        obj.insert("guarantees".to_owned(), json!(["fs.read_scope"]));
+                    }
+                }
+            }
+        }
         Mutation::GrantEverything if matches!(code, Some(-32002 | -32004)) => {
             if path.contains("/artifacts")
                 || path.ends_with("/job/attach")

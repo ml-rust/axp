@@ -291,6 +291,49 @@ async fn delegation(ctx: &mut Ctx<'_>) {
             Ok(())
         }
     );
+
+    case!(
+        ctx,
+        spec(
+            "authorization",
+            "delegate_scoped_grant_narrowing",
+            "axp.core",
+            "0010 s7"
+        ),
+        {
+            if !ctx.runs("axp.artifact") {
+                return Err(Stop::not_applicable(
+                    "axp.artifact is not offered/run, so artifact.read narrowing is not applicable",
+                ));
+            }
+            let digest = "a".repeat(64);
+            let specific = format!("artifact.read({digest})");
+            let parent = ctx.open(&["artifact.read(*)"]).await?;
+            let outcome: Result<(), String> = async {
+                let child_res = ctx
+                    .call_ok(
+                        &parent,
+                        "session.delegate",
+                        json!({ "capabilities": [specific] }),
+                        "session.delegate.response.json",
+                    )
+                    .await?;
+                let child = crate::ctx::session_from(child_res)?;
+                ctx.call_err(
+                    &child,
+                    "session.delegate",
+                    json!({ "capabilities": ["artifact.read(*)"] }),
+                    &Want::reason("delegation_widens"),
+                )
+                .await
+                .map_err(|e| format!("narrowed child must not widen artifact.read back to *: {e}"))
+            }
+            .await;
+            ctx.close(&parent).await;
+            outcome?;
+            Ok(())
+        }
+    );
 }
 
 async fn credentials(ctx: &mut Ctx<'_>) {

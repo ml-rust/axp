@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use super::authorization::need_command_jobs;
-use crate::check::Want;
+use crate::check::{INVALID_PARAMS, Want};
 use crate::ctx::{Ctx, Session, case, spec, with_session};
 use crate::http::{SseEvent, pct, read_sse};
 use crate::report::Stop;
@@ -354,7 +354,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                 let path = ctx.workspace_path(&file);
                 (read.name, json!({ (read.path_param.as_str()): path }))
             } else if ctx.cfg.no_tools {
-                return Err(Stop::skip_optional(
+                return Err(Stop::not_applicable(
                     "the caller declared that the server has no capability",
                 ));
             } else {
@@ -375,6 +375,222 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                 if status.get("status").and_then(Value::as_str) != Some("exited") {
                     return Err(format!("the capability job ended with {status}").into());
                 }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "execution",
+            "unknown_capability_rejected",
+            "axp.execution",
+            "0010 s5"
+        ),
+        {
+            let ghost = "conformance_no_such_capability";
+            let grant = format!("tool:{ghost}");
+            with_session!(ctx, s, ctx.open(&[grant.as_str()]), {
+                let job = json!({
+                    "kind": "capability",
+                    "name": ghost,
+                    "params": {},
+                });
+                let rpc = ctx.call(&s, "job.start", job).await?;
+                if rpc.error().is_none() {
+                    return Err(format!(
+                        "job.start for unregistered capability `{ghost}` must fail, got {}",
+                        rpc.body
+                    )
+                    .into());
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "execution",
+            "capability_schema_validation",
+            "axp.execution",
+            "0010 s4 s5"
+        ),
+        {
+            let Some(read) = ctx.cfg.read_tool.clone() else {
+                return Err(Stop::not_applicable(
+                    "no --read-tool / --builtin-tools configured for schema validation check",
+                ));
+            };
+            let grant = format!("tool:{}", read.name);
+            let grants: Vec<&str> = if ctx.has_workspace() {
+                vec![grant.as_str(), "fs.read($workspace)"]
+            } else {
+                vec![grant.as_str()]
+            };
+            with_session!(ctx, s, ctx.open(&grants), {
+                let missing_param = json!({
+                    "kind": "capability",
+                    "name": read.name,
+                    "params": {},
+                });
+                ctx.call_err(&s, "job.start", missing_param, &Want::code(INVALID_PARAMS))
+                    .await
+                    .map_err(|e| format!("missing required param must be rejected: {e}"))?;
+                let wrong_type = json!({
+                    "kind": "capability",
+                    "name": read.name,
+                    "params": { (read.path_param.as_str()): 12345 },
+                });
+                ctx.call_err(&s, "job.start", wrong_type, &Want::code(INVALID_PARAMS))
+                    .await
+                    .map_err(|e| format!("wrong param type must be rejected: {e}"))?;
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "execution",
+            "terminal_state_integrity",
+            "axp.execution",
+            "0010 s5"
+        ),
+        {
+            need_command_jobs(ctx)?;
+            with_session!(ctx, s, ctx.open(&["proc.spawn"]), {
+                let job = ctx.run_command(&s, "echo terminal-check").await?;
+                let url = attach_url(ctx, &s, &job.job_id, "&from_offset=0");
+                let mut stream = ctx
+                    .open_stream(s.authed(ctx.req(Method::GET, &url)))
+                    .await?;
+                let events = read_sse(&mut stream, crate::ctx::WAIT_LIMIT, &|e| {
+                    e.iter().any(|ev| {
+                        ev.json()
+                            .ok()
+                            .and_then(|v| {
+                                v.get("kind")
+                                    .and_then(Value::as_str)
+                                    .map(|k| k == "terminal")
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .await?;
+                check_frames(ctx, &events.events)?;
+                let mut terminal_count = 0usize;
+                let mut terminal_status: Option<Value> = None;
+                for (idx, ev) in events.events.iter().enumerate() {
+                    let frame = ev.json()?;
+                    if frame.get("job_id").and_then(Value::as_str) != Some(job.job_id.as_str()) {
+                        return Err(format!(
+                            "event attributed to wrong job_id: {frame} (want {})",
+                            job.job_id
+                        )
+                        .into());
+                    }
+                    if frame.get("kind").and_then(Value::as_str) == Some("terminal") {
+                        terminal_count += 1;
+                        terminal_status = frame.get("status").cloned();
+                        if idx + 1 != events.events.len() {
+                            return Err(format!(
+                                "events appeared after terminal frame in stream for {}",
+                                job.job_id
+                            )
+                            .into());
+                        }
+                    }
+                }
+                if terminal_count != 1 {
+                    return Err(
+                        format!("expected exactly 1 terminal event, got {terminal_count}").into(),
+                    );
+                }
+                let status_resp = ctx
+                    .call_ok(
+                        &s,
+                        "job.status",
+                        json!({ "job_id": job.job_id }),
+                        "job.status.response.json",
+                    )
+                    .await?;
+                if status_resp.get("status") != terminal_status.as_ref() {
+                    return Err(format!(
+                        "job.status disagrees with terminal event: status={status_resp} vs terminal={terminal_status:?}"
+                    )
+                    .into());
+                }
+                // Cancelling an already-terminal job must not alter its terminal status.
+                let _ = ctx
+                    .call(&s, "job.cancel", json!({ "job_id": job.job_id }))
+                    .await?;
+                let after = ctx
+                    .call_ok(
+                        &s,
+                        "job.status",
+                        json!({ "job_id": job.job_id }),
+                        "job.status.response.json",
+                    )
+                    .await?;
+                if after.get("status") != status_resp.get("status") {
+                    return Err(format!(
+                        "terminal status mutated after cancel: before={status_resp} after={after}"
+                    )
+                    .into());
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    );
+
+    case!(
+        ctx,
+        spec(
+            "execution",
+            "invalid_resume_offset",
+            "axp.execution",
+            "0010 s8"
+        ),
+        {
+            need_command_jobs(ctx)?;
+            with_session!(ctx, s, ctx.open(&["proc.spawn"]), {
+                let job = ctx.run_command(&s, "echo resume-check").await?;
+                let bad_get_url = attach_url(ctx, &s, &job.job_id, "&from_offset=not-a-number");
+                let reply = ctx
+                    .send(s.authed(ctx.req(Method::GET, &bad_get_url)))
+                    .await?;
+                ctx.http_err(&reply, &Want::code(INVALID_PARAMS))
+                    .map_err(|e| format!("GET /job/attach with invalid from_offset: {e}"))?;
+                let overflow_get_url = attach_url(
+                    ctx,
+                    &s,
+                    &job.job_id,
+                    &format!("&from_offset={}", axp_proto::MAX_SAFE_INTEGER + 1),
+                );
+                let overflow_get = ctx
+                    .send(s.authed(ctx.req(Method::GET, &overflow_get_url)))
+                    .await?;
+                ctx.http_err(&overflow_get, &Want::reason("integer_out_of_range"))
+                    .map_err(|e| format!("GET /job/attach with >2^53-1 from_offset: {e}"))?;
+                let post = ctx
+                    .send(
+                        s.authed(ctx.req(Method::POST, &ctx.url("/job/attach")))
+                            .json(&json!({
+                                "job_id": job.job_id,
+                                "from_offset": axp_proto::MAX_SAFE_INTEGER + 1
+                            })),
+                    )
+                    .await?;
+                ctx.http_err(&post, &Want::reason("integer_out_of_range"))
+                    .map_err(|e| format!("POST /job/attach with >2^53-1 from_offset: {e}"))?;
                 Ok(())
             })?;
             Ok(())
