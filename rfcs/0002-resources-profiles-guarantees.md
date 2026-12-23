@@ -203,7 +203,7 @@ pub struct GrantReport {
 
 | Guarantee | Applies to | Scope & property | Does not guarantee | `0.2.0` runtime |
 | --- | --- | --- | --- | --- |
-| `fs.read_scope` | `fs.read(...)` | Sandboxed child processes read only `fs.read` paths (`0.1.0` sessions also allow the workspace root). | Does not sandbox trusted in-process callbacks. | `os` under `kernel-lsm` and `process-token` |
+| `fs.read_scope` | `fs.read(...)` | Sandboxed child processes read only `fs.read` paths (`0.1.0` sessions also allow the workspace root). | Does not sandbox trusted in-process callbacks. Does not cover the host tier's fixed read baseline of system program and library paths (see `docs/THREAT-MODEL.md`, Known limits). | `os` under `kernel-lsm` and `process-token` |
 | `fs.write_scope` | `fs.write(...)` | Sandboxed child processes write only `fs.write` paths within the OS sandbox boundary (inheritable fds closed on spawn). | Does not sandbox trusted in-process callbacks or prevent host-side side effects outside the child process. | `os` under `kernel-lsm` and `process-token` |
 | `proc.spawn_gate` | `proc.spawn` | Runtime starts a `command` job only when `proc.spawn` is granted. | Does not prevent a started process from spawning descendants unless the OS sandbox restricts it. | `runtime` |
 | `tool.gate` | `tool:*` | Runtime invokes a `capability` job only when `tool:<name>` is granted. | Does not sandbox the implementation or side effects of a trusted in-process callback. | `runtime` |
