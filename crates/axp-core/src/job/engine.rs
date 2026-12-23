@@ -2088,9 +2088,46 @@ impl JobEngine {
             }
         }
 
-        // Reap the process with a bounded wait so a wedged child cannot hang the drainer.
-        let wait_result = tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await;
-        if wait_result.is_err() {
+        // Both pipes at EOF does not mean the child has exited: it may have closed or
+        // redirected its own stdio (`exec >file 2>&1`) and still be running. Unless it was
+        // already killed, keep waiting for its exit while still honouring cancellation and
+        // the job timeout.
+        let mut exited = None;
+        if !(cancelled || timed_out || overflowed) {
+            enum AfterEof {
+                Exited(std::io::Result<std::process::ExitStatus>),
+                Cancelled,
+                TimedOut,
+            }
+            // Exit first: a process that has already exited is reported by its exit status,
+            // even if a cancel or the timeout fires at the same moment. A dropped cancel
+            // sender counts as a cancel, as in the drain loop above.
+            let after_eof = tokio::select! {
+                biased;
+                res = child.wait() => AfterEof::Exited(res),
+                _ = &mut cancel_rx => AfterEof::Cancelled,
+                _ = sleep_or_pending(&mut timeout_sleep), if timeout_sleep.is_some() => {
+                    AfterEof::TimedOut
+                }
+            };
+            match after_eof {
+                AfterEof::Exited(res) => exited = Some(res),
+                AfterEof::Cancelled => {
+                    cancelled = true;
+                    kill_child_tree(&mut child, &pg_guard);
+                }
+                AfterEof::TimedOut => {
+                    timed_out = true;
+                    kill_child_tree(&mut child, &pg_guard);
+                }
+            }
+        }
+        // Reap a killed process with a bounded wait so a wedged child cannot hang the drainer.
+        let wait_result = match exited {
+            Some(res) => Some(res),
+            None => tokio::time::timeout(WAIT_TIMEOUT, child.wait()).await.ok(),
+        };
+        if wait_result.is_none() {
             kill_child_tree(&mut child, &pg_guard);
         }
         pg_guard.disarm();
@@ -2114,15 +2151,15 @@ impl JobEngine {
             JobStatus::Killed
         } else {
             match wait_result {
-                Ok(Ok(es)) => match es.code() {
+                Some(Ok(es)) => match es.code() {
                     Some(c) => JobStatus::Exited { code: c },
                     None => JobStatus::Killed,
                 },
-                Ok(Err(e)) => JobStatus::Failed {
+                Some(Err(e)) => JobStatus::Failed {
                     reason: e.to_string(),
                     detail: None,
                 },
-                Err(_) => JobStatus::Failed {
+                None => JobStatus::Failed {
                     reason: "timed out waiting for child exit".into(),
                     detail: Some(timeout_error_detail(timeout_retryable)),
                 },
@@ -6554,6 +6591,53 @@ mod tests {
                 detail: Some(timeout_error_detail(false)),
             }
         );
+    }
+
+    /// A command that closes its own stdio keeps running until it exits; it is not
+    /// reaped (and reported failed) a moment after its pipes reach EOF.
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
+    async fn command_that_closes_its_stdio_runs_to_its_exit() {
+        let h = harness();
+        let req = command_req(&h.session_id, "exec >/dev/null 2>&1; sleep 3; exit 7");
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Exited { code: 7 });
+    }
+
+    /// The job timeout still applies after the pipes reach EOF.
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
+    async fn command_that_closes_its_stdio_still_times_out() {
+        let mut h = harness();
+        h.engine = h.engine.with_job_timeout(Some(Duration::from_millis(500)));
+        let req = command_req(&h.session_id, "exec >/dev/null 2>&1; sleep 30");
+        let id = h.engine.start(&req).await.expect("start");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(
+            status,
+            JobStatus::Failed {
+                reason: "job timed out".into(),
+                detail: Some(timeout_error_detail(false)),
+            }
+        );
+    }
+
+    /// Cancellation still applies after the pipes reach EOF.
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "needs a Unix shell and programs")]
+    async fn command_that_closes_its_stdio_can_be_cancelled() {
+        let h = harness();
+        let req = command_req(&h.session_id, "exec >/dev/null 2>&1; sleep 30");
+        let id = h.engine.start(&req).await.expect("start");
+        // Let the shell close its pipes before cancelling.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cancel_req =
+            axp_proto::JobCancelRequest::new(h.session_id.clone(), "ct_test", id.clone());
+        let resp = h.engine.cancel(&cancel_req).expect("cancel");
+        assert!(resp.ok, "cancel should return ok=true for a running job");
+        let status = poll_terminal(&h.engine, &id).await;
+        assert_eq!(status, JobStatus::Killed);
     }
 
     #[cfg(feature = "codemode")]
