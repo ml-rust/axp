@@ -47,9 +47,8 @@ impl Ctx<'_> {
         }
         let Some(session) = opened else {
             return Err(SuiteError::Preflight(format!(
-                "the server refused a baseline session. Check --token, --workspace (it must \
-                 exist on the host of the server and lie under its workspace root) and \
-                 --sandbox-tier (the server must offer the tier). Answers: {}",
+                "the server refused a baseline session. Check --token, --workspace / --resource / \
+                 --no-resources and --sandbox-tier (the server must offer the tier). Answers: {}",
                 errors.join(" | ")
             )));
         };
@@ -77,6 +76,10 @@ impl Ctx<'_> {
 
     /// Write the probe file into the workspace through a command job.
     pub(crate) async fn write_probe_file(&mut self) {
+        if !self.has_workspace() {
+            self.probe_note = "the run has no bound workspace".to_owned();
+            return;
+        }
         if !self.runs("axp.execution") || !self.has_member("command") {
             self.probe_note = "the run has no command jobs".to_owned();
             return;

@@ -46,7 +46,8 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
             "0010 s6"
         ),
         {
-            let s = ctx.open(&["proc.spawn", "fs.read($workspace)"]).await?;
+            let baseline = ctx.baseline_grants();
+            let s = ctx.open(&baseline).await?;
             ctx.close(&s).await;
             let granted = s
                 .open
@@ -55,6 +56,9 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                 .unwrap_or("");
             if granted != ctx.tier {
                 return Err(format!("asked for tier `{}`, granted `{granted}`", ctx.tier).into());
+            }
+            if !ctx.has_workspace() {
+                return Ok(());
             }
             let grants = s
                 .open
@@ -121,7 +125,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
             );
             let s = ctx.open_with(params).await?;
             ctx.close(&s).await;
-            if ctx.tier == "dev-none" {
+            if ctx.tier == "dev-none" && ctx.has_workspace() {
                 let params = merged(
                     &ctx.open_params(&["fs.read($workspace)"]),
                     json!({ "required_guarantees": ["fs.read_scope"] }),

@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use axp_conformance::{
-    ClientCheckConfig, ConformanceConfig, ReadToolSpec, StateTrigger, SuiteError, ToolSpec,
-    client_scenarios, default_stable_profiles, run_client_check, run_suite,
+    ClientCheckConfig, ConformanceConfig, ReadToolSpec, ResourceSpec, StateTrigger, SuiteError,
+    ToolSpec, client_scenarios, default_stable_profiles, run_client_check, run_suite,
 };
 use clap::Parser;
 
@@ -29,7 +29,17 @@ struct Cli {
     /// Workspace directory on the host of the server. It must exist there.
     /// The suite writes `.axp-conformance-probe.txt` into it.
     #[arg(long)]
-    workspace: String,
+    workspace: Option<String>,
+    /// Typed resource binding for sessions (`KIND:ID`). Repeat the flag for more.
+    #[arg(
+        long = "resource",
+        value_name = "KIND:ID",
+        conflicts_with = "no_resources"
+    )]
+    resources: Vec<String>,
+    /// Open sessions with no resources (for resource-free servers).
+    #[arg(long, conflicts_with_all = ["workspace", "resources"])]
+    no_resources: bool,
     /// Tier of the suite sessions: kernel-lsm, process-token, container or dev-none.
     /// Without it the suite tries kernel-lsm, process-token and dev-none in turn.
     #[arg(long)]
@@ -76,7 +86,28 @@ struct Cli {
 }
 
 fn config(cli: &Cli) -> Result<ConformanceConfig, SuiteError> {
-    let mut cfg = ConformanceConfig::new(&cli.url, &cli.workspace)
+    let base = if cli.no_resources {
+        ConformanceConfig::resource_free(&cli.url)
+    } else if !cli.resources.is_empty() {
+        let mut resolved =
+            Vec::with_capacity(cli.resources.len() + usize::from(cli.workspace.is_some()));
+        if let Some(ws) = &cli.workspace {
+            resolved.push(ResourceSpec {
+                kind: "workspace".to_owned(),
+                id: ws.clone(),
+            });
+        }
+        for raw in &cli.resources {
+            resolved.push(ResourceSpec::parse(raw)?);
+        }
+        ConformanceConfig::new(&cli.url, cli.workspace.as_deref().unwrap_or(""))
+            .with_resources(resolved)
+    } else if let Some(ws) = &cli.workspace {
+        ConformanceConfig::new(&cli.url, ws)
+    } else {
+        ConformanceConfig::resource_free(&cli.url)
+    };
+    let mut cfg = base
         .with_profiles(cli.profiles.clone().unwrap_or_else(default_stable_profiles))
         .with_long_command(&cli.long_command)
         .with_max_body_bytes(cli.max_body_bytes)

@@ -155,10 +155,14 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
             .await;
             ctx.close(&s).await;
             outcome?;
-            let nested = merged(
-                &ctx.open_params(&[]),
-                json!({ "resources": [{ "kind": "workspace", "id": ctx.cfg.workspace, "x-note": "n" }] }),
-            );
+            let nested = if let Some(res) = ctx.cfg.resolved_resources().into_iter().next() {
+                merged(
+                    &ctx.open_params(&[]),
+                    json!({ "resources": [{ "kind": res.kind, "id": res.id, "x-note": "n" }] }),
+                )
+            } else {
+                merged(&ctx.open_params(&[]), json!({ "x-note": "n" }))
+            };
             let s = ctx.open_with(nested).await?;
             ctx.close(&s).await;
             Ok(())
@@ -169,7 +173,11 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
         ctx,
         spec("strict", "nested_unknown_field", "axp.core", "0010 s4"),
         {
-            let resources = json!([{ "kind": "workspace", "id": ctx.cfg.workspace, "bogus": 1 }]);
+            let (kind, id) = ctx.cfg.resolved_resources().into_iter().next().map_or_else(
+                || ("workspace".to_owned(), "default".to_owned()),
+                |r| (r.kind, r.id),
+            );
+            let resources = json!([{ "kind": kind, "id": id, "bogus": 1 }]);
             let params = merged(&ctx.open_params(&[]), json!({ "resources": resources }));
             ctx.open_err(
                 params,
@@ -177,7 +185,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
             )
             .await?;
             with_session!(ctx, s, ctx.open(&[]), {
-                let extra = json!({ "resources": [{ "kind": "workspace", "id": ctx.cfg.workspace, "bogus": 1 }] });
+                let extra = json!({ "resources": [{ "kind": kind, "id": id, "bogus": 1 }] });
                 ctx.call_err(
                     &s,
                     "session.delegate",
@@ -197,7 +205,12 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
         {
             for field in ["workspace", "features"] {
                 let value = if field == "workspace" {
-                    json!(ctx.cfg.workspace)
+                    let ws = if ctx.cfg.workspace.is_empty() {
+                        "default"
+                    } else {
+                        &ctx.cfg.workspace
+                    };
+                    json!(ws)
                 } else {
                     json!(["x"])
                 };
@@ -695,16 +708,19 @@ async fn repeated_fields(ctx: &mut Ctx<'_>) {
         spec("strict", "repeated_field_nested", "axp.core", "0010 s4"),
         {
             let want = Want::reason("duplicate_field");
-            let ws = json!(ctx.cfg.workspace);
+            let (kind, id) = ctx.cfg.resolved_resources().into_iter().next().map_or_else(
+                || ("workspace".to_owned(), "default".to_owned()),
+                |r| (r.kind, r.id),
+            );
+            let kind = json!(kind);
+            let id = json!(id);
             let entries = [
                 (
-                    format!(r#""resources":[{{"kind":"workspace","id":{ws},"id":{ws}}}]"#),
+                    format!(r#""resources":[{{"kind":{kind},"id":{id},"id":{id}}}]"#),
                     "/resources/0/id",
                 ),
                 (
-                    format!(
-                        r#""resources":[{{"kind":"workspace","id":{ws},"x-note":1,"x-note":2}}]"#
-                    ),
+                    format!(r#""resources":[{{"kind":{kind},"id":{id},"x-note":1,"x-note":2}}]"#),
                     "/resources/0/x-note",
                 ),
             ];
@@ -720,8 +736,7 @@ async fn repeated_fields(ctx: &mut Ctx<'_>) {
             ctx.err(&rpc, &want.clone().path("/profiles/axp.core").versions())
                 .map_err(|e| format!("session.open profiles: {e}"))?;
             with_session!(ctx, s, ctx.open(&[]), {
-                let members =
-                    format!(r#""resources":[{{"kind":"workspace","id":{ws},"id":{ws}}}]"#);
+                let members = format!(r#""resources":[{{"kind":{kind},"id":{id},"id":{id}}}]"#);
                 let rpc = ctx.call_text(&s, "session.delegate", &members).await?;
                 ctx.err(&rpc, &want.clone().path("/resources/0/id"))
                     .map_err(|e| format!("session.delegate: {e}"))?;

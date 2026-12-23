@@ -132,6 +132,8 @@ pub enum Mutation {
     HostOriginIgnored,
     /// Keep the last of two equal names in a body or a query, as a parser that ignores repeats.
     IgnoreRepeatedFields,
+    /// Reject valid `session.open` requests that bind a `workspace` resource.
+    RejectWorkspaceKind,
 }
 
 struct Proxy {
@@ -364,6 +366,47 @@ async fn forward(State(p): State<Arc<Proxy>>, req: Request<Body>) -> Response<Bo
         Mutation::IgnoreUnknownFields if reason.as_deref() == Some("unknown_field") => {
             answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
             status = 200;
+        }
+        Mutation::RejectWorkspaceKind
+            if answer.get("result").is_some()
+                && let Some(req) = request_json.as_ref()
+                && req.get("method").and_then(Value::as_str) == Some("session.open") =>
+        {
+            let binds_workspace = req
+                .get("params")
+                .and_then(|p| p.get("resources"))
+                .and_then(Value::as_array)
+                .is_some_and(|resources| {
+                    resources
+                        .iter()
+                        .any(|r| r.get("kind").and_then(Value::as_str) == Some("workspace"))
+                });
+            if binds_workspace {
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                answer = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32004,
+                        "message": "resource kind not supported",
+                        "data": {
+                            "details": {
+                                "reason": "resource_kind_unsupported",
+                                "path": "/resources/0/kind"
+                            }
+                        }
+                    }
+                });
+                status = StatusCode::BAD_REQUEST.as_u16();
+            } else if let Some(optional) = answer
+                .get_mut("result")
+                .and_then(|r| r.get_mut("profiles"))
+                .and_then(|p| p.get_mut("axp.execution"))
+                .and_then(|e| e.get_mut("optional"))
+                .and_then(Value::as_array_mut)
+            {
+                optional.retain(|v| v.as_str() != Some("command"));
+            }
         }
         _ => {}
     }

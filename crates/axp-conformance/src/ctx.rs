@@ -315,10 +315,28 @@ impl<'a> Ctx<'a> {
 
     // ── Sessions ───────────────────────────────────────────────────────────────
 
+    pub(crate) fn has_workspace(&self) -> bool {
+        self.cfg.has_workspace()
+    }
+
+    pub(crate) fn baseline_grants(&self) -> Vec<&'static str> {
+        if self.has_workspace() {
+            vec!["proc.spawn", "fs.read($workspace)"]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) fn open_params(&self, grants: &[&str]) -> Value {
+        let resources: Vec<Value> = self
+            .cfg
+            .resolved_resources()
+            .into_iter()
+            .map(|r| json!({ "kind": r.kind, "id": r.id }))
+            .collect();
         json!({
             "protocol_version": PROTOCOL_VERSION_1_0,
-            "resources": [{ "kind": "workspace", "id": self.cfg.workspace }],
+            "resources": resources,
             "sandbox_tier": self.tier,
             "capabilities": grants,
         })

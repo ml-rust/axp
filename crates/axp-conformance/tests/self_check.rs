@@ -2,7 +2,7 @@
 
 mod common;
 
-use axp_conformance::{CLAIM, run_suite};
+use axp_conformance::{CLAIM, ConformanceConfig, run_suite};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_router_is_conformant() {
@@ -63,6 +63,24 @@ async fn a_transparent_proxy_changes_nothing() {
         report.conformant,
         "Missing: {:?}\n{}",
         report.missing,
+        common::describe_problems(&report)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resource_free_server_passes_conformance() {
+    let server = common::start_server().await;
+    let url = common::start_proxy(server.addr, common::Mutation::RejectWorkspaceKind).await;
+    let cfg = ConformanceConfig::resource_free(url)
+        .with_token(common::BOOTSTRAP_TOKEN)
+        .with_sandbox_tier("dev-none")
+        .with_no_tools()
+        .with_state_trigger(server.state_trigger.clone());
+    let report = run_suite(&cfg).await.expect("the suite runs");
+    let failures = common::failed(&report);
+    assert!(
+        failures.is_empty(),
+        "resource-free server had failures: {failures:?}\n{}",
         common::describe_problems(&report)
     );
 }

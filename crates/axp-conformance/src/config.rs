@@ -101,6 +101,40 @@ pub struct ReadToolSpec {
     pub path_param: String,
 }
 
+/// A typed resource binding for `session.open` (`<kind>:<id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceSpec {
+    /// Resource kind, for example `workspace` or `project`.
+    pub kind: String,
+    /// Resource identifier.
+    pub id: String,
+}
+
+impl ResourceSpec {
+    /// Parse a `<kind>:<id>` resource specification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SuiteError::Config`] when `raw` has no colon, or when either
+    /// kind or id is empty.
+    pub fn parse(raw: &str) -> Result<Self, SuiteError> {
+        let Some((kind, id)) = raw.split_once(':') else {
+            return Err(SuiteError::Config(format!(
+                "invalid --resource `{raw}`: expected KIND:ID"
+            )));
+        };
+        if kind.is_empty() || id.is_empty() {
+            return Err(SuiteError::Config(format!(
+                "invalid --resource `{raw}`: kind and id must be non-empty"
+            )));
+        }
+        Ok(Self {
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+        })
+    }
+}
+
 /// Configuration for running the URL-targeted AXP `1.0` conformance suite.
 #[derive(Debug, Clone)]
 pub struct ConformanceConfig {
@@ -110,6 +144,9 @@ pub struct ConformanceConfig {
     pub token: Option<String>,
     /// Workspace directory on the host of the server. The suite binds it in every session.
     pub workspace: String,
+    /// Explicit resource bindings for every session. When `None`, falls back to
+    /// `workspace` if non-empty, or no resources otherwise.
+    pub resources: Option<Vec<ResourceSpec>>,
     /// Tier for the sessions of the suite. `None` picks the first tier that the server grants
     /// out of `kernel-lsm`, `process-token` and `dev-none`.
     pub sandbox_tier: Option<String>,
@@ -141,6 +178,7 @@ impl ConformanceConfig {
             url: url.into(),
             token: None,
             workspace: workspace.into(),
+            resources: None,
             sandbox_tier: None,
             profiles: default_stable_profiles(),
             tool: None,
@@ -152,6 +190,49 @@ impl ConformanceConfig {
             state_trigger: None,
             timeout: Duration::from_secs(15),
         }
+    }
+
+    /// Build a resource-free configuration for `url` with all four stable profiles.
+    #[must_use]
+    pub fn resource_free(url: impl Into<String>) -> Self {
+        Self::new(url, "").with_no_resources()
+    }
+
+    /// Set explicit resource bindings for every session.
+    #[must_use]
+    pub fn with_resources(mut self, resources: Vec<ResourceSpec>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    /// Open every session with no bound resources.
+    #[must_use]
+    pub fn with_no_resources(mut self) -> Self {
+        self.resources = Some(Vec::new());
+        self
+    }
+
+    /// Resolved resource list sent in `session.open`.
+    #[must_use]
+    pub fn resolved_resources(&self) -> Vec<ResourceSpec> {
+        if let Some(resources) = &self.resources {
+            return resources.clone();
+        }
+        if !self.workspace.is_empty() {
+            return vec![ResourceSpec {
+                kind: "workspace".to_owned(),
+                id: self.workspace.clone(),
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Whether the resolved resource list includes a `workspace` resource.
+    #[must_use]
+    pub fn has_workspace(&self) -> bool {
+        self.resolved_resources()
+            .iter()
+            .any(|r| r.kind == "workspace")
     }
 
     /// Set the bootstrap bearer token.
@@ -289,5 +370,54 @@ mod tests {
             .with_profiles(vec!["axp.state".into(), "axp.state".into()]);
         let list = cfg.validated_profiles().expect("valid profiles");
         assert_eq!(list, vec!["axp.core".to_owned(), "axp.state".to_owned()]);
+    }
+
+    #[test]
+    fn resource_spec_parse_valid_and_invalid() {
+        let parsed = ResourceSpec::parse("project:demo").expect("valid resource");
+        assert_eq!(parsed.kind, "project");
+        assert_eq!(parsed.id, "demo");
+
+        let with_colon_in_id = ResourceSpec::parse("workspace:/tmp:a").expect("colon in id");
+        assert_eq!(with_colon_in_id.kind, "workspace");
+        assert_eq!(with_colon_in_id.id, "/tmp:a");
+
+        for bad in ["missing_colon", ":empty_kind", "empty_id:", ":"] {
+            assert!(
+                ResourceSpec::parse(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_resources_modes() {
+        let ws = ConformanceConfig::new("http://x", "/w");
+        assert!(ws.has_workspace());
+        assert_eq!(
+            ws.resolved_resources(),
+            vec![ResourceSpec {
+                kind: "workspace".to_owned(),
+                id: "/w".to_owned(),
+            }]
+        );
+
+        let free = ConformanceConfig::resource_free("http://x");
+        assert!(!free.has_workspace());
+        assert!(free.resolved_resources().is_empty());
+
+        let typed =
+            ConformanceConfig::resource_free("http://x").with_resources(vec![ResourceSpec {
+                kind: "project".to_owned(),
+                id: "p1".to_owned(),
+            }]);
+        assert!(!typed.has_workspace());
+        assert_eq!(
+            typed.resolved_resources(),
+            vec![ResourceSpec {
+                kind: "project".to_owned(),
+                id: "p1".to_owned(),
+            }]
+        );
     }
 }

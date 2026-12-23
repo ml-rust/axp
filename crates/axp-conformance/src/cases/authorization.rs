@@ -76,16 +76,18 @@ async fn rights(ctx: &mut Ctx<'_>) {
                     .await?;
                 Ok(())
             })?;
-            with_session!(ctx, s, ctx.open(&["proc.spawn"]), {
-                let before = ctx.count_events(&s, "job_started").await?;
-                let wider = json!({ "kind": "command", "command": "echo x", "capabilities": ["fs.write($workspace)"] });
-                ctx.call_err(&s, "job.start", wider, &Want::code(DENIED))
-                    .await?;
-                if ctx.count_events(&s, "job_started").await? != before {
-                    return Err("a job that asked for an unheld grant was started".into());
-                }
-                Ok(())
-            })?;
+            if ctx.has_workspace() {
+                with_session!(ctx, s, ctx.open(&["proc.spawn"]), {
+                    let before = ctx.count_events(&s, "job_started").await?;
+                    let wider = json!({ "kind": "command", "command": "echo x", "capabilities": ["fs.write($workspace)"] });
+                    ctx.call_err(&s, "job.start", wider, &Want::code(DENIED))
+                        .await?;
+                    if ctx.count_events(&s, "job_started").await? != before {
+                        return Err("a job that asked for an unheld grant was started".into());
+                    }
+                    Ok(())
+                })?;
+            }
             Ok(())
         }
     );
@@ -103,7 +105,8 @@ async fn rights(ctx: &mut Ctx<'_>) {
                 return Err(Stop::skip_optional("axp.execution does not run"));
             }
             let (name, params) = denial_tool(ctx)?;
-            with_session!(ctx, s, ctx.open(&["proc.spawn", "fs.read($workspace)"]), {
+            let baseline = ctx.baseline_grants();
+            with_session!(ctx, s, ctx.open(&baseline), {
                 ctx.call_err(
                     &s,
                     "job.start",
@@ -128,6 +131,9 @@ async fn rights(ctx: &mut Ctx<'_>) {
         {
             if !ctx.runs("axp.execution") {
                 return Err(Stop::skip_optional("axp.execution does not run"));
+            }
+            if !ctx.has_workspace() {
+                return Err(Stop::skip("the run has no bound workspace"));
             }
             let Some(read) = ctx.cfg.read_tool.clone() else {
                 return Err(if ctx.cfg.no_tools {
@@ -189,6 +195,9 @@ async fn rights(ctx: &mut Ctx<'_>) {
             if !ctx.runs("axp.execution") {
                 return Err(Stop::skip_optional("axp.execution does not run"));
             }
+            if !ctx.has_workspace() {
+                return Err(Stop::skip("the run has no bound workspace"));
+            }
             let Some(read) = ctx.cfg.read_tool.clone() else {
                 return Err(Stop::skip_optional("no read capability is configured"));
             };
@@ -235,9 +244,11 @@ async fn delegation(ctx: &mut Ctx<'_>) {
                     &widen,
                 )
                 .await?;
-                let foreign = json!({ "resources": [{ "kind": "workspace", "id": format!("{}/../axp-conformance-foreign", ctx.cfg.workspace) }] });
-                ctx.call_err(&s, "session.delegate", foreign, &widen)
-                    .await?;
+                if ctx.has_workspace() {
+                    let foreign = json!({ "resources": [{ "kind": "workspace", "id": format!("{}/../axp-conformance-foreign", ctx.cfg.workspace) }] });
+                    ctx.call_err(&s, "session.delegate", foreign, &widen)
+                        .await?;
+                }
                 Ok(())
             })?;
             Ok(())

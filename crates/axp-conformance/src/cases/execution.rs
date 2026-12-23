@@ -363,20 +363,20 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
                 ));
             };
             let grant = format!("tool:{name}");
-            with_session!(
-                ctx,
-                s,
-                ctx.open(&[grant.as_str(), "fs.read($workspace)"]),
-                {
-                    let job = json!({ "kind": "capability", "name": name, "params": params });
-                    let id = ctx.start_job(&s, job).await?;
-                    let status = ctx.wait_terminal(&s, &id).await?;
-                    if status.get("status").and_then(Value::as_str) != Some("exited") {
-                        return Err(format!("the capability job ended with {status}").into());
-                    }
-                    Ok(())
+            let grants: Vec<&str> = if ctx.has_workspace() {
+                vec![grant.as_str(), "fs.read($workspace)"]
+            } else {
+                vec![grant.as_str()]
+            };
+            with_session!(ctx, s, ctx.open(&grants), {
+                let job = json!({ "kind": "capability", "name": name, "params": params });
+                let id = ctx.start_job(&s, job).await?;
+                let status = ctx.wait_terminal(&s, &id).await?;
+                if status.get("status").and_then(Value::as_str) != Some("exited") {
+                    return Err(format!("the capability job ended with {status}").into());
                 }
-            )?;
+                Ok(())
+            })?;
             Ok(())
         }
     );

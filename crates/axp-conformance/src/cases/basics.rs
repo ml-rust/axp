@@ -16,6 +16,28 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
             "0010 s3"
         ),
         {
+            if !ctx.has_workspace() {
+                let s = ctx.open(&[]).await?;
+                ctx.close(&s).await;
+                let resources = s
+                    .open
+                    .get("resources")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| format!("resources must be an array: {}", s.open))?;
+                for want in ctx.cfg.resolved_resources() {
+                    if !resources.iter().any(|r| {
+                        r.get("kind").and_then(Value::as_str) == Some(want.kind.as_str())
+                            && r.get("id").and_then(Value::as_str) == Some(want.id.as_str())
+                    }) {
+                        return Err(format!(
+                            "the bound resource `{}:{}` is missing from resources: {}",
+                            want.kind, want.id, s.open
+                        )
+                        .into());
+                    }
+                }
+                return Ok(());
+            }
             let s = ctx.open(&["proc.spawn", "fs.read($workspace)"]).await?;
             ctx.close(&s).await;
             let resources = s

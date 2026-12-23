@@ -23,8 +23,8 @@ pub use client::{
     client_scenarios, run_client_check,
 };
 pub use config::{
-    ConformanceConfig, DEFAULT_MAX_BODY_BYTES, ReadToolSpec, StateTrigger, SuiteError, ToolSpec,
-    default_stable_profiles,
+    ConformanceConfig, DEFAULT_MAX_BODY_BYTES, ReadToolSpec, ResourceSpec, StateTrigger,
+    SuiteError, ToolSpec, default_stable_profiles,
 };
 pub use report::{CLAIM, CaseResult, Status, SuiteReport};
 
