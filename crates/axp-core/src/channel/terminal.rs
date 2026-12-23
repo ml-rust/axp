@@ -337,13 +337,14 @@ pub(crate) fn spawn_terminal_pty(
     egress_policy: &EgressPolicy,
     egress_state: &EgressRuntimeState,
     spawn_log: Option<&axp_sandbox::SpawnLog>,
+    limits: axp_sandbox::ResourceLimits,
 ) -> Result<(
     Arc<dyn ChannelSource>,
     PtyHandle,
     Option<PreparedTerminalProxy>,
 )> {
-    let policy =
-        crate::job::build_sandbox_policy(tier, Some(workspace), capabilities).with_tty(true);
+    let policy = crate::job::build_sandbox_policy(tier, Some(workspace), capabilities, limits)
+        .with_tty(true);
 
     let use_egress = policy.egress_proxy && tier != EnforcementTier::DevNone;
     let (fd_guard, password) = if use_egress {
@@ -552,6 +553,7 @@ pub(crate) async fn spawn_terminal_pty(
     validated: &ValidatedTerminalParams,
     _egress_policy: &EgressPolicy,
     _egress_state: &EgressRuntimeState,
+    limits: axp_sandbox::ResourceLimits,
 ) -> Result<(
     Arc<dyn ChannelSource>,
     axp_sandbox::windows::WindowsPtyHandle,
@@ -560,8 +562,8 @@ pub(crate) async fn spawn_terminal_pty(
 )> {
     const GRANT: &str = "channel.open(terminal)";
     let resolved_cwd = validated.cwd.clone();
-    let policy =
-        crate::job::build_sandbox_policy(tier, Some(workspace), capabilities).with_tty(true);
+    let policy = crate::job::build_sandbox_policy(tier, Some(workspace), capabilities, limits)
+        .with_tty(true);
     crate::job::require_windows_tier(tier)?;
     let argv = resolve_windows_argv(&validated.argv, &resolved_cwd)?;
     let application_name = PathBuf::from(&argv[0]);

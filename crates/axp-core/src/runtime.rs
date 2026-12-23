@@ -439,6 +439,13 @@ impl AxpRuntime {
         self.engine.set_approve_capabilities(caps);
     }
 
+    /// Set the resource limits applied to every sandboxed job and terminal
+    /// (`axp serve --job-limit`).
+    pub fn set_job_limits(&self, limits: axp_sandbox::ResourceLimits) {
+        self.engine.set_job_limits(limits);
+        self.channels.set_job_limits(limits);
+    }
+
     /// Builder form of [`Self::set_approve_capabilities`].
     #[must_use]
     pub fn with_approve_capabilities(self, caps: CapabilitySet) -> Self {

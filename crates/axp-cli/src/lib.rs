@@ -141,6 +141,13 @@ pub struct ServeArgs {
     #[arg(long = "max-capability", value_name = "CAP")]
     pub max_capabilities: Vec<String>,
 
+    /// Resource limit for every sandboxed job and terminal, as `KEY=VALUE` (repeatable).
+    /// Keys: `cpu` (seconds), `nofile`, `fsize`, `core`, `data` (bytes, with an optional
+    /// `K`/`M`/`G`/`T` suffix). `none` sets no limit. Each is clamped to the server's own
+    /// hard limit. Example: `--job-limit fsize=2G --job-limit data=none`.
+    #[arg(long = "job-limit", value_name = "KEY=VALUE")]
+    pub job_limits: Vec<String>,
+
     /// Capabilities whose matching jobs require approval before running (repeatable).
     /// Example: `--approve proc.spawn` or `--approve tool:deploy`.
     #[arg(long = "approve", value_name = "CAP")]
@@ -707,6 +714,11 @@ fn build_server_policy_with_env(
         policy = policy
             .with_max_capabilities_wire(wire)
             .map_err(|e| invalid_input(format!("invalid --max-capability: {e}")))?;
+    }
+    if !args.job_limits.is_empty() {
+        policy = policy
+            .with_job_limits_wire(&args.job_limits)
+            .map_err(|e| invalid_input(format!("invalid --job-limit: {e}")))?;
     }
     if !args.approve_capabilities.is_empty() {
         let wire: Vec<axp_proto::Capability> = args
@@ -1473,6 +1485,35 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--max-capability"), "{msg}");
         assert!(msg.contains("tool:<name>"), "{msg}");
+    }
+
+    #[test]
+    fn job_limit_reaches_the_policy_and_a_bad_one_names_the_flag() {
+        let cli = Cli::try_parse_from([
+            "axp",
+            "serve",
+            "--job-limit",
+            "fsize=2G",
+            "--job-limit",
+            "data=none",
+        ])
+        .expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(args.job_limits, ["fsize=2G", "data=none"]);
+        build_server_policy(&args).expect("valid job limits");
+
+        let cli =
+            Cli::try_parse_from(["axp", "serve", "--job-limit", "memory=1G"]).expect("parse serve");
+        let Some(Command::Serve(args)) = cli.command else {
+            panic!("expected serve");
+        };
+        let msg = build_server_policy(&args)
+            .expect_err("unknown key")
+            .to_string();
+        assert!(msg.contains("--job-limit"), "{msg}");
+        assert!(msg.contains("memory=1G"), "{msg}");
     }
 
     #[test]
