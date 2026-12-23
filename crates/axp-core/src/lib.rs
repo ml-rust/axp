@@ -52,6 +52,7 @@ pub use artifact::{
     DiskArtifactBackend, InMemoryArtifactBackend, is_valid_artifact_id, sha256_hex,
 };
 pub use auth::{CapToken, TokenDigest};
+pub use axp_sandbox::ResourceLimits;
 #[cfg(target_os = "windows")]
 pub use axp_sandbox::windows::journal::ensure_protected_owner_system_dacl;
 #[cfg(target_os = "windows")]

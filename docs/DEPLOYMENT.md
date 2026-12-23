@@ -54,7 +54,7 @@ axp serve \
 
 MCP clients need the bootstrap token too. An embedder can turn on MCP sessions without a token (`ServerPolicy::with_allow_unauthenticated_mcp_auto_session`, off by default, no `axp serve` flag). The server then accepts only connections from the same machine with a loopback `Host` and no `Origin`. Every program on that machine can connect, so leave it off on a shared host.
 
-**Resource limits:** a sandboxed job has limits for CPU time, open files, file size and core dumps. Linux and Windows also limit memory. macOS has no working memory limit for a process, so a job there can use up the memory of the machine. Run jobs that you do not trust in a virtual machine (`axp.environment` with `env-vz`), or on Linux.
+**Resource limits:** a sandboxed job has limits for CPU time, open files, file size and core dumps. Linux and Windows also limit memory. `--job-limit` changes them (table above). macOS has no working memory limit for a process, so a job there can use up the memory of the machine. Run jobs that you do not trust in a virtual machine (`axp.environment` with `env-vz`), or on Linux.
 
 ## 4. Durability and keeper reattachment
 
@@ -162,6 +162,7 @@ cp -a /var/lib/axp/state "/var/lib/axp/state.bak.$(date +%Y%m%d%H%M%S)"
 | `--default-workspace <PATH>` | None | Each session that names no workspace gets a new empty directory under this path. The server removes it when the session ends. |
 | `--default-sandbox-tier <TIER>` | None | Tier for sessions that name no tier. |
 | `--max-capability <CAP>` | None | Ceiling on the grants of a session (repeatable). `session.open` fails when it asks for a grant that no listed capability covers. `$workspace` stands for the session's workspace, so `--max-capability 'fs.read($workspace)'` keeps reads inside it. `--workspace-root` limits only the workspace, not the other grants. |
+| `--job-limit <KEY=VALUE>` | `cpu=300`, `nofile=1024`, `fsize=256M`, `core=0`, `data=2G` | Resource limits for every sandboxed job and terminal (repeatable). Keys not given keep their default. `none` sets no limit, so the child inherits the server's own. Each limit is clamped to the server's hard limit, so a job never gets more than the server has. Example: `--job-limit fsize=2G --job-limit data=none`. |
 | `--default-capability <CAP>` | None | Grant given when `session.open` names no capabilities (repeatable). Name a tool as `tool:<name>`. The server does not start with a bare tool name. |
 | `--approve <CAP>` | None | Require pre-spawn `job.respond` approval for jobs that need a matching grant (repeatable). Supports `proc.spawn` (command jobs) and `tool:<name>` (capability jobs); other capability kinds are rejected at startup. |
 | `--windows-appcontainer-mode <MODE>` | `auto` | Windows only: AppContainer mode (`auto`, `lpac`, or `standard`). `lpac` requires Less Privileged AppContainer and fails closed instead of falling back to Standard AppContainer. |

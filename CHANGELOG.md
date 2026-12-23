@@ -20,6 +20,7 @@ The first stable protocol release, currently in public beta as `1.0.0-beta.N`. F
 - `axp serve --allow-code-jobs` to opt in to WebAssembly `code` jobs.
 - `axp serve --max-capability <CAP>` (repeatable) to cap the capabilities a session can request (for example, `--max-capability 'fs.read($workspace)'` keeps file reads inside the workspace).
 - `axp serve --approve <CAP>` (repeatable) to require interactive approval before starting command jobs (`proc.spawn`) or specific tools (`tool:<name>`), in addition to tools marked `requires_approval`. Rejected or timed-out jobs fail cleanly without spawning a process, and `code` jobs cannot bypass approval gates.
+- `axp serve --job-limit KEY=VALUE` (repeatable) to change the resource limits of sandboxed jobs and terminals (`cpu`, `nofile`, `fsize`, `core`, `data`; `none` for no limit). Each limit stays clamped to the server's own hard limit. `ServerPolicy::with_job_limits_wire` and `AxpRuntime::set_job_limits` do the same for embedders.
 - `axp serve --windows-appcontainer-mode <auto|lpac|standard>` on Windows so operators can require Less Privileged AppContainer (`lpac`) and fail closed instead of falling back to Standard AppContainer.
 - Durable session audit logs (`--state-dir`) now persist across server restarts, record an `audit_truncated` marker and `truncated` flag when old entries roll off, and support cursor pagination via `after_seq` and `limit` (with per-event sequence numbers and `has_more`).
 - Denied jobs now appear in the session audit log as `job_denied` events naming the missing capability.

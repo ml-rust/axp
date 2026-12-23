@@ -49,6 +49,7 @@ use axp_proto::{
     ArtifactRef, EnforcementTier, JobAttachRequest, JobCancelRequest, JobCancelResponse,
     JobEventFrame, JobId, JobPayload, JobStartRequest, JobStartResponse, JobStatusProto, SessionId,
 };
+use axp_sandbox::ResourceLimits;
 #[cfg(not(target_os = "windows"))]
 use axp_sandbox::SandboxError;
 use axp_sandbox::SandboxPolicy;
@@ -240,6 +241,7 @@ struct CodeCapabilityContext {
     sessions: SessionStore,
     registry: Arc<RwLock<ProviderRegistry>>,
     approve_capabilities: Arc<RwLock<CapabilitySet>>,
+    job_limits: ResourceLimits,
     capabilities: CapabilitySet,
     workspace: Workspace,
     tier: EnforcementTier,
@@ -311,6 +313,8 @@ pub struct JobEngine {
     pub(super) approve_capabilities: Arc<RwLock<CapabilitySet>>,
     /// Independent timeout for waiting on pre-spawn `job.respond` approval.
     pub(super) approval_timeout: Option<Duration>,
+    /// Resource limits for every sandboxed child (`axp serve --job-limit`).
+    job_limits: Arc<RwLock<ResourceLimits>>,
     /// Active job completion notifiers for `cancel_for_session_and_wait`.
     pub(super) active_tasks: Arc<Mutex<HashMap<JobId, tokio::sync::watch::Sender<bool>>>>,
     /// Shared runtime egress policy.
@@ -369,6 +373,7 @@ impl JobEngine {
             next_approval_seq: Arc::new(AtomicU64::new(0)),
             approve_capabilities: Arc::new(RwLock::new(CapabilitySet::default())),
             approval_timeout: Some(super::approval::DEFAULT_APPROVAL_TIMEOUT),
+            job_limits: Arc::new(RwLock::new(ResourceLimits::default())),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             egress_state: Arc::new(EgressRuntimeState::new(&default_policy)),
             egress_policy: Arc::new(RwLock::new(default_policy)),
@@ -390,6 +395,18 @@ impl JobEngine {
             .approve_capabilities
             .write()
             .unwrap_or_else(|p| p.into_inner()) = caps;
+    }
+
+    /// Set the resource limits applied to every sandboxed child
+    /// (`axp serve --job-limit`). Each limit is still clamped to the server's
+    /// own hard limit when the child starts.
+    pub fn set_job_limits(&self, limits: ResourceLimits) {
+        *self.job_limits.write().unwrap_or_else(|p| p.into_inner()) = limits;
+    }
+
+    /// The resource limits applied to every sandboxed child.
+    pub fn job_limits(&self) -> ResourceLimits {
+        *self.job_limits.read().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Override the pre-spawn approval wait timeout (`None` disables the timeout).
@@ -845,7 +862,8 @@ impl JobEngine {
                     let cmd_line =
                         axp_sandbox::windows::process::format_cmd_command_line(&cmd_exe, command)
                             .map_err(|e| map_windows_sandbox_error("proc.spawn", e))?;
-                    let policy = build_sandbox_policy(tier, Some(ws), &effective_caps);
+                    let policy =
+                        build_sandbox_policy(tier, Some(ws), &effective_caps, self.job_limits());
                     if approval.is_none() {
                         let reattach_cfg = self
                             .reattach
@@ -896,7 +914,8 @@ impl JobEngine {
                 {
                     let mut cmd = tokio::process::Command::new("sh");
                     cmd.arg("-c").arg(command);
-                    let policy = build_sandbox_policy(tier, Some(ws), &effective_caps);
+                    let policy =
+                        build_sandbox_policy(tier, Some(ws), &effective_caps, self.job_limits());
                     (cmd, policy, approval, false)
                 }
             }
@@ -968,6 +987,7 @@ impl JobEngine {
                             tier,
                             cwd.as_deref(),
                             params,
+                            self.job_limits(),
                         )?;
                         if req.dry_run {
                             let mut preview = serde_json::json!({
@@ -1547,6 +1567,7 @@ impl JobEngine {
             sessions: self.sessions.clone(),
             registry: self.registry.clone(),
             approve_capabilities: Arc::clone(&self.approve_capabilities),
+            job_limits: self.job_limits(),
             capabilities: code_job.capabilities,
             workspace: code_job.workspace,
             tier: code_job.tier,
@@ -2623,6 +2644,7 @@ pub(crate) fn build_sandbox_policy(
     tier: EnforcementTier,
     workspace: Option<&Workspace>,
     capabilities: &CapabilitySet,
+    limits: ResourceLimits,
 ) -> SandboxPolicy {
     let mut fs_read = Vec::new();
     let mut fs_write = Vec::new();
@@ -2668,6 +2690,7 @@ pub(crate) fn build_sandbox_policy(
         }
     }
     SandboxPolicy::from_parts(tier, fs_read, fs_write, allow_proc_spawn, egress_proxy)
+        .with_limits(limits)
 }
 
 /// Convert a runtime [`LogStream`] to its wire form.
@@ -3222,6 +3245,7 @@ fn prepare_subprocess_capability(
     tier: EnforcementTier,
     cwd: Option<&std::path::Path>,
     params: &serde_json::Value,
+    limits: ResourceLimits,
 ) -> Result<(ResolvedCommand, SandboxPolicy)> {
     let mut resolved = provider.resolve(meta.local_name, params)?;
     if meta.provider_id == "native" && meta.local_name == "read_file" {
@@ -3268,7 +3292,7 @@ fn prepare_subprocess_capability(
 
     // Running a named tool spawns its single resolved program; `tool:<name>`
     // authorizes that spawn even without the broad `proc.spawn` grant.
-    let mut policy = build_sandbox_policy(tier, workspace, capabilities);
+    let mut policy = build_sandbox_policy(tier, workspace, capabilities, limits);
     policy.allow_proc_spawn = true;
     Ok((resolved, policy))
 }
@@ -3461,6 +3485,7 @@ fn invoke_code_capability(
                 context.tier,
                 Some(&context.cwd),
                 &params,
+                context.job_limits,
             )?;
 
             #[cfg(target_os = "windows")]
@@ -4110,7 +4135,8 @@ impl JobEngine {
         let mut owns_ephemeral = false;
         match tier {
             EnforcementTier::ProcessToken => {
-                let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps);
+                let policy =
+                    build_sandbox_policy(tier, workspace.as_ref(), &caps, self.job_limits());
                 let parent_profile = parent.and_then(|p| {
                     self.sandboxes
                         .lock()
@@ -4720,7 +4746,7 @@ impl JobEngine {
                     s.parent_session_id.clone(),
                 )
             };
-            let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps);
+            let policy = build_sandbox_policy(tier, workspace.as_ref(), &caps, self.job_limits());
             let parent_profile = parent.and_then(|p| {
                 self.sandboxes
                     .lock()
@@ -5656,7 +5682,12 @@ mod tests {
                 Some(&ws),
             )
             .expect("attenuated caps");
-        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &effective);
+        let policy = build_sandbox_policy(
+            EnforcementTier::KernelLsm,
+            Some(&ws),
+            &effective,
+            ResourceLimits::default(),
+        );
 
         assert_eq!(
             policy.fs_read,
@@ -5775,6 +5806,7 @@ mod tests {
             EnforcementTier::DevNone,
             Some(ws.root()),
             &params,
+            ResourceLimits::default(),
         )
         .expect("prepare read_file");
         assert_eq!(resolved.program, "cat");
@@ -6262,6 +6294,72 @@ mod tests {
             JobStatus::Exited { code: 0 },
             "workspace cat should exit 0 under KernelLsm"
         );
+    }
+
+    /// `set_job_limits` reaches the child: with `fsize` at 4 KiB, `dd` cannot grow a
+    /// workspace file past 4 KiB under `KernelLsm`; with the defaults back, it can.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kernel_lsm_job_limits_reach_the_child() {
+        if !axp_sandbox::landlock_available() {
+            if std::env::var("AXP_LINUX_SANDBOX_REQUIRED").ok().as_deref() == Some("1") {
+                panic!(
+                    "kernel_lsm_job_limits_reach_the_child: Landlock unavailable with AXP_LINUX_SANDBOX_REQUIRED=1"
+                );
+            }
+            eprintln!("skipping: Landlock unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("workspace tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        let sessions = SessionStore::new();
+        let session_id = SessionId("s_limits".into());
+        sessions
+            .open(
+                session_id.clone(),
+                Some(ws.clone()),
+                EnforcementTier::KernelLsm,
+                CapabilitySet::new(vec![
+                    RuntimeCapability::ProcSpawn,
+                    RuntimeCapability::FsRead(ws.root().to_path_buf()),
+                    RuntimeCapability::FsWrite(ws.root().to_path_buf()),
+                ]),
+                fresh_token(),
+            )
+            .expect("open session");
+        let engine = JobEngine::new(
+            sessions,
+            JobStore::new(),
+            std::sync::Arc::new(std::sync::RwLock::new(crate::ProviderRegistry::new())),
+        );
+        let write_8k = |name: &str| {
+            let path = dir.path().join(name);
+            let cmd = format!("dd if=/dev/zero of={} bs=1024 count=8", path.display());
+            (path, command_req(&session_id, &cmd))
+        };
+
+        engine.set_job_limits(ResourceLimits {
+            fsize_bytes: Some(4096),
+            ..ResourceLimits::default()
+        });
+        assert_eq!(engine.job_limits().fsize_bytes, Some(4096));
+        let (capped, req) = write_8k("capped.bin");
+        let id = engine.start(&req).await.expect("start capped write");
+        poll_terminal(&engine, &id).await;
+        let len = std::fs::metadata(&capped).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            len <= 4096,
+            "fsize 4096 not applied: the job wrote {len} bytes"
+        );
+
+        engine.set_job_limits(ResourceLimits::default());
+        let (free, req) = write_8k("free.bin");
+        let id = engine.start(&req).await.expect("start default write");
+        poll_terminal(&engine, &id).await;
+        let len = std::fs::metadata(&free)
+            .expect("default write made the file")
+            .len();
+        assert_eq!(len, 8192, "the default limits should allow an 8 KiB file");
     }
 
     /// A default session holds no implicit read of its workspace: without an `fs.read`
@@ -7756,14 +7854,24 @@ mod tests {
         let ws = Workspace::new(dir.path()).expect("workspace");
         let caps = CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]);
 
-        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps);
+        let policy = build_sandbox_policy(
+            EnforcementTier::KernelLsm,
+            Some(&ws),
+            &caps,
+            ResourceLimits::default(),
+        );
         assert!(policy.fs_read.is_empty());
 
         let granted = CapabilitySet::new(vec![
             RuntimeCapability::ProcSpawn,
             RuntimeCapability::FsRead(ws.root().to_path_buf()),
         ]);
-        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &granted);
+        let policy = build_sandbox_policy(
+            EnforcementTier::KernelLsm,
+            Some(&ws),
+            &granted,
+            ResourceLimits::default(),
+        );
         assert_eq!(policy.fs_read, vec![ws.root().to_path_buf()]);
     }
 
@@ -7902,7 +8010,12 @@ mod tests {
             RuntimeCapability::parse_str("proc.spawn").expect("cap"),
             RuntimeCapability::parse_str("net.connect(example.com:443)").expect("cap"),
         ]);
-        let policy = build_sandbox_policy(EnforcementTier::KernelLsm, Some(&ws), &caps);
+        let policy = build_sandbox_policy(
+            EnforcementTier::KernelLsm,
+            Some(&ws),
+            &caps,
+            ResourceLimits::default(),
+        );
         assert!(policy.egress_proxy);
         let egress_policy = EgressPolicy::default();
         let egress_state = EgressRuntimeState::new(&egress_policy);

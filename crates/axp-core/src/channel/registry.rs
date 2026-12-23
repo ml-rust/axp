@@ -146,6 +146,8 @@ pub struct ChannelRegistry {
     screens: Arc<RwLock<Option<Arc<super::TerminalScreenStore>>>>,
     #[cfg_attr(not(unix), allow(dead_code))]
     egress_policy: Arc<RwLock<EgressPolicy>>,
+    /// Resource limits for terminal processes (`axp serve --job-limit`).
+    job_limits: Arc<RwLock<axp_sandbox::ResourceLimits>>,
     #[cfg_attr(not(unix), allow(dead_code))]
     egress_state: Arc<RwLock<Arc<EgressRuntimeState>>>,
     environments: Arc<RwLock<Option<EnvironmentRegistry>>>,
@@ -193,6 +195,7 @@ impl ChannelRegistry {
                 &default_egress,
             )))),
             egress_policy: Arc::new(RwLock::new(default_egress)),
+            job_limits: Arc::new(RwLock::new(axp_sandbox::ResourceLimits::default())),
             environments: Arc::new(RwLock::new(None)),
             reattach: Arc::new(RwLock::new(ReattachConfig::default())),
             active_keepers: Arc::new(AtomicUsize::new(0)),
@@ -300,6 +303,14 @@ impl ChannelRegistry {
             .egress_policy
             .write()
             .unwrap_or_else(|p| p.into_inner()) = policy;
+    }
+
+    pub(crate) fn set_job_limits(&self, limits: axp_sandbox::ResourceLimits) {
+        *self.job_limits.write().unwrap_or_else(|p| p.into_inner()) = limits;
+    }
+
+    pub(crate) fn job_limits(&self) -> axp_sandbox::ResourceLimits {
+        *self.job_limits.read().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn set_egress_state(&self, state: Arc<EgressRuntimeState>) {
@@ -927,6 +938,7 @@ impl ChannelRegistry {
                     &validated,
                     &egress_policy,
                     &egress_state,
+                    self.job_limits(),
                 )
                 .await?;
             #[cfg(unix)]
@@ -943,6 +955,7 @@ impl ChannelRegistry {
                 &egress_policy,
                 &egress_state,
                 spawn_log.as_ref(),
+                self.job_limits(),
             )?;
             let directions = ChannelDirections {
                 down: Some(ChannelDirectionSpec {

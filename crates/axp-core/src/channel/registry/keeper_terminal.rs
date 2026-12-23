@@ -463,7 +463,8 @@ impl ChannelRegistry {
 
         let egress_state = Arc::clone(&self.egress_state.read().unwrap_or_else(|p| p.into_inner()));
         let sandbox_policy =
-            crate::job::build_sandbox_policy(tier, Some(ws), capabilities).with_tty(true);
+            crate::job::build_sandbox_policy(tier, Some(ws), capabilities, self.job_limits())
+                .with_tty(true);
 
         // Windows trees reach the network through their AppContainer
         // capabilities. The loopback egress proxy is Unix-only.

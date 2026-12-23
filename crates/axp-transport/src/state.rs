@@ -108,6 +108,10 @@ pub struct ServerPolicy {
     /// Capabilities whose matching jobs pause for approval before starting
     /// (`axp serve --approve <CAP>`).
     pub(crate) approve_capabilities: Option<CapabilitySet>,
+    /// Resource limits for every sandboxed job and terminal (`axp serve --job-limit`).
+    /// `None` keeps the runtime's defaults.
+    /// Set only through [`ServerPolicy::with_job_limits_wire`], which parses strictly.
+    pub(crate) job_limits: Option<axp_core::ResourceLimits>,
 
     /// Optional default sandbox tier used when `session.open` omits `sandbox_tier`.
     ///
@@ -272,6 +276,7 @@ impl Default for ServerPolicy {
             default_capabilities: None,
             max_capabilities: None,
             approve_capabilities: None,
+            job_limits: None,
             default_sandbox_tier: None,
             allow_in_process_providers: false,
             enforce_artifact_read_grant: true,
@@ -791,6 +796,59 @@ impl ServerPolicy {
             }
         }
         self.approve_capabilities = Some(parsed);
+        Ok(self)
+    }
+
+    /// Override resource limits for every sandboxed job and terminal
+    /// (`axp serve --job-limit KEY=VALUE`).
+    ///
+    /// Each entry is `KEY=VALUE`. Keys: `cpu` (seconds), `nofile` (count), `fsize`, `core`
+    /// and `data` (bytes; a `K`, `M`, `G` or `T` suffix multiplies by 1024 per step). The
+    /// value `none` sets no limit, so the child inherits the server's own. Keys not listed
+    /// keep their defaults. At spawn each limit is still clamped to the server's hard
+    /// limit, so this can never give a job more than the server itself has.
+    pub fn with_job_limits_wire<S: AsRef<str>>(
+        mut self,
+        entries: impl IntoIterator<Item = S>,
+    ) -> Result<Self, TransportError> {
+        let mut limits = self.job_limits.unwrap_or_default();
+        let mut seen: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = entry.as_ref();
+            let bad = |why: &str| {
+                TransportError::InvalidParams(format!("invalid job limit `{entry}`: {why}"))
+            };
+            let (key, value) = entry
+                .split_once('=')
+                .ok_or_else(|| bad("expected KEY=VALUE"))?;
+            let (key, value) = (key.trim(), value.trim());
+            if seen.iter().any(|k| k == key) {
+                return Err(bad("this key is given twice"));
+            }
+            let bytes = matches!(key, "fsize" | "core" | "data");
+            let parsed = if value.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(parse_limit_value(value, bytes).map_err(|why| bad(&why))?)
+            };
+            if parsed == Some(0) && matches!(key, "cpu" | "nofile" | "data") {
+                return Err(bad("0 would stop every job; use `none` for no limit"));
+            }
+            match key {
+                "cpu" => limits.cpu_secs = parsed,
+                "nofile" => limits.nofile = parsed,
+                "fsize" => limits.fsize_bytes = parsed,
+                "core" => limits.core_bytes = parsed,
+                "data" => limits.data_bytes = parsed,
+                _ => {
+                    return Err(bad(
+                        "unknown key; expected cpu, nofile, fsize, core or data",
+                    ));
+                }
+            }
+            seen.push(key.to_owned());
+        }
+        self.job_limits = Some(limits);
         Ok(self)
     }
 
@@ -1475,6 +1533,9 @@ impl AppState {
         if let Some(caps) = &policy.approve_capabilities {
             self.runtime.set_approve_capabilities(caps.clone());
         }
+        if let Some(limits) = policy.job_limits {
+            self.runtime.set_job_limits(limits);
+        }
         axp_core::configure_windows_host(&policy.host_id, false);
         self.policy = policy;
         self
@@ -2012,9 +2073,75 @@ impl Default for AppState {
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
+/// Parse one `--job-limit` value: a decimal count, or for byte limits an optional
+/// binary suffix (`K`, `M`, `G`, `T`).
+fn parse_limit_value(value: &str, bytes: bool) -> Result<u64, String> {
+    let (digits, shift) = match value.as_bytes().last().map(u8::to_ascii_uppercase) {
+        Some(b'K') if bytes => (&value[..value.len() - 1], 10),
+        Some(b'M') if bytes => (&value[..value.len() - 1], 20),
+        Some(b'G') if bytes => (&value[..value.len() - 1], 30),
+        Some(b'T') if bytes => (&value[..value.len() - 1], 40),
+        _ => (value, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(if bytes {
+            "expected a number, optionally with K, M, G or T, or `none`".to_owned()
+        } else {
+            "expected a whole number or `none`".to_owned()
+        });
+    }
+    let n: u64 = digits.parse().map_err(|_| "number too large".to_owned())?;
+    n.checked_mul(1u64 << shift)
+        .ok_or_else(|| "number too large".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_limits_wire_parses_suffixes_none_and_keeps_other_defaults() {
+        let policy = ServerPolicy::default()
+            .with_job_limits_wire(["fsize=2G", "data=none", "cpu=600", "core=0"])
+            .expect("valid limits");
+        let limits = policy.job_limits.expect("set");
+        let defaults = axp_core::ResourceLimits::default();
+        assert_eq!(limits.fsize_bytes, Some(2 << 30));
+        assert_eq!(limits.data_bytes, None);
+        assert_eq!(limits.cpu_secs, Some(600));
+        assert_eq!(limits.core_bytes, Some(0));
+        assert_eq!(limits.nofile, defaults.nofile);
+        let k = ServerPolicy::default()
+            .with_job_limits_wire(["fsize=512k"])
+            .expect("lower-case suffix")
+            .job_limits
+            .expect("set");
+        assert_eq!(k.fsize_bytes, Some(512 * 1024));
+    }
+
+    #[test]
+    fn job_limits_wire_rejects_bad_entries() {
+        for bad in [
+            "fsize",
+            "fsize=",
+            "fsize=2X",
+            "fsize=-1",
+            "cpu=10M",
+            "nofile=0",
+            "data=0",
+            "memory=1G",
+            "fsize=99999999999T",
+        ] {
+            let err = ServerPolicy::default()
+                .with_job_limits_wire([bad])
+                .expect_err(bad);
+            assert!(err.to_string().contains(bad), "{bad}: {err}");
+        }
+        let err = ServerPolicy::default()
+            .with_job_limits_wire(["fsize=1G", "fsize=2G"])
+            .expect_err("duplicate key");
+        assert!(err.to_string().contains("twice"), "{err}");
+    }
 
     #[test]
     fn next_session_id_is_unique_and_prefixed() {
