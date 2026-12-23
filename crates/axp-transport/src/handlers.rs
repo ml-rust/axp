@@ -306,7 +306,11 @@ fn is_valid_profile_version(version: &str) -> bool {
 }
 
 fn execution_optional_members(policy: &crate::ServerPolicy, is_v1: bool) -> Vec<String> {
-    let mut optional = vec!["command".to_owned(), "capability".to_owned()];
+    let mut optional = Vec::with_capacity(3);
+    if policy.allow_command_jobs {
+        optional.push("command".to_owned());
+    }
+    optional.push("capability".to_owned());
     if !is_v1 && policy.allow_code_jobs && cfg!(feature = "codemode") {
         optional.push("code".to_owned());
     }
@@ -1019,7 +1023,7 @@ pub(crate) async fn open_session_with_durability_and_extensions(
         };
 
     {
-        let mut negotiated_profiles = negotiate_profiles(
+        let negotiated_profiles = negotiate_profiles(
             &state.policy,
             &negotiated_version,
             req.profiles.as_ref(),
@@ -1291,13 +1295,6 @@ pub(crate) async fn open_session_with_durability_and_extensions(
                 )
             }
         };
-
-        if workspace.is_none()
-            && env_snap.is_none()
-            && let Some(exec_prof) = negotiated_profiles.get_mut(axp_proto::PROFILE_EXECUTION)
-        {
-            exec_prof.optional.retain(|m| m != "command");
-        }
 
         let has_terminal_profile = negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL);
         let resolved_caps = axp_core::expand_channel_capabilities(

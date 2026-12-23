@@ -32,6 +32,8 @@ pub struct RestorePolicy {
     pub max_v1_minor: u32,
     /// Whether `code` jobs (`axp.code` / `"code"` execution member) remain enabled.
     pub allow_code_jobs: bool,
+    /// Whether `command` jobs (`"command"` execution member) remain enabled.
+    pub allow_command_jobs: bool,
 }
 
 impl Default for RestorePolicy {
@@ -40,6 +42,7 @@ impl Default for RestorePolicy {
             min_protocol_version: axp_proto::PROTOCOL_VERSION_0_2.to_owned(),
             max_v1_minor: axp_proto::MAX_V1_MINOR,
             allow_code_jobs: false,
+            allow_command_jobs: true,
         }
     }
 }
@@ -618,6 +621,20 @@ impl AxpRuntime {
                             id.as_str()
                         ));
                     }
+                }
+            }
+            if !policy.allow_command_jobs
+                && let Some(exec_profile) = record
+                    .negotiated_profiles
+                    .get_mut(axp_proto::PROFILE_EXECUTION)
+            {
+                let before = exec_profile.optional.len();
+                exec_profile.optional.retain(|m| m != "command");
+                if exec_profile.optional.len() != before {
+                    log_line(&format!(
+                        "session `{}` keeps running without `command` execution member (`allow_command_jobs` is false)",
+                        id.as_str()
+                    ));
                 }
             }
             if let Some(dir) = &record.ephemeral_workspace {

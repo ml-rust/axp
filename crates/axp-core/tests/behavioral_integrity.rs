@@ -342,3 +342,156 @@ async fn defective_16_invalid_approval_transitions_and_reject_has_no_running_fli
         "rejected approval must terminate as Failed, got {final_status:?}"
     );
 }
+
+#[test]
+fn section_b_artifact_dedup_repairs_corrupted_file_and_range_checks_length() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = ArtifactStore::on_disk(dir.path(), 1 << 20).expect("open disk store");
+    let payload = b"0123456789abcdef0123456789abcdef";
+    let meta = store
+        .put(
+            "application/octet-stream",
+            bytes::Bytes::from_static(payload),
+        )
+        .expect("put");
+    let bin_path = dir.path().join(format!("{}.bin", meta.id));
+
+    // Extended backing file (wrong length) must be rejected by both get and get_range.
+    let mut extended = payload.to_vec();
+    extended.extend_from_slice(b"extra");
+    fs::write(&bin_path, &extended).expect("extend");
+    assert!(
+        store.get(&meta.id).is_none(),
+        "extended file rejected by get"
+    );
+    assert!(
+        store.get_range(&meta.id, 0, 8).is_none(),
+        "extended file rejected by get_range fstat check"
+    );
+
+    // Missing backing file rejected by get and get_range.
+    fs::remove_file(&bin_path).expect("remove bin");
+    assert!(store.get(&meta.id).is_none());
+    assert!(store.get_range(&meta.id, 0, 8).is_none());
+
+    // Deduplicating put heals missing/corrupted backing file atomically.
+    let dedup_meta = store
+        .put(
+            "application/octet-stream",
+            bytes::Bytes::from_static(payload),
+        )
+        .expect("dedup put");
+    assert_eq!(dedup_meta.id, meta.id);
+    let healed = store
+        .get(&meta.id)
+        .expect("healed artifact must be readable");
+    assert_eq!(healed.data.as_ref(), payload);
+
+    // Concurrent reads and removal never panic or return partial/corrupt data.
+    let store_a = store.clone();
+    let id_a = meta.id.clone();
+    let reader = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if let Some(art) = store_a.get(&id_a) {
+                assert_eq!(art.data.as_ref(), payload);
+            }
+            if let Some(slice) = store_a.get_range(&id_a, 0, 8) {
+                assert_eq!(slice.as_ref(), &payload[..8]);
+            }
+        }
+    });
+    let _ = store.remove(&meta.id);
+    reader.join().expect("reader thread");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn section_c_state_revision_transient_uri_churn_and_replay() {
+    let store = HostStateStore::new();
+
+    // Create and remove 10,000 unique transient URIs: entries stay empty and revisions strictly rise.
+    let mut last_rev = 0u64;
+    for i in 0..10_000u64 {
+        let uri = format!("state://transient/{i}");
+        let r = store.set(&uri, "application/json", serde_json::json!(i));
+        assert!(r > last_rev, "revision must strictly increase");
+        last_rev = r;
+        assert!(store.remove(&uri));
+    }
+    assert!(
+        store.list(None).is_empty(),
+        "all transient URIs removed; no retained entries"
+    );
+
+    // Replay after removal and recreation observes Updated -> Removed -> Updated with rising revisions.
+    let uri = "state://replay/lifecycle";
+    let mut stream = store.subscribe(Some(uri.to_owned()), 0);
+    let r1 = store.set(uri, "application/json", serde_json::json!(1));
+    assert!(store.remove(uri));
+    let r3 = store.set(uri, "application/json", serde_json::json!(2));
+    assert!(r3 > r1 + 1);
+
+    let e1 = stream.next().await.expect("e1");
+    let e2 = stream.next().await.expect("e2");
+    let e3 = stream.next().await.expect("e3");
+    assert_eq!(e1.revision, r1);
+    assert!(e2.revision > e1.revision);
+    assert_eq!(e3.revision, r3);
+    assert!(e3.revision > e2.revision);
+    assert!(e1.seq < e2.seq && e2.seq < e3.seq);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn section_d_terminal_lifecycle_concurrency_races() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = Workspace::new(dir.path()).expect("ws");
+    let runtime = AxpRuntime::new();
+
+    let (sid, _) = runtime
+        .open_session(
+            Some(ws),
+            EnforcementTier::DevNone,
+            CapabilitySet::new(vec![RuntimeCapability::ProcSpawn]),
+            SessionOptions::for_protocol_version(axp_proto::PROTOCOL_VERSION_1_0),
+        )
+        .expect("open");
+
+    // Race normal completion against cancel across 10 jobs: each must emit exactly 1 terminal event.
+    for i in 0..10 {
+        let jid = runtime
+            .start_job(&JobStartRequest::new(
+                sid.clone(),
+                String::new(),
+                JobPayload::Command {
+                    command: format!("echo race-{i}"),
+                },
+            ))
+            .await
+            .expect("start");
+        let _ = runtime.cancel_job(&sid, &jid);
+
+        // Drain structured stream to completion and verify single terminal event matching job.status.
+        let mut stream = runtime.attach_job_events(&sid, &jid, 0).expect("attach");
+        let mut terminal_statuses = Vec::new();
+        while let Some(frame) = stream.next().await {
+            if let axp_proto::JobEventFrame::Terminal { status, .. } = frame {
+                terminal_statuses.push(status);
+            }
+        }
+        assert_eq!(
+            terminal_statuses.len(),
+            1,
+            "job {jid:?} must emit exactly 1 terminal frame, got {}",
+            terminal_statuses.len()
+        );
+        let status_now = runtime.job_status(&sid, &jid).expect("status");
+        assert_eq!(
+            status_now.status, terminal_statuses[0],
+            "job.status must agree with single terminal event"
+        );
+    }
+
+    // Closing the session cancels any remaining work and leaves zero retained jobs.
+    let _ = runtime.close_session_async(&sid).await.expect("close");
+    assert!(runtime.sessions().get(&sid).is_none());
+}

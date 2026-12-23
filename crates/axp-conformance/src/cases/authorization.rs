@@ -13,14 +13,19 @@ use crate::ctx::{Ctx, Session, case, merged, spec, with_session};
 use crate::http::{Reply, pct};
 use crate::report::Stop;
 
-/// Command jobs need the execution profile and its `command` member.
+/// Command jobs need the execution profile, its `command` member, and a bound workspace.
 pub(super) fn need_command_jobs(ctx: &Ctx<'_>) -> Result<(), Stop> {
     if !ctx.runs("axp.execution") {
-        return Err(Stop::skip_optional("axp.execution does not run"));
+        return Err(Stop::not_applicable("axp.execution does not run"));
     }
     if !ctx.has_member("command") {
-        return Err(Stop::skip_optional(
+        return Err(Stop::not_applicable(
             "the server does not list the `command` member of axp.execution",
+        ));
+    }
+    if !ctx.has_workspace() {
+        return Err(Stop::not_applicable(
+            "the run has no bound workspace, so command jobs require a workspace",
         ));
     }
     Ok(())

@@ -596,4 +596,144 @@ pub(super) async fn run(ctx: &mut Ctx<'_>) {
             Ok(())
         }
     );
+
+    case!(
+        ctx,
+        spec(
+            "execution",
+            "approval_lifecycle",
+            "axp.execution",
+            "0010 s5"
+        ),
+        {
+            let Some(tool) = ctx.cfg.approval_tool.clone() else {
+                return Err(Stop::skip_optional(
+                    "no --approval-tool configured: RFC 0010 gives no wire trigger for approvals",
+                ));
+            };
+            let grant = format!("tool:{}", tool.name);
+            let grants: Vec<&str> = if ctx.has_workspace() {
+                vec![grant.as_str(), "fs.read($workspace)"]
+            } else {
+                vec![grant.as_str()]
+            };
+            let owner = ctx.open(&grants).await?;
+            let other = ctx.open(&grants).await?;
+            let outcome: Result<(), String> = async {
+                let job_req = json!({
+                    "kind": "capability",
+                    "name": tool.name,
+                    "params": tool.params,
+                });
+                // 1. Start and reject.
+                let j1 = ctx.start_job(&owner, job_req.clone()).await?;
+                let mut apr1 = None;
+                let deadline = std::time::Instant::now() + crate::ctx::WAIT_LIMIT;
+                while std::time::Instant::now() < deadline {
+                    let st = ctx
+                        .call_ok(
+                            &owner,
+                            "job.status",
+                            json!({ "job_id": j1 }),
+                            "job.status.response.json",
+                        )
+                        .await?;
+                    if st.pointer("/status/status").and_then(Value::as_str)
+                        == Some("awaiting_approval")
+                    {
+                        apr1 = st
+                            .pointer("/status/approval_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let approval_id =
+                    apr1.ok_or_else(|| format!("job `{j1}` never entered awaiting_approval"))?;
+
+                // Foreign session cannot resolve owner's approval.
+                ctx.call_err(
+                    &other,
+                    "job.respond",
+                    json!({
+                        "job_id": j1,
+                        "approval_id": approval_id,
+                        "decision": "approve",
+                    }),
+                    &Want::reason("not_found"),
+                )
+                .await?;
+
+                // Reject -> terminal Failed.
+                ctx.call_ok(
+                    &owner,
+                    "job.respond",
+                    json!({
+                        "job_id": j1,
+                        "approval_id": approval_id,
+                        "decision": "reject",
+                    }),
+                    "job.respond.response.json",
+                )
+                .await?;
+                let rejected_status = ctx.wait_terminal(&owner, &j1).await?;
+                if rejected_status.get("status").and_then(Value::as_str) != Some("failed") {
+                    return Err(format!(
+                        "rejected approval job must terminate as failed, got {rejected_status}"
+                    ));
+                }
+
+                // 2. Start and approve -> terminal Exited.
+                let j2 = ctx.start_job(&owner, job_req).await?;
+                let mut apr2 = None;
+                let deadline = std::time::Instant::now() + crate::ctx::WAIT_LIMIT;
+                while std::time::Instant::now() < deadline {
+                    let st = ctx
+                        .call_ok(
+                            &owner,
+                            "job.status",
+                            json!({ "job_id": j2 }),
+                            "job.status.response.json",
+                        )
+                        .await?;
+                    if st.pointer("/status/status").and_then(Value::as_str)
+                        == Some("awaiting_approval")
+                    {
+                        apr2 = st
+                            .pointer("/status/approval_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let approval_id_2 =
+                    apr2.ok_or_else(|| format!("job `{j2}` never entered awaiting_approval"))?;
+                ctx.call_ok(
+                    &owner,
+                    "job.respond",
+                    json!({
+                        "job_id": j2,
+                        "approval_id": approval_id_2,
+                        "decision": "approve",
+                    }),
+                    "job.respond.response.json",
+                )
+                .await?;
+                let approved_status = ctx.wait_terminal(&owner, &j2).await?;
+                if approved_status.get("status").and_then(Value::as_str) != Some("exited") {
+                    return Err(format!(
+                        "approved job must terminate as exited, got {approved_status}"
+                    ));
+                }
+                Ok(())
+            }
+            .await;
+            ctx.close(&other).await;
+            ctx.close(&owner).await;
+            outcome?;
+            Ok(())
+        }
+    );
 }

@@ -54,6 +54,9 @@ pub struct ServerPolicy {
 
     /// Whether `job.start` with `kind: "code"` is enabled on `1.x` sessions (defaults to `false`; fail closed).
     pub allow_code_jobs: bool,
+    /// Whether the server supports `command` jobs in `axp.execution.optional`.
+    /// Default: `true`. Set to `false` for capability-only servers.
+    pub allow_command_jobs: bool,
 
     /// Maximum number of filesystem objects walked when applying Windows AppContainer ACLs.
     pub max_grant_walk_objects: usize,
@@ -258,6 +261,7 @@ impl Default for ServerPolicy {
         Self {
             allow_dev_none: false,
             allow_code_jobs: false,
+            allow_command_jobs: true,
             max_grant_walk_objects: 1_000_000,
             windows_appcontainer_mode: axp_core::WindowsAppContainerMode::Auto,
             allowed_workspace_roots: Vec::new(),
@@ -341,6 +345,18 @@ impl ServerPolicy {
     /// Set whether `kind: "code"` jobs are enabled on `1.x` sessions.
     pub fn with_allow_code_jobs(mut self, allow: bool) -> Self {
         self.allow_code_jobs = allow;
+        self
+    }
+
+    /// Enable or disable `command` job support in `axp.execution.optional`.
+    ///
+    /// Set to `false` for capability-only servers that do not implement shell
+    /// command execution; sessions then omit `"command"` from
+    /// `axp.execution.optional` and reject `kind: "command"` with `-32003`
+    /// (`not_implemented`).
+    #[must_use]
+    pub fn with_allow_command_jobs(mut self, allow: bool) -> Self {
+        self.allow_command_jobs = allow;
         self
     }
 
@@ -1549,6 +1565,7 @@ impl AppState {
             min_protocol_version: self.policy.min_protocol_version.clone(),
             max_v1_minor: axp_proto::MAX_V1_MINOR,
             allow_code_jobs: self.policy.allow_code_jobs,
+            allow_command_jobs: self.policy.allow_command_jobs,
         };
         let (reattach_window, max_keepers, keeper_exe) = if !self.policy.reattach_window.is_zero() {
             let exe = axp_core::keeper::validate_reattach_startup(dir)?;

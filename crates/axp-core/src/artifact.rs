@@ -346,6 +346,16 @@ struct DiskIndex {
 /// Stores each artifact atomically as `<root>/<sha256>.bin` and `<root>/<sha256>.meta.json`
 /// with `0700` directory and `0600` file permissions on Unix. Range reads use `seek` + `take`
 /// without loading the whole file into memory.
+///
+/// # Integrity Guarantees
+/// - `open`: verifies `<id>.meta.json` parses, `meta.id == stem`, and `<id>.bin` exists with
+///   exact `metadata.len() == meta.byte_len` (O(1) `stat` per file; does not hash on startup).
+/// - `put` (deduplication): verifies the existing `<id>.bin` matches the incoming payload bytes
+///   and atomically repairs `<id>.bin` if missing or corrupted.
+/// - `get`: verifies exact `data.len() == meta.byte_len` AND full SHA-256 digest == `meta.id`.
+/// - `get_range`: verifies `fstat` file length == `meta.byte_len` and exact `buf.len() == end - start`.
+///   It does **not** re-hash the entire file on every small Range read; same-length silent
+///   backing-file modification is detected by full `get`, not by partial `get_range`.
 #[derive(Debug)]
 pub struct DiskArtifactBackend {
     root: PathBuf,
@@ -488,6 +498,16 @@ impl ArtifactBackend for DiskArtifactBackend {
         // puts/removals cannot overwrite metadata or unlink freshly re-inserted files.
         let mut idx = self.write_idx();
         if let Some(existing) = idx.entries.get(&id).cloned() {
+            let bin_path = self.bin_path(&id);
+            let intact = fs::read(&bin_path)
+                .map(|on_disk| on_disk.as_slice() == data.as_ref())
+                .unwrap_or(false);
+            if !intact {
+                atomic_write_private(&bin_path, &data).map_err(|e| Error::InvalidWorkspace {
+                    path: bin_path,
+                    reason: format!("failed to repair corrupted artifact payload: {e}"),
+                })?;
+            }
             return Ok(existing);
         }
 
@@ -563,6 +583,10 @@ impl ArtifactBackend for DiskArtifactBackend {
         }
         let len = usize::try_from(end_exclusive - start).ok()?;
         let mut file = File::open(self.bin_path(id)).ok()?;
+        let actual_len = file.metadata().ok()?.len();
+        if actual_len != byte_len {
+            return None;
+        }
         file.seek(SeekFrom::Start(start)).ok()?;
         let mut buf = Vec::with_capacity(len);
         file.take(end_exclusive - start)

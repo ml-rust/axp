@@ -873,6 +873,7 @@ fn v02_session_ends_when_min_protocol_version_is_v1() {
         min_protocol_version: axp_proto::PROTOCOL_VERSION_1_0.to_owned(),
         max_v1_minor: axp_proto::MAX_V1_MINOR,
         allow_code_jobs: false,
+        ..Default::default()
     };
     boot_with_policy(dir.path(), policy, |runtime, restored| async move {
         assert!(!restored.session_ids.contains(&v02_sid));

@@ -156,6 +156,9 @@ pub struct ConformanceConfig {
     pub tool: Option<ToolSpec>,
     /// Capability that reads a file by path, for the `fs.read` cases.
     pub read_tool: Option<ReadToolSpec>,
+    /// Optional capability configured on the server to require human approval,
+    /// enabling HTTP `job.respond` positive-path conformance.
+    pub approval_tool: Option<ToolSpec>,
     /// The caller declares that the server registers no capability.
     pub no_tools: bool,
     /// Shell command that runs for a long time, for the cancel case.
@@ -183,6 +186,7 @@ impl ConformanceConfig {
             profiles: default_stable_profiles(),
             tool: None,
             read_tool: None,
+            approval_tool: None,
             no_tools: false,
             long_command: "sleep 30".to_owned(),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -260,6 +264,14 @@ impl ConformanceConfig {
     #[must_use]
     pub fn with_tool(mut self, tool: ToolSpec) -> Self {
         self.tool = Some(tool);
+        self
+    }
+
+    /// Configure an optional server-controlled capability that pauses for human approval,
+    /// enabling the HTTP `job.respond` positive-path conformance case.
+    #[must_use]
+    pub fn with_approval_tool(mut self, tool: ToolSpec) -> Self {
+        self.approval_tool = Some(tool);
         self
     }
 

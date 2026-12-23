@@ -83,4 +83,12 @@ async fn resource_free_server_passes_conformance() {
         "resource-free server had failures: {failures:?}\n{}",
         common::describe_problems(&report)
     );
+    // Without --approval-tool, execution::approval_lifecycle is honestly NotExercised (non-blocking).
+    let apr = report
+        .cases
+        .iter()
+        .find(|c| c.group == "execution" && c.name == "approval_lifecycle")
+        .expect("approval_lifecycle case present");
+    assert_eq!(apr.status, axp_conformance::Status::NotExercised);
+    assert!(!apr.blocking);
 }

@@ -27,8 +27,8 @@ pub use config::{
     SuiteError, ToolSpec, default_stable_profiles,
 };
 pub use report::{
-    CLAIM, CaseResult, FixtureSummary, ResultScope, ScopeKind, SkippedCase, Status, SuiteReport,
-    TargetIdentity,
+    CLAIM, CaseResult, FixtureSummary, REPORT_SCHEMA_VERSION, ResultScope, ScopeKind, SkippedCase,
+    Status, SuiteReport, TargetIdentity,
 };
 
 use ctx::Ctx;

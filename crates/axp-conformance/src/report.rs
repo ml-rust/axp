@@ -5,6 +5,18 @@ use serde::{Deserialize, Serialize};
 /// The sentence a report may print only when the evidence supports it.
 pub const CLAIM: &str = "AXP 1.0 conformant";
 
+/// Current machine-readable `SuiteReport` schema version.
+///
+/// Version 1 reports carried only 3-way `Status` (`passed`, `failed`, `not_exercised`)
+/// and omitted `result_scope`, `runner_version`, and `assessment_timestamp`.
+/// Version 2 adds 5-way `Status`, `result_scope`, and machine-readable evidence while
+/// keeping all version 1 fields intact for backwards compatibility.
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
+
+fn default_legacy_report_schema_version() -> u32 {
+    1
+}
+
 /// Result of one case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +31,9 @@ pub enum Status {
     NotExercised,
     /// The case ran but could not establish pass or fail. Always blocks conformance.
     Inconclusive,
+    /// Forward-compatibility fallback for unrecognized future status names.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Outcome of a single conformance case.
@@ -170,6 +185,9 @@ pub struct ResultScope {
 /// Aggregated report produced by [`crate::run_suite`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiteReport {
+    /// Schema version of this conformance report (`1` for legacy reports, `2` for current).
+    #[serde(default = "default_legacy_report_schema_version")]
+    pub report_schema_version: u32,
     /// Server base URL targeted by this run.
     pub target_url: String,
     /// Tier that the suite used for its sessions.
@@ -295,7 +313,7 @@ impl SuiteReport {
             .count();
         let inconclusive = cases
             .iter()
-            .filter(|c| c.status == Status::Inconclusive)
+            .filter(|c| matches!(c.status, Status::Inconclusive | Status::Unknown))
             .count();
         let offered_not_run: Vec<String> = profiles
             .offered
@@ -333,19 +351,22 @@ impl SuiteReport {
         for case in &cases {
             match case.status {
                 Status::Passed | Status::Failed => {}
-                Status::NotApplicable | Status::NotExercised | Status::Inconclusive => {
+                Status::NotApplicable
+                | Status::NotExercised
+                | Status::Inconclusive
+                | Status::Unknown => {
                     let reason = case
                         .detail
                         .clone()
                         .unwrap_or_else(|| "no reason given".to_owned());
-                    let is_blocking = case.status == Status::Inconclusive
+                    let is_blocking = matches!(case.status, Status::Inconclusive | Status::Unknown)
                         || (case.status == Status::NotExercised && case.blocking);
                     if case.status == Status::NotExercised && case.blocking {
                         missing.push(format!(
                             "case `{}::{}` not exercised: {reason}",
                             case.group, case.name
                         ));
-                    } else if case.status == Status::Inconclusive {
+                    } else if matches!(case.status, Status::Inconclusive | Status::Unknown) {
                         missing.push(format!(
                             "case `{}::{}` inconclusive: {reason}",
                             case.group, case.name
@@ -399,6 +420,7 @@ impl SuiteReport {
         };
 
         Self {
+            report_schema_version: REPORT_SCHEMA_VERSION,
             target_url: target_url.to_owned(),
             sandbox_tier: sandbox_tier.to_owned(),
             runner_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -503,7 +525,7 @@ impl SuiteReport {
                         case.group, case.name, detail
                     ));
                 }
-                Status::Inconclusive => {
+                Status::Inconclusive | Status::Unknown => {
                     out.push_str(&format!(
                         "  [INC ] {}::{}: {}\n",
                         case.group, case.name, detail
@@ -555,4 +577,116 @@ fn utc_now_rfc3339() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_v1_report_json_deserializes_safely_with_partial_default_scope() {
+        let legacy_json = serde_json::json!({
+            "target_url": "http://127.0.0.1:7300",
+            "sandbox_tier": "kernel-lsm",
+            "profiles_requested": ["axp.core"],
+            "profiles_offered": ["axp.core"],
+            "profiles_run": ["axp.core"],
+            "profiles_offered_not_run": [],
+            "profiles_requested_not_offered": [],
+            "total": 1,
+            "passed": 1,
+            "failed": 0,
+            "not_exercised": 0,
+            "cases": [{
+                "name": "discovery_document",
+                "group": "versions",
+                "profile": "axp.core",
+                "rfc": "0010 s8",
+                "status": "passed",
+                "blocking": false
+            }],
+            "conformant": true,
+            "missing": []
+        });
+        let report: SuiteReport =
+            serde_json::from_value(legacy_json).expect("deserialize legacy v1 report");
+        assert_eq!(report.report_schema_version, 1);
+        assert_eq!(report.result_scope.kind, ScopeKind::Partial);
+        assert!(report.runner_version.is_empty());
+        assert!(report.assessment_timestamp.is_empty());
+        assert_eq!(report.not_applicable, 0);
+        assert_eq!(report.inconclusive, 0);
+    }
+
+    #[test]
+    fn v2_report_json_remains_consumable_by_v1_reader() {
+        #[derive(Deserialize)]
+        struct LegacyV1Reader {
+            target_url: String,
+            sandbox_tier: String,
+            total: usize,
+            passed: usize,
+            failed: usize,
+            not_exercised: usize,
+            conformant: bool,
+            missing: Vec<String>,
+        }
+
+        let report = SuiteReport::from_parts(
+            "http://127.0.0.1:7300",
+            "dev-none",
+            vec!["axp.core".to_owned()],
+            vec!["axp.core".to_owned()],
+            vec!["axp.core".to_owned()],
+            vec![CaseResult {
+                name: "ok".to_owned(),
+                group: "core".to_owned(),
+                profile: "axp.core".to_owned(),
+                rfc: "0010 s3".to_owned(),
+                status: Status::Passed,
+                blocking: false,
+                detail: None,
+            }],
+        );
+        assert_eq!(report.report_schema_version, REPORT_SCHEMA_VERSION);
+        let json = serde_json::to_string(&report).expect("serialize v2 report");
+        let legacy: LegacyV1Reader =
+            serde_json::from_str(&json).expect("v1 reader must parse v2 report");
+        assert_eq!(legacy.target_url, "http://127.0.0.1:7300");
+        assert_eq!(legacy.sandbox_tier, "dev-none");
+        assert_eq!(legacy.total, 1);
+        assert_eq!(legacy.passed, 1);
+        assert_eq!(legacy.failed, 0);
+        assert_eq!(legacy.not_exercised, 0);
+        assert!(legacy.conformant);
+        assert!(legacy.missing.is_empty());
+    }
+
+    #[test]
+    fn unknown_future_status_deserializes_and_blocks_conformance() {
+        let raw_case = serde_json::json!({
+            "name": "future_check",
+            "group": "core",
+            "profile": "axp.core",
+            "rfc": "0010 s9",
+            "status": "quarantined_future_status",
+            "blocking": false,
+            "detail": "future runner state"
+        });
+        let case: CaseResult =
+            serde_json::from_value(raw_case).expect("unknown status deserializes");
+        assert_eq!(case.status, Status::Unknown);
+
+        let report = SuiteReport::from_parts(
+            "http://127.0.0.1:7300",
+            "dev-none",
+            vec!["axp.core".to_owned()],
+            vec!["axp.core".to_owned()],
+            vec!["axp.core".to_owned()],
+            vec![case],
+        );
+        assert!(!report.conformant);
+        assert_eq!(report.result_scope.kind, ScopeKind::Partial);
+        assert_eq!(report.inconclusive, 1);
+    }
 }
