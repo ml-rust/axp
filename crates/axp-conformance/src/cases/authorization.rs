@@ -133,7 +133,7 @@ async fn rights(ctx: &mut Ctx<'_>) {
                 return Err(Stop::skip_optional("axp.execution does not run"));
             }
             if !ctx.has_workspace() {
-                return Err(Stop::skip("the run has no bound workspace"));
+                return Err(Stop::skip_optional("the run has no bound workspace"));
             }
             let Some(read) = ctx.cfg.read_tool.clone() else {
                 return Err(if ctx.cfg.no_tools {
@@ -196,7 +196,7 @@ async fn rights(ctx: &mut Ctx<'_>) {
                 return Err(Stop::skip_optional("axp.execution does not run"));
             }
             if !ctx.has_workspace() {
-                return Err(Stop::skip("the run has no bound workspace"));
+                return Err(Stop::skip_optional("the run has no bound workspace"));
             }
             let Some(read) = ctx.cfg.read_tool.clone() else {
                 return Err(Stop::skip_optional("no read capability is configured"));
