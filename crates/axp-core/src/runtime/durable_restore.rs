@@ -223,7 +223,19 @@ fn rebuild_parts(
     let mut grants = Vec::with_capacity(record.capabilities.len());
     for wire in &record.capabilities {
         let cap = if is_v1 {
-            RuntimeCapability::parse_str_strict(wire)
+            RuntimeCapability::parse_str_strict(wire).or_else(|strict_err| {
+                // why: the record holds the server's own `to_wire` text, with
+                // `$workspace` resolved to an absolute path. The strict client
+                // grammar refuses whitespace, so a workspace such as
+                // `/home/me/My Project` would end the session at restart. Accept
+                // the lenient parse only when it writes back the exact stored
+                // text, so a non-canonical 1.x grant such as a bare `read_file`
+                // is still refused.
+                RuntimeCapability::parse(&Capability(wire.clone()))
+                    .ok()
+                    .filter(|cap| cap.to_wire().0 == *wire)
+                    .ok_or(strict_err)
+            })
         } else {
             RuntimeCapability::parse(&Capability(wire.clone()))
         }
@@ -1141,6 +1153,44 @@ mod tests {
             env_tree_id: None,
             net_grants: None,
         }
+    }
+
+    #[test]
+    fn rebuild_parts_keeps_a_v1_grant_whose_path_has_a_space() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("My Project");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let root = Workspace::new(&ws).expect("ws").root().to_path_buf();
+        let token = crate::CapToken::generate().expect("token");
+        let now_ms = to_millis(SystemTime::now());
+        let record = SessionRecord {
+            id: SessionId("s_space".to_owned()),
+            parent_session_id: None,
+            token_digest: TokenDigest::of(&token).as_hex().to_owned(),
+            workspace: Some(root.clone()),
+            tier: EnforcementTier::DevNone,
+            // As `Session::to_record` stores a resolved `fs.read($workspace)`.
+            capabilities: vec![RuntimeCapability::FsRead(root.clone()).to_wire().0],
+            allow_in_process_providers: false,
+            protocol_version: axp_proto::PROTOCOL_VERSION_1_0.to_owned(),
+            negotiated_profiles: Default::default(),
+            resources: Vec::new(),
+            opaque_workspace: false,
+            current_revision: None,
+            created_at_ms: now_ms,
+            expires_at_ms: None,
+            idle_timeout_ms: None,
+            last_activity_ms: now_ms,
+            max_egress_audit_events: 0,
+            bound_environment: None,
+            ephemeral_workspace: None,
+            ended: false,
+            audit_truncated: false,
+            next_audit_seq: 0,
+            extensions: Default::default(),
+        };
+        let (_, caps, _) = rebuild_parts(&record).expect("a stored grant must parse again");
+        assert!(caps.permits(&RuntimeCapability::FsRead(root.join("a.txt"))));
     }
 
     #[test]
