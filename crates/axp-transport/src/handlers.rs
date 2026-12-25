@@ -1108,8 +1108,19 @@ pub(crate) async fn open_session_with_durability_and_extensions(
                 .is_some_and(|rs| rs.iter().any(|r| r.kind == "workspace"))
                 || (req.resources.is_none() && state.policy.default_workspace.is_some());
             if !(max_has_workspace && has_workspace) {
+                // why: the requested grants are not expanded yet, so a grant
+                // passes when the ceiling as written permits it (`pty.open`
+                // itself) or the ceiling with `pty.open` expanded to its channel
+                // grants does (RFC 0003 §7), as the later check sees it. Then a
+                // narrower `channel.observe(terminal)` is not refused here first.
+                let ceiling = axp_core::expand_channel_capabilities(
+                    max_caps,
+                    negotiated_profiles.contains_key(axp_proto::PROFILE_TERMINAL),
+                );
                 for grant in caps.grants() {
-                    if !grant.to_string().contains("$workspace") && !max_caps.permits(grant) {
+                    if !grant.to_string().contains("$workspace")
+                        && !(max_caps.permits(grant) || ceiling.permits(grant))
+                    {
                         return Err(TransportError::PolicyDenied(format!(
                             "capability `{grant}` exceeds server policy ceiling"
                         )));
@@ -4754,6 +4765,39 @@ mod tests {
         assert!(
             opened.get("error").is_none(),
             "max_capabilities with pty.open must permit session.open with pty.open + axp.terminal: {opened}"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_capabilities_with_pty_open_permits_a_narrower_terminal_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = crate::ServerPolicy::default()
+            .with_allow_dev_none(true)
+            .with_max_capabilities_wire([
+                axp_proto::Capability("pty.open".to_owned()),
+                axp_proto::Capability("proc.spawn".to_owned()),
+            ])
+            .expect("parse ceiling");
+        let state = AppState::new().with_policy(policy);
+
+        let opened = call(
+            &state,
+            "session.open",
+            json!({
+                "protocol_version": "0.2.0",
+                "resources": [{"kind": "workspace", "id": dir.path().to_string_lossy()}],
+                "sandbox_tier": "dev-none",
+                "capabilities": ["channel.observe(terminal)"],
+                "profiles": {
+                    "axp.channel": ["0.1"],
+                    "axp.terminal": ["0.1"]
+                }
+            }),
+        )
+        .await;
+        assert!(
+            opened.get("error").is_none(),
+            "pty.open in the ceiling covers channel.observe(terminal): {opened}"
         );
     }
 
