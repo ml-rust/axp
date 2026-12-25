@@ -361,11 +361,26 @@ pub async fn stop_state_dir(state_dir: &Path) -> Result<StateStopReport> {
             continue;
         }
 
+        let mut next_seq = frames.last().map_or(1, |f| f.seq().saturating_add(1));
         if record.released_log_seq.is_none()
             && let Ok(log_path) = store.job_log_path(&record.id)
             && log_path.exists()
+            && let Ok(log) = FileJobReplayLog::open_recovering(&log_path, DEFAULT_LOG_BYTE_CAP)
         {
-            let _ = FileJobReplayLog::open_recovering(&log_path, DEFAULT_LOG_BYTE_CAP);
+            // why: a keeper writes only the raw log. A restore of a job with no
+            // terminal frame adds the missing `log` frames before it
+            // (`push_missing_structured_logs`), but a restore of a job that has one
+            // does not, so they are added here, before the terminal frame.
+            let logged = frames
+                .iter()
+                .filter(|f| matches!(f, JobEventFrame::Log { .. }))
+                .count() as u64;
+            for event in log.since(logged) {
+                event_file.append(&crate::job::structured_log_frame(
+                    &record.id, next_seq, event,
+                ))?;
+                next_seq = next_seq.saturating_add(1);
+            }
         }
 
         let status = record
@@ -378,7 +393,6 @@ pub async fn stop_state_dir(state_dir: &Path) -> Result<StateStopReport> {
             })
             .unwrap_or(JobStatusProto::Interrupted);
 
-        let next_seq = frames.last().map_or(1, |f| f.seq().saturating_add(1));
         event_file.append(&JobEventFrame::Terminal {
             job_id: record.id.clone(),
             seq: next_seq,
@@ -496,6 +510,70 @@ mod tests {
         assert!(
             msg.contains("store lock") || msg.contains("Database already open"),
             "unexpected error: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_state_dir_adds_the_keeper_log_frames_before_the_terminal_frame() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = JobId("j_1".to_owned());
+        {
+            let store = DurableStore::open(dir.path(), "host-a").expect("open store");
+            store
+                .put_session(&test_session("s_1"))
+                .expect("put session");
+            let record = JobRecord {
+                id: id.clone(),
+                session_id: SessionId("s_1".to_owned()),
+                payload: JobPayload::Command {
+                    command: "true".to_owned(),
+                },
+                cwd: PathBuf::new(),
+                created_at_ms: 1,
+                environment_binding: None,
+                idempotency: None,
+                released_log_seq: None,
+                keeper: None,
+                env_tree_id: None,
+                net_grants: None,
+            };
+            store.admit_job(&record).expect("admit job");
+            // A keeper writes only the raw log while no server runs.
+            let log_path = store.job_log_path(&id).expect("log path");
+            let mut log =
+                FileJobReplayLog::with_cap(&log_path, DEFAULT_LOG_BYTE_CAP).expect("raw log");
+            for data in [&b"one"[..], &b"two"[..]] {
+                crate::job::JobReplayLog::append(
+                    &mut log,
+                    crate::job::AppendLogEvent {
+                        stream: crate::job::LogStream::Stdout,
+                        data: bytes::Bytes::copy_from_slice(data),
+                        timestamp: SystemTime::now(),
+                    },
+                )
+                .expect("append raw log");
+            }
+        }
+
+        let report = stop_state_dir(dir.path()).await.expect("stop_state_dir");
+        assert_eq!(report.finalized_jobs, 1);
+
+        let store = DurableStore::open(dir.path(), "host-a").expect("reopen store");
+        let events_path = store.job_events_path(&id).expect("events path");
+        let (_ef, frames) = JobEventFile::open_recovering(&events_path).expect("read events");
+        let logs = frames
+            .iter()
+            .filter(|f| matches!(f, JobEventFrame::Log { .. }))
+            .count();
+        assert_eq!(logs, 2, "every raw log event has a log frame: {frames:?}");
+        assert!(matches!(
+            frames.last(),
+            Some(JobEventFrame::Terminal { .. })
+        ));
+        assert!(
+            frames.windows(2).all(|w| w[0].seq() < w[1].seq()),
+            "{frames:?}"
         );
     }
 

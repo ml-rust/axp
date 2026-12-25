@@ -101,6 +101,21 @@ fn json_value_exceeds_bytes(value: &serde_json::Value, limit: usize) -> bool {
     serde_json::to_writer(&mut w, value).is_err()
 }
 
+/// The structured `log` frame of one raw log event. The frame keeps the time of the event.
+pub(crate) fn structured_log_frame(
+    job_id: &JobId,
+    seq: u64,
+    event: &super::log::LogEvent,
+) -> JobEventFrame {
+    JobEventFrame::Log {
+        job_id: job_id.clone(),
+        seq,
+        ts_millis: system_time_to_millis(event.timestamp),
+        stream: stream_to_proto(event.stream),
+        data: general_purpose::STANDARD.encode(&event.data),
+    }
+}
+
 fn system_time_to_millis(timestamp: SystemTime) -> u64 {
     let millis = timestamp
         .duration_since(UNIX_EPOCH)
@@ -233,16 +248,7 @@ impl Job {
     /// the time of the event.
     #[cfg(any(unix, windows))]
     pub(crate) fn push_structured_log(&mut self, event: &super::log::LogEvent) {
-        let at = system_time_to_millis(event.timestamp);
-        let stream = stream_to_proto(event.stream);
-        let data = general_purpose::STANDARD.encode(&event.data);
-        self.push_structured_event(|job_id, seq, _| JobEventFrame::Log {
-            job_id: job_id.clone(),
-            seq,
-            ts_millis: at,
-            stream,
-            data,
-        });
+        self.push_structured_event(|job_id, seq, _| structured_log_frame(job_id, seq, event));
     }
 
     /// Push the structured frames of raw log events that have none yet.
