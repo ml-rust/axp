@@ -13,7 +13,9 @@ use axp_core::{
     ArtifactStore, AxpRuntime, CapabilitySet, Error, HostStateStore, RestorePolicy,
     RuntimeCapability, SessionOptions, Workspace,
 };
-use axp_proto::{ApprovalDecision, EnforcementTier, JobPayload, JobStartRequest, JobStatusProto};
+#[cfg(unix)]
+use axp_proto::{ApprovalDecision, JobStatusProto};
+use axp_proto::{EnforcementTier, JobPayload, JobStartRequest};
 
 #[test]
 fn state_revision_does_not_regress_after_remove_and_reinsert() {
