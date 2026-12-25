@@ -34,5 +34,6 @@ pub use log::{
     LogStream, Seq,
 };
 pub use status::JobStatus;
+pub(crate) use store::structured_log_frame;
 pub use store::{Job, JobStore, resolve_cwd};
 pub(crate) use store::{ReleasedJob, resolve_cwd_with_opacity};
