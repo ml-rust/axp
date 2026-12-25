@@ -1174,6 +1174,21 @@ impl JobEngine {
             .insert(job_id.clone(), detach_tx);
 
         let handle = self.jobs.insert(job);
+        // why: the server takes requests as soon as restore returns, and the
+        // spawned task reads the log file only later. Load what the keeper
+        // already wrote now, so a resume with `Last-Event-ID` finds it
+        // (RFC 0009: a resume within the window gets every chunk, no gap).
+        let mut tail_reader = tail_reader;
+        if tail_reader.is_none()
+            && log_path.exists()
+            && let Ok(mut reader) =
+                crate::keeper::tail_reader::JobLogTailReader::open(&log_path, self.log_byte_cap)
+        {
+            if let Ok(events) = reader.poll() {
+                let _ = Self::apply_tail_events_to_job(events, &handle, &job_id);
+            }
+            tail_reader = Some(reader);
+        }
         self.active_keepers.fetch_add(1, Ordering::AcqRel);
 
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -2324,6 +2339,70 @@ mod tests {
             .expect("cancel");
         assert!(cancel_resp.ok);
         assert_eq!(poll_terminal(&engine, &id3).await, JobStatus::Killed);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reattached_job_serves_its_logged_output_before_the_task_runs() {
+        use crate::keeper::records::{
+            KeeperRef, create_keeper_dir, generate_keeper_key, sha256_hex, write_key_file,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let h = harness();
+        let store = Arc::new(
+            crate::durable::DurableStore::open(dir.path().join("state"), "h_test").expect("store"),
+        );
+        let log_path = dir.path().join("j_re.log");
+        drop(crate::job::log::FileJobReplayLog::with_cap(&log_path, 4096).expect("init log"));
+        let mut appender =
+            crate::job::log::JobLogAppender::open(&log_path, 4096).expect("open appender");
+        for chunk in [&b"one\n"[..], b"two\n", b"three\n"] {
+            appender
+                .append(LogStream::Stdout, chunk, SystemTime::now())
+                .expect("append");
+        }
+        drop(appender);
+        let kdir = create_keeper_dir(dir.path(), "j_re").expect("kdir");
+        let key = generate_keeper_key().expect("key");
+        write_key_file(&kdir, &key).expect("write key");
+        let kref = KeeperRef {
+            owner: "j_re".to_owned(),
+            dir: kdir,
+            key_sha256: sha256_hex(&key),
+            pipe_name: None,
+            windows_profile: None,
+        };
+        let job_id = JobId("j_re".to_owned());
+        let mut job = Job::new(
+            job_id.clone(),
+            h.session_id.clone(),
+            JobPayload::Command {
+                command: "sleep 30".to_owned(),
+            },
+            dir.path().to_path_buf(),
+            Box::new(InMemoryJobReplayLog::with_cap(4096)),
+        );
+        job.status = JobStatus::Running;
+        job.reattachable = true;
+
+        h.engine.register_reattached_keeper_job(
+            job,
+            store,
+            kref,
+            log_path,
+            None,
+            Duration::from_secs(5),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        );
+        // No await before this: the reattach task has not run yet, as when a
+        // client resumes the moment the restarted server accepts requests.
+        let resumed = h.engine.attach(&attach_req(&h.session_id, &job_id, 2));
+        assert!(
+            resumed.is_ok(),
+            "a resume from seq 2 must not report a gap: {:?}",
+            resumed.err()
+        );
     }
 
     #[cfg(any(unix, windows))]
